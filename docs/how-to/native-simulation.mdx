@@ -83,7 +83,7 @@ sylc sim edge.syl --top Edge --backend cpu-simd --batch 7 --cycles 8 --seed 0 --
 error[E_SIM]: batch 0, cycle 3, Edge.assert[0]: unexpected second sample: 0x2f -> 0x01 (assert 0)
 ```
 
-The log line is stdout and the diagnostic is stderr. All lanes fail on edge 3, so replay selects lane 0. Open `edge.vcd` to inspect `prev` and `data` through that edge. Omitting `--replay-vcd edge.vcd` still reproduces both messages and exit status 1.
+The first line is the replay log on stdout. The second is the first line of the stderr diagnostic. The full diagnostic also gives the source location and underlines the failing assertion in the source excerpt. All lanes fail on edge 3, so replay selects lane 0. Open `edge.vcd` to inspect `prev` and `data` through that edge. Omitting `--replay-vcd edge.vcd` still reproduces both messages and exit status 1.
 
 ## Compare the same trajectories across backends
 
@@ -150,22 +150,31 @@ error[E_SIM]: batch 0, cycle 5, FaultHuntPipeline.guard.assert[0]: assert failed
 
 Both commands intentionally exit with status `1` and point to `assert(not trip)` at `examples/benchmarks/fault_hunt_pipeline.syl:21:5`. After the scan, T2 `CpuRef` regenerates lane 0 from the seed and verifies the assertion ID at step 5. Expand `FaultHuntPipeline.guard` in either VCD to inspect `first`, `second`, `third` and `trip` from the settled baseline through the failing edge. A passing batch produces a digest and leaves the replay path untouched.
 
+## Backend routing
+
+With the default CPU mode, `auto` routes by trace requirements, batch size and cycle count. For a single two-state trajectory, explicit `cpu-simd` first tries family SIMD. Explicit `cpu-jit` also supports batches larger than one and executes the compiled loop for each trajectory in turn.
+
 ```mermaid
 flowchart TB
-    S{"Direct trace or four-state checks?"} -->|Yes| R["CpuRef"]
-    S -->|No| B{"One trajectory?"}
-    B -->|Yes| A{"Backend and default CPU mode"}
-    A -->|cpu-simd| F{"Eligible family?"}
-    F -->|Yes| V["CPU Family SIMD"]
-    F -->|No| P["Scalar CpuSimd"]
-    A -->|"auto, below 1,000 cycles"| RB["CpuRef reference batch"]
-    A -->|"auto, 1,000+ cycles"| T{"Compilation result"}
+    A{"Backend with default CPU mode"} -->|auto| S{"Direct trace or four-state checks?"}
+    S -->|Yes| R["CpuRef"]
+    S -->|No| B{"Deterministic workload"}
+    B -->|"One trajectory, below 1,000 cycles"| RB["CpuRef reference batch"]
+    B -->|"One trajectory, 1,000+ cycles"| T{"Compilation result"}
+    B -->|"Multiple trajectories"| M["CpuRef, CPU SIMD or CUDA batch/family"]
     T -->|"JIT available"| J["CpuJit"]
-    T -->|"Fast program only"| P
-    T -->|"Unsupported"| RB
-    B -->|No| M["CpuRef, CPU SIMD or CUDA batch/family"]
-    RB --> C
-    M --> C{"First failing batch coordinate?"}
+    T -->|"FastProgram only"| P["Scalar CpuSimd"]
+    T -->|"Outside fast subset"| RB
+    A -->|"cpu-simd, one two-state trajectory"| F{"Eligible family?"}
+    F -->|Yes| V["CPU Family SIMD"]
+    F -->|No| K{"Can the design compile to FastProgram?"}
+    K -->|Yes| P
+    K -->|No| X["E_SIM"]
+    A -->|"cpu-jit, one or more trajectories"| H{"Compatible two-state workload and JIT available?"}
+    H -->|Yes| J
+    H -->|No| X
+    RB --> C{"First failing batch coordinate?"}
+    M --> C
     V --> C
     P --> C
     J --> C

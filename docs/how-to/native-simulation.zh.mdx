@@ -83,7 +83,7 @@ sylc sim edge.syl --top Edge --backend cpu-simd --batch 7 --cycles 8 --seed 0 --
 error[E_SIM]: batch 0, cycle 3, Edge.assert[0]: unexpected second sample: 0x2f -> 0x01 (assert 0)
 ```
 
-日志行写入标准输出，诊断写入标准错误。所有轨迹都在第 3 拍失败，回放选择轨迹 0。打开 `edge.vcd`，可查看截至该边沿的 `prev` 与 `data`。省略 `--replay-vcd edge.vcd` 仍会重现两条消息，退出码仍为 1。
+第一行是标准输出中的回放日志，第二行是标准错误中诊断的首行摘要。完整诊断还会给出源码位置，并在源码摘录下标出失败断言的范围。所有轨迹都在第 3 拍失败，回放选择轨迹 0。打开 `edge.vcd`，可查看截至该边沿的 `prev` 与 `data`。省略 `--replay-vcd edge.vcd` 仍会重现两条消息，退出码仍为 1。
 
 ## 在不同后端比较同一组轨迹
 
@@ -150,22 +150,31 @@ error[E_SIM]: batch 0, cycle 5, FaultHuntPipeline.guard.assert[0]: assert failed
 
 两条命令均按预期以 `1` 退出，并指向 `examples/benchmarks/fault_hunt_pipeline.syl:21:5` 的 `assert(not trip)`。扫描结束后，T2 `CpuRef` 根据种子重新生成轨迹 0 的激励，在第 5 步验证断言 ID。在任一 VCD 中展开 `FaultHuntPipeline.guard`，即可查看从初始稳定状态到失败边沿的 `first`、`second`、`third` 和 `trip`。通过的批处理输出摘要，回放路径不会被写入。
 
+## 后端路由
+
+使用默认 CPU 模式时，`auto` 根据跟踪需求、轨迹数和周期数选择后端。单条两态轨迹显式指定 `cpu-simd` 时，优先尝试实例族 SIMD。显式指定 `cpu-jit` 也支持多条轨迹，并依次对每条轨迹执行已编译的循环。
+
 ```mermaid
 flowchart TB
-    S{"直接跟踪或四态检查？"} -->|是| R["CpuRef"]
-    S -->|否| B{"单条轨迹？"}
-    B -->|是| A{"后端和默认 CPU 模式"}
-    A -->|cpu-simd| F{"实例族可映射？"}
-    F -->|是| V["CPU 实例族 SIMD"]
-    F -->|否| P["标量 CpuSimd"]
-    A -->|"auto，少于 1,000 拍"| RB["CpuRef 参考批处理"]
-    A -->|"auto，至少 1,000 拍"| T{"编译结果"}
+    A{"后端（默认 CPU 模式）"} -->|auto| S{"直接跟踪或四态检查？"}
+    S -->|是| R["CpuRef"]
+    S -->|否| B{"确定性任务规模"}
+    B -->|"单条轨迹，少于 1,000 拍"| RB["CpuRef 参考批处理"]
+    B -->|"单条轨迹，至少 1,000 拍"| T{"编译结果"}
+    B -->|"多条轨迹"| M["CpuRef、CPU SIMD 或 CUDA batch/family"]
     T -->|"JIT 可用"| J["CpuJit"]
-    T -->|"仅快速程序可用"| P
+    T -->|"仅 FastProgram 可用"| P["标量 CpuSimd"]
     T -->|"超出快速子集"| RB
-    B -->|否| M["CpuRef、CPU SIMD 或 CUDA batch/family"]
-    RB --> C
-    M --> C{"是否有批处理首错坐标？"}
+    A -->|"cpu-simd，单条两态轨迹"| F{"实例族可映射？"}
+    F -->|是| V["CPU 实例族 SIMD"]
+    F -->|否| K{"设计可编译为 FastProgram？"}
+    K -->|是| P
+    K -->|否| X["E_SIM"]
+    A -->|"cpu-jit，一条或多条轨迹"| H{"两态任务兼容且 JIT 可用？"}
+    H -->|是| J
+    H -->|否| X
+    RB --> C{"是否有批处理首错坐标？"}
+    M --> C
     V --> C
     P --> C
     J --> C
