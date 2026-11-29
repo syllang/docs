@@ -69,10 +69,11 @@ sync_out=1
 
 | Option | Behavior |
 | --- | --- |
-| `--backend <auto\|cpu-ref\|cpu-simd\|gpu-cuda>` | Default `auto` considers reference semantics, work size, supported operations, device and cache. An explicitly forced accelerator reports unsupported requests. |
+| `--backend <auto\|cpu-ref\|cpu-simd\|cpu-jit\|gpu-cuda>` | Default `auto` considers reference semantics, work size, supported operations, device and cache. An explicitly forced accelerator reports unsupported requests. |
 | `--batch <N>` | Independent trajectories, at least 1. Default 1. |
 | `--seed <U64>` | Base seed for the deterministic input stream. Default 0. |
 | `--threads <N>` | CPU SIMD host workers, at least 1. Defaults to available parallelism. |
+| `--cpu-mode <auto\|batch\|family>` | With `auto` or `cpu-simd`, select the CPU SIMD mapping. `batch` runs across trajectories. `family` requires one trajectory and an eligible family. |
 | `--gpu-mode <auto\|batch\|family>` | Default `auto`. CUDA uses one trajectory per thread (`batch`) or per block (`family`). |
 | `--replay-vcd <PATH>` | On an assertion failure, record the verified reference replay of the earliest failing lane and step. |
 | `--gpu-cache-dir <PATH>` | Directory for reusable CUDA executables. |
@@ -80,11 +81,17 @@ sync_out=1
 
 **Mode selection.** Using only the original single-trace options preserves four-state behavior and final port output. Without direct tracing, specifying `--backend` (even `auto` or `cpu-ref`) or any batch option selects deterministic inputs, including at `--batch 1`. Batches normally use two states. `--strict-unique` or `--fail-on-x` requires four-state `cpu-ref` and is valid with `auto` or `cpu-ref`.
 
-**Direct tracing.** `--stimulus` and `--vcd` can be combined with each other and accept `--backend auto` or `--backend cpu-ref`. Either conflicts with `--batch` (even 1), `--seed`, `--threads`, `--gpu-mode`, `--replay-vcd`, `--gpu-cache-dir` and `--no-gpu-cache`. Forced `cpu-simd` and `gpu-cuda` reject direct tracing and the two four-state checks.
+With default CPU mode, deterministic `--backend auto` selects `cpu-ref` for one trajectory below 1,000 cycles. At `batch == 1 && cycles >= 1,000` it selects Cranelift `cpu-jit` for eligible two-state designs. A design outside the fast subset uses `cpu-ref`. If native code generation fails after fast compilation, `auto` uses `cpu-simd`.
+
+Explicit `--backend cpu-simd` at batch 1 first tries SIMD across independent homogeneous child instances. If no family maps, it runs the scalar path when the design compiles to a two-state `FastProgram` with a single synchronous clock. An incompatible design, such as one with two clocks, exits with `E_SIM`. Explicit `--backend cpu-jit` also accepts `--batch` greater than 1 and runs the compiled code once per trajectory.
+
+**Direct tracing.** `--stimulus` and `--vcd` can be combined with each other and accept `--backend auto` or `--backend cpu-ref`. Either conflicts with `--batch` (even 1), `--seed`, `--threads`, `--cpu-mode`, `--gpu-mode`, `--replay-vcd`, `--gpu-cache-dir` and `--no-gpu-cache`. Forced `cpu-simd`, `cpu-jit` and `gpu-cuda` reject direct tracing and the two four-state checks.
 
 **Environment.** `SYL_CUDA_ARCH` overrides the `nvcc` target, for example `sm_75` or `native`. Cache lookup uses `--gpu-cache-dir`, then `SYL_CUDA_CACHE_DIR`, then `$XDG_CACHE_HOME/syl/cuda`, then `syl-cuda-cache` in the system temporary directory.
 
 ## Output and exit status
+
+On a direct single trace, each triggered `log` call writes one message to stdout with the prefix `[cycle <N>] <instance_path>: `. Multiple calls can trigger on the same edge, and a message can contain newlines. On a fast deterministic run, the scan suppresses logs. If an assertion fails, reference replay prints the failing trajectory’s enabled logs through that edge on stdout and includes the assertion’s sampled, formatted message in the stderr diagnostic. Replay occurs with or without `--replay-vcd`. With `--diagnostics-format json`, stderr contains one JSON document and stdout carries the log messages.
 
 A successful direct trace prints `<top> cycles=<count>` and one `port=bits` line per top output or inout. A successful batch prints a single line. CPU backends omit the cache field. CUDA appends `cache=hit` or `cache=miss`.
 

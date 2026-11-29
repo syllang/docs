@@ -69,10 +69,11 @@ sync_out=1
 
 | 选项 | 行为 |
 | --- | --- |
-| `--backend <auto\|cpu-ref\|cpu-simd\|gpu-cuda>` | 默认 `auto`，考虑参考语义、工作量、支持的运算、设备与缓存。显式强制加速后端时，不支持的请求会报错。 |
+| `--backend <auto\|cpu-ref\|cpu-simd\|cpu-jit\|gpu-cuda>` | 默认 `auto`，考虑参考语义、工作量、支持的运算、设备与缓存。显式强制加速后端时，不支持的请求会报错。 |
 | `--batch <N>` | 独立轨迹数，至少为 1，默认 1。 |
 | `--seed <U64>` | 确定性激励的基础种子，默认 0。 |
 | `--threads <N>` | CPU SIMD 的宿主工作线程数，至少为 1，默认取可用并行度。 |
+| `--cpu-mode <auto\|batch\|family>` | 配合 `auto` 或 `cpu-simd` 选择 CPU SIMD 执行模式。`batch` 沿轨迹执行，`family` 要求单条轨迹且有符合条件的实例族。 |
 | `--gpu-mode <auto\|batch\|family>` | 默认 `auto`。CUDA 每线程执行一条轨迹（`batch`），或每块执行一条轨迹（`family`）。 |
 | `--replay-vcd <PATH>` | 断言失败时，记录参考后端对首错轨迹及步骤的验证回放。 |
 | `--gpu-cache-dir <PATH>` | 指定可重复使用的 CUDA 可执行文件目录。 |
@@ -80,13 +81,19 @@ sync_out=1
 
 **模式选择。** 仅使用原有单轨迹选项时，保留四态语义和最终端口输出。未启用直接跟踪时，显式指定 `--backend`（包括 `auto` 或 `cpu-ref`）或任一批处理选项均选择确定性输入，`--batch 1` 也如此。批处理通常使用两态。`--strict-unique` 或 `--fail-on-x` 需要四态 `cpu-ref`，可配合 `auto` 或 `cpu-ref`。
 
-**直接跟踪。** `--stimulus` 和 `--vcd` 可同时使用，接受 `--backend auto` 或 `--backend cpu-ref`。两者各自都与 `--batch`（即使为 1）、`--seed`、`--threads`、`--gpu-mode`、`--replay-vcd`、`--gpu-cache-dir` 和 `--no-gpu-cache` 冲突。强制 `cpu-simd` 或 `gpu-cuda` 时，直接跟踪和两项四态检查均会报错。
+在默认 CPU 模式下，确定性运行使用 `--backend auto` 时，单条轨迹不足 1,000 拍会选择 `cpu-ref`。当 `batch == 1 && cycles >= 1,000` 时，符合两态加速条件的设计会选择 Cranelift `cpu-jit`。超出快速子集则使用 `cpu-ref`。若快速程序已编译成功但原生代码生成失败，`auto` 使用 `cpu-simd`。
+
+单条轨迹显式指定 `--backend cpu-simd` 时，优先对独立同构子实例进行 SIMD 求值。无法映射实例族时，若设计能编译为单同步时钟的两态 `FastProgram`，则走标量路径。双时钟等不兼容设计会报 `E_SIM` 并退出。显式指定 `--backend cpu-jit` 也接受大于 1 的 `--batch`，每条轨迹依次运行一次已编译的代码。
+
+**直接跟踪。** `--stimulus` 和 `--vcd` 可同时使用，接受 `--backend auto` 或 `--backend cpu-ref`。两者各自都与 `--batch`（即使为 1）、`--seed`、`--threads`、`--cpu-mode`、`--gpu-mode`、`--replay-vcd`、`--gpu-cache-dir` 和 `--no-gpu-cache` 冲突。强制 `cpu-simd`、`cpu-jit` 或 `gpu-cuda` 时，直接跟踪和两项四态检查均会报错。
 
 **环境变量。** `SYL_CUDA_ARCH` 覆盖 `nvcc` 目标架构，例如 `sm_75` 或 `native`。缓存位置按 `--gpu-cache-dir`、`SYL_CUDA_CACHE_DIR`、`$XDG_CACHE_HOME/syl/cuda`、系统临时目录中的 `syl-cuda-cache` 的顺序确定。
 
 ## 输出与退出码
 
-成功的直接跟踪首先输出 `<top> cycles=<count>`，再为每个顶层输出或双向端口打印一行 `port=bits`。成功的批处理只输出一行。CPU 后端省略缓存字段，CUDA 追加 `cache=hit` 或 `cache=miss`。
+直接跟踪单条轨迹时，每个触发的 `log` 调用向标准输出写一条带 `[cycle <N>] <instance_path>: ` 前缀的消息。同一边沿可以触发多个调用，一条消息也可以包含换行。加速确定性运行在扫描期间抑制日志。断言失败时，参考回放将失败轨迹截至该边沿满足条件的日志写入标准输出，并把根据采样值格式化的断言消息写入标准错误诊断。无论是否提供 `--replay-vcd` 均会回放。启用 `--diagnostics-format json` 时，标准错误仅包含一个 JSON 文档，日志仍写入标准输出。
+
+成功的直接跟踪结束时输出 `<top> cycles=<count>`，再为每个顶层输出或双向端口打印一行 `port=bits`。成功的批处理只输出一行。CPU 后端省略缓存字段，CUDA 追加 `cache=hit` 或 `cache=miss`。
 
 ```text
 WideAluArray backend=gpu-cuda/family batch=256 cycles=100 seed=42 digest=14271358684969178033 cache=hit
