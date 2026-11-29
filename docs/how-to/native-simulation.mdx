@@ -38,6 +38,53 @@ sylc sim sample.syl --top Sample --stimulus steps.json --vcd sample.vcd
 
 Open `sample.vcd` in a waveform viewer and expand `Sample`. On the second rising edge, `saved` takes the value `1001`. On the third, both `saved` and `q` retain the X and Z bits. The CLI prints `Sample cycles=3` and `q=0x1z`. Add `--fail-on-x` when any unknown top output should fail the run.
 
+## Inspect the inputs on a failing edge
+
+Save this cell as `edge.syl`. It accepts one sample after reset. A second sample triggers the assertion. Both messages read the previous register value and the incoming byte.
+
+```syl
+cell Edge(clk: in Clock, rst: in Reset, data: in UInt<8>) -> q: UInt<8> {
+    reg seen: Bit reset(rst, 0)
+    next seen := 1
+    reg prev: UInt<8> reset(rst, 0)
+    next prev := data
+    log(when: seen, "old={prev:#x} input={data:#x}")
+    assert(not seen, "unexpected second sample: {prev:#x} -> {data:#x}")
+    q := prev
+}
+```
+
+Save the stimulus as `edges.json`. The first edge resets the registers and the second stores 42. On the third edge, `seen` enables the log before the assertion reports the failure.
+
+```json
+[
+  {"drive":{"rst":1},"clocks":["clk"]},
+  {"drive":{"rst":0,"data":42},"clocks":["clk"],"expect":{"q":42}},
+  {"drive":{"data":171},"clocks":["clk"]}
+]
+```
+
+```sh
+sylc sim edge.syl --top Edge --stimulus edges.json --diagnostics-format json 2>fault.json
+```
+
+```text
+[cycle 3] Edge: old=0x2a input=0xab
+```
+
+The command exits 1. The single JSON document in `fault.json` contains `cycle 3, Edge.assert[0]: unexpected second sample: 0x2a -> 0xab`. To find the same fault under deterministic generated inputs, scan seven trajectories with seed 0.
+
+```sh
+sylc sim edge.syl --top Edge --backend cpu-simd --batch 7 --cycles 8 --seed 0 --replay-vcd edge.vcd
+```
+
+```text
+[cycle 3] Edge: old=0x2f input=0x01
+error[E_SIM]: batch 0, cycle 3, Edge.assert[0]: unexpected second sample: 0x2f -> 0x01 (assert 0)
+```
+
+The log line is stdout and the diagnostic is stderr. All lanes fail on edge 3, so replay selects lane 0. Open `edge.vcd` to inspect `prev` and `data` through that edge. Omitting `--replay-vcd edge.vcd` still reproduces both messages and exit status 1.
+
 ## Compare the same trajectories across backends
 
 Run the benchmark commands from the `syllang/syl` checkout. In `WideAluArray`, `N=4` instantiates four independent processing elements **inside each design**. `--batch 256` drives 256 independent copies of that design. Keep the seed, parameters, batch and cycle count fixed when comparing digests.
@@ -71,6 +118,19 @@ sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 \
 
 In CPU-only CI, use `--backend auto`. If CUDA is unavailable, an eligible batch runs on CPU SIMD. A short single lane or a design outside the SIMD subset uses `cpu-ref`. An explicit `--backend gpu-cuda` reports a simulation error when its compiler or device is unavailable.
 
+## Run one long trajectory
+
+From the `syllang/syl` checkout, compile the two-state cycle loop to host machine code with `cpu-jit`. Run the same inputs on `cpu-simd` to exercise SIMD across the four homogeneous instances in one trajectory.
+
+```sh
+sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 \
+  --backend cpu-jit --batch 1 --cycles 100000 --seed 42
+sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 \
+  --backend cpu-simd --batch 1 --cycles 100000 --seed 42
+```
+
+Both runs print `digest=7316102472147384853`. With default CPU mode, `--backend auto --batch 1` selects JIT for eligible designs at 1,000 cycles or more. To measure the scalar CPU SIMD baseline, add `--cpu-mode batch` to the second command. With `--cpu-mode family` the command requires an eligible instance family.
+
 ## Replay a failing assertion
 
 `FaultHuntPipeline` checks four consecutive byte tags while `inject` enables the final fault. The fixed seed below reproduces the failure on both accelerated paths.
@@ -92,15 +152,25 @@ Both commands intentionally exit with status `1` and point to `assert(not trip)`
 
 ```mermaid
 flowchart TB
-    S["sylc sim: source and top"] --> A{"Automatic backend selection"}
-    A -->|Direct trace| R["CpuRef: four-state trace and optional VCD"]
-    A -->|Eligible batch| F["CPU SIMD or CUDA batch/family"]
-    A -->|Reference batch| B["CpuRef: deterministic inputs"]
-    F --> T{"First failing coordinate?"}
-    B --> T
-    T -->|No| D["Final output digest"]
-    T -->|Yes| P["T2 CpuRef replays the failing lane"]
-    P --> V["Syl source diagnostic and optional replay VCD"]
+    S{"Direct trace or four-state checks?"} -->|Yes| R["CpuRef"]
+    S -->|No| B{"One trajectory?"}
+    B -->|Yes| A{"Backend and default CPU mode"}
+    A -->|cpu-simd| F{"Eligible family?"}
+    F -->|Yes| V["CPU Family SIMD"]
+    F -->|No| P["Scalar CpuSimd"]
+    A -->|"auto, below 1,000 cycles"| RB["CpuRef reference batch"]
+    A -->|"auto, 1,000+ cycles"| T{"Compilation result"}
+    T -->|"JIT available"| J["CpuJit"]
+    T -->|"Fast program only"| P
+    T -->|"Unsupported"| RB
+    B -->|No| M["CpuRef, CPU SIMD or CUDA batch/family"]
+    RB --> C
+    M --> C{"First failing batch coordinate?"}
+    V --> C
+    P --> C
+    J --> C
+    C -->|No| D["Final output digest"]
+    C -->|Yes| O["CpuRef replay: logs, formatted assertion, optional VCD"]
 ```
 
 [CLI options and exit codes](/docs/reference/cli) · [Backend selection and measurements](/docs/explanation/simulation-and-gpu) · [Verify emitted SystemVerilog](/docs/how-to/verilator-and-yosys)

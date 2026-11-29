@@ -96,6 +96,41 @@ if W == 0 {
 }
 ```
 
+## Clocked logging and assertions
+
+```text
+log([clk: c,] [rst: r,] [when: cond,] "fmt", args...)
+assert([clk: c,] [rst: r,] cond[, "fmt", args...])
+```
+
+Both calls are standalone hardware statements. On the rising edge of `c`, `log` prints when its `Bit` guard is 1 (the default). `assert` reports a failure when its `Bit` condition is 0. The default message is `assert failed`. An active reset suppresses both statements according to its declared polarity.
+
+With no `clk:`, the scope must contain one distinct `Clock<D>` source. With no `rst:`, the compiler uses the unique `Reset<D>` in the selected clock domain. With no matching reset, sampling is unconditional with respect to reset. A `let` alias or a signal wired directly to another control counts as the same source, including chains of aliases. Choose `clk:` among independent clocks and `rst:` among independent resets in the selected domain. CDC checking covers the reset, guard or assertion condition, and signals read by inline expressions and positional arguments.
+
+### Format strings
+
+The format must be a string literal. An inline field such as `{data + data:#x}` evaluates a Syl expression at the edge. `{}` consumes the next positional value after the literal, starting at index 0. `{0}` selects that value explicitly and can reuse it. Use `{{` and `}}` for literal braces. Every positional value must be referenced.
+
+```syl
+log(when: valid, "{{word}} {data:#x} {} {0:b}", ready)
+assert(ready, "stalled at {data:#x}")
+```
+
+| Specifier | Rendering |
+| --- | --- |
+| default | Unsigned decimal for bit vectors, signed decimal for `SInt`, `true` or `false` for `bool`. |
+| `:d`, `:u` | Unsigned decimal. Decimal formats fall back to binary digits if any bit is X or Z. |
+| `:s` | Signed two’s-complement decimal at the value’s width. |
+| `:x`, `:X`, `:#x`, `:#X` | Lowercase or uppercase hex. The prefixed forms add `0x` or `0X`. |
+| `:b`, `:#b` | Binary digits, optionally prefixed with `0b`. Binary and hex accept zero-padded minimum widths such as `:#06x`, counting the prefix. |
+| `:?` | Width and encoding, e.g. `1'b1` or `8'h2a`. |
+
+For an enum, the default prints a variant name such as `State.Busy`. Debug format adds its encoding, e.g. `State.Busy(2'd1)`. Both render a known unassigned encoding as `State(3)` and an unknown encoding as `State(2'bxx)`. Numeric formats operate on the underlying bits. Bundles and elaboration-time structs expand recursively in declaration order, e.g. `{ valid: 1, addr: 42 }` or `{ enabled: true, sub: { n: 7 } }`. A specifier on the aggregate applies to its leaves.
+
+### Simulation and emitted RTL
+
+A direct `sylc sim` trace streams matching logs before reporting a failure on the same edge. Accelerated batches record the first failing coordinate and replay its trajectory to recover the logs and formatted assertion. In `sylc emit`, the clocked observers are guarded by `` `ifndef SYNTHESIS ``. On the rising edge, `$display` prints each enabled log and the assertion captures its formatted message from the same pre-commit values. A nonblocking notification triggers a separate `$error` reporter after the edge’s logs have printed.
+
 ## Built-in Constructs
 
 ### `select`

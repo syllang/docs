@@ -14,11 +14,18 @@ flowchart TB
     E["Elaborated hardware, top and parameters"] --> D["SimDesign: word-level IR, InstanceFamily and source spans"]
     D --> S["Slice dependencies and Tarjan SCC schedule"]
     S --> R["CpuRef: four-state or two-state"]
-    S --> F["FastOp: tiled CPU SIMD"]
+    S --> F["Fast word program"]
+    F --> L["One trajectory: scalar words"]
+    F --> J["Cranelift CpuJit: SSA and live bits"]
+    F --> H["CPU Mode 2: family SIMD"]
+    F --> T["Tiled multi-trajectory SIMD"]
     S --> G["CUDA code generation"]
     G --> M1["BatchPerThread"]
     G --> M2["InstanceFamilyParallel"]
-    F --> C["First failing step, lane and assertion ID"]
+    L --> C["First failing step, lane and assertion ID"]
+    J --> C
+    H --> C
+    T --> C
     M1 --> C
     M2 --> C
     C --> V["CpuRef replay with source span and optional VCD"]
@@ -39,6 +46,13 @@ SplitMix64 derives each stimulus word from the seed, global lane, step, port wor
 CUDA **Mode 1** (`BatchPerThread`) assigns one complete trajectory to each thread and scales across `B`. **Mode 2** (`InstanceFamilyParallel`) assigns one trajectory to each block. Threads execute one shared template over independent child subtrees and synchronize to assemble parent outputs. Registers, RAM and assertion IDs remain private to each member. Forced family mode uses a one-thread block when no independent children map. A dependent chain therefore gains little from increasing `N`.
 
 The four sources in `examples/benchmarks/` exercise different shapes. Independent processing elements in `wide_alu_array.syl` can share a template. In `deep_fsm_chain.syl`, each stage drives the next through a combinational dependency. The two request ports in `shared_ram_arbiter.syl` contend for RAM, with a private copy per trajectory. In `fault_hunt_pipeline.syl`, a child instance detects a byte sequence for testing first-failure coordinates and replay.
+
+## Four layers of single-trajectory acceleration (`B=1`)
+
+1. **One evaluation per cycle.** For a single clock whose pin is never read by combinational logic (`!clock_used_in_comb`), the fast loop can fuse stimulus, high-phase evaluation and edge commit. Registers, synchronous RAM and assertions sample pre-commit values. Intermediate cycles can skip low-phase output propagation. Observing a prefix or taking the final digest settles the visible low-phase outputs on demand.
+2. **Scalar word operations.** With one lane, `CpuSimd` executes scalar word instructions directly. An eligible narrow two-input priority select folds into a lookup table (LUT) packed in a single immediate. Above 64 bits, addition and subtraction propagate carry or borrow across limbs. Ordered comparisons account for the most significant differing limb and signedness, including a partially occupied high limb.
+3. **Native code with Cranelift.** The pure-Rust `CpuJit` backend compiles the deterministic loop for a 64-bit host. Combinational temporaries become SSA values for register allocation. Backward bit liveness eliminates operations whose results cannot affect the edge or visible output. The `Check` instruction keeps the assertion predicate and its dependencies live even when no port observes them.
+4. **SIMD within one trajectory.** CPU Mode 2 maps at least four independent, homogeneous top-level siblings from one `InstanceFamily` to SIMD lanes. The compiler checks cross-subtree dependencies and compares normalized local bytecode. Each member has private state. Parent registers, RAM and assertions can sample child outputs on the same rising edge. The measured release binary uses AVX2 YMM operations including `vpsubq`, `vpand` and `vpxor`. A combinational chain such as `DeepFsmChain` must evaluate its stages in order.
 
 ## Measured throughput and startup cost
 
@@ -64,10 +78,52 @@ For `LaneArray N=64`, 1,000 cycles per trajectory, cold CUDA compilation took 17
 | 4,096 | 619.605 | 1,660.121 |
 | 16,384 | 1,164.445 | 7,375.405 |
 
+## Single-trajectory benchmark against Verilator 5.052
+
+Each design ran for 100,000 complete DUT cycles on a Ryzen 9 7950X with one trajectory pinned to logical CPU 4. Rust 1.96.0 used release mode and `-C target-cpu=native`. Verilator v1x1 used one process, `--threads 1 --assert -O3` and GCC 16.2.1 with `-O3 -march=native`. Every engine used the same SplitMix64 inputs, seed 0, lane 0 and first-cycle reset. The table gives hot throughput in millions of complete DUT cycles per second. A dash means the design has no eligible independent family.
+
+| Design | CpuRef | Scalar CpuSimd | Family SIMD | CpuJit | Verilator v1x1 | JIT / Verilator |
+|---|---:|---:|---:|---:|---:|---:|
+| RoundRobinArbiter4 | 0.0683 | 3.39 | — | 163.94 | 21.89 | 7.49× |
+| SimpleDualPortRam | 0.87 | 19.98 | — | 212.30 | 23.69 | 8.96× |
+| SyncFifo-D8 | 0.11 | 4.29 | — | 155.50 | 20.29 | 7.66× |
+| SyncFifo-D64 | 0.11 | 4.32 | — | 156.76 | 20.57 | 7.62× |
+| LaneArray-N1 | 0.0539 | 4.23 | — | 210.44 | 19.33 | 10.88× |
+| LaneArray-N4 | 0.0129 | 1.10 | 2.14 | 59.20 | 7.43 | 7.97× |
+| LaneArray-N16 | 0.0033 | 0.29 | 1.06 | 16.87 | 3.82 | 4.42× |
+| LaneArray-N64 | 0.0008 | 0.0671 | 0.34 | 3.69 | 0.84 | 4.42× |
+| WideAluArray | 0.0336 | 2.22 | 3.99 | 102.71 | 20.10 | 5.11× |
+| DeepFsmChain | 0.0024 | 0.32 | — | 6.87 | 4.58 | 1.50× |
+| SharedRamArbiter | 0.0753 | 3.88 | — | 95.24 | 15.21 | 6.26× |
+| FaultHuntPipeline | 0.0954 | 3.38 | — | 160.56 | 23.30 | 6.89× |
+
+`CpuJit` delivered **1.50×–10.88×** Verilator’s hot throughput. For `!clock_used_in_comb`, JIT performs **one live high-phase evaluation per cycle**, commits the edge and settles the final low-phase outputs. Verilator calls **`eval()` twice per cycle**, at low level and on the rising edge, then once more at low level after the loop. The speed ratios include work saved by cycle fusion and dead-bit elimination. The Rust hot times include workspace initialization, stimulus, sampling, final settle and digest. Verilator initializes its model before hot timing. Per-cycle validation compared every output limb, and all 104 digest records across the 1,024- and 100,000-cycle runs matched the reference.
+
+### Compilation and time to first cycle
+
+All times are milliseconds. For the 100,000-cycle samples, JIT compilation from a specialized design took **0.52–41.64 ms**, including bytecode preparation, liveness, native code generation and linking. Verilator built the executable in a fresh directory in **4.46–5.08 s** per design. The separate one-cycle wall measurement includes frontend and process startup for JIT, and RTL generation, build and process startup for Verilator.
+
+| Design | JIT compile | JIT first-cycle wall | Verilator build | Verilator first-cycle wall |
+| --- | ---: | ---: | ---: | ---: |
+| RoundRobinArbiter4 | 1.11 | 4.44 | 4461.8 | 4464.1 |
+| SimpleDualPortRam | 0.52 | 3.68 | 4907.7 | 4909.7 |
+| SyncFifo-D8 | 1.01 | 4.55 | 4807.9 | 4809.9 |
+| SyncFifo-D64 | 0.88 | 4.82 | 4568.0 | 4570.1 |
+| LaneArray-N1 | 0.79 | 4.75 | 4670.4 | 4672.4 |
+| LaneArray-N4 | 3.72 | 6.35 | 4550.3 | 4553.4 |
+| LaneArray-N16 | 10.04 | 15.26 | 4461.1 | 4463.1 |
+| LaneArray-N64 | 41.64 | 47.14 | 5078.5 | 5080.8 |
+| WideAluArray | 1.37 | 6.59 | 4842.2 | 4844.4 |
+| DeepFsmChain | 22.07 | 26.88 | 5022.0 | 5024.5 |
+| SharedRamArbiter | 1.28 | 4.80 | 4900.7 | 4903.1 |
+| FaultHuntPipeline | 0.84 | 4.30 | 5080.5 | 5082.5 |
+
+A build was reused across cycle counts for each Verilator design. Hot times below 250 ms on the first run use the median of three separate processes. Longer runs use one sample. [Single-trace benchmark](https://github.com/syllang/syl/blob/972ace22b20f0b369bc80540ffb61667868fa9c1/docs/benchmarks/single_trace_jit_verilator.md) · [Raw measurements](https://github.com/syllang/syl/blob/972ace22b20f0b369bc80540ffb61667868fa9c1/docs/benchmarks/single_trace_b1.json)
+
 ## How `auto` uses the measurements
 
-1. Direct traces and four-state checks require `CpuRef`. For a deterministic batch, `B=1` and fewer than 50,000 cycles also select `CpuRef`. If the design cannot compile to `FastProgram`, automatic selection uses the reference backend.
-2. Otherwise CPU SIMD handles short work. With a usable CUDA toolchain and device, auto selects CUDA at `B × cycles >= 4,000,000`, or at `>= 256,000` with a matching cached runner. A mappable family of at least 16 children and at least 1,000 cycles also qualifies after the short-single-trajectory rule. If CUDA selection fails, auto keeps the CPU SIMD program.
+1. Direct traces and four-state checks use `CpuRef`. With default CPU mode, a deterministic single trajectory below 1,000 cycles uses `CpuRef`. At 1,000 cycles or more, eligible two-state designs use `CpuJit`. Failure to compile a `FastProgram` selects `CpuRef`. If the fast program compiles but JIT is unavailable, the fallback is `CpuSimd`.
+2. For multiple trajectories, CPU SIMD handles short work. With a usable CUDA toolchain and device, auto selects CUDA at `B × cycles >= 4,000,000`, or at `>= 256,000` with a matching cached runner. A mappable family of at least 16 children and at least 1,000 cycles also qualifies in a multi-trajectory run. If CUDA selection fails, auto keeps the CPU SIMD program.
 3. Within CUDA, automatic mapping tries an independent family of at least four direct children for `B <= 256`. It uses Mode 1 for `B > 256` or if family mapping fails. This conservative cutoff serves multiple designs. For `N=64`, the measured kernel crossover lies between the sampled `B=1024` and `B=4096`.
 
 In the T4 same-input CLI cache measurement, end-to-end wall time fell from **2,355 ms** on a miss to **576 ms** on a hit. The warm run made **zero `nvcc` compilation calls**. Toolchain discovery still checks `nvcc --version`, and the host still probes the device and launches the compiled runner. [Run a cached batch and replay a fault](/docs/how-to/native-simulation)

@@ -38,6 +38,53 @@ sylc sim sample.syl --top Sample --stimulus steps.json --vcd sample.vcd
 
 在波形查看器中打开 `sample.vcd` 并展开 `Sample`。第二个上升沿把 `1001` 写入 `saved`。第三个上升沿后，`saved` 和 `q` 均保留 X 和 Z 位。CLI 输出 `Sample cycles=3` 和 `q=0x1z`。若要求每一步结束时顶层输出均为已知值，可加 `--fail-on-x`。
 
+## 查看失败边沿的输入
+
+将 cell 保存为 `edge.syl`。它在复位后接收一个样本，第二次采样触发断言。两条消息都读取寄存器旧值和当前输入字节。
+
+```syl
+cell Edge(clk: in Clock, rst: in Reset, data: in UInt<8>) -> q: UInt<8> {
+    reg seen: Bit reset(rst, 0)
+    next seen := 1
+    reg prev: UInt<8> reset(rst, 0)
+    next prev := data
+    log(when: seen, "old={prev:#x} input={data:#x}")
+    assert(not seen, "unexpected second sample: {prev:#x} -> {data:#x}")
+    q := prev
+}
+```
+
+将激励保存为 `edges.json`。第一拍复位寄存器，第二拍存入 42。第三拍 `seen` 使能日志，随后断言报告失败。
+
+```json
+[
+  {"drive":{"rst":1},"clocks":["clk"]},
+  {"drive":{"rst":0,"data":42},"clocks":["clk"],"expect":{"q":42}},
+  {"drive":{"data":171},"clocks":["clk"]}
+]
+```
+
+```sh
+sylc sim edge.syl --top Edge --stimulus edges.json --diagnostics-format json 2>fault.json
+```
+
+```text
+[cycle 3] Edge: old=0x2a input=0xab
+```
+
+命令以 1 退出。`fault.json` 中的唯一 JSON 文档包含 `cycle 3, Edge.assert[0]: unexpected second sample: 0x2a -> 0xab`。使用种子 0 扫描七条轨迹，可在确定性生成的输入下找到同一故障。
+
+```sh
+sylc sim edge.syl --top Edge --backend cpu-simd --batch 7 --cycles 8 --seed 0 --replay-vcd edge.vcd
+```
+
+```text
+[cycle 3] Edge: old=0x2f input=0x01
+error[E_SIM]: batch 0, cycle 3, Edge.assert[0]: unexpected second sample: 0x2f -> 0x01 (assert 0)
+```
+
+日志行写入标准输出，诊断写入标准错误。所有轨迹都在第 3 拍失败，回放选择轨迹 0。打开 `edge.vcd`，可查看截至该边沿的 `prev` 与 `data`。省略 `--replay-vcd edge.vcd` 仍会重现两条消息，退出码仍为 1。
+
 ## 在不同后端比较同一组轨迹
 
 在 `syllang/syl` 仓库根目录运行基准示例命令。`WideAluArray` 的 `N=4` 在**每个设计内部**实例化四个独立处理单元。`--batch 256` 驱动该设计的 256 条独立轨迹。比较摘要时应保持种子、参数、批量与周期数一致。
@@ -71,6 +118,19 @@ sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 \
 
 仅有 CPU 的 CI 可使用 `--backend auto`。CUDA 不可用时，符合条件的批处理使用 CPU SIMD；单条短轨迹或超出 SIMD 支持范围的设计使用 `cpu-ref`。显式指定 `--backend gpu-cuda` 时，缺少编译器或设备会产生仿真错误。
 
+## 运行单条长轨迹
+
+在 `syllang/syl` 仓库根目录用 `cpu-jit` 将两态周期循环编译为宿主机器码。以相同输入运行 `cpu-simd`，可在一条轨迹内对四个同构实例执行 SIMD 求值。
+
+```sh
+sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 \
+  --backend cpu-jit --batch 1 --cycles 100000 --seed 42
+sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 \
+  --backend cpu-simd --batch 1 --cycles 100000 --seed 42
+```
+
+两次运行均打印 `digest=7316102472147384853`。在默认 CPU 模式下，`--backend auto --batch 1` 从 1,000 拍起为符合条件的设计选择 JIT。要测量 CPU SIMD 的标量基线，可在第二条命令中加入 `--cpu-mode batch`。指定 `--cpu-mode family` 时，设计必须含有符合条件的实例族。
+
 ## 回放失败断言
 
 `FaultHuntPipeline` 检查连续四个字节标签，`inject` 有效时最后一次匹配触发故障。以下固定种子可在两条加速路径上复现同一断言。
@@ -92,15 +152,25 @@ error[E_SIM]: batch 0, cycle 5, FaultHuntPipeline.guard.assert[0]: assert failed
 
 ```mermaid
 flowchart TB
-    S["sylc sim：源码与顶层"] --> A{"自动选择后端"}
-    A -->|直接跟踪| R["CpuRef：四态轨迹与可选 VCD"]
-    A -->|可加速的批处理| F["CPU SIMD 或 CUDA batch/family"]
-    A -->|参考批处理| B["CpuRef：确定性激励"]
-    F --> T{"是否捕获到首错坐标？"}
-    B --> T
-    T -->|否| D["最终输出摘要"]
-    T -->|是| P["T2 CpuRef 回放失败轨迹"]
-    P --> V["Syl 源码诊断与可选回放 VCD"]
+    S{"直接跟踪或四态检查？"} -->|是| R["CpuRef"]
+    S -->|否| B{"单条轨迹？"}
+    B -->|是| A{"后端和默认 CPU 模式"}
+    A -->|cpu-simd| F{"实例族可映射？"}
+    F -->|是| V["CPU 实例族 SIMD"]
+    F -->|否| P["标量 CpuSimd"]
+    A -->|"auto，少于 1,000 拍"| RB["CpuRef 参考批处理"]
+    A -->|"auto，至少 1,000 拍"| T{"编译结果"}
+    T -->|"JIT 可用"| J["CpuJit"]
+    T -->|"仅快速程序可用"| P
+    T -->|"超出快速子集"| RB
+    B -->|否| M["CpuRef、CPU SIMD 或 CUDA batch/family"]
+    RB --> C
+    M --> C{"是否有批处理首错坐标？"}
+    V --> C
+    P --> C
+    J --> C
+    C -->|否| D["最终输出摘要"]
+    C -->|是| O["CpuRef 回放：日志、格式化断言、可选 VCD"]
 ```
 
 [CLI 参数与退出码](/zh/docs/reference/cli) · [后端选择与实测数据](/zh/docs/explanation/simulation-and-gpu) · [验证生成的 SystemVerilog](/zh/docs/how-to/verilator-and-yosys)
