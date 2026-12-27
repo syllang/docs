@@ -133,7 +133,7 @@ sylc emit byte_table_ram.syl --out ConfigTableRam.sv
 
 `std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>` 实现单时钟域首字直出（FWFT）队列。第一个泛型参数 `T` 是 Syl 类型（例如 `UInt<16>`），深度支持单槽位以及非 2 的幂次大小。
 
-`SyncFifo` 在编译期调用 `inplace CheckSyncFifo<DEPTH, ADDR_W, CNT_W>()` 强制校验三条数值约束。
+下面的 `PacketQueue` 使用与队列一致的参数，直接调用 `CheckSyncFifo`。在 `89853af` 版本中，如果只向嵌套的 FIFO 传入错误位宽，`sylc check` 可能漏报。显式调用 `inplace` 可以在展开时校验以下三条约束。
 
 - **`DEPTH`** 必须至少为 `1`。
 - **`ADDR_W`** 必须至少为 `1` 且不小于 `clog2(DEPTH)`。
@@ -144,6 +144,7 @@ sylc emit byte_table_ram.syl --out ConfigTableRam.sv
 下面示例创建一个深度为 6 的队列（`clog2(6)` 为 `3`，`clog2(7)` 为 `3`），保存为 `sync_fifo_queue.syl`。
 
 ```syl
+use std.fifo.CheckSyncFifo
 use std.fifo.SyncFifo
 
 cell PacketQueue<D: Domain>(
@@ -157,6 +158,7 @@ cell PacketQueue<D: Domain>(
     empty: out Bit,
     count: out UInt<3>,
 ) {
+    let last_addr = inplace CheckSyncFifo<6, 3, 3>()
     place SyncFifo<UInt<16>, 6, 3, 3, D>(
         clk: clk,
         rst: rst,
@@ -197,10 +199,11 @@ sylc emit sync_fifo_queue.syl --out PacketQueue.sv
 
 要在独立的写时钟域 `W_DOM` 与读时钟域 `R_DOM` 之间传输数据，使用 `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>` 或其流接口封装 `std.fifo.StreamAsyncFifo`。
 
-`AsyncFifo` 会调用 `inplace CheckAsyncFifo<DEPTH, ADDR_W>()`，要求 `ADDR_W` 至少为 `1` 且 `DEPTH` 严格等于 `2^ADDR_W`。将以下 8 槽双时钟队列保存为 `async_fifo_top.syl`。
+异步 FIFO 要求 `ADDR_W` 至少为 `1`，且深度必须等于 `2^ADDR_W`。将下面的 8 槽队列保存为 `async_fifo_top.syl`。`CheckAsyncFifo` 和 `AsyncFifo` 的深度与地址位宽应保持一致，这样显式检查才能覆盖实际构建的队列。
 
 ```syl
 use std.fifo.AsyncFifo
+use std.fifo.CheckAsyncFifo
 
 cell DualClockFifo<W_DOM: Domain, R_DOM: Domain>(
     wclk: in Clock<W_DOM>,
@@ -214,6 +217,7 @@ cell DualClockFifo<W_DOM: Domain, R_DOM: Domain>(
     empty: out Bit,
     rdata: out UInt<16>,
 ) {
+    inplace CheckAsyncFifo<8, 3>()
     place AsyncFifo<UInt<16>, 8, 3, W_DOM, R_DOM>(
         wclk: wclk,
         wrst: wrst,
@@ -246,7 +250,7 @@ sylc emit async_fifo_top.syl --out DualClockFifo.sv
 
 ## 教学反例改动
 
-假设你将 `async_fifo_top.syl` 中的 `AsyncFifo<UInt<16>, 8, 3, W_DOM, R_DOM>` 改为深度 `DEPTH = 6` 而地址位宽仍保持 `ADDR_W = 3`。此时执行 `sylc check async_fifo_top.syl` 会在 `CheckAsyncFifo` 处报编译错误。
+在 `async_fifo_top.syl` 中改用 `CheckAsyncFifo<6, 3>()` 和 `AsyncFifo<UInt<16>, 6, 3, W_DOM, R_DOM>`。运行 `sylc check async_fifo_top.syl` 后，显式检查会在 `CheckAsyncFifo` 中报告 `E_MIDDLE_INVALID_ELAB_EXPR`。继续之前，请还原这两处参数。
 
 报错原因很明确。对于 `DEPTH = 6`，`clog2(6)` 等于 `3` 且 `clog2(7)` 也等于 `3`，因此 `MIN_COUNT` 不等于 `MIN_ADDR + 1`，触发 `compile_error("AsyncFifo requires DEPTH == 2^ADDR_W and ADDR_W >= 1")`。在硬件实现上，`AsyncFifo` 通过 `wgray eq (rgray_w xor (DEPTH + DEPTH / 2))` 判断队列已满，这一格雷码判满公式依赖二进制指针在 `2^ADDR_W` 处自然回绕，使每次加一仅翻转一位格雷码，且相距 `DEPTH` 恰好对应翻转最高两位格雷码。
 
@@ -254,8 +258,8 @@ sylc emit async_fifo_top.syl --out DualClockFifo.sv
 
 在本地尝试以下修改并用 `sylc` 验证结果。
 
-1. **将 `PacketQueue` 扩容到深度 8。** 在 `sync_fifo_queue.syl` 中，把 `SyncFifo<UInt<16>, 6, 3, 3, D>` 改为 `SyncFifo<UInt<16>, 8, 3, 4, D>` 并将 `count` 端口更新为 `UInt<4>`。执行 `sylc check sync_fifo_queue.syl` 会顺利通过。若仍将 `CNT_W` 保持为 `3`，则会因 `clog2(8 + 1)` 为 `4` 而在 `CheckSyncFifo` 报错。
-2. **将 `DualClockFifo` 扩容到深度 16。** 在 `async_fifo_top.syl` 中，把 `AsyncFifo<UInt<16>, 8, 3, W_DOM, R_DOM>` 改为 `AsyncFifo<UInt<16>, 16, 4, W_DOM, R_DOM>`，然后运行 `sylc check async_fifo_top.syl` 与 `sylc emit async_fifo_top.syl --out DualClockFifo.sv`。两条命令均成功执行，内部格雷码指针位宽 `PTR_W` 会从 `4` 增至 `5`。
+1. **将 `PacketQueue` 扩容到深度 8。** 在 `sync_fifo_queue.syl` 中使用 `CheckSyncFifo<8, 3, 4>()` 和 `SyncFifo<UInt<16>, 8, 3, 4, D>`，并把 `count` 改为 `UInt<4>`。运行 `sylc check sync_fifo_queue.syl`，检查通过，因为 `count` 能表示从 `0` 到 `8` 的全部 9 个计数值。再试试 `CheckSyncFifo<8, 3, 3>()` 和 `SyncFifo<UInt<16>, 8, 3, 3, D>`，同时将 `count` 改回 `UInt<3>`。3 位最多只能数到 `7`，此时检查会报告 `E_MIDDLE_INVALID_ELAB_EXPR`。
+2. **将 `DualClockFifo` 扩容到深度 16。** 在 `async_fifo_top.syl` 中使用 `CheckAsyncFifo<16, 4>()` 和 `AsyncFifo<UInt<16>, 16, 4, W_DOM, R_DOM>`。运行 `sylc check async_fifo_top.syl` 与 `sylc emit async_fifo_top.syl --out DualClockFifo.sv`，两条命令都能成功执行，内部格雷码指针从 4 位扩展到 5 位。
 3. **追踪 `GuardedSdpRam` 复位后的首笔读取。** 释放 `rst` 且 `re = 0` 时，`read_seen` 保持 `0`，`rdata` 输出 `0`。向地址 `3` 写入数据后再拉高 `re = 1` 读取地址 `3`，时钟上升沿后 `read_seen` 变为 `1`，`rdata` 输出 `SimpleDualPortRam` 读出的同步字。
 
 要构建为这些存储器与队列提供背压的多级数据通路，请参阅 [流水线](/zh/docs/how-to/pipeline)。

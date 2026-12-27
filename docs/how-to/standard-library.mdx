@@ -63,6 +63,7 @@ A common ingress design places `SkidBuffer` at the cell boundary to register `up
 ```syl
 use std.stream.Stream
 use std.skid.SkidBuffer
+use std.fifo.CheckSyncFifo
 use std.fifo.StreamSyncFifo
 
 cell ForwardByteStream(
@@ -80,6 +81,7 @@ cell SkidFifoIngress<D: Domain>(
     up: in Stream<UInt<8>>.sink,
     down: out Stream<UInt<8>>.source,
 ) {
+    let last_addr = inplace CheckSyncFifo<8, 3, 4>()
     let skidded = place SkidBuffer<UInt<8>, D>(
         clk: clk,
         rst: rst,
@@ -104,7 +106,7 @@ sylc check skid_fifo_ingress.syl
 sylc emit skid_fifo_ingress.syl --out SkidFifoIngress.sv
 ```
 
-Notice two important habits in this file. First, every `place` call binds ports explicitly by name (`clk`, `rst`, `up`, `down`), matching the exact names in `std.skid` and `std.fifo`. Second, `StreamSyncFifo<UInt<8>, 8, 3, 4, D>` supplies `DEPTH = 8`, `ADDR_W = 3`, and `CNT_W = 4` explicitly so `D` appears in its exact fifth parameter position. `CheckSyncFifo` verifies those widths during elaboration.
+Each `place` binds ports by name. In `StreamSyncFifo<UInt<8>, 8, 3, 4, D>`, the three numbers give the depth, address width and count width. Keep those numbers in sync with `CheckSyncFifo`. Its `inplace` call checks the concrete values during elaboration and returns the last address, `7`. At revision `89853af`, changing the nested FIFO alone can leave an invalid width undetected.
 
 ## Example 2. Source pulse detection and stretching
 
@@ -182,7 +184,7 @@ When `enable` is `1`, `some<UInt<8>>(stepped)` sets `result.value` to `current_w
 
 Work through these three short checks to verify how `sylc` validates standard library parameters and ports.
 
-1. **Test non-power-of-two FIFO sizing.** In `skid_fifo_ingress.syl`, change `StreamSyncFifo<UInt<8>, 8, 3, 4, D>` to `StreamSyncFifo<UInt<8>, 6, 3, 3, D>` and run `sylc check skid_fifo_ingress.syl`. Expected result. `sylc check` passes because `6` fits in `ADDR_W = 3` and counts `0` through `6` fit in `CNT_W = 3`. Next try `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`. Expected result. `CheckSyncFifo` triggers a compile error stating `SyncFifo ADDR_W too small`.
+1. **Try a six-entry FIFO.** In `skid_fifo_ingress.syl`, use `CheckSyncFifo<6, 3, 3>()` with `StreamSyncFifo<UInt<8>, 6, 3, 3, D>`. Run `sylc check skid_fifo_ingress.syl`. Three bits cover addresses `0` through `5` and counts `0` through `6`, so the check passes. Now try `CheckSyncFifo<6, 2, 3>()` and `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`. The check reports `E_MIDDLE_INVALID_ELAB_EXPR` at the library line containing `SyncFifo ADDR_W too small`. Two bits can address only four entries.
 2. **Verify pulse counter bit width.** In `source_pulse_shaper.syl`, update `PulseStretcher<4, 3, D>` to `PulseStretcher<8, 4, D>` and run `sylc check source_pulse_shaper.syl` followed by `sylc emit source_pulse_shaper.syl --out SourcePulseShaper.sv`. Expected result. Both commands succeed, and the emitted `remaining` register widens to 4 bits so the reload value `8` does not wrap to `0`.
 3. **Switch to full edge detection.** Replace `RisingEdgeDetector` in `source_pulse_shaper.syl` with `std.pulse.EdgeDetector`, add `falling_pulse: out Bit` and `any_pulse: out Bit` ports on `SourcePulseShaper`, and wire `rising`, `falling`, and `any_edge` explicitly. Expected result. `sylc check` passes once every output port of `EdgeDetector` is connected to a driven output or signal.
 

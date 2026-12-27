@@ -63,6 +63,7 @@ Syl 内置了包含 14 个模块的 `std.*` 标准库。在 `syllang/syl` 的 `8
 ```syl
 use std.stream.Stream
 use std.skid.SkidBuffer
+use std.fifo.CheckSyncFifo
 use std.fifo.StreamSyncFifo
 
 cell ForwardByteStream(
@@ -80,6 +81,7 @@ cell SkidFifoIngress<D: Domain>(
     up: in Stream<UInt<8>>.sink,
     down: out Stream<UInt<8>>.source,
 ) {
+    let last_addr = inplace CheckSyncFifo<8, 3, 4>()
     let skidded = place SkidBuffer<UInt<8>, D>(
         clk: clk,
         rst: rst,
@@ -104,7 +106,7 @@ sylc check skid_fifo_ingress.syl
 sylc emit skid_fifo_ingress.syl --out SkidFifoIngress.sv
 ```
 
-这个示例体现了两个关键习惯。第一，每次 `place` 都显式按端口名绑定（`clk`、`rst`、`up`、`down`），与 `std.skid` 和 `std.fifo` 的声明完全一致。第二，`StreamSyncFifo<UInt<8>, 8, 3, 4, D>` 显式传入了 `DEPTH = 8`、`ADDR_W = 3` 与 `CNT_W = 4`，确保时钟域参数 `D` 处于准确的第五个位置。展开阶段会由 `CheckSyncFifo` 自动校验位宽约束。
+每个 `place` 都按名称绑定端口。`StreamSyncFifo<UInt<8>, 8, 3, 4, D>` 中的三个数字依次表示深度、地址位宽和计数位宽。修改时，记得同步更新 `CheckSyncFifo` 的三个参数。`inplace` 调用会在展开时校验这些具体数值，并返回最后一个地址 `7`。在 `89853af` 版本中，如果只改嵌套的 FIFO 实例，编译器可能漏掉位宽错误。
 
 ## 示例 2：源端边沿检测与脉冲展宽
 
@@ -182,7 +184,7 @@ sylc emit maybe_counter_step.syl --out MaybeCounterStep.sv
 
 通过以下三项简短练习，可以确认 `sylc` 如何校验标准库参数和端口连接。
 
-1. **测试非 2 的幂 FIFO 深度。** 在 `skid_fifo_ingress.syl` 中，将 `StreamSyncFifo<UInt<8>, 8, 3, 4, D>` 改为 `StreamSyncFifo<UInt<8>, 6, 3, 3, D>` 并运行 `sylc check skid_fifo_ingress.syl`。预期结果：`sylc check` 通过，因为深度 `6` 可以放入 `ADDR_W = 3`，计数值 `0` 到 `6` 可以放入 `CNT_W = 3`。接着尝试 `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`。预期结果：`CheckSyncFifo` 会报编译错误 `SyncFifo ADDR_W too small`。
+1. **尝试深度为 6 的 FIFO。** 在 `skid_fifo_ingress.syl` 中使用 `CheckSyncFifo<6, 3, 3>()` 和 `StreamSyncFifo<UInt<8>, 6, 3, 3, D>`，再运行 `sylc check skid_fifo_ingress.syl`。3 位足以表示地址 `0` 到 `5` 和计数值 `0` 到 `6`，因此检查通过。接着改用 `CheckSyncFifo<6, 2, 3>()` 和 `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`。2 位地址只能选中 4 个槽位，编译器会报告 `E_MIDDLE_INVALID_ELAB_EXPR`，并指向标准库中包含 `SyncFifo ADDR_W too small` 的那一行。
 2. **检查脉冲计数器位宽。** 在 `source_pulse_shaper.syl` 中，将 `PulseStretcher<4, 3, D>` 改为 `PulseStretcher<8, 4, D>`，然后依次运行 `sylc check source_pulse_shaper.syl` 与 `sylc emit source_pulse_shaper.syl --out SourcePulseShaper.sv`。预期结果：两条命令均通过，生成的 `remaining` 寄存器位宽变为 4 比特，重装值 `8` 不会回绕为 `0`。
 3. **切换为全边沿检测。** 将 `source_pulse_shaper.syl` 中的 `RisingEdgeDetector` 替换为 `std.pulse.EdgeDetector`，在 `SourcePulseShaper` 上新增 `falling_pulse: out Bit` 与 `any_pulse: out Bit` 端口，并显式连接 `rising`、`falling` 和 `any_edge`。预期结果：所有输出端口都连接到有效驱动目标后，`sylc check` 即可通过。
 
