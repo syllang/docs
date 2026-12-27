@@ -1,41 +1,80 @@
 ---
 title: How-to Guides
-description: Practical, task-oriented recipes for configuring Syl projects, emitting SystemVerilog, applying hardware design patterns, verifying with Verilator/Yosys, and migrating from other HDLs.
+description: Task-oriented index of Syl how-to guides for project setup, SystemVerilog emission, waveform debugging, hardware patterns, verification, and HDL migration.
 ---
 
-## Project & Tooling
+Hardware projects stall when a register holds an unexpected value, emitted SystemVerilog fails synthesis, or a clock-domain check rejects a build. Each guide on this page targets one concrete engineering task and identifies the compiler report, waveform diff, or synthesis summary that confirms the fix. You can follow a single route for your immediate problem and leave other guides for later. All commands, flags, and file formats here match `syllang/syl` revision `24770d5`.
 
-- [Configure syl.toml](/docs/how-to/configure-syl-toml): Set up `[project]`, `[paths]`, multi-package workspaces, and automatic manifest discovery.
-- [Using sylc](/docs/how-to/sylc): Run `sylc check` and `sylc emit`, inspect JSON diagnostics, and render `SourceMap` spans.
-- [Emit SystemVerilog](/docs/how-to/systemverilog-emission) for one top and trace its declarations with a source map.
-- [Import an external module](/docs/how-to/extern-and-ip) and verify its binding with simulation and synthesis.
-- [Find a missed enable](/docs/how-to/hardware-debugging) by comparing two waveforms at clock edges.
-- [Navigate hardware in VS Code](/docs/how-to/lsp-and-editors) using the local language server and saved reports.
-- [Rust Embedding](/docs/how-to/rust-embedding): Embed `syl_session::AnalysisHost` and `AnalysisSnapshot` (`Send + Sync`) in Rust tools.
-- [AI Coding Assistant Prompt](/docs/how-to/ai-prompt): Production system prompt for generating valid Syl hardware code.
+## Choose a Starting Point
 
-## Hardware Patterns
+Match your immediate task or symptom in the table below to select a first step and route section.
 
-- [Stream & Handshake](/docs/how-to/stream): Valid/Ready backpressure, `std.skid`, `std.arbiter`, and `std.fifo` composition.
-- [Pipeline](/docs/how-to/pipeline): Multi-stage pipelines, `std.stage`, `std.pipeline`, stall propagation, and flushing.
-- [Interfaces & Bundles](/docs/how-to/interfaces): Directional `Bundle` definitions, `flip`, and `std.bundle` utilities.
-- [Parameterization](/docs/how-to/parameterization): Compile-time generics, `const` parameters, `check_fn`/`check_map`, and structural generation.
-- [Standard Library](/docs/how-to/standard-library): Usage patterns across all 13 `std.*` modules.
-- [Examples & Simulation](/docs/how-to/examples): End-to-end examples and simulation entry points.
+| Task or symptom | First step | Route section |
+| --- | --- | --- |
+| Start a project or configure roots | Run `sylc init` and `sylc check` | Project Setup and CLI |
+| Emit RTL and trace declarations | Run `sylc emit counter.syl --top CounterPair --out counter.sv --source-map map.json` | Project Setup and CLI |
+| Locate a diverging register bit | Run `sylc inspect` and `sylc trace` | Debugging and Editor Navigation |
+| Bind external Verilog or SystemVerilog | Run `sylc import-sv` on source files in order | Simulation, External IP, and Synthesis |
+| Run batches or verify synthesis | Run `sylc sim`, `sylc build`, and `sylc synth` | Simulation, External IP, and Synthesis |
+| Design interfaces, memory, or CDC | Use `bundle`, `interface`, `view`, `mem`, and `Reset<D>` | Hardware Architecture Patterns |
+| Port an HDL or resolve type rules | Review `bool` vs `Bit` and elaboration rules | Migrating and Core Semantics |
 
-## Advanced Hardware & Verification
+## Verify Your Toolchain With One Paired Exercise
 
-- [CDC & Async Reset](/docs/how-to/cdc-and-async-reset): `@cdc_sync` boundary synchronizers, `std.cdc`, and `Reset<D, Sync|Async, ActiveHigh|ActiveLow>`.
-- [Synthesizable RAM & FIFO](/docs/how-to/synthesizable-ram-fifo): `mem`, `mem_write`, `mem_read_sync`, `std.mem`, and `std.fifo` for BRAM/distributed RAM.
-- [Run native simulations](/docs/how-to/native-simulation) with four-state stimuli, CPU SIMD or CUDA batches, and first-failure VCD replay.
-- [Verilator & Yosys Verification](/docs/how-to/verilator-and-yosys): `scripts/check_std_sim.sh`, C++17 Verilator testbenches, and Yosys synthesis checks.
+Before choosing a specialized route, verify your local `sylc` binary and editor setup from an empty directory with one reproducible fault. This exercise builds `CounterPair`, delays the right counter enable by one cycle, and generates the artifacts shared across CLI and editor tools.
 
-## Migrating to Syl
+In an empty directory, save the design from the missed enable guide below as `counter.syl`. The exercise uses a standalone file. Define `Counter<W: nat, D: Domain>` with `clk: in Clock<D>`, `rst: in Reset<D>`, `enable: in Bit`, and `clear: in Bit` driving `value: UInt<W>` from `reg count: UInt<W> reset(rst, 0)` through `select priority` and `next count`. Define `CounterPair<W: nat = 16, D: Domain>` placing two `Counter<W, D>` instances named `left` and `right` driven by `enable_left` and `enable_right`, summing both into `sum: UInt<W>`. Run `sylc check counter.syl` to confirm static type and domain validity.
 
-- [From Verilog / SystemVerilog](/docs/how-to/from-verilog)
-- [From VHDL](/docs/how-to/from-vhdl)
-- [From Chisel](/docs/how-to/from-chisel)
-- [From SpinalHDL](/docs/how-to/from-spinalhdl)
-- [bool vs bit](/docs/how-to/bool-vs-bit)
-- [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware)
-- [Structural Design](/docs/how-to/structural-design)
+The default width is 16. Use the same four-bit override for inspection, simulation and comparison. Query the specialized graph before simulating using `sylc inspect counter.syl --top CounterPair --param W=4 --signal CounterPair.right.count`. The report confirms the 4-bit register, its clock domain, and its drivers. Emit RTL and provenance data with `sylc emit counter.syl --top CounterPair --out counter.sv --source-map map.json`. Source maps reference emitted RTL declarations only, so mapped jumps land on declaration ranges in `counter.sv`.
+
+Drive six stimulus steps for `W=4` with `sylc sim counter.syl --top CounterPair --param W=4 --stimulus good.json --vcd good.vcd`, then repeat with `--stimulus missed.json --vcd missed.vcd` where `enable_right` rises one step late. Compare both traces on `CounterPair.clk` using `sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --compare missed.vcd --signal CounterPair.right.count --clock CounterPair.clk --source-map map.json --json --diagnostics-format json`, saving stdout as `mismatch.json` and stderr as `diagnostic.json`. Expect exit code `1` and `E_TRACE_MISMATCH`. At rising edge `3` tick `7`, `CounterPair.right.count` shows `0001` in `good.vcd` and `0000` in `missed.vcd`. Load `map.json` or `mismatch.json` in VS Code with `Open RTL Map or Trace Report…` (`syl.openHardwareReport`), inspect `diagnostic.json`, and jump between Syl and `counter.sv` with `Switch Between Syl and Generated RTL` (`syl.goToMappedSource`).
+
+## Project Setup and CLI
+
+Choose these guides when initializing a workspace, configuring compiler scripts, emitting SystemVerilog, or integrating Syl into Rust tools.
+
+- Read [Configure syl.toml](/docs/how-to/configure-syl-toml) for manifest layout, multi-package search paths, automatic discovery, and `--manifest`, `--package-root`, `--std-root`, and `--no-std` overrides. Verify resolved roots with `sylc check`.
+- Read [Using sylc](/docs/how-to/sylc) for the basic `sylc check` and `sylc emit` workflows. Use `sylc --help` to list commands in your build. Add `--diagnostics-format json` when a script needs the location of an error.
+- Read [Emit SystemVerilog](/docs/how-to/systemverilog-emission) to emit one reachable top using `--top`, `--out`, `--out-dir`, `--filelist`, `--source-comments`, and `--source-map`. Source maps reference emitted RTL declarations only.
+- Read [Rust Embedding](/docs/how-to/rust-embedding) to drive `syl_session::AnalysisHost` and thread-safe `AnalysisSnapshot` (`Send + Sync`) queries from Rust tooling.
+- Read [AI Coding Assistant Prompt](/docs/how-to/ai-prompt) for a starter prompt that keeps generated Syl code aligned with compiler checks.
+
+## Debugging and Editor Navigation
+
+Choose these guides when a waveform diverges from expected values, a clock-domain check fails, or you need interactive navigation across modules. Apply one concrete debugging sequence across all failures. Run `sylc check` and `sylc inspect --signal` first to confirm static connectivity, check the source map with `sylc trace --source-map`, isolate the earliest clock-edge divergence with `sylc trace --compare --clock`, and inspect the failing driver chain in VS Code.
+
+- Read [Find a missed enable](/docs/how-to/hardware-debugging) to inspect and compare four-state VCD recordings. Raw queries with `--at` and `--changes` run directly on a waveform file, while adding `--top` links matched paths to Syl spans. The guide covers `--vcd`, `--compare`, `--clock`, `--edge`, `--by-tick`, `--scope`, `--compare-scope`, `--context`, `--max-value-bytes`, and `--json`, showing how `good.vcd` and `missed.vcd` diverge at rising edge `3` tick `7` (`0001` vs `0000`) to produce `mismatch.json` and `diagnostic.json`.
+- Read [Navigate hardware in VS Code](/docs/how-to/lsp-and-editors) to configure `syl_lsp` (`syl.lsp.path`, `syl.hardware.top`, `syl.hardware.parameters`, `syl.hardware.maxDepth`, `syl.hardware.maxPaths`), load `map.json` or `mismatch.json` via `Open RTL Map or Trace Report…`, step through `Sample Trace at Tick…`, switch files via `Switch Between Syl and Generated RTL`, and run `Go to Driver`, `Find Consumers`, `Inspect Signal`, `Explore Signal Paths and Latency`, `Show Instance Hierarchy`, `Show Clock Domains`, and `Show Clock Domain Crossings`.
+
+## Simulation, External IP, and Synthesis
+
+Choose these guides for deterministic native simulation, third-party Verilog integration, or verification with external simulators and synthesis tools.
+
+- Read [Run native simulations](/docs/how-to/native-simulation) for four-state `sylc sim` workflows using `--stimulus`, `--cycles`, `--mem-init`, `--strict-unique`, `--fail-on-x`, deterministic batches (`--batch`, `--seed`), backends (`auto`, `cpu-ref`, `cpu-simd`, `cpu-jit`, `gpu-cuda`), `--threads`, `--cpu-mode`, `--gpu-mode`, and `--replay-vcd` for first-failure waveforms.
+- Read [Import an external module](/docs/how-to/extern-and-ip) to bind Verilog or SystemVerilog sources via `sylc import-sv` and `extern` `cell` declarations. The guide specializes the signed `Vendor` `-2` bias, simulates independently with Icarus, and checks synthesis.
+- Read [Verilator and Yosys Verification](/docs/how-to/verilator-and-yosys) to validate emitted RTL with Verilator and Yosys via `sylc build`, `sylc synth`, and `sylc report`, comparing `W=8` and `W=16` generic mapping and signed deltas.
+- Read [Examples and Simulation](/docs/how-to/examples) for runnable end-to-end sample circuits and `sylc test` invocations with `--cycles`, `--reset-cycles`, `--filter`, and `--json`.
+
+## Hardware Architecture Patterns
+
+Choose these guides when designing reusable RTL blocks and verifying interfaces, pipelines, generics, memories, and clock domains. Each architecture guide ties its pattern directly to `sylc check` diagnostics and synthesizable SystemVerilog output.
+
+- Read [Interfaces and Bundles](/docs/how-to/interfaces) to group directional ports with lower-case `bundle`, `interface`, and `view` syntax.
+- Read [Stream and Handshake](/docs/how-to/stream) to compose valid-ready backpressure, buffering, and arbitration across modules.
+- Read [Pipeline](/docs/how-to/pipeline) to build multi-stage datapaths with stall propagation and flush control.
+- Read [Parameterization](/docs/how-to/parameterization) to specialize `nat` and `bool` generics, default parameters like `W: nat = 16`, and `--param K=V` configurations.
+- Read [Standard Library](/docs/how-to/standard-library) to reuse built-in standard library modules and control search paths with `--std-root` or `--no-std`.
+- Read [CDC and Async Reset](/docs/how-to/cdc-and-async-reset) to enforce explicit `Domain`, `Clock<D>`, and `Reset<D>` boundaries checked by `sylc check` and `sylc inspect`.
+- Read [Synthesizable RAM and FIFO](/docs/how-to/synthesizable-ram-fifo) to model BRAM and distributed RAM structures using `mem`, `mem_write`, `mem_read_sync`, and `--mem-init`.
+
+## Migrating and Core Semantics
+
+Choose these guides when porting an existing RTL codebase or resolving type distinctions between elaboration and hardware execution.
+
+- Read [From Verilog and SystemVerilog](/docs/how-to/from-verilog) to map `module`, `always_ff`, and `always_comb` constructs to `cell`, `reg`, `next`, `signal`, and `UInt<W>`.
+- Read [From VHDL](/docs/how-to/from-vhdl) to translate entities, architectures, and typed signals into Syl cells with explicit `Domain` parameters.
+- Read [From Chisel](/docs/how-to/from-chisel) to compare Scala generators with Syl compile-time elaboration, `bundle`, `interface`, and `view`.
+- Read [From SpinalHDL](/docs/how-to/from-spinalhdl) to align clock domains and component hierarchies with `Clock<D>`, `Reset<D>`, and `place` instances.
+- Read [bool vs bit](/docs/how-to/bool-vs-bit) to separate compile-time `bool` parameters from hardware `Bit` guards in `select priority`.
+- Read [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware) to distinguish elaboration-time structure and width resolution from clocked hardware state.
+- Read [Structural Design](/docs/how-to/structural-design) to compose `cell` hierarchies so drivers, consumers, and structural latency stay clear in `sylc inspect`.

@@ -1,41 +1,80 @@
 ---
 title: 操作指南
-description: 面向实际工程任务的 Syl 操作手册：涵盖 syl.toml 配置、SystemVerilog 发射、硬件设计模式、Verilator/Yosys 验证以及从其他 HDL 迁移。
+description: 按工程任务与故障现象组织的 Syl 操作指南索引，覆盖工程配置、SystemVerilog 生成、波形调试、硬件设计模式、验证流程与 HDL 迁移。
 ---
 
-## 工程与工具链
+当寄存器值与预期不符、生成的 SystemVerilog 无法通过综合，或时钟域规则拒绝构建时，硬件开发就会受阻。本页的每篇指南都针对一项具体工程任务，并指出可用于验证修复效果的编译器报告、波形对比结果或综合摘要。你可以只沿当前问题对应的一条路线推进，其余指南留待需要时再查阅。本页全部命令、选项与文件格式均对应 `syllang/syl` 修订版 `24770d5`。
 
-- [配置 syl.toml](/zh/docs/how-to/configure-syl-toml)：配置 `[project]`、`[paths]`、多包工作区与自动向上发现。
-- [使用 sylc](/zh/docs/how-to/sylc)：运行 `sylc check` 与 `sylc emit`、JSON 诊断输出与 `SourceMap` 渲染。
-- [生成 SystemVerilog](/zh/docs/how-to/systemverilog-emission)，选择顶层并通过源码映射追踪声明。
-- [导入外部模块](/zh/docs/how-to/extern-and-ip)，通过仿真和综合检查 IP 绑定。
-- [对比两份波形](/zh/docs/how-to/hardware-debugging)，按时钟边沿定位漏掉的使能信号。
-- [在 VS Code 中浏览硬件](/zh/docs/how-to/lsp-and-editors)，使用本地语言服务器和保存的报告。
-- [Rust 嵌入](/zh/docs/how-to/rust-embedding)：在 Rust 工具中嵌入 `syl_session::AnalysisHost` 与 `AnalysisSnapshot`（`Send + Sync`）。
-- [AI 编程助手提示词](/zh/docs/how-to/ai-prompt)：用于生成合法 Syl 硬件代码的生产级系统提示词。
+## 按任务选择起点
 
-## 硬件设计模式
+根据下表中的当前任务或故障现象选择第一步命令以及对应的路线分组。
 
-- [流与握手](/zh/docs/how-to/stream)：Valid/Ready 反压、`std.skid`、`std.arbiter` 与 `std.fifo` 联用。
-- [流水线](/zh/docs/how-to/pipeline)：多级流水线、`std.stage`、`std.pipeline`、停顿传播与冲刷。
-- [接口与 Bundle](/zh/docs/how-to/interfaces)：带方向的 `Bundle` 定义、`flip` 与 `std.bundle` 工具。
-- [参数化设计](/zh/docs/how-to/parameterization)：编译期泛型、`const` 参数、`check_fn`/`check_map` 约束与结构生成。
-- [标准库](/zh/docs/how-to/standard-library)：全部 13 个 `std.*` 模块的使用模式。
-- [示例与仿真](/zh/docs/how-to/examples)：端到端示例与仿真入口。
+| 任务或现象 | 第一步操作 | 对应分组 |
+| --- | --- | --- |
+| 初始化工程或配置搜索根目录 | 运行 `sylc init` 与 `sylc check` | 工程配置与 CLI |
+| 生成 RTL 并追踪标识符声明 | 运行 `sylc emit counter.syl --top CounterPair --out counter.sv --source-map map.json` | 工程配置与 CLI |
+| 定位寄存器分歧或遗漏使能 | 运行 `sylc inspect` 与 `sylc trace` | 调试与编辑器导航 |
+| 接入外部 Verilog 或 SystemVerilog | 按编译顺序对源文件运行 `sylc import-sv` | 仿真、外部 IP 与综合验证 |
+| 运行批量仿真或检查综合原语 | 运行 `sylc sim`、`sylc build` 与 `sylc synth` | 仿真、外部 IP 与综合验证 |
+| 设计接口、存储器或跨时钟域 | 使用 `bundle`、`interface`、`view`、`mem` 与 `Reset<D>` | 硬件架构模式 |
+| 迁移既有 HDL 或厘清类型规则 | 对照 `bool` 与 `Bit` 及求值期规则 | 迁移与核心语义 |
 
-## 进阶硬件与验证
+## 用一组配对练习验证工具链
 
-- [CDC 与异步复位](/zh/docs/how-to/cdc-and-async-reset)：`@cdc_sync` 边界同步器、`std.cdc` 与 `Reset<D, Sync|Async, ActiveHigh|ActiveLow>`。
-- [可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)：`mem`、`mem_write`、`mem_read_sync`、`std.mem` 与 `std.fifo` 建模。
-- [运行原生仿真](/zh/docs/how-to/native-simulation)，使用四态激励、CPU SIMD 或 CUDA 批处理及首错 VCD 回放。
-- [Verilator 与 Yosys 验证](/zh/docs/how-to/verilator-and-yosys)：`scripts/check_std_sim.sh`、C++17 Verilator testbench 与 Yosys 综合检查。
+在打开具体专题前，你可以从空目录出发，通过一个可复现的故障验证本地 `sylc` 与编辑器环境。该练习构建 `CounterPair`，将右侧计数器的使能信号推迟一个周期，并生成供 CLI 与编辑器共同消费的全套产物。
 
-## 迁移到 Syl
+在空目录中，将下方波形对比指南中的示例保存为 `counter.syl`。这个练习只需要一个独立的源文件。先定义 `Counter<W: nat, D: Domain>`，接收 `clk: in Clock<D>`、`rst: in Reset<D>`、`enable: in Bit` 与 `clear: in Bit`，通过 `select priority` 与 `next count` 更新 `reg count: UInt<W> reset(rst, 0)`，并输出 `value: UInt<W>`。再定义 `CounterPair<W: nat = 16, D: Domain>`，例化两个 `Counter<W, D>` 实例 `left` 与 `right`，分别由 `enable_left` 与 `enable_right` 驱动，并将两者相加输出到 `sum: UInt<W>`。运行 `sylc check counter.syl`，确认静态类型与时钟域检查全部通过。
 
-- [从 Verilog / SystemVerilog 迁移](/zh/docs/how-to/from-verilog)
-- [从 VHDL 迁移](/zh/docs/how-to/from-vhdl)
-- [从 Chisel 迁移](/zh/docs/how-to/from-chisel)
-- [从 SpinalHDL 迁移](/zh/docs/how-to/from-spinalhdl)
-- [bool 与 bit](/zh/docs/how-to/bool-vs-bit)
-- [求值期与硬件期](/zh/docs/how-to/elaboration-vs-hardware)
-- [结构化设计](/zh/docs/how-to/structural-design)
+设计的默认位宽为 16。查询、仿真和对比时都将位宽设为 4。仿真之前，先用 `sylc inspect counter.syl --top CounterPair --param W=4 --signal CounterPair.right.count` 查询特化后的硬件图。输出会确认该 4 位寄存器、所属时钟域以及驱动来源。随后运行 `sylc emit counter.syl --top CounterPair --out counter.sv --source-map map.json` 生成 RTL 与源码映射。需要注意，源码映射仅引用生成的 RTL 声明，因此映射跳转会定位到 `counter.sv` 中的声明区间。
+
+接下来针对 `W=4` 驱动六步激励，先执行 `sylc sim counter.syl --top CounterPair --param W=4 --stimulus good.json --vcd good.vcd`，再换用将 `enable_right` 延迟一步拉高的 `--stimulus missed.json --vcd missed.vcd` 重复仿真。通过 `sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --compare missed.vcd --signal CounterPair.right.count --clock CounterPair.clk --source-map map.json --json --diagnostics-format json` 在 `CounterPair.clk` 上升沿对比两份波形，将标准输出保存为 `mismatch.json`，标准错误保存为 `diagnostic.json`。命令会以退出码 `1` 结束并报告 `E_TRACE_MISMATCH`。在上升沿 `3`、时刻 `7` 处，`CounterPair.right.count` 在 `good.vcd` 中为 `0001`，在 `missed.vcd` 中为 `0000`。最后在 VS Code 中执行 `Open RTL Map or Trace Report…`（`syl.openHardwareReport`）打开 `map.json` 或 `mismatch.json`，结合 `diagnostic.json` 查看源码跨度，并用 `Switch Between Syl and Generated RTL`（`syl.goToMappedSource`）在 Syl 源码与 `counter.sv` 声明之间跳转。
+
+## 工程配置与 CLI
+
+当你需要初始化工作区、编写构建脚本、面向外部 EDA 工具输出 SystemVerilog，或将 Syl 前端嵌入 Rust 工具时，请从本组开始。
+
+- 阅读[配置 syl.toml](/zh/docs/how-to/configure-syl-toml)，了解清单结构、多包搜索路径、自动发现规则，以及 `--manifest`、`--package-root`、`--std-root` 与 `--no-std` 覆盖方式，并用 `sylc check` 验证解析后的根目录。
+- 阅读[使用 sylc](/zh/docs/how-to/sylc)，掌握 `sylc check` 与 `sylc emit` 的基本操作。运行 `sylc --help` 查看当前可用的命令，脚本需要读取错误位置时可传入 `--diagnostics-format json`。
+- 阅读[生成 SystemVerilog](/zh/docs/how-to/systemverilog-emission)，学习通过 `--top`、`--out`、`--out-dir`、`--filelist`、`--source-comments` 与 `--source-map` 导出单一顶层 RTL，并牢记源码映射仅引用生成的 RTL 声明。
+- 阅读[Rust 嵌入](/zh/docs/how-to/rust-embedding)，在自定义 Rust 工具中调用 `syl_session::AnalysisHost` 与线程安全的 `AnalysisSnapshot`（`Send + Sync`）查询接口。
+- 阅读[AI 编程助手提示词](/zh/docs/how-to/ai-prompt)，获取面向工程实践的系统提示词，让辅助生成的 Syl 代码与编译器静态检查保持一致。
+
+## 调试与编辑器导航
+
+当仿真波形偏离预期、时钟域检查报错，或需要在编辑器中跨模块追踪信号时，请查阅本组指南。面对任何分歧都可以遵循固定排查顺序。先运行 `sylc check` 与 `sylc inspect --signal` 确认静态连接，再用 `sylc trace --source-map` 检查源码映射，随后通过 `sylc trace --compare --clock` 锁定首个时钟沿差异，最后在 VS Code 中审查出错信号的驱动链。
+
+- 阅读[对比两份波形](/zh/docs/how-to/hardware-debugging)，学习四态 VCD 检查与对比方法。使用 `--at` 与 `--changes` 可以直接对波形文件做原始查询，加入 `--top` 则会把匹配的信号路径关联到 Syl 源码位置。指南覆盖 `--vcd`、`--compare`、`--clock`、`--edge`、`--by-tick`、`--scope`、`--compare-scope`、`--context`、`--max-value-bytes` 与 `--json`，完整演示 `good.vcd` 与 `missed.vcd` 如何在上升沿 `3`、时刻 `7` 出现 `0001` 与 `0000` 分歧并生成 `mismatch.json` 和 `diagnostic.json`。
+- 阅读[在 VS Code 中浏览硬件](/zh/docs/how-to/lsp-and-editors)，配置 `syl_lsp`（`syl.lsp.path`、`syl.hardware.top`、`syl.hardware.parameters`、`syl.hardware.maxDepth`、`syl.hardware.maxPaths`），使用 `Open RTL Map or Trace Report…` 加载 `map.json` 或 `mismatch.json`，通过 `Sample Trace at Tick…` 采样时刻值，通过 `Switch Between Syl and Generated RTL` 切换声明文件，并运用 `Go to Driver`、`Find Consumers`、`Inspect Signal`、`Explore Signal Paths and Latency`、`Show Instance Hierarchy`、`Show Clock Domains` 与 `Show Clock Domain Crossings`。
+
+## 仿真、外部 IP 与综合验证
+
+当你需要执行确定性原生仿真、接入第三方 Verilog 模块，或使用外部仿真器与综合器交叉验证时，请选择本组路线。
+
+- 阅读[运行原生仿真](/zh/docs/how-to/native-simulation)，掌握四态 `sylc sim` 流程，涵盖 `--stimulus`、`--cycles`、`--mem-init`、`--strict-unique`、`--fail-on-x`、确定性批处理（`--batch`、`--seed`）、执行后端（`auto`、`cpu-ref`、`cpu-simd`、`cpu-jit`、`gpu-cuda`）、`--threads`、`--cpu-mode`、`--gpu-mode` 以及用于首错波形回放的 `--replay-vcd`。
+- 阅读[导入外部模块](/zh/docs/how-to/extern-and-ip)，通过 `sylc import-sv` 与 `extern` `cell` 声明绑定现有 Verilog 或 SystemVerilog 源文件。该指南特化带符号的 `Vendor` `-2` 偏置参数，使用 Icarus 独立仿真外部模块，并检查综合兼容性。
+- 阅读[Verilator 与 Yosys 验证](/zh/docs/how-to/verilator-and-yosys)，结合 `sylc build`、`sylc synth` 与 `sylc report` 对生成的 RTL 进行 Verilator 仿真和 Yosys 综合检查，对比 `W=8` 与 `W=16` 泛型映射及有符号差值结果。
+- 阅读[示例与仿真](/zh/docs/how-to/examples)，浏览可直接运行的端到端电路示例，以及使用 `--cycles`、`--reset-cycles`、`--filter` 与 `--json` 的 `sylc test` 测试入口。
+
+## 硬件架构模式
+
+当你编写可复用 RTL 模块并验证接口、流水线、参数化、存储器与时钟域约束时，请查阅本组路线。每篇架构指南都将设计模式直接对应到 `sylc check` 检查规则与可综合 SystemVerilog 输出。
+
+- 阅读[接口与 Bundle](/zh/docs/how-to/interfaces)，使用小写 `bundle`、`interface` 与 `view` 语法整理带方向的端口集合。
+- 阅读[流与握手](/zh/docs/how-to/stream)，在模块间组合 valid-ready 反压、缓冲与仲裁结构。
+- 阅读[流水线](/zh/docs/how-to/pipeline)，构建具备停顿传播与冲刷控制的多级数据通路。
+- 阅读[参数化设计](/zh/docs/how-to/parameterization)，特化 `nat` 与 `bool` 泛型、默认参数如 `W: nat = 16` 以及 `--param K=V` 命令行配置。
+- 阅读[标准库](/zh/docs/how-to/standard-library)，复用内置标准库模块，并通过 `--std-root` 或 `--no-std` 管理标准库搜索路径。
+- 阅读[CDC 与异步复位](/zh/docs/how-to/cdc-and-async-reset)，借助 `Domain`、`Clock<D>` 与 `Reset<D>` 显式声明时钟域与复位边界，由 `sylc check` 和 `sylc inspect` 执行静态检查。
+- 阅读[可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)，使用 `mem`、`mem_write`、`mem_read_sync` 与 `--mem-init` 建模可推断为 BRAM 或分布式 RAM 的存储结构。
+
+## 迁移与核心语义
+
+当你迁移现有 RTL 代码库，或排查编译期求值与硬件执行之间的类型差异时，请使用本组指南。
+
+- 阅读[从 Verilog / SystemVerilog 迁移](/zh/docs/how-to/from-verilog)，将 `module`、`always_ff` 与 `always_comb` 结构对应到 `cell`、`reg`、`next`、`signal` 与 `UInt<W>`。
+- 阅读[从 VHDL 迁移](/zh/docs/how-to/from-vhdl)，将实体、体系结构和强类型信号转换为带显式 `Domain` 参数的 Syl 单元。
+- 阅读[从 Chisel 迁移](/zh/docs/how-to/from-chisel)，对照 Scala 硬件生成器与 Syl 的编译期求值、`bundle`、`interface` 和 `view` 写法。
+- 阅读[从 SpinalHDL 迁移](/zh/docs/how-to/from-spinalhdl)，将时钟域区域与组件层级对应到 `Clock<D>`、`Reset<D>` 和 `place` 例化方式。
+- 阅读[bool 与 bit](/zh/docs/how-to/bool-vs-bit)，区分编译期 `bool` 参数与用于 `select priority` 分支条件的硬件 `Bit` 信号。
+- 阅读[求值期与硬件期](/zh/docs/how-to/elaboration-vs-hardware)，厘清哪些位宽与例化结构在求值期确定，哪些逻辑在时钟驱动下运行。
+- 阅读[结构化设计](/zh/docs/how-to/structural-design)，组织层级化的 `cell` 连接图，使驱动、消费者和结构延迟在 `sylc inspect` 中清晰可查。
