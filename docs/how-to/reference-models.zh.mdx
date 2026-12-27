@@ -1,0 +1,102 @@
+---
+title: 参考模型与外部模型
+description: 使用模型 v1 协议将 Syl 单元与行为参考模型及外部 SystemVerilog RTL 进行交叉校验。
+---
+
+验证工程师在集成 Syl 模块前通常需要完成两类校验。纯 Syl 单元必须在每个仿真阶段与独立的行为参考模型保持一致，而通过 `extern cell` 实例化 SystemVerilog RTL 的混合单元则必须在保留 Syl 组合封装逻辑的同时，与独立的参考可执行程序保持一致。
+
+本指南基于公开 `syllang/syl` 仓库的修订版本 `a19bcfc` 介绍这两种流程。所有命令均在 Unix 主机的仓库根目录中执行，使用默认的 Cargo 目标目录，并且保持受跟踪文件原样不变。运行环境需要在 `PATH` 中提供带 Cargo 的 Rust、Python 3 以及 Icarus Verilog（`iverilog` 和 `vvp`）。有关单轨迹激励基础与批量仿真选项，请参阅[原生仿真](/zh/docs/how-to/native-simulation)。
+
+## 仓库内置设计与构建
+
+仓库在 `examples/models/` 下提供了完整的字节寄存器示例，并在 `crates/sylc/examples/model_register.rs` 中提供了 Rust 对等模型。在 `examples/models/register.syl` 中，`Swap` 声明了 `clk`（`Clock`）、`rst`（`Reset<Sync, ActiveHigh>`）、`en`（`Bit`）以及 `d` 和 `q`（`[2] UInt<4>`）。它将两个 4 位半字节交换后送入 `swapped`，在 `en` 为 `1` 的时钟上升沿锁存到 `reg` `state`，并在 `rst` 为 `1` 时将 `state` 同步清零。
+
+`MixedSwap` 在 Syl 中保留相同的半字节交换逻辑，并将 `extern cell` `VendorRegister` 实例化为 `MixedSwap.ip`。`examples/models/register.py` 和 `crates/sylc/examples/model_register.rs` 均可同时承担 `reference` 角色或 `extern` 角色，而 `examples/models/icarus.py` 则通过 Icarus Verilog 将 `MixedSwap.ip` 绑定到 `examples/models/vendor_register.sv` 和 `examples/models/register_bridge.sv`。
+
+在仓库根目录中使用锁定依赖构建 `sylc` 和 `model_register`。
+
+```bash
+cargo build --locked -p sylc --bin sylc --example model_register
+```
+
+## 激励序列与阶段采样
+
+下文所有运行均回放 `examples/models/stimulus.json`。
+
+```json
+[
+  {"drive":{"rst":1,"en":0,"d":0}, "clocks":["clk"], "expect":{"q":0}},
+  {"drive":{"rst":0,"en":1,"d":18}, "clocks":["clk"], "expect":{"q":33}},
+  {"drive":{"en":0,"d":255}, "clocks":["clk"], "expect":{"q":33}},
+  {"drive":{"en":1,"d":"01xz0011"}, "expect":{"q":33}},
+  {"clocks":["clk"], "expect":{"q":"001101xz"}},
+  {"drive":{"rst":1}, "clocks":["clk"], "expect":{"q":0}},
+  {"drive":{"rst":0,"d":90}, "clocks":["clk"], "expect":{"q":165}}
+]
+```
+
+数组中的每一项对应一个从零开始编号的激励步骤。在每个步骤中，`sylc sim` 同时驱动列出的所有输入端口并执行一次 `drive` 稳定阶段。当步骤包含 `clocks` 时，仿真器会同步驱动所列全部时钟，依次执行 `rising` 阶段和 `falling` 阶段，并在步骤结束时校验 `expect`。
+
+全部七个条目都会执行一次 `drive` 阶段，其中包括省略了 `drive` 且保持先前输入值的第 4 步。有六个条目列出了 `clocks`（第 0、1、2、4、5、6 步），由此增加六个 `rising` 阶段和六个 `falling` 阶段。合计得到 6 个周期内的 19 个已校验采样点，采样编号为 0 到 18。
+
+该序列依次覆盖五种行为。第 0 步将 `q` 复位为 `00000000`。第 1 步载入 `d=18`（`00010010`），锁存半字节交换后的 `00100001`（`33`）。第 2 步拉低 `en` 并驱动 `d=255`，`q` 保持为 `33`。第 3 步省略 `clocks`，将 `en` 置 `1` 并驱动 `d="01xz0011"`，`q` 保持为 `33`，直到第 4 步产生 `clk` 脉冲并锁存 `"001101xz"`。第 5 步再次复位 `q`，第 6 步在 `en` 延续第 3 步保持为 `1` 的状态下驱动 `d=90`（`01011010`），最终停在 `q=10100101`（`165`）。
+
+## 对比 Swap 与 MixedSwap
+
+先将纯 Syl 单元 `Swap` 与 Python 参考模型 `examples/models/register.py` 进行对比。
+
+```bash
+target/debug/sylc sim examples/models/register.syl --top Swap --stimulus examples/models/stimulus.json --reference-model examples/models/register.py
+```
+
+标准输出会打印 `reference samples=19`、`Swap cycles=6` 和 `q=10100101`。
+
+接着仿真 `MixedSwap`，将 `examples/models/icarus.py` 绑定为 `MixedSwap.ip` 的外部模型，使用 `target/debug/examples/model_register` 作为参考模型，并将 VCD 波形输出到 `target/mixed.vcd`。
+
+```bash
+target/debug/sylc sim examples/models/register.syl --top MixedSwap --stimulus examples/models/stimulus.json --extern-model MixedSwap.ip=examples/models/icarus.py --reference-model target/debug/examples/model_register --vcd target/mixed.vcd
+```
+
+标准输出会打印 `reference samples=19`、`MixedSwap cycles=6` 和 `q=10100101`。启动阶段，`examples/models/icarus.py` 会在临时目录中运行 `iverilog -g2012 -s RegisterBridge` 编译 `examples/models/vendor_register.sv` 和 `examples/models/register_bridge.sv`，启动一个常驻的 `vvp -i -N` 子进程，等待 `ready` 标志输出后立即删除已加载的临时映像。每次 `eval` 会向 `RegisterBridge` 发送 11 位二进制向量 `{clk, rst, en, d}`，等待 `#1` 让 `VendorRegister` 中的非阻塞赋值稳定，再读回 8 位 `q` 字符串。
+
+传入 `--vcd target/mixed.vcd` 会从 Syl 仿真边界写出波形。仅在指定了 `--vcd` 时才检查 `target/mixed.vcd`，并核对其中实际存在的标记，例如 `b001101xz `、`#18` 以及 `$scope module ip $end`。`sylc sim` 不会对外部仿真器自行生成的 VCD 执行自动比对，`target/mixed.vcd` 也只记录 Syl 边界可见的信号。
+
+## 协议、状态归属与错误处理
+
+`--reference-model` 与 `--extern-model` 对等端均通过标准输入与标准输出交换第 1 版按行分隔的 JSON 消息。每条请求与响应都携带值为 `1` 的 `version` 字段以及从 `0` 开始连续递增的 `seq` 整数。会话在 `seq` 为 `0` 时以 `init` 启动，在 `seq` 为正整数时持续处理 `eval` 请求，最后以 `finish` 结束。
+
+状态归属取决于对等端角色。在 `Swap` 中，原生 Syl 持有 `reg` `state`，而 `reference` 对等端维护自己独立的 8 位 `q`，初始值为八个 `x`。在 `MixedSwap` 中，Syl 仅实现组合半字节置换，绑定到 `MixedSwap.ip` 的 `extern` 对等端在 `vvp`、`register.py` 或 `model_register` 中持有寄存器状态，而 `reference` 对等端则独立维护 `MixedSwap` 完整的半字节交换与寄存器状态。
+
+`sylc sim` 会让待测设计、所有 `extern` 对等端与 `reference` 对等端同步经历 `drive`、`rising` 和 `falling` 阶段，并在每个采样点上使用覆盖 `0`、`1`、`x`、`z` 的四态字符串相等性校验顶层输出。`register.py` 与 `model_register.rs` 在半字节交换时直接对 8 字符的 `d` 字符串做切片，从而完整保留 `x` 和 `z` 位，与 `VendorRegister` 中的四态 `logic [7:0]` 存储一致。
+
+在 `init` 阶段，对等端会校验 `version`、`seq`、`role`、`module` 路径的最后一段，以及输入端口 `d` 的位宽（`[2] UInt<4>` 对应位宽 `8`）。`register.py` 和 `model_register.rs` 在 `reference` 角色下接受 `Swap` 或 `MixedSwap` 并启用半字节交换，在 `extern` 角色下接受 `VendorRegister` 并关闭交换，因为 `MixedSwap` 在驱动 `ip` 前已经完成了交换。`icarus.py` 严格要求 `extern` 角色、`VendorRegister` 模块名，以及 `clk`、`rst`、`en`、`d`、`q` 分别为 `1`、`1`、`1`、`8`、`8` 的端口位宽。
+
+在上升沿，`clock_changes` 记录 `clk` 从 `"0"` 跳变到 `"1"`。两个行为模型会先检查 `rst`。当 `rst=1` 时，即使 `en` 为未知值，复位仍然生效。当 `rst=0` 时，使能信号必须已知。复位未知或复位无效时使能未知都会触发 `"drive known controls at the rising edge"`。装载新值时，`model_register.rs` 还会检查 `d` 是否为 8 字节 ASCII 字符串。发生校验错误时，`register.py` 返回包含 `error` 字段的 JSON 并正常退出，`model_register.rs` 和 `icarus.py` 则以非零状态退出。在 `finish` 阶段，`icarus.py` 关闭 `vvp` 的标准输入，并验证无多余标准输出且子进程退出码为 `0`。
+
+## 交叉校验独立性与信任边界
+
+运行仓库自带的双向交叉校验脚本，让 Rust 和 Python 对等端互换角色执行。
+
+```bash
+python3 scripts/model_examples_test.py
+```
+
+该脚本通过 `cargo build` 的 `--message-format=json-render-diagnostics` 输出定位 `sylc` 和 `model_register`，从而兼容自定义目标目录与构建配置。它会先以 Python 作为 `--extern-model`、Rust 作为 `--reference-model` 运行 `MixedSwap`，再互换两者角色运行第二次，两次均校验 `reference samples=19`、`MixedSwap cycles=6` 与 `q=10100101`，随后打印 `PASS Rust and Python register models`。
+
+不同组合提供的测试独立性逐级增强。同时使用 `register.py` 充当 `extern` 和 `reference` 可以在同一份 Python 代码下校验端口连线与协议消息交互。运行 `scripts/model_examples_test.py` 将两个角色的宿主语言和运行时分离到 Rust 与 Python，两者仍同属行为级模型。将 `icarus.py` 与 `model_register` 组合则同时分离了 Syl 原生组合求值、Icarus Verilog 中的 SystemVerilog RTL 执行以及编译后的 Rust 行为参考模型。
+
+每种组合都具有明确的信任边界。比对通过仅能证明各方在 `examples/models/stimulus.json` 给定的激励向量上行为一致。`extern` 和 `reference` 模型均运行在 Syl 静态检查之外，若双方共享同一规范错误则不会触发失败。在 `examples/models/register_bridge.sv` 中，`#1` 延时用于等待单时钟下 `VendorRegister` 的非阻塞赋值稳定，仅覆盖功能校验，不覆盖门级时序与多时钟竞争风险。 只能使用你信任的模型程序。它们以当前用户的权限运行。
+
+## 故障注入练习与调试策略
+
+运行 `crates/sylc/tests/model_examples_test.rs` 中的集成测试，即可在不修改任何受跟踪文件的前提下验证 RTL 故障捕获能力。
+
+```bash
+cargo test --locked -p sylc --test model_examples_test
+```
+
+该测试会把 `examples/models/` 下的六个文件复制到隔离的临时目录中，先确认 `Swap`、基于 Python 的 `MixedSwap` 以及基于 Icarus 的 `MixedSwap` 均以 `reference samples=19`、`cycles=6` 和 `q=10100101` 通过，再仅修改临时目录中的 `vendor_register.sv`，把 `q <= d;` 替换为 `q <= ~d;`。注入故障后的运行会以状态码 `1` 退出，并输出指向 `register.syl`、错误码为 `E_SIM` 的 JSON 诊断，其精确消息为 `step 1, rising (cycle 2, sample 4): reference mismatch at MixedSwap.q: expected 00100001, observed 11011110`。
+
+第 0 步占用采样 0、1、2（`drive`、`rising`、`falling`），第 1 步的 `drive` 为采样 3，第 1 步的 `rising` 正好是第 2 个周期和第 4 个采样点。在该上升沿上，`MixedSwap` 向 `VendorRegister` 输入 `00100001`，而修改后的取反赋值锁存了 `11011110`，说明按阶段校验会在故障发生的上升沿立即报错。
+
+打开波形前，先从 `E_SIM` 中读取步骤、阶段、周期与采样编号。使用 `--diagnostics-format json` 和 `--vcd` 复查最后一条采样。失败录制会在出现差异时终止，只有完整通过的那次录制中才应查找 `#18` 和后续未知位测试。定位问题时先用 `register.py` 对照 `Swap`，再给 `MixedSwap` 接上两个行为模型，最后用 `icarus.py` 替换其中一个。三次都保持激励相同。

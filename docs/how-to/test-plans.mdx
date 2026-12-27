@@ -1,0 +1,172 @@
+---
+title: Declarative Test Plans and Replay Reduction
+description: Run bounded four-state JSON test plans with scoreboards, coverage, replay checks, and failure minimization in sylc.
+---
+
+Verifying streaming hardware requires deterministic stimulus, protocol handshakes, ordered payload checks, coverage tracking, and compact failure waveforms. Declarative JSON test plans in `sylc test` compile bounded, deterministic, four-state verification programs against the native simulator and export concrete stimulus traces for `sylc sim`.
+
+This guide targets `syllang/syl` at revision `a19bcfc` and uses checked-in examples from a repository checkout root. Build `sylc` and place `target/debug` on `PATH` before running the exercises.
+
+```bash
+cargo build --locked -p sylc
+export PATH="$PWD/target/debug:$PATH"
+```
+
+Passing `--plan` runs a schema version `1` JSON plan against a specialized top module. The `--plan` flag conflicts with `--cycles`, `--reset-cycles`, and `--filter`. Options `--seed`, `--replay`, and `--failure-vcd` require `--plan`, and `--minimize` requires `--replay`.
+
+## Execution model, clocks, resets, and four-state behavior
+
+Each tick executes in a fixed order. The runner applies scheduled `drive` updates together, settles combinational logic, samples pre-edge observers and handshakes, pulses all due clocks as a group, and evaluates post-edge `wait` conditions and step `expect` checks. All non-clock input ports require a driver at tick `0`.
+
+Clocks under `clocks` define `period` and optional `phase` (default `0`), pulsing at `phase + n * period` from tick `0`. Due clocks pulse together as one rising group followed by one falling group. `TestReport` counts attempted `ticks` and committed rising-edge `cycles`, including generated-clock activity.
+
+Resets under `resets` assert for `ticks` initial ticks using port polarity (`1` active-high, `0` active-low), and synchronous resets must reach each associated clock. Reset masking blocks `handshake` steps and clocked `scoreboards` during domain reset. Explicit `expect` checks and `monitors` still run during reset. A monitor can filter reset cycles with `when`. Put step-level expectations on the appropriate steps, as those checks have no `when` field.
+
+Clocked `monitors`, `scoreboards`, and `coverage` bins sample settled signals before the rising edge, while unclocked observers sample after every tick. A `monitor` checks `expect` on matching `when` conjunctions and must trigger once to avoid `E_TEST_EMPTY`. A `scoreboard` captures one `port` in order against `expected`, reporting `expected`, `observed`, and `matched`. Wrong or extra captures increment `observed` alone, and the scoreboard must drain.
+
+Coverage bins count matching `when` samples on an optional `clock` and require `min_hits` (default `1`, or `0` for informational bins), failing with `E_TEST_COVERAGE` below `min_hits`. Each step applies `drive` once, draws `random` values from inclusive `min` and `max` bounds per tick (or per `repeat` when `hold` is `true`), and picks `ticks` (default `1`), `wait`, or `handshake`.
+
+Both `wait` (using `until`) and `handshake` (using `clock`, `valid`, and `ready`) require a positive tick `timeout` counting non-clock ticks too. Summing every iteration's full timeout against a static `1_000_000` tick ceiling ensures stalled handshakes halt with `E_TEST_TIMEOUT` within bounded resources.
+
+Plans evaluate four-state values covering `0`, `1`, `x`, and `z`. Literals accept fitting unsigned integers, booleans for one-bit ports, and exact-width, most-significant-bit-first `01xz` strings. Exported `--replay` files write exact-width `01xz` strings for `sylc sim`. Plans reject unknown assertion conditions with `E_TEST_UNKNOWN`, while standalone `sylc sim` offers `--fail-on-x` for outputs, assertions, and resets.
+
+## Verifying a skid buffer with scoreboards and coverage
+
+The first exercise tests `examples/std/skid.syl`, which defines `SkidBuffer` with `Stream<T>` ports `up` and `down`, `head` and `tail` storage registers, and `valid` and `full` `Bit` registers. Its plan in `examples/verification/skid_test.json` sets `T_WIDTH` to `8`, fills both slots under backpressure, drains them through randomized handshakes, and verifies order and coverage.
+
+```json
+{
+  "schema_version": 1,
+  "top": "SkidBuffer",
+  "params": { "T_WIDTH": 8 },
+  "seed": 42,
+  "clocks": { "clk": { "period": 1 } },
+  "resets": { "rst": { "ticks": 1 } },
+  "steps": [
+    { "drive": { "up_valid": 0, "up_payload": 0, "down_ready": 0 } },
+    { "drive": { "up_valid": 1, "up_payload": 17 } },
+    { "drive": { "up_payload": 34 } },
+    { "drive": { "up_valid": 0 }, "expect": { "up_ready": 0 } },
+    {
+      "repeat": 2,
+      "random": { "down_ready": { "min": 0, "max": 1 } },
+      "handshake": {
+        "clock": "clk",
+        "valid": "down_valid",
+        "ready": "down_ready",
+        "timeout": 16
+      }
+    },
+    {
+      "drive": { "down_ready": 1 },
+      "wait": { "until": { "down_valid": 0 }, "timeout": 4 }
+    }
+  ],
+  "monitors": {
+    "full_head": {
+      "clock": "clk",
+      "when": { "rst": 0, "up_ready": 0, "down_ready": 0 },
+      "expect": { "down_valid": 1, "down_payload": 17 }
+    }
+  },
+  "scoreboards": {
+    "received": {
+      "clock": "clk",
+      "when": { "down_valid": 1, "down_ready": 1 },
+      "port": "down_payload",
+      "expected": [17, 34]
+    }
+  },
+  "coverage": {
+    "stall": {
+      "clock": "clk",
+      "when": { "rst": 0, "down_valid": 1, "down_ready": 0 },
+      "min_hits": 2
+    },
+    "transfer": {
+      "clock": "clk",
+      "when": { "rst": 0, "down_valid": 1, "down_ready": 1 },
+      "min_hits": 2
+    }
+  }
+}
+```
+
+Tick `0` asserts `rst` for one tick while driving `up_valid`, `up_payload`, and `down_ready` to `0`. The next two ticks push `17` and `34` with `down_ready` low so `up_ready` drops to `0`. Step `3` lowers `up_valid`, expects `up_ready` `0`, and triggers the pre-edge `full_head` monitor. Step `4` runs two randomized handshakes under `seed` `42`, and step `5` drains `down_valid`.
+
+```bash
+sylc test examples/std/skid.syl --std-root examples/std --plan examples/verification/skid_test.json --json --replay steps.json
+```
+
+This command exits `0` and writes a JSON `TestReport` to stdout. Confirm `status` `"PASS"`, `seed` `42`, and `scoreboards.received` with `expected`, `observed`, and `matched` all equal to `2` for payloads `17` and `34`. Under `coverage`, `transfer` meets `min_hits` `2` and `stall` reports `hits` `2`, proving two transfers and two stalls. Also confirm `monitors.full_head` is `1` and `replay.kind` is `"pass"`.
+
+Pre-edge captures are encoded into `steps.json` and verified on a fresh simulator before `sylc` reports `"pass"`. Changing the first expected payload to `34` would fail with `E_TEST_SCOREBOARD` at `phase` `"pre"`, `transaction` `0`, `expected` `"00100010"`, `observed` `"00010001"`, and `replay.kind` `"mismatch"`. Replay the passing trace on `sylc sim`.
+
+```bash
+sylc sim examples/std/skid.syl --std-root examples/std --top SkidBuffer --param T_WIDTH=8 --stimulus steps.json
+```
+
+This command exits with status `0`, verifying that `steps.json` passes directly in standalone simulation with `T_WIDTH=8`. See [Native Simulation](/docs/how-to/native-simulation) for additional `sylc sim` flags such as `--fail-on-x` and batch execution.
+
+## Minimizing a backpressure assertion failure
+
+The second exercise uses `examples/verification/backpressure_test.syl`, defining `BackpressureProbe` with `Clock<D>`, `Reset<D>`, `Bit` ports `active`, `ready`, and `valid`, `UInt<8>` output `payload`, and `bool` parameter `INJECT` defaulting to `false`. Registers `data`, `previous`, and `stalled` check that `payload` stays constant during stalls. Setting `INJECT` to `true` drives `advance` from `active` alone, mutating `data` under backpressure and failing the cell's assertion.
+
+```json
+{
+  "schema_version": 1,
+  "top": "BackpressureProbe",
+  "params": { "INJECT": true },
+  "seed": 7,
+  "clocks": { "clk": { "period": 1 } },
+  "resets": { "rst": { "ticks": 1 } },
+  "steps": [
+    { "drive": { "active": false, "ready": true }, "ticks": 16 },
+    {
+      "drive": { "active": true },
+      "random": { "ready": { "min": 0, "max": 1 } },
+      "ticks": 200
+    }
+  ],
+  "coverage": {
+    "stalled": {
+      "clock": "clk",
+      "when": { "valid": true, "ready": false }
+    }
+  }
+}
+```
+
+This plan sets `INJECT` to `true`, idles for `16` ticks, and drives `active` high with randomized `ready` for `200` ticks under `seed` `7`. Run the plan with minimization and failure waveform capture.
+
+```bash
+sylc test examples/verification/backpressure_test.syl --plan examples/verification/backpressure_test.json --seed 7 --json --diagnostics-format json --replay fail.json --minimize --failure-vcd fail.vcd
+```
+
+This command intentionally exits `1`. Inspect stdout and stderr separately because each carries a distinct JSON object. Stdout receives `TestReport` from `--json` with `status` `"FAIL"`, `failure.code` `"E_TEST_ASSERT"`, `failure.phase` `"rising"`, `failure.tick` `18`, and `failure.cycle` `19` (the one-based attempted edge before uncommitted register updates). Under `replay`, `kind` is `"assertion"`, `original_steps` is `19`, `steps` is `4`, and `cycle` is `4`, reducing the failure from cycle `19` to cycle `4`. The run completed `18` cycles. The last attempted edge accounts for the difference between `cycles` and `failure.cycle`.
+
+Stderr receives the JSON diagnostics report from `--diagnostics-format json`, listing code `"E_TEST_ASSERT"`, the source location in `examples/verification/backpressure_test.syl`, and `"payload changed under backpressure"` with the step, iteration, tick, and phase in `diagnostics[0].message`. Read the structured fields from `failure` on stdout. On disk, `fail.json` holds the four-step reduced stimulus and `fail.vcd` records the reduced trace through the failing rising sample. Replay `fail.json` on `sylc sim`.
+
+```bash
+sylc sim examples/verification/backpressure_test.syl --top BackpressureProbe --param INJECT=true --stimulus fail.json
+```
+
+This command also intentionally exits `1`, reproducing `"payload changed under backpressure"` at `cycle 4` with the identical source location in `examples/verification/backpressure_test.syl`. Fixing `BackpressureProbe` requires gating `advance` on `active and ready`, matching `INJECT=false`. Keep `examples/verification/backpressure_test.json` unchanged, prepare a copy with `"INJECT"` set to `false` under `"params"`, and run `sylc test` on that copy to complete `216` ticks with `status` `"PASS"` and no `--failure-vcd` output.
+
+## Debugging workflow and plan-only failures
+
+Parse stdout and stderr independently in scripts. Combining `--json` and `--diagnostics-format json` routes `TestReport` to stdout and structured diagnostics to stderr. Schema errors (`E_TEST_PLAN`) and destination collisions (`E_CLI`) exit before simulation starts, leaving stdout empty and keeping existing files intact. Check `failure.code` and `replay.kind` first when triaging any failure.
+
+For `replay.kind` equal to `"assertion"` or `"mismatch"`, use `sylc sim --stimulus` and look at the cycle recorded in `replay.cycle`. For `"plan_only"`, the cycle is `null`. The stimulus describes the concrete inputs. A separate simulation may pass even though the plan failed, or it may encounter a runtime error. Rerun the original plan to recover the verdict.
+
+Plan-only verdicts cover `E_TEST_EMPTY`, `E_TEST_COVERAGE`, `E_TEST_UNKNOWN`, `E_TEST_UNIQUE`, `E_TEST_RUNTIME`, and `E_TEST_TIMEOUT` or `E_TEST_SCOREBOARD` lacking `expected` or `observed` values, such as an undrained scoreboard or stalled handshake. For `"plan_only"` failures, rerun `sylc test --plan` with the recorded `--seed` and inspect `failure.observer`, `monitors`, `scoreboards`, and `coverage`. Inspect `fail.vcd` via `sylc trace` with matching specialization flags (`E_TRACE_STALE` flags mismatches), detailed in [Hardware Debugging](/docs/how-to/hardware-debugging).
+
+Try raising `coverage.transfer.min_hits` from `2` to `3` in a copy of the skid plan. The same two transfers now give `E_TEST_COVERAGE` and `"plan_only"`. The ten exported steps are byte-for-byte identical to the passing run.
+
+## Limits and portability
+
+Replay minimization via `--minimize` runs bounded contiguous deletion, pinning initialization, reset transitions, active-reset samples, and the final failing event while carrying skipped `drive` values into the next surviving step. Reduction stops after `128` attempts or `500_000` simulated candidate steps, setting `replay.budget_exhausted` to `true`. Contiguous budgeted deletion gives no global minimum guarantee, and `E_TEST_TIMEOUT` or `"plan_only"` failures remain unreduced.
+
+Seed values passed via `--seed` are deterministic for an unchanged plan and compiler revision. Reordering steps, adding `random` fields, or changing compiler revisions can alter random streams, so seeds are portable only across matching plans and builds. Archive `--replay` stimulus files when a regression must remain stable across edits or upgrades.
+
+Plan files are capped at `4 MiB`, `65_536` steps (use `repeat` or `ticks` for longer runs), and `1_000_000` worst-case scheduled ticks. Failure VCD capture is capped at `64 MiB` in memory. Preflight checks block `--replay` and `--failure-vcd` from overwriting sources, manifests, opaque summaries, declared `@mem_init_file` images, the plan file, or aliased destinations, reporting `E_CLI`.

@@ -3,7 +3,7 @@ title: 流水线
 description: 使用 Syl 标准库中的 std.stage 与 std.pipeline 构建支持背压的多级流水线，涵盖 stage_link 参数、控制连接与取消边界条件。
 ---
 
-硬件流水线将组合逻辑拆分到多个寄存级中，使多笔事务并发推进，并通过握手信号协调背压。在 `syllang/syl` 提交 `24770d5` 中，`sylc` 内置了 `std.*` 标准库，会自动解析来自 `std.stream`、`std.stage` 与 `std.pipeline` 的导入，无需额外路径参数。
+硬件流水线将组合逻辑拆分到多个寄存级中，使多笔事务并发推进，并通过握手信号协调背压。在 `syllang/syl` 提交 `a19bcfc` 中，`sylc` 内置了 `std.*` 标准库，会自动解析来自 `std.stream`、`std.stage` 与 `std.pipeline` 的导入，无需额外路径参数。
 
 本指南介绍如何将外部 `Stream<T>` 端口接入内部 `Stage<T>` 连接，如何配置 `std.pipeline.stage_link`，如何安全处理暂停与丢弃，以及如何使用 `sylc check` 和 `sylc emit` 验证每个源文件。
 
@@ -160,9 +160,9 @@ sylc emit guarded_add_pipe.syl --out GuardedAddPipe.sv
 
 `GuardedAddPipe` 中的两处写法直接对应 `std.stage` 与 `std.pipeline` 的源码行为。第一，`halt_link` 只用 `not halt` 屏蔽 `up.ready`，同时将 `down.cancel` 原样传给 `up.cancel`，而 `stage_from_stream` 会计算 `stream.ready := out_stage.ready or out_stage.cancel`。因此用 `not stall` 门控 `do_drop` 才能保证在 `stall` 与 `flush` 同时拉高时 `up.ready` 维持为 `0`。第二，`r1` 将 `COLLAPSE_BUBBLE` 设为 `false`，因此 `r1` 只在 `down.ready` 为 `1` 时接收新事务。
 
-## `stage_link` 在 `24770d5` 中的已占用同拍取消边界
+## `stage_link` 在 `a19bcfc` 中的已占用同拍取消边界
 
-在 `syllang/syl` 提交 `24770d5` 中，当同一时钟上升沿同时满足以下四个条件时，`std.pipeline.stage_link` 会静默丢弃进入的新替代事务。
+在 `syllang/syl` 提交 `a19bcfc` 中，当同一时钟上升沿同时满足以下四个条件时，`std.pipeline.stage_link` 会静默丢弃进入的新替代事务。
 
 1. 当前寄存级已被占用（`valid_reg` 为 `1`）。
 2. 下游拉高 `down.ready`（`1`）。
@@ -173,7 +173,7 @@ sylc emit guarded_add_pipe.syl --out GuardedAddPipe.sv
 
 在 `stage_link` 下游直接放置 `drop_link` 时需要格外小心。`drop_link` 同时驱动 `up.ready := down.ready or drop` 和 `up.cancel := down.cancel or drop`，一旦 `drop` 为 `1`，前级 `stage_link` 就会同时收到高电平的 `ready` 与 `cancel`。如果该 `stage_link` 正处于占用状态且上游同时递交新数据，替代数据就会被丢弃。
 
-在上面的 `GuardedAddPipe` 中，`drop_link` 位于 `r1` 上游，而 `stage_to_stream` 将 `r1` 下游的 `cancel` 固定为 `0`，因此 `r1` 不会触发该边界。如果设计确实需要向 `stage_link` 驱动 `cancel`，必须保证下游同时拉高 `down.cancel` 与 `down.ready` 时上游不送出 `up.valid`，并在针对 `24770d5` 版本的仿真测试中避开这种已占用状态下同拍既就绪又取消的激励。
+在上面的 `GuardedAddPipe` 中，`drop_link` 位于 `r1` 上游，而 `stage_to_stream` 将 `r1` 下游的 `cancel` 固定为 `0`，因此 `r1` 不会触发该边界。如果设计确实需要向 `stage_link` 驱动 `cancel`，必须保证下游同时拉高 `down.cancel` 与 `down.ready` 时上游不送出 `up.valid`，并在针对 `a19bcfc` 版本的仿真测试中避开这种已占用状态下同拍既就绪又取消的激励。
 
 ## 练习与预期结果
 
