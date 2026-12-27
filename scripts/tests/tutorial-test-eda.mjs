@@ -68,11 +68,17 @@ export function eda(cwd, program, args) {
 }
 
 export function sylc(cwd, args, error) {
+  const { stdout, diagnostics } = sylcResult(cwd, args, error);
+  return error ? diagnostics[0].message : stdout;
+}
+
+// A failing trace can carry both a JSON comparison on stdout and a diagnostic.
+export function sylcResult(cwd, args, error) {
   const { stdout, stderr } = run(cwd, compiler, ['--diagnostics-format', 'json', ...args], error ? 1 : 0);
   const { schema_version, diagnostics } = JSON.parse(stderr);
   assert.equal(schema_version, 1);
   assert.deepEqual(diagnostics.map((d) => [d.severity, d.code]), error ? [['error', error]] : [], stderr);
-  return error ? diagnostics[0].message : stdout;
+  return { stdout, diagnostics };
 }
 
 export function filelist(dir, files) {
