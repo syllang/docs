@@ -5,15 +5,15 @@ description: Build backpressured pipelines using bundle, interface, view, std.st
 
 # Lesson 4: Interfaces & Pipelines
 
-In [Lesson 3](/docs/tutorials/multi-file-project), you used `Stream<UInt<8>>.sink` and `Stream<UInt<8>>.source` from `std.stream`. In this lesson, you will look under the hood at how Syl models bidirectional protocols with `bundle`, `interface`, and `view`, chain elastic pipeline stages with full backpressure, integrate `std.arbiter.FixedPriorityArbiter4`, and see how `sylc` catches direction violations at compile time.
+In [Lesson 3](/docs/tutorials/multi-file-project), you used `Stream<UInt<8>>.sink` and `Stream<UInt<8>>.source` from `std.stream`. In this lesson, you will look under the hood at how Syl models bidirectional protocols with `bundle`, `interface`, and `view`, chain generic elastic pipeline stages with `std.skid.SkidBuffer`, integrate `std.arbiter.PriorityArbiter`, and see how `sylc` catches direction violations at compile time.
 
 ## Learning Objectives
 
-By the end of this lesson, you will be able to:
+By the end of this lesson, you will be able to apply these interface and pipeline techniques.
 
 - Define composite data payloads with `bundle` and bidirectional protocols with `interface` and `view` (`source` / `sink`).
-- Chain `std.stream.Stream` stages with `std.skid.WordSkidBuffer` to build a backpressured 2-stage pipeline.
-- Integrate `std.arbiter.FixedPriorityArbiter4` for combinational request arbitration.
+- Chain `std.stream.Stream` stages with the generic `std.skid.SkidBuffer<T, D>` to build a backpressured 2-stage pipeline.
+- Integrate `std.arbiter.PriorityArbiter<N>` for combinational request arbitration.
 - Diagnose `E_MIDDLE_NOT_DRIVABLE` when driving a signal against its `view` direction.
 
 ## Prerequisites
@@ -24,9 +24,9 @@ By the end of this lesson, you will be able to:
 
 ## Step 1: Defining `bundle` and `interface` with `view`
 
-In SystemVerilog, `modport`s are optional and often ignored by synthesis tools or bypassed accidentally. In Syl, `interface` and `view` are **first-class, statically checked** constructs.
+A `bundle` groups the data that travels together. An `interface` describes the signals that make up a link, and a `view` defines which signals each endpoint can drive.
 
-Create `pipeline_demo.syl` and start with a `bundle` and a `SimpleBus<T>` interface:
+Create `pipeline_demo.syl` and start with a `bundle` and a `SimpleBus<T>` interface.
 
 ```syl
 bundle Packet {
@@ -55,20 +55,22 @@ interface SimpleBus<T> {
 
 ### Hardware Semantics
 
-- **`bundle Packet`**: Groups `data` and `tag` into a single unidirectional value type. Every field flows in the same direction.
-- **`interface SimpleBus<T>`**: Declares a collection of signals (`valid`, `data`, `ready`) that flow in **opposite** directions depending on which endpoint you are looking from.
-- **`view source` / `view sink`**: Pins the direction of each field. A `source` drives `valid` and `data` (`out`) and reads `ready` (`in`); a `sink` reads `valid` and `data` (`in`) and drives `ready` (`out`).
+- **`bundle Packet`** groups `data` and `tag` into a single unidirectional value type. Every field flows in the same direction.
+- **`interface SimpleBus<T>`** declares a collection of signals (`valid`, `data`, `ready`) that flow in **opposite** directions depending on which endpoint you are looking from.
+- **`view source` / `view sink`** pins the direction of each field. A `source` drives `valid` and `data` (`out`) and reads `ready` (`in`), and a `sink` reads `valid` and `data` (`in`) and drives `ready` (`out`).
 
 ---
 
 ## Step 2: Building a 2-Stage Backpressured Pipeline
 
-Now add `TwoStagePipe` to `pipeline_demo.syl`, importing `std.stream.Stream`, `std.skid.WordSkidBuffer`, and `std.arbiter.FixedPriorityArbiter4`:
+Syl's generic standard library is embedded directly in `sylc`, so `use std.<package>.<name>` resolves automatically with no extra flags. Standard library cells such as `SkidBuffer<T, D>` are parameterized over any hardware payload type `T` (such as `UInt<8>`, a `bundle` like `Packet`, or an enum).
+
+Replace the entire contents of `pipeline_demo.syl` with the following design. It keeps the declarations from step 1 and adds a `TwoStagePipe` that uses the standard stream interface.
 
 ```syl
 use std.stream.Stream
-use std.skid.WordSkidBuffer
-use std.arbiter.FixedPriorityArbiter4
+use std.skid.SkidBuffer
+use std.arbiter.PriorityArbiter
 
 bundle Packet {
     data: UInt<8>,
@@ -100,11 +102,11 @@ cell TwoStagePipe<D: Domain>(
     req: in UInt<4>,
     grant: out UInt<4>,
 ) -> down: Stream<UInt<8>>.source {
-    signal g: UInt<4> := place FixedPriorityArbiter4(req: req)
+    signal g: UInt<4> := place PriorityArbiter<4>(req: req)
     grant := g
 
-    let s1 = place WordSkidBuffer<8, D>(clk: clk, rst: rst, up: up)
-    let s2 = place WordSkidBuffer<8, D>(clk: clk, rst: rst, up: s1)
+    let s1 = place SkidBuffer<UInt<8>, D>(clk: clk, rst: rst, up: up)
+    let s2 = place SkidBuffer<UInt<8>, D>(clk: clk, rst: rst, up: s1)
 
     down.valid := s2.valid
     down.payload := s2.payload
@@ -114,17 +116,18 @@ cell TwoStagePipe<D: Domain>(
 
 ### Why This Works
 
-1. **Zero-cycle backpressure**: Each `WordSkidBuffer` registers both the forward `valid`/`payload` path and the backward `ready` path. Chaining `s1` into `s2` creates a 2-stage elastic pipeline that can absorb stalls from `down.ready == 0` without dropping data.
-2. **Arbitration**: `FixedPriorityArbiter4` is a pure combinational `cell` that grants the lowest-indexed active bit in `req`.
-3. **Explicit handshake wiring**: `down.valid := s2.valid`, `down.payload := s2.payload`, and `s2.ready := down.ready` connect the downstream `Stream` cleanly.
+1. **Two-slot registered backpressure**. Each `SkidBuffer<UInt<8>, D>` holds two internal slots and registers both the forward `valid`/`payload` path and the backward `ready` path. Chaining `s1` into `s2` creates a 2-stage elastic pipeline that absorbs stalls when `down.ready == 0` without dropping data. Because `Stream<T>` requires a source to hold `valid` and `payload` stable until a rising clock edge with `ready` high, each buffer preserves protocol safety across stalls.
+2. **Type-generic payloads**. `SkidBuffer<T, D>` derives the packed width from `T` automatically—here `UInt<8>`, and the same cell works directly with composite types like `Packet`. (When a design needs a single-slot bypass buffer with combinational pass-through, `std.stream` also provides `FallThroughBuffer<T, D>`.)
+3. **Combinational arbitration**. `PriorityArbiter<4>` is a pure combinational `cell` parameterized by lane count `N` (`N >= 1`). Lane `0` (the least significant active bit in `req`) has highest priority and produces a one-hot `grant`. For stream-level arbitration that holds a stalled winner across cycles, `std.arbiter` also provides `StreamPriorityArbiter` and `StreamRoundRobinArbiter`.
+4. **Explicit handshake wiring**. `down.valid := s2.valid`, `down.payload := s2.payload`, and `s2.ready := down.ready` connect the downstream `Stream` cleanly.
 
-Run `sylc check`:
+Run `sylc check`.
 
 ```bash
 sylc check pipeline_demo.syl
 ```
 
-Exit code `0`—every `view` direction and single-driver rule is satisfied.
+Exit code `0` confirms that every `view` direction and single-driver rule is satisfied.
 
 ---
 
@@ -132,7 +135,7 @@ Exit code `0`—every `view` direction and single-driver rule is satisfied.
 
 What happens if you accidentally try to drive `up.valid` inside a cell that receives `up: in Stream<UInt<8>>.sink`?
 
-Create `bad_dir.syl`:
+Create a deliberately failing file `bad_dir.syl`.
 
 ```syl
 use std.stream.Stream
@@ -144,27 +147,75 @@ cell BadDirection(
 }
 ```
 
-Run `sylc check bad_dir.syl`:
+Run `sylc check`.
 
-```text
-error[E_MIDDLE_NOT_DRIVABLE]: up.valid is not drivable in this scope
-  --> bad_dir.syl:6:5
-   |
- 6 |     up.valid := 1
-   |     ^^^^^^^^
-   |
-error: aborting due to 1 previous errors
+```bash
+sylc check bad_dir.syl
 ```
 
-Because `up` has view `Stream<UInt<8>>.sink`, `up.valid` is an `in` field—`sylc` immediately rejects the illegal write with `E_MIDDLE_NOT_DRIVABLE`.
+`sylc check` fails with `E_MIDDLE_NOT_DRIVABLE`, reporting that `up.valid is not drivable in this scope` on the assignment `up.valid := 1`.
+
+Because `up` has view `Stream<UInt<8>>.sink`, `up.valid` and `up.payload` are read-only `in` fields while only `up.ready` is an `out` field. By rejecting the illegal write at compile time, `sylc` stops a reversed signal from creating a multi-driver conflict or silent mismatch in downstream synthesis.
+
+---
+
+## Worked Handshake Trace on `TwoStagePipe`
+
+Each `SkidBuffer` in `std.skid` stores four registers (`head`, `tail`, `valid`, `full`) that all reset to `0`. It drives `up.ready := not full`, `down.valid := valid`, and `down.payload := head`, with internal transfer conditions `push := up.valid and not full` and `pop := valid and down.ready`. When a stage holds one item (`valid = 1, full = 0`) and receives a push without a pop, the new item lands in `tail` and `full` rises to `1`, deasserting `up.ready` on the next cycle. When a full stage pops (`pop and full`), `tail` promotes into `head` and `full` clears to `0`.
+
+Consider first a single isolated token `0xA5` entering an empty pipeline after reset (`rst = 1` on Edge 0 sets `valid = 0` and `full = 0` in both `s1` and `s2`, leaving `up.ready = 1` and `down.valid = 0`). Pre-Edge 1, upstream drives `up.valid = 1` and `up.payload = 0xA5` with `down.ready = 1`, so `s1.push = 1` captures `0xA5` into `s1.head` (`s1.valid = 1`). Pre-Edge 2, upstream drops `up.valid = 0`, while `s1.valid = 1` and `s1.ready = not s2.full = 1` transfer `0xA5` from `s1` into `s2.head` (`s1.valid` returns to `0`, `s2.valid` becomes `1`). Pre-Edge 3, `down.valid = 1` and `down.payload = 0xA5` fire with `down.ready = 1`, returning both stages to empty pre-Edge 4.
+
+Now trace a continuous stream (`0x10`, `0x20`, `0x30`, `0x40`, `0x50`) starting from empty after reset, with a downstream stall across Edges 3 through 5 and release at Edge 6. Every row records the pre-edge state and combinational signals immediately before the rising clock edge.
+
+| Edge | Pre-edge `up` (`v`, `data`, `r`) | Pre-edge `s1` (`v`, `f`, `head`, `tail`) | Pre-edge `s2` (`v`, `f`, `head`, `tail`) | Pre-edge `down` (`v`, `data`, `r`) | Transfers on edge |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `1`, `0x10`, `1` | `0`, `0`, `0x00`, `0x00` | `0`, `0`, `0x00`, `0x00` | `0`, `0x00`, `1` | `0x10` enters `s1.head` |
+| 2 | `1`, `0x20`, `1` | `1`, `0`, `0x10`, `0x00` | `0`, `0`, `0x00`, `0x00` | `0`, `0x00`, `1` | `0x10` to `s2.head`, `0x20` to `s1.head` |
+| 3 | `1`, `0x30`, `1` | `1`, `0`, `0x20`, `0x00` | `1`, `0`, `0x10`, `0x00` | `1`, `0x10`, `0` | Stall begins, `0x20` to `s2.tail` (`s2.f=1`), `0x30` to `s1.head` |
+| 4 | `1`, `0x40`, `1` | `1`, `0`, `0x30`, `0x00` | `1`, `1`, `0x10`, `0x20` | `1`, `0x10`, `0` | `s1.ready=0`, `0x40` to `s1.tail` (`s1.f=1`) |
+| 5 | `1`, `0x50`, `0` | `1`, `1`, `0x30`, `0x40` | `1`, `1`, `0x10`, `0x20` | `1`, `0x10`, `0` | Both stages full, `0x50` held upstream |
+| 6 | `1`, `0x50`, `0` | `1`, `1`, `0x30`, `0x40` | `1`, `1`, `0x10`, `0x20` | `1`, `0x10`, `1` | `0x10` exits, `0x20` promotes to `s2.head` (`s2.f=0`) |
+| 7 | `1`, `0x50`, `0` | `1`, `1`, `0x30`, `0x40` | `1`, `0`, `0x20`, `0x20` | `1`, `0x20`, `1` | `0x20` exits, `0x30` to `s2.head`, `0x40` to `s1.head` (`s1.f=0`) |
+| 8 | `1`, `0x50`, `1` | `1`, `0`, `0x40`, `0x40` | `1`, `0`, `0x30`, `0x20` | `1`, `0x30`, `1` | `0x30` exits, `0x40` to `s2.head`, `0x50` enters `s1.head` |
+
+---
+
+## Latency, Throughput, Arbitration, and Direction Debugging
+
+Comparing the isolated-token walk with Edge 8 clarifies latency versus throughput. An isolated token crosses `TwoStagePipe` with **2-cycle latency** (accepted at `up` on Edge 1, presented at `down` after Edge 2, accepted at `down` on Edge 3) because both `s1` and `s2` register `valid` and `payload`. Under steady flow with `down.ready = 1`, throughput reaches **1 token per cycle**, as shown on Edge 8 where `0x50` enters `s1`, `0x40` shifts from `s1` to `s2`, and `0x30` exits `down` on the same clock edge. Because `up.ready := not full` comes from a flip-flop, `down.ready` has zero combinational path back to `up.ready`, and the pair absorbs up to four buffered tokens during stalls (`s2.head`, `s2.tail`, `s1.head`, `s1.tail`).
+
+Inside `TwoStagePipe`, `PriorityArbiter<4>` operates purely combinationally and independently of `clk`, `rst`, `up`, and `down`. It evaluates `req and (zero<UInt<4>>() - req)` to isolate the lowest active bit.
+
+| `req` (binary) | Requesting lanes | `grant` (binary) | Winning lane |
+| --- | --- | --- | --- |
+| `4'b0000` | None | `4'b0000` | None |
+| `4'b0101` | Lanes `0`, `2` | `4'b0001` | Lane `0` |
+| `4'b1100` | Lanes `2`, `3` | `4'b0100` | Lane `2` |
+| `4'b1000` | Lane `3` | `4'b1000` | Lane `3` |
+
+When `sylc check` reports `E_MIDDLE_NOT_DRIVABLE`, inspect both the view kind and whether the name is a cell port or a `let`-bound child output. On an incoming port `up: in Stream<UInt<8>>.sink`, the cell may drive only `up.ready`. On a return port `down: Stream<UInt<8>>.source`, the cell drives `down.valid` and `down.payload` while reading `down.ready`. On a placed child `let s2 = place SkidBuffer<UInt<8>, D>(...)`, `s2` exposes the child's `source` view from outside, so the parent reads `s2.valid` and `s2.payload` and drives `s2.ready`.
+
+---
+
+## Review Questions
+
+**Question 1.** In the stall trace above, why is `up.ready` still `1` pre-Edge 4 even though `down.ready` dropped to `0` pre-Edge 3, and how many tokens are buffered after Edge 4?
+**Answer.** Backpressure is registered by `full` in each `SkidBuffer`. Edge 3 sets `s2.full = 1`, which makes `s1.ready = 0` pre-Edge 4 while `s1.full` is still `0`. Edge 4 captures `0x40` into `s1.tail` and raises `s1.full = 1`, storing four tokens total (`0x10`, `0x20`, `0x30`, `0x40`).
+
+**Question 2.** When `down.ready` returns to `1` pre-Edge 6, why does `0x50` wait until Edge 8 to enter `s1`?
+**Answer.** Edge 6 pops `s2` and clears `s2.full`, restoring `s1.ready = 1` pre-Edge 7. Edge 7 then pops `s1` and clears `s1.full`, restoring `up.ready = 1` pre-Edge 8 so `0x50` fires on Edge 8.
+
+**Question 3.** What happens if you replace `s2.ready := down.ready` in `TwoStagePipe` with `down.ready := s2.ready`?
+**Answer.** `sylc check` fails with `E_MIDDLE_NOT_DRIVABLE` on `down.ready`, because `down` has view `Stream<UInt<8>>.source` where `ready` is an `in` signal driven by the downstream consumer.
 
 ---
 
 ## Common Pitfalls
 
-- **Driving an `in` field on a `sink` view**: Always remember `sink` drives `ready` (`out ready`) and reads `valid`/`payload` (`in valid`, `in payload`).
-- **Forgetting to wire `s2.ready := down.ready`**: Leaving `s2.ready` undriven will be caught by `sylc check` as a missing driver on the backward channel.
+- **Driving an `in` field on a `sink` view** — Always remember `sink` drives `ready` (`out ready`) and reads `valid`/`payload` (`in valid`, `in payload`).
+- **Passing an integer width to `SkidBuffer`** — `SkidBuffer<T, D>` takes a hardware type such as `UInt<8>` or `Packet` as its first parameter (avoid passing a bare integer like `8`).
+- **Forgetting to wire `s2.ready := down.ready`** — Leaving `s2.ready` undriven will be caught by `sylc check` as a missing driver on the backward channel.
 
 ## Next Step
 
-All circuits so far have lived in a single clock domain `D`. In [Lesson 5: CDC & FIFO](/docs/tutorials/cdc-and-fifo), you will connect two independent clock domains (`clk_a` and `clk_b`), trigger `E_MIDDLE_CDC_VIOLATION`, and build a verified dual-clock bridge using `@cdc_sync`, `std.cdc`, `std.fifo`, Verilator, and Yosys.
+All circuits so far have lived in a single clock domain `D`. In [Lesson 5: CDC & FIFO](/docs/tutorials/cdc-and-fifo), you will connect two independent clock domains (`A` and `B`), trigger `E_MIDDLE_CDC_VIOLATION`, synchronize single-bit control flags with `std.cdc.TwoStageBitSync`, distinguish destination-domain `std.fifo.SyncFifo` from dual-clock `std.fifo.AsyncFifo`, cross an actual data stream safely, and verify synthesis with Yosys.

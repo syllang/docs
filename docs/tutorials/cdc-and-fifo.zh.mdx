@@ -1,20 +1,21 @@
 ---
 title: "第 5 课：跨时钟域与 FIFO"
-description: 触发并理解 E_MIDDLE_CDC_VIOLATION，使用 @cdc_sync、std.cdc.Sync2FF 与 std.fifo.SyncFifo 安全跨时钟域，并完成 Yosys 综合验证。
+description: 触发并理解 E_MIDDLE_CDC_VIOLATION，使用 @cdc_sync、std.cdc.TwoStageBitSync、std.fifo.SyncFifo 与 std.fifo.AsyncFifo 安全跨时钟域，并完成 Yosys 综合验证。
 ---
 
 # 第 5 课：跨时钟域与 FIFO
 
-在真实的 SoC 与 FPGA 中，各子系统很少共享同一个时钟。将一个信号从时钟域 `A` 直接跨越到时钟域 `B` 而未做同步，会导致**亚稳态（Metastability）**——这种物理级故障在功能 RTL 仿真中极难暴露。在最后一课中，你将主动触发 Syl 的编译期 CDC 检查（`E_MIDDLE_CDC_VIOLATION`），使用 `std.cdc.Sync2FF`（`@cdc_sync`）修复跨时钟域路径，结合 `std.fifo.SyncFifo` 缓存数据，并用 **Yosys** 验证可综合性。
+在真实的 SoC 与 FPGA 中，各子系统很少共享同一个时钟。将一个信号从时钟域 `A` 直接跨越到时钟域 `B` 而未做同步，会导致**亚稳态（Metastability）**——这种物理级故障在功能 RTL 仿真中极难暴露。在最后一课中，你将主动触发 Syl 的编译期 CDC 检查（`E_MIDDLE_CDC_VIOLATION`），理解 `std.cdc.TwoStageBitSync`（`@cdc_sync`）如何标注单比特同步边界，厘清目标域同步 FIFO（`std.fifo.SyncFifo`）与真正的双时钟异步 FIFO（`std.fifo.AsyncFifo`）之间的区别，使用 `AsyncFifo` 跨时钟域传递真实数据流，并用 **Yosys** 验证可综合性。
 
 ## 学习目标
 
 完成本课后，你将能够：
 
-- 触发并读懂当 `A` 域寄存器直接驱动 `B` 域寄存器时报告的 `E_MIDDLE_CDC_VIOLATION`。
-- 理解 `@cdc_sync(async_in, sync_out, dst_clk)` 如何声明经过验证的同步器边界。
-- 实例化 `std.cdc.Sync2FF` 与 `std.fifo.SyncFifo` 构建双时钟桥接模块 `CdcFifoBridge`。
-- 运行 Yosys 综合（`read_verilog -sv ...; synth -top CdcFifoBridge`）确认生成的 SystemVerilog 完全可综合。
+- 触发并读懂当 `A` 域寄存器直接驱动 `B` 域寄存器时报告的 `E_MIDDLE_CDC_VIOLATION` 诊断含义。
+- 理解 `std.cdc.TwoStageBitSync` 中的 `@cdc_sync(async_in, sync_out, dst_clk)` 如何声明经过验证的单比特同步器边界。
+- 准确区分目标域同步 FIFO（`std.fifo.SyncFifo`）与双时钟异步 FIFO（`std.fifo.AsyncFifo`）。
+- 使用 `std.fifo.AsyncFifo` 在两个时钟域之间安全传递多位宽 `Stream<UInt<8>>`，并掌握其时钟、复位与物理约束前提。
+- 运行 Yosys 综合确认生成的 SystemVerilog 可综合。
 
 ## 前置条件
 
@@ -25,7 +26,7 @@ description: 触发并理解 E_MIDDLE_CDC_VIOLATION，使用 @cdc_sync、std.cdc
 
 ## 第 1 步：触发 `E_MIDDLE_CDC_VIOLATION`
 
-创建 `bad_cdc.syl`，声明两个独立时钟域 `A` 和 `B`，并将 `A` 域的寄存器直接连到 `B` 域的寄存器：
+创建一个故意出错的文件 `bad_cdc.syl`，声明两个独立时钟域 `A` 和 `B`，并将 `A` 域的寄存器直接连到 `B` 域的寄存器：
 
 ```syl
 cell BadCdc<A: Domain, B: Domain>(
@@ -45,23 +46,13 @@ cell BadCdc<A: Domain, B: Domain>(
 }
 ```
 
-运行 `sylc check bad_cdc.syl`：
+运行 `sylc check`：
 
-```text
-error[E_MIDDLE_CDC_VIOLATION]: CDC violation: stage_a launched in clk_a sampled by stage_b in clk_b
-   --> bad_cdc.syl:11:5
-    |
- 11 |     reg stage_b: Bit reset(rst_b, 0)
-    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    |
-note: stage_a launched by clk_a
-  --> bad_cdc.syl:8:5
-   |
- 8 |     reg stage_a: Bit reset(rst_a, 0)
-   |     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-   |
-error: aborting due to 1 previous errors
+```bash
+sylc check bad_cdc.syl
 ```
+
+`sylc check` 会以 `E_MIDDLE_CDC_VIOLATION` 拒绝该设计（`CDC violation: stage_a launched in clk_a sampled by stage_b in clk_b`）。诊断将目标域寄存器 `stage_b` 标为错误位置，并附带注释指出源寄存器 `stage_a` 由 `clk_a` 驱动。
 
 在传统 Verilog 中，这类隐患往往零警告通过编译。而在 Syl 中，由于 `stage_a` 绑定到 `rst_a`（域 `A`），`stage_b` 绑定到 `rst_b`（域 `B`），`sylc` 在编译期即证明存在未同步的跨时钟域路径并直接拒绝。
 
@@ -69,11 +60,11 @@ error: aborting due to 1 previous errors
 
 ## 第 2 步：理解 `std.cdc` 中的 `@cdc_sync`
 
-在 `std.cdc` 中，`Sync2FF` 带有 `@cdc_sync(async_in, sync_out, dst_clk)` 属性注解：
+Syl 的泛型标准库已内嵌于 `sylc` 中，无需额外命令行参数即可直接通过 `use` 导入 `std.cdc` 与 `std.fifo`。在 `std.cdc` 中，`TwoStageBitSync` 带有 `@cdc_sync(async_in, sync_out, dst_clk)` 属性注解：
 
 ```syl
 @cdc_sync(async_in, sync_out, dst_clk)
-cell Sync2FF<D_DST: Domain>(
+cell TwoStageBitSync<D_DST: Domain>(
     dst_clk: in Clock<D_DST>, dst_rst: in Reset<D_DST>, async_in: in Bit,
 ) -> sync_out: Bit {
     reg stage1: Bit reset(dst_rst, 0)
@@ -84,16 +75,21 @@ cell Sync2FF<D_DST: Domain>(
 }
 ```
 
-`@cdc_sync` 告诉 `sylc` 的 CDC 检查器：*“此 `cell` 显式接收异步输入 `async_in`，并将其安全同步到 `dst_clk` 所在的时钟域输出 `sync_out`。”*
+`@cdc_sync` 告诉 `sylc` 的 CDC 检查器：*“此 `cell` 显式接收异步输入 `async_in`，并将其同步到 `dst_clk` 所在的时钟域输出 `sync_out`。”*
+
+使用 `TwoStageBitSync` 时需牢记两条物理前提：
+
+- 它仅适用于**单比特电平信号**，输入必须保持足够稳定，至少能被两个目标时钟上升沿采样。
+- 数字仿真只验证逻辑延迟，无法模拟亚稳态恢复过程。
 
 ---
 
-## 第 3 步：构建 `CdcFifoBridge`
+## 第 3 步：控制信号同步与目标域 `SyncFifo`
 
-创建 `cdc_fifo.syl`，将 `std.cdc.Sync2FF`（控制信号同步）与 `std.fifo.SyncFifo`（8 深度、8 位宽数据缓存）组合在一起：
+创建 `cdc_fifo.syl`，将用于单比特控制标志的 `std.cdc.TwoStageBitSync` 与工作在目标域 `B` 的 8 深度、8 位宽同步 FIFO `std.fifo.SyncFifo<UInt<8>, 8, 3, 4, B>` 组合在一起：
 
 ```syl
-use std.cdc.Sync2FF
+use std.cdc.TwoStageBitSync
 use std.fifo.SyncFifo
 
 cell CdcFifoBridge<A: Domain, B: Domain>(
@@ -114,14 +110,14 @@ cell CdcFifoBridge<A: Domain, B: Domain>(
     reg src_flag: Bit reset(rst_a, 0)
     next src_flag := req_a
 
-    signal synced_req: Bit := place Sync2FF<B>(
+    signal synced_req: Bit := place TwoStageBitSync<B>(
         dst_clk: clk_b,
         dst_rst: rst_b,
         async_in: src_flag,
     )
     req_b := synced_req
 
-    place SyncFifo<8, 8, 3, 4, B>(
+    place SyncFifo<UInt<8>, 8, 3, 4, B>(
         clk: clk_b,
         rst: rst_b,
         push: push,
@@ -135,6 +131,19 @@ cell CdcFifoBridge<A: Domain, B: Domain>(
 }
 ```
 
+### 厘清边界：什么跨了时钟域，什么没有
+
+仔细观察 `CdcFifoBridge` 中的时钟域归属：
+
+- **`TwoStageBitSync<B>` 真正跨越了时钟边界**：它将单比特控制寄存器 `src_flag` 从域 `A` 同步到域 `B`（输出为 `req_b`）。
+- **`SyncFifo<UInt<8>, 8, 3, 4, B>` 完全运行在目标域 `B` 内**：它的 `push`、`pop`、`wdata`、`rdata`、`full`、`empty` 和 `count` 端口全部同步于 `clk_b` 与 `rst_b`。同步 FIFO 只负责在**同一个**时钟域内缓存数据，**不会**把多位宽数据从 `clk_a` 传到 `clk_b`。
+
+`SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` 的核心行为：
+
+- **首字直通（FWFT）**：只要 `empty` 为低，`rdata` 就会在时钟沿之前直接呈现队首数据。
+- **沿前占用判定**：`full` 会阻断写入、`empty` 会阻断读出，即使在同一拍同时拉高 `push` 和 `pop` 也是如此。
+- **位宽约束**：`ADDR_W` 与 `CNT_W` 必须为正整数，`ADDR_W` 需能寻址 `DEPTH - 1`，`CNT_W` 需能表示 `DEPTH`。因此 8 深度需要 `8, 3, 4`（6 深度需要 `6, 3, 3`）。你也可以在具体调用点使用 `std.fifo` 中的 `inplace CheckSyncFifo<8, 3, 4>()`，在 `sylc check` 与 `sylc emit` 阶段即时校验参数。
+
 运行 `sylc check` 并发射 SystemVerilog：
 
 ```bash
@@ -146,23 +155,89 @@ sylc emit cdc_fifo.syl > CdcFifoBridge.sv
 
 ---
 
-## 第 4 步：使用 Yosys 进行综合验证
+## 第 4 步：使用 `AsyncFifo` 跨时钟域传递真实数据流
 
-最后，使用 Yosys 验证 `CdcFifoBridge.sv` 能够顺利综合为标准逻辑单元与触发器：
+如果你的多位宽数据本身由域 `A` 产生、需要交由域 `B` 消费，就不能使用 `SyncFifo`，也不能把多位数据直接并联送入多个 `TwoStageBitSync`（各比特在不同时钟沿偏移会导致字错乱）。此时必须使用**双时钟异步 FIFO**：`std.fifo.AsyncFifo<T, DEPTH, ADDR_W, W_DOM, R_DOM>`。
+
+`AsyncFifo` 内部使用 `DualClockSdpRam` 存储数据，并且仅通过 `std.cdc.GraySync` 在两个时钟域之间交换**寄存后的格雷码指针**。
+
+创建 `async_stream_bridge.syl`，将一条 `Stream<UInt<8>>` 从时钟域 `A` 安全跨越到时钟域 `B`：
+
+```syl
+use std.fifo.AsyncFifo
+use std.fifo.CheckAsyncFifo
+use std.stream.Stream
+
+cell AsyncStreamBridge<A: Domain, B: Domain>(
+    clk_a: in Clock<A>,
+    rst_a: in Reset<A>,
+    up: in Stream<UInt<8>>.sink,
+    clk_b: in Clock<B>,
+    rst_b: in Reset<B>,
+) -> down: Stream<UInt<8>>.source {
+    inplace CheckAsyncFifo<8, 3>()
+    signal full: Bit
+    signal empty: Bit
+
+    place AsyncFifo<UInt<8>, 8, 3, A, B>(
+        wclk: clk_a,
+        wrst: rst_a,
+        push: up.valid,
+        wdata: up.payload,
+        rclk: clk_b,
+        rrst: rst_b,
+        pop: down.ready,
+        full: full,
+        empty: empty,
+        rdata: down.payload,
+    )
+
+    up.ready := not full and not rst_a
+    down.valid := not empty and not rst_b
+}
+```
+
+（如果你希望直接复用这一封装，`std.fifo` 也已内置现成的 `StreamAsyncFifo<T, DEPTH, ADDR_W, W_DOM, R_DOM>`。）
+
+运行 `sylc check` 并发射 SystemVerilog：
+
+```bash
+sylc check async_stream_bridge.syl
+sylc emit async_stream_bridge.syl > AsyncStreamBridge.sv
+```
+
+### 时钟、复位与物理约束前提
+
+静态检查识别出了第 1 步中的直接跨域连接。使用异步 FIFO 时还需要审阅时钟、复位和后端物理时序。
+
+1. **2 的幂深度要求**：`AsyncFifo` 要求 `DEPTH == 2^ADDR_W` 且 `ADDR_W >= 1`（至少两个槽位）。如果你把参数检查改为非 2 的幂（例如 `inplace CheckAsyncFifo<6, 3>()`），`sylc check` 会在编译期报错 `E_MIDDLE_INVALID_ELAB_EXPR`。
+2. **双域协同复位**：必须同时拉高两侧的同步复位（`rst_a` 与 `rst_b`），并在**每个**时钟域中至少持续两个时钟沿；每次重启都应同时清空两侧。单独复位一侧会破坏读写指针一致性。撤销复位时应在各自时钟域内本地同步释放（例如配合 `std.cdc.ResetSynchronizer<D>`）。
+3. **远端状态的同步延迟**：由于指针经由两级 `GraySync` 同步跨越时钟域，`A` 域看到的 `full` 与 `B` 域看到的 `empty` 都反映的是延迟后的远端指针。这种保守状态只会导致读出后短时仍报 `full` 或写入后短时仍报 `empty`，不会造成数据覆盖或读出无效值。
+4. **格雷码总线偏斜与布局约束**：在后端实现中，必须将每组格雷码指针总线的跨时钟域偏斜约束为严格小于一个源时钟周期，以防目标域采到跨越多次跳变的混合值，并将每对两级同步器寄存器紧邻布局。
+5. **预取与存储初始化**：`AsyncFifo` 读端口会预取队首数据，但读指针仅在数据被实际消费时递增，从而保留全部 `DEPTH` 个有效槽位。底层 RAM 上电内容未初始化，下游逻辑必须以 `not empty`（即 `down.valid`）限定 `rdata` 的有效性。
+6. **仿真范围**：数字 RTL 仿真仅检验延迟与先进先出顺序，不能验证亚稳态或物理布线偏斜——后者必须依靠后端时序与布局约束保证。
+
+---
+
+## 第 5 步：使用 Yosys 进行综合验证
+
+使用 Yosys 验证两份发射出的 SystemVerilog 都能顺利综合为标准逻辑单元与触发器：
 
 ```bash
 yosys -q -p "read_verilog -sv CdcFifoBridge.sv; synth -top CdcFifoBridge"
+yosys -q -p "read_verilog -sv AsyncStreamBridge.sv; synth -top AsyncStreamBridge"
 ```
 
-退出码 `0` 表明生成的 SystemVerilog 100% 可综合——其中 `Sync2FF` 被综合为两级触发器同步链，`SyncFifo` 被综合为存储阵列与读写指针寄存器。
+两条命令的退出码均为 `0`，表示 Yosys 能够综合这两个设计。还需要针对目标器件单独验证时钟约束、布线和时序。
 
 ---
 
 ## 常见踩坑与排障
 
-- **把 `rst_a` 传给 `Sync2FF<B>`**：`Sync2FF<B>` 要求 `dst_rst: in Reset<B>`，传入 `rst_a` 会因复位域不匹配触发 `E_MIDDLE_RESET_DOMAIN_MISMATCH`。
-- **用 `Sync2FF` 同步多位宽总线**：`Sync2FF` 仅适用于单比特电平信号；多位宽数据请配合握手脉冲（`std.cdc.PulseSync`）或 FIFO 传递。
+- 将 `TwoStageBitSync<B>` 的复位端接到目标域的 `rst_b`。请手动核对这条连线。在提交 `89853af` 中，本例误接 `dst_rst: rst_a` 也能通过检查。
+- **误以为 `SyncFifo` 可以跨时钟域**：`SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` 仅属于单一时钟域 `D`。只要读写两端位于不同时钟域，就必须使用 `AsyncFifo`（或 `StreamAsyncFifo`）。
+- **用 `TwoStageBitSync` 同步多位宽总线或单周期脉冲**：`TwoStageBitSync` 仅适用于单比特电平信号。孤立的单周期脉冲应使用 `std.cdc.PulseSynchronizer`（相邻事件至少间隔三个目标时钟沿，且双域同时复位）；多位宽数据流请使用 `std.fifo.AsyncFifo`。
 
 ## 恭喜通关！
 
-你已经完成了 Syl 实战教程的全部五课——从第一个组合逻辑 `cell`，一路走到了通过 Yosys 综合验证的多时钟域硬件系统。
+你已经完成了 Syl 实战教程的全部五课——从第一个组合逻辑 `cell`，一路走到了静态受检的单域流水线、跨时钟域控制同步、双时钟异步流 FIFO 以及 Yosys 综合验证。
