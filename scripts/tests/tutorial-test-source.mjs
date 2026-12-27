@@ -38,17 +38,10 @@ function guidePages(name, languages, section = 'how-to') {
   return pages;
 }
 
-// Check displayed commands even on a machine without a compiler source tree.
-// Neither shell text nor paths from the page are used to launch a process.
-export function sourceGuide(name, inventory, commands, exercise) {
+function checkoutGuide(name, languages, verify, exercise) {
   test('how-to/' + name, async (t) => {
-    const pages = guidePages(name, inventory.split(' '));
-    for (const page of pages) {
-      const shown = page.blocks.filter((b) => b.language === 'bash')
-        .flatMap((b) => b.source.replace(/[ \t]*\\\n\s*/g, ' ').split('\n')).filter(Boolean);
-      assert.deepEqual(shown, commands, page.file);
-      for (const block of page.blocks.filter((b) => b.language === 'json')) JSON.parse(block.source);
-    }
+    const pages = guidePages(name, languages);
+    for (const page of pages) verify(page);
     const source = checkout(t);
     if (!source) return;
     for (const page of pages) {
@@ -58,6 +51,27 @@ export function sourceGuide(name, inventory, commands, exercise) {
       });
     }
   });
+}
+
+// Check displayed commands even on a machine without a compiler source tree.
+// Neither shell text nor paths from the page are used to launch a process.
+export function sourceGuide(name, inventory, commands, exercise) {
+  checkoutGuide(name, inventory.split(' '), (page) => {
+    const shown = page.blocks.filter((b) => b.language === 'bash')
+      .flatMap((b) => b.source.replace(/[ \t]*\\\n\s*/g, ' ').split('\n')).filter(Boolean);
+    assert.deepEqual(shown, commands, page.file);
+    for (const block of page.blocks.filter((b) => b.language === 'json')) JSON.parse(block.source);
+  }, exercise);
+}
+
+// Keep full command blocks and foreign code identical to reviewed test
+// fixtures, even on machines where the build will skip.
+export function replayGuide(name, blocks, exercise) {
+  checkoutGuide(name, blocks.map(([language]) => language), (page) => {
+    for (const [i, [, expected]] of blocks.entries()) {
+      assert.equal(page.blocks[i].source, expected, page.blocks[i].where);
+    }
+  }, exercise);
 }
 
 // Preserve repository-relative paths in the isolated lab. Run the page's data
