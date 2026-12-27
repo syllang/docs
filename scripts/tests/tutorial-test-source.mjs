@@ -29,9 +29,9 @@ function checkout(t) {
   return { root, pin };
 }
 
-function guidePages(name, languages) {
+function guidePages(name, languages, section = 'how-to') {
   const pages = ['', '.zh'].map((locale) => {
-    const file = `docs/how-to/${name}${locale}.mdx`;
+    const file = `docs/${section}/${name}${locale}.mdx`;
     return readExamples(file, read(file));
   });
   checkPair(pages[0], pages[1], languages);
@@ -77,9 +77,9 @@ export function fixture(source, cwd, name, block) {
 
 // Self-contained labs run without Git. Compare every displayed file with
 // a reviewed copy before invoking the compiler.
-export function projectGuide(name, files, commands, exercise) {
-  test('how-to/' + name, async (t) => {
-    const pages = guidePages(name, [...files.map(([language]) => language), 'bash']);
+export function projectGuide(name, files, commands, exercise, section = 'how-to') {
+  test(section + '/' + name, async (t) => {
+    const pages = guidePages(name, [...files.map(([language]) => language), 'bash'], section);
     for (const page of pages) {
       await t.test(page.file, (sub) => {
         assert.ok(page.inline.has(tutorialCommit().slice(0, 7)), page.file);

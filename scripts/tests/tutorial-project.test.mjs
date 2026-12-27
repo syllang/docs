@@ -13,14 +13,27 @@ const files = [
 const checks = [['check'], ['check', 'rtl/top.syl'], ['check', '--manifest', 'syl.toml']];
 const emit = ['emit', '--top', 'Top', '--out', 'top.sv'];
 const sim = ['sim', 'rtl/top.syl', '--top', 'Top', '--stimulus', 'inputs.json', '--fail-on-x'];
-const commands = [...checks, emit, sim].map((args) => 'sylc ' + args.join(' '));
+const show = (args) => 'sylc ' + args.join(' ');
+const commands = [...checks, emit, sim].map(show);
 
-projectGuide('configure-syl-toml', files, commands, (cwd) => {
-  for (const args of checks) assert.equal(sylc(cwd, args), '');
+function emitGate(cwd) {
   sylc(cwd, emit);
   const rtl = read(join(cwd, 'top.sv'));
   assert.deepEqual([...rtl.matchAll(/^module (\w+)/gm)].map((m) => m[1]), ['Gate', 'Top']);
   assert.ok(rtl.includes('Gate #(.W(8))'));
+}
+
+projectGuide('packages-and-imports', files.slice(0, 3), [checks[1], emit].map(show), (cwd) => {
+  sylc(cwd, checks[1]);
+  emitGate(cwd);
+  const entry = join(cwd, 'rtl/top.syl');
+  writeFileSync(entry, read(entry).replace('use gates.Gate', 'use gates.*'));
+  sylc(cwd, checks[1], 'E_SYNTAX_PARSE');
+}, 'reference');
+
+projectGuide('configure-syl-toml', files, commands, (cwd) => {
+  for (const args of checks) assert.equal(sylc(cwd, args), '');
+  emitGate(cwd);
   const output = 'Top cycles=0\ny=00000000\n';
   assert.equal(sylc(cwd, sim), output);
   assert.ok(!existsSync(join(cwd, 'syl.lock')));
