@@ -148,8 +148,7 @@ function emitProject(cwd, page, report) {
   return rtl;
 }
 
-function simulate(cwd, top, input) {
-  const steps = stimulus[top];
+function simulate(cwd, top, input, steps = stimulus[top]) {
   assert.ok(steps?.length && steps.every((s) => Object.keys(s.expect).length), `missing checks for ${top}`);
   writeFileSync(join(cwd, 'test_stimulus.json'), JSON.stringify(steps));
   const { stdout } = sylc(cwd, [
@@ -288,6 +287,53 @@ const standalone = {
   },
 };
 
+// Exercise the valid resize and then the failing one from the original
+// source each time. The displayed arguments must match the tested ones.
+const queueEdits = {
+  SkidFifoIngress: {
+    sizes: ['8, 3, 4', '6, 3, 3', '6, 2, 3'],
+    calls: (size) => [`CheckSyncFifo<${size}>()`, `StreamSyncFifo<UInt<8>, ${size}, D>`],
+  },
+  PacketQueue: {
+    sizes: ['6, 3, 3', '8, 3, 4', '8, 3, 3'],
+    calls: (size) => [`CheckSyncFifo<${size}>()`, `SyncFifo<UInt<16>, ${size}, D>`],
+  },
+  DualClockFifo: {
+    sizes: ['8, 3', '16, 4', '6, 3'],
+    calls: (size) => [`CheckAsyncFifo<${size}>()`, `AsyncFifo<UInt<16>, ${size}, W_DOM, R_DOM>`],
+  },
+};
+
+function checkGuideEdits(cwd, page, top, file, source) {
+  if (top === 'StreamSkidDemo') {
+    const before = 'fire => value + 1';
+    const after = 'active => value + 1';
+    for (const text of [before, after, 'captured_out = 6']) assert.ok(page.inline.has(text), text);
+    writeFileSync(join(cwd, file), source.replace(before, after));
+    const steps = structuredClone(stimulus[top]);
+    steps.at(-1).expect.captured_out = 6;
+    simulate(cwd, top, file, steps);
+  }
+
+  if (!queueEdits[top]) return;
+  const { sizes: [base, valid, invalid], calls } = queueEdits[top];
+  const code = 'E_MIDDLE_INVALID_ELAB_EXPR';
+  assert.ok(page.inline.has(code), code);
+  for (const size of [valid, invalid]) {
+    let variant = source;
+    for (const [i, text] of calls(size).entries()) {
+      const before = calls(base)[i];
+      assert.ok(variant.includes(before) && page.inline.has(text), `${before} → ${text}`);
+      variant = variant.replace(before, text);
+    }
+    if (top === 'PacketQueue' && size === valid) {
+      variant = variant.replace('count: out UInt<3>', 'count: out UInt<4>');
+    }
+    writeFileSync(join(cwd, file), variant);
+    sylc(cwd, ['check', file], size === invalid ? [code] : []);
+  }
+}
+
 for (const [name, { fences, modules }] of Object.entries(standalone)) {
   test(name, async (t) => {
     const pages = ['', '.zh'].map((locale) => examplesIn(`docs/${name}${locale}.mdx`));
@@ -305,6 +351,8 @@ for (const [name, { fences, modules }] of Object.entries(standalone)) {
           sylc(cwd, ['check', file]);
           const { stdout } = sylc(cwd, ['emit', file]);
           assert.match(stdout, new RegExp(`^module ${top} `, 'm'));
+          if (stimulus[top]) simulate(cwd, top, file);
+          checkGuideEdits(cwd, page, top, file, block.source + '\n');
         });
       }
     }

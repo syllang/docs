@@ -4,6 +4,25 @@ const step = (drive, expect, ...clocks) => ({ drive, expect, clocks });
 const tick = (drive, expect) => step(drive, expect, 'clk');
 
 export const stimulus = {
+  // Empty stages can fill while the sink stalls. Once the result appears,
+  // two more stalled edges hold the word until the receiver takes it.
+  AddThreeStage: [
+    tick({ rst: 1, bias0: 1, bias1: 2, bias2: 4, up_valid: 0, up_payload: 10, down_ready: 1 },
+      { down_valid: 0 }),
+    tick({ rst: 0, up_valid: 1 }, { down_valid: 0 }),
+    tick({ up_valid: 0, down_ready: 0 }, { down_valid: 0 }),
+    tick({}, { down_valid: 1, down_payload: 17 }),
+    tick({}, { down_valid: 1, down_payload: 17 }),
+    tick({}, { down_valid: 1, down_payload: 17 }),
+    tick({ down_ready: 1 }, { down_valid: 0 }),
+  ],
+
+  StreamSkidDemo: [0, 0, 0, 1, 1, 1, 2, 3, 4].map((captured_out, cycle) => tick({
+    rst: Number(cycle === 0),
+    enable: Number(cycle > 0),
+    allow: Number(![0, 4, 5].includes(cycle)),
+  }, { captured_out })),
+
   Add8: [
     step({ a: 27, b: 5 }, { sum: 32 }),
     step({ a: 255, b: 1 }, { sum: 0 }),
