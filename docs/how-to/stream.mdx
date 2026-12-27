@@ -1,199 +1,412 @@
 ---
-title: Stream & Handshake
-description: Using the Stream interface for valid-ready handshakes, backpressure, std.skid, std.arbiter, and std.fifo composition.
+title: Stream and Handshake
+description: Practical guide to the Stream<T> API, handshake semantics, tap helpers, composition, and backpressure verification in Syl.
 ---
 
-The `Stream` interface is the standard mechanism for passing data between Syl modules. It implements the valid-ready handshake protocol—the same flow-control foundation used by AXI-Stream and TileLink.
+`std.stream.Stream<T>` is the standard ready/valid interface across Syl designs. Bundled modules in `std.skid`, `std.fifo`, `std.arbiter`, `std.stage`, and `std.assert` all connect through `Stream<T>`. In `syllang/syl` commit `89853af`, `sylc` embeds `std.*` automatically, so you can import `std.stream.Stream` and run `sylc check` directly. For a full map of bundled modules, see the [Standard Library Guide](/docs/how-to/standard-library) and the [Standard Library Reference](/docs/reference/standard-library).
 
-## The Valid-Ready Handshake
+## The `Stream<T>` API and views
 
-A producer and consumer coordinate transfers using two control signals:
+`Stream<T>` carries three signals for any payload type `T` (`payload: T`, `valid: Bit`, and `ready: Bit`) and exposes three named views.
 
-- **`valid`**: Driven by the producer. Indicates `payload` is valid on the current cycle.
-- **`ready`**: Driven by the consumer. Indicates the consumer can accept `payload` on the current cycle.
-
-A transfer (handshake) occurs on a clock edge when both `valid` and `ready` are `1`.
+| View | `payload` | `valid` | `ready` | Intended role |
+| --- | --- | --- | --- | --- |
+| `Stream<T>.source` | `out` | `out` | `in` | Producer driving data downstream |
+| `Stream<T>.sink` | `in` | `in` | `out` | Consumer accepting data from upstream |
+| `Stream<T>.tap` | `in` | `in` | `in` | Read-only observer monitoring transfers |
 
 ```mermaid
-flowchart TB
-    S["Producer"]
-    R["Consumer"]
-    P["payload"]
-    V["valid"]
-    RD["ready"]
+flowchart LR
+    P["Producer (source)"]
+    C["Consumer (sink)"]
+    T["Observer (tap)"]
 
-    S --> P
-    S --> V
-    RD --> S
-    P --> R
-    V --> R
-    R --> RD
+    P -->|"payload, valid"| C
+    C -->|"ready"| P
+    P -.->|"payload, valid"| T
+    C -.->|"ready"| T
 ```
 
-## The `Stream<T>` Interface
+Alongside `Stream<T>`, `std.stream` exports three helpers.
+
+- `stream_fire<T>(stream: Stream<T>.tap) -> Bit` computes `stream.valid and stream.ready` on a `tap` view.
+- `stream_connect<T>(up: in Stream<T>.sink) -> down: Stream<T>.source` links an upstream sink port directly to a downstream source port with zero latency.
+- `FallThroughBuffer<T, D: Domain>(clk, rst, up: in Stream<T>.sink) -> down: Stream<T>.source` adds a single-entry fall-through buffer that forwards directly when empty and stores one word under stall.
+
+In addition, `std.assert.observe_stream<T>(stream: in Stream<T>.tap) -> observed: Bit` provides a cell wrapper that outputs `stream.valid and stream.ready` from a `tap` port.
+
+## Pre-edge handshake semantics and protocol rules
+
+A transfer commits on a rising clock edge when both `valid` and `ready` are `1` immediately before that edge. Both endpoints evaluate their next-state logic from those pre-edge values. Four protocol rules keep any composed stream network deterministic.
+
+- **Stability under stall.** Whenever `valid` is `1` and `ready` is `0` at a rising clock edge, the producer must keep `valid` at `1` and hold `payload` unchanged on the following cycle.
+- **Independent `valid`.** A producer must never derive `down.valid` combinationally from `down.ready`. Driving `valid` from a register or upstream state breaks combinational ready/valid loops.
+- **Clean reset state.** Synchronous reset should clear `valid` to `0` so downstream sinks do not sample stale reset payloads.
+- **View capability discipline.** Inside a `source` cell, `down.valid` and `down.payload` are write-only `out` fields, and `down.ready` is an `in` field. Compute the local handshake from a local register or signal (`signal fire: Bit := active and down.ready`) and drive `down.valid := active`. Inside a `sink` cell, compute `signal accept: Bit := up.valid and can_take` and drive `up.ready := can_take`.
+
+## Connecting a producer and consumer
+
+The example below implements a stall-safe `CounterSource` starting at `1`, a backpressuring `CaptureSink`, and a top-level cell connecting them through `std.stream.stream_connect`. Save it as `stream_link_demo.syl`.
 
 ```syl
-interface Stream<T> {
-    payload: T
-    valid: Bit
-    ready: Bit
+use std.stream.Stream
+use std.stream.stream_connect
 
-    view source {
-        out payload
-        out valid
-        in ready
-    }
+cell CounterSource<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    enable: in Bit,
+) -> down: Stream<UInt<8>>.source {
+    reg active: Bit reset(rst, 0)
+    reg value: UInt<8> reset(rst, 1)
 
-    view sink {
-        in payload
-        in valid
-        out ready
+    signal fire: Bit := active and down.ready
+    signal start: Bit := not active and enable
+
+    down.valid := active
+    down.payload := value
+
+    next active := select priority {
+        fire => enable,
+        start => 1,
+        default => active,
     }
+    next value := select priority {
+        fire => value + 1,
+        default => value,
+    }
+}
+
+cell CaptureSink<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    up: in Stream<UInt<8>>.sink,
+    allow: in Bit,
+) -> captured: UInt<8> {
+    reg saved: UInt<8> reset(rst, 0)
+
+    signal can_take: Bit := allow and not rst
+    signal accept: Bit := up.valid and can_take
+
+    up.ready := can_take
+    captured := saved
+
+    next saved := select priority {
+        accept => up.payload,
+        default => saved,
+    }
+}
+
+cell StreamLinkDemo<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    enable: in Bit,
+    allow: in Bit,
+) -> captured_word: UInt<8> {
+    let raw = place CounterSource<D>(
+        clk: clk,
+        rst: rst,
+        enable: enable,
+    )
+    let linked = place stream_connect<UInt<8>>(
+        up: raw,
+    )
+    let out_word = place CaptureSink<D>(
+        clk: clk,
+        rst: rst,
+        up: linked,
+        allow: allow,
+    )
+    captured_word := out_word
 }
 ```
 
-- `T` is the payload type (e.g. `UInt<8>` or a `bundle`).
-- `source` view: Producer perspective (`payload` and `valid` are `out`, `ready` is `in`).
-- `sink` view: Consumer perspective (`payload` and `valid` are `in`, `ready` is `out`).
+Check and emit the design with `sylc`.
 
-## Producer and Consumer
+```bash
+sylc check stream_link_demo.syl
+sylc emit stream_link_demo.syl --out StreamLinkDemo.sv
+```
+
+Notice how `CounterSource` handles backpressure. When `active` is `1` and `down.ready` is `0`, `fire` and `start` are both `0`. Both `next active` and `next value` fall through to their `default` branches, holding `down.valid` and `down.payload` steady even if `enable` drops during the stall.
+
+## Observing handshakes with a read-only view
+
+All fields of a `Stream<T>.tap` input are readable. Inspect them individually in this counter. Passing the entire view as a positional map argument can trigger `E_MIDDLE_NOT_READABLE` on the pinned compiler. Save this example as `stream_tap_counter.syl`.
 
 ```syl
-cell Producer<D: Domain>(
+use std.stream.Stream
+
+cell StreamTapCounter<D: Domain>(
     clk: in Clock<D>,
     rst: in Reset<D>,
-    stream: out Stream<UInt<8>>.source,
+    mon: in Stream<UInt<8>>.tap,
+    marker: in UInt<8>,
+    beat_count: out UInt<8>,
+    marker_seen: out Bit,
 ) {
-    reg data: UInt<8> reset(rst, 0)
-    signal handshake: Bit := stream.valid and stream.ready
+    signal fire: Bit := mon.valid and mon.ready
+    signal hit_marker: Bit := fire and (mon.payload eq marker)
 
-    next data := select {
-        handshake => data + 1,
-        default => data,
+    reg total: UInt<8> reset(rst, 0)
+    reg matched: Bit reset(rst, 0)
+
+    next total := select priority {
+        fire => total + 1,
+        default => total,
+    }
+    next matched := select priority {
+        hit_marker => 1,
+        default => matched,
     }
 
-    stream.payload := data
-    stream.valid := 1
-}
-
-cell Consumer<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    stream: in Stream<UInt<8>>.sink,
-) {
-    signal handshake: Bit := stream.valid and stream.ready
-
-    reg received: UInt<8> reset(rst, 0)
-    next received := select {
-        handshake => stream.payload,
-        default => received,
-    }
-
-    stream.ready := 1
+    beat_count := total
+    marker_seen := matched
 }
 ```
 
-## Backpressure & Composing `std.skid`, `std.arbiter`, and `std.fifo`
+Run `sylc` to verify and emit the monitor.
 
-When a downstream consumer stalls (`ready == 0`), the upstream producer must hold `valid` and `payload` stable until `ready` returns to `1`. To break combinational `ready` paths or buffer bursts, compose `Stream` with standard library modules:
+```bash
+sylc check stream_tap_counter.syl
+sylc emit stream_tap_counter.syl --out StreamTapCounter.sv
+```
 
-- **`std.skid`**: Inserts a 2-entry skid buffer to register both `valid`/`payload` and `ready`, breaking combinational backpressure loops without losing throughput.
-- **`std.fifo`**: Decouples producer and consumer rates with a synchronous circular buffer (`SyncFifo`).
-- **`std.arbiter`**: Arbitrates multiple `Stream<T>.sink` inputs onto a single `Stream<T>.source` output (round-robin or fixed priority).
+## Multi-field bundle payloads and buffering
+
+`Stream<T>` accepts user-defined `bundle` types, allowing control tags, data words, and framing bits to transfer atomically on a single handshake. This example stages a `Packet` stream through `FallThroughBuffer` into an 8-entry `StreamSyncFifo` and forwards the output through an explicit `ForwardPacketStream` cell. Save it as `stream_packet_buffer.syl`.
+
+```syl
+use std.stream.Stream
+use std.stream.FallThroughBuffer
+use std.fifo.StreamSyncFifo
+
+bundle Packet {
+    tag: UInt<4>,
+    data: UInt<8>,
+    last: Bit,
+}
+
+cell ForwardPacketStream(
+    up: in Stream<Packet>.sink,
+    down: out Stream<Packet>.source,
+) {
+    down.valid := up.valid
+    down.payload := up.payload
+    up.ready := down.ready
+}
+
+cell PacketIngressBuffer<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    up: in Stream<Packet>.sink,
+    down: out Stream<Packet>.source,
+) {
+    let staged = place FallThroughBuffer<Packet, D>(
+        clk: clk,
+        rst: rst,
+        up: up,
+    )
+    let queued = place StreamSyncFifo<Packet, 8, 3, 4, D>(
+        clk: clk,
+        rst: rst,
+        up: staged,
+    )
+    place ForwardPacketStream(
+        up: queued,
+        down: down,
+    )
+}
+```
+
+Check and emit the buffered packet ingress.
+
+```bash
+sylc check stream_packet_buffer.syl
+sylc emit stream_packet_buffer.syl --out PacketIngressBuffer.sv
+```
+
+## Avoiding duplicate and reverse drives
+
+Syl's driver-ownership and view-capability checks catch structural stream wiring errors during `sylc check`. The table below summarizes the four most common wiring mistakes and how to avoid them.
+
+| Structural mistake | Root cause | Correct pattern |
+| --- | --- | --- |
+| Duplicate `source` drive | Two producers or direct assignments drive the same channel's `valid` and `payload` | Arbitrate multiple sources through `StreamPriorityArbiter` or `StreamRoundRobinArbiter` |
+| Duplicate `sink` drive | Two consumers attach to the same stream channel and both drive `ready`  | Use a single consumer and expose the transfer decision on a separate output |
+| Reverse drive | A `source` view connects to another `source` view, or a `sink` connects to a `sink` | Always pair a `source` endpoint with a `sink` endpoint through `let` bindings and explicit `place` ports |
+| Reading an `out` view field | Reading `down.valid` inside a `source` cell or `up.ready` inside a `sink` cell | Mirror the driven state in a local `reg` or `signal`, or observe the channel through `Stream<T>.tap` |
+
+## Exercise. Backpressured skid buffer verification
+
+Place a `std.skid.SkidBuffer` between `CounterSource` and `CaptureSink`. At this revision a returned source view cannot be passed directly to `observe_stream` because its `ready` field is write-only at that scope. The test therefore observes the same transfer condition as the sink, using the buffer’s `valid` and the sink’s `allow and not rst`. Save the design as `stream_skid_demo.syl`.
 
 ```syl
 use std.stream.Stream
 use std.skid.SkidBuffer
-use std.fifo.SyncFifo
 
--- Decouple combinational ready path with a skid buffer, then buffer bursts in a FIFO
-let skidded = place SkidBuffer<UInt<8>, D>(clk: clk, rst: rst, input: in_stream)
-let buffered = place SyncFifo<UInt<8>, 16, D>(clk: clk, rst: rst, input: skidded.output)
-```
-
-## Common Pitfalls
-
-1. **Combinational loop on `ready`**: Never drive `source.valid` combinationally from `source.ready`.
-2. **Dropping `valid` under stall**: Once `valid` is `1` and `ready` is `0`, `valid` and `payload` must remain unchanged on the next cycle.
-
-## Stream Composition Patterns
-
-### 1. Skid Buffer (`std.skid.SkidBuffer`)
-
-A skid buffer registers both forward (`valid`, `payload`) and backward (`ready`) paths, breaking long combinational `ready` chains while maintaining 100% throughput (1 transfer per cycle):
-
-```syl
-use std.stream.Stream
-use std.skid.SkidBuffer
-
-cell PipelineBoundary<D: Domain>(
+cell CounterSource<D: Domain>(
     clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    in_s: in Stream<UInt<32>>.sink,
-    out_s: out Stream<UInt<32>>.source,
+    rst: in Reset<D>,
+    enable: in Bit,
+) -> down: Stream<UInt<8>>.source {
+    reg active: Bit reset(rst, 0)
+    reg value: UInt<8> reset(rst, 1)
+
+    signal fire: Bit := active and down.ready
+    signal start: Bit := not active and enable
+
+    down.valid := active
+    down.payload := value
+
+    next active := select priority {
+        fire => enable,
+        start => 1,
+        default => active,
+    }
+    next value := select priority {
+        fire => value + 1,
+        default => value,
+    }
+}
+
+cell CaptureSink<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    up: in Stream<UInt<8>>.sink,
+    allow: in Bit,
+) -> captured: UInt<8> {
+    reg saved: UInt<8> reset(rst, 0)
+
+    signal can_take: Bit := allow and not rst
+    signal accept: Bit := up.valid and can_take
+
+    up.ready := can_take
+    captured := saved
+
+    next saved := select priority {
+        accept => up.payload,
+        default => saved,
+    }
+}
+
+cell StreamSkidDemo<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    enable: in Bit,
+    allow: in Bit,
+    captured_out: out UInt<8>,
+    fire_out: out Bit,
 ) {
-    let skid = place SkidBuffer<UInt<32>, D>(
+    let raw = place CounterSource<D>(
         clk: clk,
         rst: rst,
-        input: in_s,
-        output: out_s,
+        enable: enable,
     )
+    let skidded = place SkidBuffer<UInt<8>, D>(
+        clk: clk,
+        rst: rst,
+        up: raw,
+    )
+    let saved = place CaptureSink<D>(
+        clk: clk,
+        rst: rst,
+        up: skidded,
+        allow: allow,
+    )
+    captured_out := saved
+    fire_out := skidded.valid and allow and not rst
 }
 ```
 
-### 2. Synchronous FIFO (`std.fifo.SyncFifo`)
+Check and emit SystemVerilog first.
 
-Use `SyncFifo` to absorb bursty traffic between producers and consumers:
+```bash
+sylc check stream_skid_demo.syl
+sylc emit stream_skid_demo.syl --out StreamSkidDemo.sv
+```
 
-```syl
-use std.stream.Stream
-use std.fifo.SyncFifo
+Next, create a self-checking Verilator driver `tb_stream_skid.cpp` that applies a two-cycle downstream stall on Cycles 4 and 5 and asserts every pre-edge `fire_out` and post-edge `captured_out` value directly.
 
-cell BurstBuffer<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    in_s: in Stream<UInt<16>>.sink,
-    out_s: out Stream<UInt<16>>.source,
+```cpp
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include "VStreamSkidDemo.h"
+#include "verilated.h"
+
+static void step(
+    VStreamSkidDemo& dut,
+    uint8_t rst,
+    uint8_t enable,
+    uint8_t allow,
+    uint8_t exp_fire,
+    uint8_t exp_captured
 ) {
-    let fifo = place SyncFifo<UInt<16>, 16, D>(
-        clk: clk,
-        rst: rst,
-        input: in_s,
-        output: out_s,
-    )
+    dut.rst = rst;
+    dut.enable = enable;
+    dut.allow = allow;
+    dut.clk = 0;
+    dut.eval();
+    assert(dut.fire_out == exp_fire);
+    dut.clk = 1;
+    dut.eval();
+    assert(dut.captured_out == exp_captured);
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    VStreamSkidDemo dut;
+
+    step(dut, 1, 0, 0, 0, 0);
+    step(dut, 0, 1, 1, 0, 0);
+    step(dut, 0, 1, 1, 0, 0);
+    step(dut, 0, 1, 1, 1, 1);
+    step(dut, 0, 1, 0, 0, 1);
+    step(dut, 0, 1, 0, 0, 1);
+    step(dut, 0, 1, 1, 1, 2);
+    step(dut, 0, 1, 1, 1, 3);
+    step(dut, 0, 1, 1, 1, 4);
+
+    std::cout << "StreamSkidDemo check passed\n";
+    return 0;
 }
 ```
 
-### 3. Stream Arbiter (`std.arbiter`)
+Compile and run the Verilator check.
 
-When multiple producers share a single downstream sink, use `std.arbiter` to arbitrate cleanly without dropping valid/ready invariants:
-
-```syl
-use std.stream.Stream
-use std.arbiter.RoundRobinArbiter2
-
-cell TwoToOneMux<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    in0: in Stream<UInt<8>>.sink,
-    in1: in Stream<UInt<8>>.sink,
-    out_s: out Stream<UInt<8>>.source,
-) {
-    let arb = place RoundRobinArbiter2<UInt<8>, D>(
-        clk: clk,
-        rst: rst,
-        in0: in0,
-        in1: in1,
-        output: out_s,
-    )
-}
+```bash
+verilator --cc --exe --build --top-module StreamSkidDemo StreamSkidDemo.sv tb_stream_skid.cpp
+./obj_dir/VStreamSkidDemo
 ```
 
-## Protocol Invariants Checklist
+### Expected cycles and failure mode
 
-| Invariant | Description |
-| :--- | :--- |
-| **Stability under stall** | If `valid == 1` and `ready == 0`, `valid` and `payload` must remain unchanged on the next cycle. |
-| **No combinational `valid` from `ready`** | `source.valid` must never depend combinationally on `source.ready`. |
-| **Single-cycle handshake** | A transfer occurs if and only if `valid and ready == 1` at the rising clock edge. |
-| **Reset state** | `valid` must reset to `0` so spurious data is not transferred during reset. |
+The table below tracks each cycle in `tb_stream_skid.cpp`.
+
+| Cycle | `rst` | `enable` | `allow` | Pre-edge `fire_out` | Post-edge `captured_out` | Internal skid state after edge |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | `1` | `0` | `0` | `0` | `0` | Empty, `CounterSource` holds `active = 0`, `value = 1` |
+| 1 | `0` | `1` | `1` | `0` | `0` | `CounterSource` sets `active = 1`, `SkidBuffer` stays empty |
+| 2 | `0` | `1` | `1` | `0` | `0` | `SkidBuffer` loads `head = 1`, `CounterSource` advances to `2` |
+| 3 | `0` | `1` | `1` | `1` | `1` | `CaptureSink` latches `1`, `SkidBuffer` loads `head = 2` |
+| 4 | `0` | `1` | `0` | `0` | `1` | Stall begins, `SkidBuffer` holds `head = 2` and saves `tail = 3`, `full = 1` |
+| 5 | `0` | `1` | `0` | `0` | `1` | `SkidBuffer` deasserts `up.ready`, `CounterSource` holds `value = 4` |
+| 6 | `0` | `1` | `1` | `1` | `2` | `CaptureSink` latches `2`, `SkidBuffer` promotes `tail = 3` to `head`, `full = 0` |
+| 7 | `0` | `1` | `1` | `1` | `3` | `CaptureSink` latches `3`, `SkidBuffer` accepts `4` into `head` |
+| 8 | `0` | `1` | `1` | `1` | `4` | `CaptureSink` latches `4` with zero dropped or duplicated beats |
+
+To test a concrete failure mode, temporarily change `next value` inside `CounterSource` so `value` increments on `active` alone without gating on `down.ready`, then re-emit and rerun `VStreamSkidDemo`. During Cycle 5 (`full = 1` and `up.ready = 0`), `CounterSource` advances `value` from `4` to `5` while stalled. On Cycle 8, `captured_out` reads `5` when `tb_stream_skid.cpp` expects `4`, triggering an immediate assertion failure.
+
+### Design tradeoffs
+
+Select the lightest stream element that meets your timing and buffering targets.
+
+| Element | Forward latency | Combinational `valid` path | Combinational `ready` path | Storage slots | Typical use |
+| --- | --- | --- | --- | --- | --- |
+| `stream_connect` | 0 cycles | Yes | Yes | 0 | Direct structural wiring |
+| `FallThroughBuffer` | 0 cycles when empty | Yes | Yes | 1 | Minimal buffering when combinational `ready` is acceptable |
+| `SkidBuffer` | 1 cycle | No (registered) | No (registered) | 2 | Timing closure across module boundaries at full throughput |
+| `StreamSyncFifo` | 1 cycle | No (registered `empty`) | No (registered `full`) | `DEPTH` | Rate decoupling and burst absorption |
+
+For burst queues and asynchronous crossings, continue to the [FIFO Guide](/docs/how-to/synthesizable-ram-fifo) and the [Standard Library Storage Reference](/docs/reference/standard-library-storage). For cancelable multi-stage pipelines, see the [Pipeline Guide](/docs/how-to/pipeline).

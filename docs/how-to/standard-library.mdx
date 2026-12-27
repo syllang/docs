@@ -1,102 +1,191 @@
 ---
 title: Standard Library
-description: Usage patterns across all 13 std.* standard library modules in Syl.
+description: Practical guide to selecting and composing all 14 bundled std.* modules in Syl.
 ---
 
-Syl's standard library (`std.*`) provides 13 verified, synthesizable building blocks. Pass `--std-root` (or configure `std_roots` in `syl.toml`) to import them.
+Syl ships with a bundled `std.*` standard library covering 14 modules. In `syllang/syl` commit `89853af`, `sylc` embeds the library and resolves `use std.<module>.<Item>` imports automatically during `sylc check` and `sylc emit`. Users do not need extra flags to locate `std.*` in normal workflows.
 
-## All 13 `std.*` Modules
+Every standard library module is ordinary Syl source code. The compiler runs the same type, clock-domain, view-capability, and driver-ownership checks on `std.*` cells as it runs on user code. Use this guide to pick the right module for a task and inspect complete compilable examples. For full parameter lists and port tables, see the [Standard Library Reference](/docs/reference/standard-library) and the [Standard Library Storage Reference](/docs/reference/standard-library-storage).
 
-| Module | Purpose | Key Exports |
-| :--- | :--- | :--- |
-| `std.logic` | Combinational bit/vector utilities | Priority encoders, decoders, mux helpers |
-| `std.bundle` | Bundle packing and unpacking | Width-safe struct conversions |
-| `std.stream` | Valid/ready handshake interface | `Stream<T>` (`source` / `sink` views) |
-| `std.skid` | 2-entry skid buffer | `SkidBuffer<T, D>` (breaks combinational `ready`) |
-| `std.stage` | Pipeline stage primitives | `Stage`, `stage_from_stream`, `stage_link`, `halt_link`, `drop_link` |
-| `std.pipeline` | High-level pipeline builders | Multi-stage pipeline composition |
-| `std.arbiter` | Multi-input stream arbitration | Round-robin and fixed-priority arbiters |
-| `std.fifo` | Synchronous FIFOs | `SyncFifo<T, DEPTH, D>` |
-| `std.mem` | Synthesizable RAM wrappers | Single-port and dual-port BRAM/distributed RAM |
-| `std.cdc` | Clock-domain crossing synchronizers | 2-FF bit synchronizer, handshake/Gray-code CDC |
-| `std.pulse` | Edge detectors and pulse generators | Rising/falling edge, single-cycle pulse |
-| `std.assert` | Elaboration & simulation assertions | Compile-time and runtime assertion helpers |
-| `std.vendor` | Vendor-specific blackbox wrappers | `extern cell` templates for FPGA/ASIC primitives |
+## All 14 `std.*` modules
 
-## Importing Standard Library Modules
+The table below lists all 14 modules present in the bundled library along with their verified public exports.
 
-```syl
-use std.stream.Stream
-use std.fifo.SyncFifo
-use std.cdc.Sync2FF
-use std.pulse.RisingEdge
-```
+| Module | Purpose | Key exports |
+| --- | --- | --- |
+| `std.arbiter` | Fixed-priority and round-robin arbitration | `first_request`, `PriorityArbiter`, `RoundRobinArbiter`, `OneHotMux`, `PackBits`, `GrantReady`, `StreamPriorityArbiter`, `StreamRoundRobinArbiter` |
+| `std.assert` | Assertion-shaped observation helpers | `assert_pass`, `observe_stream`, `vendor_assert_stream_fire` |
+| `std.bundle` | Lightweight packed and optional bundles | `ReadyValid<T>`, `Maybe<T>`, `some`, `none` |
+| `std.bus` | Bus interfaces and address decoding | `Axi4Lite`, `SimpleBus`, `AddressMatch`, `AddressDecode`, `BusTarget`, `SimpleBusDecoder` |
+| `std.cdc` | Clock-domain and reset synchronizers | `TwoStageBitSync`, `Sync2FFAsyncLow`, `PulseSynchronizer`, `GraySync`, `ResetRequestSync`, `ResetSynchronizer` |
+| `std.fifo` | Synchronous and asynchronous FIFOs | `clog2`, `CheckSyncFifo`, `CheckAsyncFifo`, `SyncFifo`, `StreamSyncFifo`, `AsyncFifo`, `StreamAsyncFifo` |
+| `std.logic` | Small combinational maps | `bit_mux`, `bit_enable`, `word_increment` |
+| `std.mem` | Synthesizable memory cells | `SinglePortRam`, `SimpleDualPortRam`, `DistributedRam`, `DualClockSdpRam`, `ByteMaskedRam` |
+| `std.pipeline` | Combinational and registered stage links | `direct_link`, `map_stage`, `stage_link`, `halt_link`, `drop_link` |
+| `std.pulse` | Edge detectors and pulse stretching | `RisingEdgeDetector`, `FallingEdgeDetector`, `EdgeDetector`, `PulseStretcher` |
+| `std.skid` | Registered two-slot stream buffer | `SkidBuffer<T, D>` |
+| `std.stage` | Pipeline `Stage<T>` interface and adapters | `Stage<T>`, `fire`, `moving`, `stage_from_stream`, `stage_to_stream` |
+| `std.stream` | Ready/valid stream interface and helpers | `Stream<T>`, `stream_fire`, `stream_connect`, `FallThroughBuffer` |
+| `std.vendor` | External blackbox boundary declarations | `VendorReadyValidSlice`, `VendorAssertBit` |
 
-Every `std.*` module is continuously checked with `sylc check`, simulated in Verilator, and synthesized with Yosys.
+Always import individual symbols with explicit paths such as `use std.skid.SkidBuffer` or `use std.pulse.RisingEdgeDetector`. Explicit imports keep module dependencies readable and prevent name collisions across files.
 
-## Module-by-Module Usage Patterns
+## Choosing modules by design task
 
-### `std.logic` & `std.bundle`
+Start from the timing, storage, or protocol boundary you need to enforce, then select the smallest module that satisfies it.
 
-Use `std.logic` for combinational bit manipulation (priority encoders, one-hot decoders, popcount) and `std.bundle` for width-safe struct packing.
+### Stream flow control and arbitration
 
-### `std.stream`, `std.skid`, `std.arbiter`, and `std.fifo`
+Use `std.stream.Stream<T>` for ready/valid handshakes between cells. When two endpoints need a direct pass-through with zero added latency, use `std.stream.stream_connect`. When you need a one-slot buffer that forwards directly while empty, use `std.stream.FallThroughBuffer`. When long combinational `ready` paths hurt timing closure, insert `std.skid.SkidBuffer<T, D>` to register both forward and backward paths across two slots.
 
-Compose `Stream<T>` channels with `SkidBuffer` (timing closure), `RoundRobinArbiter2` (multi-master arbitration), and `SyncFifo` (rate decoupling):
+When multiple producers share one downstream sink, pick `std.arbiter.StreamPriorityArbiter` for fixed lowest-index priority or `std.arbiter.StreamRoundRobinArbiter` for rotating fairness. Both cells hold a stalled grant until the downstream handshake completes. For non-stream request vectors, `PriorityArbiter` and `RoundRobinArbiter` expose raw `req` and `grant` ports. For full handshake rules and composition patterns, read the [Stream and Handshake Guide](/docs/how-to/stream).
+
+### Storage and clock-domain crossings
+
+Use `std.fifo.SyncFifo` for push/pop queues in one clock domain and `std.fifo.StreamSyncFifo` for `Stream<T>` queues. Both support single-entry and non-power-of-two depths with first-word fall-through output. For transfers between two domains, use `std.fifo.AsyncFifo` or `std.fifo.StreamAsyncFifo`. Asynchronous FIFOs require `DEPTH` to equal a power of two matching `ADDR_W`, and both synchronous resets must assert together for at least two edges in each domain. See the [FIFO Guide](/docs/how-to/synthesizable-ram-fifo) for depth sizing and reset sequencing.
+
+Use `std.mem` when you need direct addressable storage. `SinglePortRam` provides one shared synchronous port, `SimpleDualPortRam` provides independent synchronous read and write ports on one clock, `DistributedRam` provides synchronous writes with combinational reads, `DualClockSdpRam` provides dual-clock synchronous reads and writes, and `ByteMaskedRam` adds per-byte write masks. RAM contents and synchronous read outputs start uninitialized, and same-address read/write collision behavior in physical hardware depends on the synthesis target.
+
+Use `std.cdc` for control and pointer crossings. `TwoStageBitSync` and `Sync2FFAsyncLow` synchronize single-bit levels, `PulseSynchronizer` transfers isolated toggle-encoded pulses spaced by at least three destination edges, `GraySync` synchronizes registered Gray-coded buses with constrained skew, and `ResetSynchronizer` releases an asynchronous active-high reset synchronously. Simulation checks digital latency on these cells and does not model physical metastability.
+
+### Pipelines, buses, utilities, and boundaries
+
+Use `std.stage` and `std.pipeline` when stages need cancellation alongside valid/ready control. Convert into and out of `Stage<T>` with `stage_from_stream` and `stage_to_stream`, then compose stages with `direct_link`, `map_stage`, `stage_link`, `halt_link`, and `drop_link`. See the [Pipeline Guide](/docs/how-to/pipeline) for multi-stage patterns.
+
+Use `std.bus` for memory-mapped interconnects. It defines `Axi4Lite<ADDR_W, DATA_W>`, `SimpleBus<ADDR_W, DATA_W>`, address matching helpers, and `SimpleBusDecoder` for routing one `SimpleBus.slave` across `N` target regions.
+
+Use `std.bundle` for `ReadyValid<T>` and `Maybe<T>` records, `std.logic` for small combinational maps, and `std.pulse` for synchronous edge detection and pulse stretching. Use `std.assert` for stream fire observation helpers (`observe_stream` and `vendor_assert_stream_fire`), keeping in mind that Syl has no formal property syntax yet. Use `std.vendor` as a reference pattern for `extern cell` vendor boundaries.
+
+## Example 1. Backpressured skid buffer and FIFO ingress
+
+A common ingress design places `SkidBuffer` at the cell boundary to register `up.ready`, then feeds `StreamSyncFifo` to absorb short bursts of up to 8 bytes. Save the complete file as `skid_fifo_ingress.syl`.
 
 ```syl
 use std.stream.Stream
 use std.skid.SkidBuffer
-use std.fifo.SyncFifo
+use std.fifo.StreamSyncFifo
 
-cell BufferedStream<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    in_s: in Stream<UInt<8>>.sink,
-    out_s: out Stream<UInt<8>>.source,
+cell ForwardByteStream(
+    up: in Stream<UInt<8>>.sink,
+    down: out Stream<UInt<8>>.source,
 ) {
-    let skid = place SkidBuffer<UInt<8>, D>(clk: clk, rst: rst, input: in_s)
-    let fifo = place SyncFifo<UInt<8>, 16, D>(
+    down.valid := up.valid
+    down.payload := up.payload
+    up.ready := down.ready
+}
+
+cell SkidFifoIngress<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    up: in Stream<UInt<8>>.sink,
+    down: out Stream<UInt<8>>.source,
+) {
+    let skidded = place SkidBuffer<UInt<8>, D>(
         clk: clk,
         rst: rst,
-        input: skid.output,
-        output: out_s,
+        up: up,
+    )
+    let queued = place StreamSyncFifo<UInt<8>, 8, 3, 4, D>(
+        clk: clk,
+        rst: rst,
+        up: skidded,
+    )
+    place ForwardByteStream(
+        up: queued,
+        down: down,
     )
 }
 ```
 
-### `std.stage` & `std.pipeline`
+Check and emit SystemVerilog with the commands below.
 
-Build multi-stage pipelines with `stage_from_stream`, `stage_link`, `halt_link`, `drop_link`, and `stage_to_stream`.
+```bash
+sylc check skid_fifo_ingress.syl
+sylc emit skid_fifo_ingress.syl --out SkidFifoIngress.sv
+```
 
-### `std.mem`
+Notice two important habits in this file. First, every `place` call binds ports explicitly by name (`clk`, `rst`, `up`, `down`), matching the exact names in `std.skid` and `std.fifo`. Second, `StreamSyncFifo<UInt<8>, 8, 3, 4, D>` supplies `DEPTH = 8`, `ADDR_W = 3`, and `CNT_W = 4` explicitly so `D` appears in its exact fifth parameter position. `CheckSyncFifo` verifies those widths during elaboration.
 
-Instantiate single-port or dual-port synchronous memories backed by `mem`, `mem_write`, and `mem_read_sync` for clean FPGA BRAM inference.
+## Example 2. Source pulse detection and stretching
 
-### `std.cdc` & `std.pulse`
-
-- `std.cdc.Sync2FF`: Two-flip-flop synchronizer for single-bit cross-domain signals.
-- `std.pulse.RisingEdge`: Detects `0 -> 1` transitions and emits a single-cycle pulse.
+When a control input stays high across multiple cycles, downstream logic often needs a single-cycle rising-edge pulse and a fixed-width stretched strobe. Save the following complete design as `source_pulse_shaper.syl`.
 
 ```syl
-use std.pulse.RisingEdge
+use std.pulse.RisingEdgeDetector
+use std.pulse.PulseStretcher
 
-cell EdgeDetect<D: Domain>(
+cell SourcePulseShaper<D: Domain>(
     clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    sig_in: in Bit,
-    pulse_out: out Bit,
+    rst: in Reset<D>,
+    req_level: in Bit,
+    edge_pulse: out Bit,
+    stretched_pulse: out Bit,
 ) {
-    let det = place RisingEdge<D>(
+    signal rising: Bit
+    place RisingEdgeDetector<D>(
         clk: clk,
         rst: rst,
-        din: sig_in,
-        dout: pulse_out,
+        level: req_level,
+        rising: rising,
     )
+    let wide = place PulseStretcher<4, 3, D>(
+        clk: clk,
+        rst: rst,
+        trigger: rising,
+    )
+    edge_pulse := rising
+    stretched_pulse := wide
 }
 ```
 
-### `std.assert` & `std.vendor`
+Validate and emit the module from the terminal.
 
-- `std.assert`: Elaboration-time and simulation-time invariant checks.
-- `std.vendor`: Typed `extern cell` wrappers for vendor-specific FPGA/ASIC primitives (PLLs, IO buffers, DSPs).
+```bash
+sylc check source_pulse_shaper.syl
+sylc emit source_pulse_shaper.syl --out SourcePulseShaper.sv
+```
+
+Compare how the two `std.pulse` cells expose their outputs. `RisingEdgeDetector` declares `rising: out Bit` inside its parameter list, so `place` connects `rising: rising` directly. `PulseStretcher` declares a return port `-> pulse: Bit`, so `let wide = place PulseStretcher<4, 3, D>(...)` captures the output. Choose `CNT_W` large enough to represent `CYCLES` without truncation (`4` fits in `3` bits).
+
+## Example 3. Optional results with `std.bundle` and `std.logic`
+
+For small combinational datapaths, `std.bundle.Maybe<T>` pairs a computed value with a validity bit, and `std.logic.word_increment` increments a typed unsigned word. Save this file as `maybe_counter_step.syl`.
+
+```syl
+use std.bundle.Maybe
+use std.bundle.some
+use std.bundle.none
+use std.logic.word_increment
+
+cell MaybeCounterStep(
+    enable: in Bit,
+    current_word: in UInt<8>,
+) -> result: Maybe<UInt<8>> {
+    signal stepped: UInt<8> := word_increment<8>(current_word)
+    result := select priority {
+        enable => some<UInt<8>>(stepped),
+        default => none<UInt<8>>(),
+    }
+}
+```
+
+Run `sylc` to check the combinational logic and emit SystemVerilog.
+
+```bash
+sylc check maybe_counter_step.syl
+sylc emit maybe_counter_step.syl --out MaybeCounterStep.sv
+```
+
+When `enable` is `1`, `some<UInt<8>>(stepped)` sets `result.value` to `current_word + 1` and `result.valid` to `1`. When `enable` is `0`, `none<UInt<8>>()` drives both fields to zero.
+
+## Review exercises and expected results
+
+Work through these three short checks to verify how `sylc` validates standard library parameters and ports.
+
+1. **Test non-power-of-two FIFO sizing.** In `skid_fifo_ingress.syl`, change `StreamSyncFifo<UInt<8>, 8, 3, 4, D>` to `StreamSyncFifo<UInt<8>, 6, 3, 3, D>` and run `sylc check skid_fifo_ingress.syl`. Expected result. `sylc check` passes because `6` fits in `ADDR_W = 3` and counts `0` through `6` fit in `CNT_W = 3`. Next try `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`. Expected result. `CheckSyncFifo` triggers a compile error stating `SyncFifo ADDR_W too small`.
+2. **Verify pulse counter bit width.** In `source_pulse_shaper.syl`, update `PulseStretcher<4, 3, D>` to `PulseStretcher<8, 4, D>` and run `sylc check source_pulse_shaper.syl` followed by `sylc emit source_pulse_shaper.syl --out SourcePulseShaper.sv`. Expected result. Both commands succeed, and the emitted `remaining` register widens to 4 bits so the reload value `8` does not wrap to `0`.
+3. **Switch to full edge detection.** Replace `RisingEdgeDetector` in `source_pulse_shaper.syl` with `std.pulse.EdgeDetector`, add `falling_pulse: out Bit` and `any_pulse: out Bit` ports on `SourcePulseShaper`, and wire `rising`, `falling`, and `any_edge` explicitly. Expected result. `sylc check` passes once every output port of `EdgeDetector` is connected to a driven output or signal.
+
+## Next steps
+
+Continue to the [Stream and Handshake Guide](/docs/how-to/stream) to study `Stream<T>` protocol rules, `tap` observation, and Verilator testing. For deeper storage and multi-stage workflows, read the [FIFO Guide](/docs/how-to/synthesizable-ram-fifo), the [Pipeline Guide](/docs/how-to/pipeline), the [Standard Library Reference](/docs/reference/standard-library), and the [Standard Library Storage Reference](/docs/reference/standard-library-storage).

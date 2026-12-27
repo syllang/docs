@@ -1,206 +1,191 @@
 ---
 title: 标准库
-description: Syl 标准库的组件详解和使用方法。
+description: 实用指南，帮助你在 Syl 中选用并组合全部 14 个内置 std.* 标准库模块。
 ---
 
-# 标准库
+Syl 内置了包含 14 个模块的 `std.*` 标准库。在 `syllang/syl` 的 `89853af` 版本中，`sylc` 已经打包了标准库，会在执行 `sylc check` 和 `sylc emit` 时自动解析 `use std.<module>.<Item>` 导入路径。日常使用时不需要额外传递查找参数。
 
-Syl 标准库是一组用 Syl 编写的硬件抽象组件。它们不是编译器的一部分，而是可复用的硬件设计代码。设计标准库的目标是提供一组基础组件，让用户可以在此基础上构建更复杂的设计。Stream 接口是标准库最基础的组件，其他组件围绕它构建。标准库的组件尽可能保持简单和通用，以适应不同的使用场景。标准库的设计遵循模块化和可组合原则，用户可以根据需要选择使用部分组件。组件的接口保持一致性，便于组合使用。标准库中的组件经过测试，可以作为用户设计的基础。标准库的代码风格也值得参考学习。阅读标准库源码是提升 Syl 编程能力的有效途径。Stream 接口是标准库最基础的组件，其他组件围绕它构建。标准库的组件尽可能保持简单和通用，以适应不同的使用场景。Stream 接口是标准库最基础的组件，其他组件围绕它构建。设计标准库的目标是提供一组基础组件，让用户可以在此基础上构建更复杂的设计。它们和其他 Syl 代码一样经过完整编译。本文详细介绍每个标准库包和组件的功能。
+标准库中的每个模块都是普通的 Syl 源码。编译器对 `std.*` 单元执行与用户代码完全相同的类型、时钟域、视图权限和驱动归属检查。你可以按本指南选择合适模块，并运行完整的可编译示例。若需查阅完整参数列表与端口定义，请参阅[标准库参考](/zh/docs/reference/standard-library)和[标准库存储参考](/zh/docs/reference/standard-library-storage)。
 
----
+## 全部 14 个 `std.*` 模块
 
-## 标准库位置
+下表列出当前内置标准库的全部 14 个模块及其已验证的公开导出项。
 
-标准库代码位于仓库的 `examples/std/` 目录下。它们不是编译器的特殊组件，而是普通的 Syl 代码。
+| 模块 | 用途 | 核心导出 |
+| --- | --- | --- |
+| `std.arbiter` | 固定优先级与轮询仲裁 | `first_request`、`PriorityArbiter`、`RoundRobinArbiter`、`OneHotMux`、`PackBits`、`GrantReady`、`StreamPriorityArbiter`、`StreamRoundRobinArbiter` |
+| `std.assert` | 断言形态的观测辅助单元 | `assert_pass`、`observe_stream`、`vendor_assert_stream_fire` |
+| `std.bundle` | 轻量级打包与可选字段结构体 | `ReadyValid<T>`、`Maybe<T>`、`some`、`none` |
+| `std.bus` | 总线接口与地址译码 | `Axi4Lite`、`SimpleBus`、`AddressMatch`、`AddressDecode`、`BusTarget`、`SimpleBusDecoder` |
+| `std.cdc` | 跨时钟域与复位同步器 | `TwoStageBitSync`、`Sync2FFAsyncLow`、`PulseSynchronizer`、`GraySync`、`ResetRequestSync`、`ResetSynchronizer` |
+| `std.fifo` | 同步与异步 FIFO | `clog2`、`CheckSyncFifo`、`CheckAsyncFifo`、`SyncFifo`、`StreamSyncFifo`、`AsyncFifo`、`StreamAsyncFifo` |
+| `std.logic` | 小型组合逻辑映射函数 | `bit_mux`、`bit_enable`、`word_increment` |
+| `std.mem` | 可综合存储器单元 | `SinglePortRam`、`SimpleDualPortRam`、`DistributedRam`、`DualClockSdpRam`、`ByteMaskedRam` |
+| `std.pipeline` | 组合与寄存流水级连接 | `direct_link`、`map_stage`、`stage_link`、`halt_link`、`drop_link` |
+| `std.pulse` | 边沿检测与脉冲展宽 | `RisingEdgeDetector`、`FallingEdgeDetector`、`EdgeDetector`、`PulseStretcher` |
+| `std.skid` | 寄存式两槽流缓冲器 | `SkidBuffer<T, D>` |
+| `std.stage` | 流水级 `Stage<T>` 接口与适配器 | `Stage<T>`、`fire`、`moving`、`stage_from_stream`、`stage_to_stream` |
+| `std.stream` | Ready/Valid 流接口与辅助组件 | `Stream<T>`、`stream_fire`、`stream_connect`、`FallThroughBuffer` |
+| `std.vendor` | 外部黑盒边界声明 | `VendorReadyValidSlice`、`VendorAssertBit` |
 
-编译时通过 `use` 导入标准库组件：
+导入标准库项时请始终写出完整路径，例如 `use std.skid.SkidBuffer` 或 `use std.pulse.RisingEdgeDetector`。显式导入能够清晰展示模块依赖，避免文件间标识符冲突。
+
+## 按设计任务选择模块
+
+建议从时序、存储或协议边界出发，选用满足需求的最小模块。
+
+### 流控与多路仲裁
+
+模块间的 valid/ready 握手请使用 `std.stream.Stream<T>`。若两端需要零延迟直连，可使用 `std.stream.stream_connect`。若希望空闲时直接透传、反压时缓存一拍数据，可使用 `std.stream.FallThroughBuffer`。若长组合 `ready` 路径影响时序收敛，可插入 `std.skid.SkidBuffer<T, D>`，通过两槽寄存同时切分前向和反向路径。
+
+多个发送端共享同一接收端时，可按需求选用固定低位优先的 `std.arbiter.StreamPriorityArbiter` 或轮询公平的 `std.arbiter.StreamRoundRobinArbiter`。两者都会在下游反压时保持当前授权直到握手完成。针对非流式的原始请求向量，可使用 `PriorityArbiter` 和 `RoundRobinArbiter`。完整的握手规则与组合方式请参阅[流接口与握手指南](/zh/docs/how-to/stream)。
+
+### 存储与跨时钟域同步
+
+单时钟域队列可使用 `std.fifo.SyncFifo`（push/pop 端口）或 `std.fifo.StreamSyncFifo`（`Stream<T>` 端口）。两者均支持单表项和非 2 的幂深度，并提供首字直通输出。跨时钟域队列请使用 `std.fifo.AsyncFifo` 或 `std.fifo.StreamAsyncFifo`。异步 FIFO 要求 `DEPTH` 为与 `ADDR_W` 匹配的 2 的幂，且读写两侧的同步复位需要同时拉高至少两个各自时钟沿。深度计算与复位时序细节请参阅[FIFO 指南](/zh/docs/how-to/synthesizable-ram-fifo)。
+
+需要按地址访问的存储器时请使用 `std.mem`。`SinglePortRam` 提供单口同步读写，`SimpleDualPortRam` 提供同钟独立同步读写，`DistributedRam` 提供同步写与组合读，`DualClockSdpRam` 提供双时钟同步读写，`ByteMaskedRam` 支持按字节写掩码。RAM 初始内容与同步读输出均为未初始化状态，实际硬件中同地址同时读写的冲突结果取决于综合目标。
+
+控制信号与指针的跨时钟域传输请使用 `std.cdc`。`TwoStageBitSync` 和 `Sync2FFAsyncLow` 用于单比特电平同步，`PulseSynchronizer` 采用翻转编码传递间隔至少三个目标时钟沿的孤立脉冲，`GraySync` 用于同步寄存器输出的格雷码总线并要求总线偏斜受控，`ResetSynchronizer` 用于同步释放高有效异步复位。仿真仅检查这些单元的数字延迟，并不建模物理亚稳态。
+
+### 流水线、总线、工具类型与外部边界
+
+当流水级除了 valid/ready 还需要取消控制时，请使用 `std.stage` 和 `std.pipeline`。通过 `stage_from_stream` 和 `stage_to_stream` 完成 `Stream<T>` 与 `Stage<T>` 的转换，再用 `direct_link`、`map_stage`、`stage_link`、`halt_link` 和 `drop_link` 组织各级逻辑。多级流水线构建方法请参阅[流水线指南](/zh/docs/how-to/pipeline)。
+
+存储器映射互连请使用 `std.bus`。该模块提供 `Axi4Lite<ADDR_W, DATA_W>`、`SimpleBus<ADDR_W, DATA_W>`、地址匹配辅助单元，以及可将单个 `SimpleBus.slave` 译码路由至 `N` 个目标区域的 `SimpleBusDecoder`。
+
+日常辅助类型可按需使用 `std.bundle`（`ReadyValid<T>` 与 `Maybe<T>`）、`std.logic`（小型组合映射）和 `std.pulse`（同步边沿检测与脉冲展宽）。`std.assert` 提供流握手观测辅助单元 `observe_stream` 和 `vendor_assert_stream_fire`，目前 Syl 尚未提供形式化属性语法。`std.vendor` 展示了 `extern cell` 外部器件边界的声明模式。
+
+## 示例 1：带反压的 Skid Buffer 与 FIFO 入口
+
+常见的入口缓冲会在模块边界先放置 `SkidBuffer` 寄存 `up.ready`，再接入 `StreamSyncFifo` 吸收最多 8 字节的突发数据。将下面完整代码保存为 `skid_fifo_ingress.syl`。
 
 ```syl
 use std.stream.Stream
+use std.skid.SkidBuffer
+use std.fifo.StreamSyncFifo
+
+cell ForwardByteStream(
+    up: in Stream<UInt<8>>.sink,
+    down: out Stream<UInt<8>>.source,
+) {
+    down.valid := up.valid
+    down.payload := up.payload
+    up.ready := down.ready
+}
+
+cell SkidFifoIngress<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    up: in Stream<UInt<8>>.sink,
+    down: out Stream<UInt<8>>.source,
+) {
+    let skidded = place SkidBuffer<UInt<8>, D>(
+        clk: clk,
+        rst: rst,
+        up: up,
+    )
+    let queued = place StreamSyncFifo<UInt<8>, 8, 3, 4, D>(
+        clk: clk,
+        rst: rst,
+        up: skidded,
+    )
+    place ForwardByteStream(
+        up: queued,
+        down: down,
+    )
+}
 ```
 
-编译器从 `examples/std/` 目录加载标准库代码。
+使用以下命令完成静态检查并生成 SystemVerilog。
 
-## std.stream
+```bash
+sylc check skid_fifo_ingress.syl
+sylc emit skid_fifo_ingress.syl --out SkidFifoIngress.sv
+```
 
-`Stream<T>` 是 valid-ready 握手协议的接口定义。
+这个示例体现了两个关键习惯。第一，每次 `place` 都显式按端口名绑定（`clk`、`rst`、`up`、`down`），与 `std.skid` 和 `std.fifo` 的声明完全一致。第二，`StreamSyncFifo<UInt<8>, 8, 3, 4, D>` 显式传入了 `DEPTH = 8`、`ADDR_W = 3` 与 `CNT_W = 4`，确保时钟域参数 `D` 处于准确的第五个位置。展开阶段会由 `CheckSyncFifo` 自动校验位宽约束。
+
+## 示例 2：源端边沿检测与脉冲展宽
+
+当控制请求电平持续多个周期时，下游逻辑往往需要单周期上升沿脉冲和固定宽度的展宽选通信号。将以下完整设计保存为 `source_pulse_shaper.syl`。
 
 ```syl
-interface Stream<T> {
-    payload: T
-    valid: Bit
-    ready: Bit
+use std.pulse.RisingEdgeDetector
+use std.pulse.PulseStretcher
 
-    view source {
-        out payload
-        out valid
-        in ready
-    }
+cell SourcePulseShaper<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    req_level: in Bit,
+    edge_pulse: out Bit,
+    stretched_pulse: out Bit,
+) {
+    signal rising: Bit
+    place RisingEdgeDetector<D>(
+        clk: clk,
+        rst: rst,
+        level: req_level,
+        rising: rising,
+    )
+    let wide = place PulseStretcher<4, 3, D>(
+        clk: clk,
+        rst: rst,
+        trigger: rising,
+    )
+    edge_pulse := rising
+    stretched_pulse := wide
+}
+```
 
-    view sink {
-        in payload
-        in valid
-        out ready
+在终端中检查并输出 SystemVerilog 文件。
+
+```bash
+sylc check source_pulse_shaper.syl
+sylc emit source_pulse_shaper.syl --out SourcePulseShaper.sv
+```
+
+注意这两个 `std.pulse` 单元在输出形式上的差异。`RisingEdgeDetector` 在参数列表中声明 `rising: out Bit`，因此 `place` 直接绑定 `rising: rising`。`PulseStretcher` 使用返回端口 `-> pulse: Bit`，因此通过 `let wide = place PulseStretcher<4, 3, D>(...)` 接收输出。参数 `CNT_W` 必须足够表示 `CYCLES` 而不发生截断（`4` 可以放入 `3` 比特）。
+
+## 示例 3：使用 `std.bundle` 与 `std.logic` 构造可选结果
+
+在小型组合数据通路中，`std.bundle.Maybe<T>` 可将计算结果与有效标志打包在一起，`std.logic.word_increment` 用于对无符号字加一。将以下代码保存为 `maybe_counter_step.syl`。
+
+```syl
+use std.bundle.Maybe
+use std.bundle.some
+use std.bundle.none
+use std.logic.word_increment
+
+cell MaybeCounterStep(
+    enable: in Bit,
+    current_word: in UInt<8>,
+) -> result: Maybe<UInt<8>> {
+    signal stepped: UInt<8> := word_increment<8>(current_word)
+    result := select priority {
+        enable => some<UInt<8>>(stepped),
+        default => none<UInt<8>>(),
     }
 }
 ```
 
-使用方式：
+运行 `sylc` 检查组合逻辑并生成 SystemVerilog。
 
-```syl
-use std.stream.Stream
-
-cell Producer(stream: out Stream<UInt<8>>.source)
-cell Consumer(stream: in Stream<UInt<8>>.sink)
+```bash
+sylc check maybe_counter_step.syl
+sylc emit maybe_counter_step.syl --out MaybeCounterStep.sv
 ```
 
-## std.stage
+当 `enable` 为 `1` 时，`some<UInt<8>>(stepped)` 会把 `result.value` 设为 `current_word + 1`，把 `result.valid` 设为 `1`。当 `enable` 为 `0` 时，`none<UInt<8>>()` 将两个字段都清零。
 
-流水线阶段组件，用于构建多级流水线。
+## 复习练习与预期结果
 
-### stage_from_stream
+通过以下三项简短练习，可以确认 `sylc` 如何校验标准库参数和端口连接。
 
-从 Stream 创建流水线输入阶段。它将 valid-ready 握手转换为流水线内部信号。输入是 Stream 的 sink 视图，输出是流水线阶段。
+1. **测试非 2 的幂 FIFO 深度。** 在 `skid_fifo_ingress.syl` 中，将 `StreamSyncFifo<UInt<8>, 8, 3, 4, D>` 改为 `StreamSyncFifo<UInt<8>, 6, 3, 3, D>` 并运行 `sylc check skid_fifo_ingress.syl`。预期结果：`sylc check` 通过，因为深度 `6` 可以放入 `ADDR_W = 3`，计数值 `0` 到 `6` 可以放入 `CNT_W = 3`。接着尝试 `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`。预期结果：`CheckSyncFifo` 会报编译错误 `SyncFifo ADDR_W too small`。
+2. **检查脉冲计数器位宽。** 在 `source_pulse_shaper.syl` 中，将 `PulseStretcher<4, 3, D>` 改为 `PulseStretcher<8, 4, D>`，然后依次运行 `sylc check source_pulse_shaper.syl` 与 `sylc emit source_pulse_shaper.syl --out SourcePulseShaper.sv`。预期结果：两条命令均通过，生成的 `remaining` 寄存器位宽变为 4 比特，重装值 `8` 不会回绕为 `0`。
+3. **切换为全边沿检测。** 将 `source_pulse_shaper.syl` 中的 `RisingEdgeDetector` 替换为 `std.pulse.EdgeDetector`，在 `SourcePulseShaper` 上新增 `falling_pulse: out Bit` 与 `any_pulse: out Bit` 端口，并显式连接 `rising`、`falling` 和 `any_edge`。预期结果：所有输出端口都连接到有效驱动目标后，`sylc check` 即可通过。
 
-```syl
-use std.stream.Stream
-use std.stage.stage_from_stream
+## 后续阅读
 
-let in_stage = place stage_from_stream<UInt<8>>(
-    stream: cmd_in,
-)
-```
-
-### stage_to_stream
-
-从流水线输出阶段创建 Stream。输出是 Stream 的 source 视图。
-
-```syl
-use std.stage.stage_to_stream
-
-let out_stream = place stage_to_stream<UInt<8>>(
-    stage: execute_stage,
-)
-```
-
-### stage_link
-
-连接两个流水线阶段。数据在时钟边沿从上游传递到下游。
-
-```syl
-use std.stage.stage_link
-
-let linked = place stage_link<UInt<8>, D>(
-    clk: clk,
-    rst: rst,
-    up: in_stage,
-)
-```
-
-### halt_link
-
-可暂停的流水线连接。`halt` 为 1 时暂停上游数据流动。
-
-```syl
-let ctrl = place halt_link<UInt<8>>(
-    up: in_stage,
-    halt: stall_signal,
-)
-```
-
-### drop_link
-
-可丢弃数据的流水线连接。`drop` 为 1 时丢弃当前数据。
-
-```syl
-let ctrl = place drop_link<UInt<8>>(
-    up: execute_stage,
-    drop: flush_signal,
-)
-```
-
-## std.pipeline
-
-多级流水线的组合工具。`std.pipeline` 包提供将多个阶段组合为完整流水线的函数。
-
-## std.bundle
-
-bundle 操作工具函数。提供 bundle 字段的映射和转换工具。
-
-## std.logic
-
-通用逻辑函数，包括：
-
-- 位操作辅助函数
-- 算术运算辅助函数
-- 类型转换辅助函数
-
-## std.assert
-
-编译期断言工具，用于参数验证和设计假设检查。
-
-```syl
-use std.assert.*
-
-const W: Nat = 8
-assert(W > 0, "width must be positive")
-```
-
-## 标准库和编译流程
-
-标准库代码和其他 Syl 代码一样经过完整编译。这意味着标准库中的错误也会被编译器捕获。
-
-```syl
-// 标准库中的 Stream 接口定义在 examples/std/stream.syl 中
-// 使用 use 导入后，它和其他接口定义没有区别
-```
-
-编译器从 `--std` 参数指定的目录加载标准库。默认值是 `examples/std/`。
-
-## 标准库使用建议
-
-### 按需导入
-
-只导入需要的组件：
-
-```syl
-use std.stream.Stream
-use std.stage.Stage
-```
-
-不要导入整个标准库。导入不需要的组件会增加编译时间。
-
-### 查看源码
-
-标准库源码是学习 Syl 的好材料。阅读 `examples/std/` 目录下的代码，了解如何使用 Syl 构建可复用的硬件抽象。
-
-### 扩展标准库
-
-如果标准库缺少某个组件，可以自己编写并在本地使用。标准库的设计目标是可组合，新增组件时应遵循已有的接口约定。
-
-## 常见错误
-
-### 标准库导入路径错误
-
-```syl
-# use stream.Stream    // 错误
-use std.stream.Stream   // 正确
-```
-
-标准库路径以 `std.` 开头。
-
-### 忘记导入接口
-
-```syl
-# cell Top(stream: out Stream<UInt<8>>.source) { }  // 错误：Stream 未定义
-```
-
-使用标准库类型之前必须先 `use` 导入。
-
-### 类型参数不匹配
-
-```syl
-# let s = place stage_link<UInt<8>>(up: input)  // 错误：缺少 D: Domain 参数
-```
-
-Stage 组件需要时钟域参数。实例化时确保所有类型参数都正确指定。
+接下来请阅读[流接口与握手指南](/zh/docs/how-to/stream)，深入学习 `Stream<T>` 协议规则、`tap` 观测与 Verilator 仿真验证。如需进一步了解存储与多级流水线设计，请查阅[FIFO 指南](/zh/docs/how-to/synthesizable-ram-fifo)、[流水线指南](/zh/docs/how-to/pipeline)、[标准库参考](/zh/docs/reference/standard-library)和[标准库存储参考](/zh/docs/reference/standard-library-storage)。

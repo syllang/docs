@@ -1,149 +1,186 @@
 ---
 title: Pipeline
-description: Build multi-stage hardware pipelines with std.stage and std.pipeline, including stall propagation and flushing.
+description: Build backpressure-aware multi-stage pipelines in Syl using std.stage and std.pipeline, including stage_link parameters, control links, and cancel edge cases.
 ---
 
-Pipelining splits a multi-cycle computation into sequential stages so that a new operation can enter on every clock cycle. While latency remains $N$ cycles, steady-state throughput reaches one result per cycle.
+A hardware pipeline splits combinational work across registered stages so multiple transactions progress concurrently while handshakes coordinate backpressure. At `syllang/syl` revision `89853af`, `sylc` bundles the `std.*` library and resolves imports from `std.stream`, `std.stage`, and `std.pipeline` implicitly without extra search flags.
 
-## Standard Library `std.stage` Components
+This guide shows how to connect external `Stream<T>` ports to internal `Stage<T>` links, configure `std.pipeline.stage_link`, handle stalls and drops safely, and verify each file with `sylc check` and `sylc emit`.
+
+## Modules and Primitives
+
+Syl splits pipeline support across two standard library modules. Keeping the module names straight avoids import errors when moving from stream boundaries to registered stages.
+
+The `std.stage` module defines the `Stage<T>` interface, its `fire` and `moving` observation maps, and the stream boundary adapters `stage_from_stream` and `stage_to_stream`. The `std.pipeline` module defines the stage-to-stage link cells `direct_link`, `map_stage`, `stage_link`, `halt_link`, and `drop_link`.
+
+| Primitive | Module | Role | Registers |
+| --- | --- | --- | --- |
+| `stage_from_stream` | `std.stage` | Adapts `Stream<T>.sink` to `Stage<T>.source` | No |
+| `stage_to_stream` | `std.stage` | Adapts `Stage<T>.sink` to `Stream<T>.source` and ties `cancel` to `0` | No |
+| `direct_link` | `std.pipeline` | Forwards all `Stage<T>` fields combinationally | No |
+| `map_stage` | `std.pipeline` | Replaces payload type `A` with computed payload `B` while preserving handshake control | No |
+| `stage_link` | `std.pipeline` | Registers `valid` and `payload` across a clock edge | Yes |
+| `halt_link` | `std.pipeline` | Blocks `valid` and `ready` when `halt` is `1` | No |
+| `drop_link` | `std.pipeline` | Clears `valid` and asserts `ready` and `cancel` upstream when `drop` is `1` | No |
+
+Each `Stage<T>` interface carries four signals (`payload`, `valid`, `ready`, and `cancel`) under three views. A `.source` view drives `payload` and `valid` while reading `ready` and `cancel`. A `.sink` view reads `payload` and `valid` while driving `ready` and `cancel`. A `.tap` view reads all four signals without driving any of them, so the checker can enforce single-driver ownership across user cells and standard library cells alike.
+
+## Reading `fire` and `moving`
+
+The `std.stage` module provides two combinational predicates on `Stage<T>.tap` to separate committed transfers from canceled departures.
+
+- **`std.stage.fire`** evaluates `stage.valid and stage.ready and not stage.cancel`. It is `1` only when a valid transaction advances into the downstream stage without cancellation.
+- **`std.stage.moving`** evaluates `stage.valid and (stage.ready or stage.cancel)`. It is `1` whenever a valid transaction leaves the stage, either by advancing downstream or by being canceled.
+
+Both maps declare `this stage: Stage<T>.tap`, meaning they only inspect stage signals. Counters that track completed work should count `fire` events because canceled transactions never commit downstream. Occupancy accounting should inspect `moving` because a canceled transaction also vacates its stage.
+
+## Configuring `std.pipeline.stage_link`
+
+Every registered boundary uses `std.pipeline.stage_link` with four generic parameters.
+
+- **`T`** sets the payload type stored in `payload_reg`.
+- **`D: Domain`** binds `clk: in Clock<D>` and `rst: in Reset<D>` to a single clock domain.
+- **`HOLD_PAYLOAD: bool = false`** controls when `payload_reg` updates. When `true`, `payload_reg` loads `up.payload` only when `up.valid and accept_up` is `1`, preserving the stored value across idle cycles. When `false`, `payload_reg` loads `up.payload` whenever `accept_up` is `1`.
+- **`COLLAPSE_BUBBLE: bool = true`** controls how `accept_up` reacts to an empty stage. When `true`, `accept_up` is `down.ready or not valid_reg`, allowing an empty stage to capture a new upstream item even while downstream is stalled. When `false`, `accept_up` equals `down.ready`, so a downstream stall prevents upstream acceptance even when `valid_reg` is `0`.
+
+`stage_link` resets `valid_reg` to `0` and `payload_reg` to `zero<T>()` on `rst`. Neither `Stage<T>` nor `stage_link` makes an implicit fixed-latency promise. Under uninterrupted flow with `down.ready` held at `1`, each `stage_link` introduces one rising clock edge of register latency. Whenever downstream lowers `down.ready`, items wait inside the stage registers until backpressure clears, so downstream logic must rely on the `valid` and `ready` handshake.
+
+## Complete Three-Stage `UInt<8>` Addition Pipeline
+
+This example applies three configurable 8-bit calibration offsets (`bias0`, `bias1`, and `bias2`) across three registered stages with wrapping modulo-256 `UInt<8>` addition and end-to-end backpressure. Save the following cell as `add_three_stage.syl`.
 
 ```syl
+use std.stream.Stream
 use std.stage.Stage
 use std.stage.stage_from_stream
 use std.stage.stage_to_stream
-use std.stage.stage_link
-use std.stage.halt_link
-use std.stage.drop_link
-```
+use std.pipeline.map_stage
+use std.pipeline.stage_link
 
-### `stage_from_stream` & `stage_to_stream`
-
-Convert between external `Stream<T>` handshakes and internal `Stage` signals:
-
-```syl
-use std.stream.Stream
-use std.stage.stage_from_stream
-use std.stage.stage_to_stream
-
-let in_stage = place stage_from_stream<UInt<8>>(stream: input_stream)
-let out_stream = place stage_to_stream<UInt<8>>(stage: last_stage)
-```
-
-### `stage_link`
-
-Connects two pipeline stages across a clock-edge register boundary. Combinational logic can be placed between stages:
-
-```syl
-let linked = place stage_link<UInt<8>, D>(
-    clk: clk,
-    rst: rst,
-    up: in_stage,
-)
-```
-
-### `halt_link` (Stall Propagation)
-
-When `halt` is `1`, `halt_link` freezes the upstream stage and holds its current data:
-
-```syl
-let halted = place halt_link<UInt<8>>(
-    up: in_stage,
-    halt: stall_signal,
-)
-```
-
-### `drop_link` (Pipeline Flush)
-
-When `drop` is `1`, `drop_link` invalidates the current transaction so it does not propagate downstream:
-
-```syl
-let dropped = place drop_link<UInt<8>>(
-    up: in_stage,
-    drop: flush_signal,
-)
-```
-
-## Design Checklist
-
-1. **Balance stage depth**: Keep combinational logic between `stage_link` boundaries roughly equal to maximize `Fmax`.
-2. **Stall vs. Flush**: Use `halt_link` when downstream is not ready; use `drop_link` for branch mispredictions or exceptions.
-3. **Stream boundaries**: Wrap pipeline entry and exit with `stage_from_stream` / `stage_to_stream` for clean backpressure integration.
-
-## Complete Example: 3-Stage Pipelined ALU
-
-This example demonstrates a 3-stage pipelined ALU using `stage_from_stream`, `stage_link`, `halt_link`, and `stage_to_stream`:
-
-```syl
-use std.stream.Stream
-use std.stage.stage_from_stream
-use std.stage.stage_to_stream
-use std.stage.stage_link
-use std.stage.halt_link
-
-bundle AluReq {
-    op: UInt<2>,
-    a: UInt<16>,
-    b: UInt<16>,
-}
-
-cell PipelinedAlu<D: Domain>(
+cell AddThreeStage<D: Domain>(
     clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    stall: in Bit,
-    req: in Stream<AluReq>.sink,
-    resp: out Stream<UInt<16>>.source,
-) {
-    -- Stage 0: Convert incoming Stream to internal Stage
-    let s0 = place stage_from_stream<AluReq>(stream: req)
+    rst: in Reset<D>,
+    bias0: in UInt<8>,
+    bias1: in UInt<8>,
+    bias2: in UInt<8>,
+    up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<8>>.source {
+    let s0 = place stage_from_stream<UInt<8>>(stream: up)
 
-    -- Stage 1: Register boundary with optional stall
-    let s1_halt = place halt_link<AluReq>(up: s0, halt: stall)
-    let s1 = place stage_link<AluReq, D>(clk: clk, rst: rst, up: s1_halt)
+    signal sum0: UInt<8> := s0.payload + bias0
+    let m0 = place map_stage<UInt<8>, UInt<8>>(up: s0, mapped_payload: sum0)
+    let r1 = place stage_link<UInt<8>, D, true, true>(clk: clk, rst: rst, up: m0)
 
-    -- Stage 2: Combinational ALU operation
-    signal alu_out: UInt<16> := select priority {
-        s1.data.op == 0 => s1.data.a + s1.data.b,
-        s1.data.op == 1 => s1.data.a - s1.data.b,
-        s1.data.op == 2 => s1.data.a & s1.data.b,
-        default => s1.data.a | s1.data.b,
-    }
+    signal sum1: UInt<8> := r1.payload + bias1
+    let m1 = place map_stage<UInt<8>, UInt<8>>(up: r1, mapped_payload: sum1)
+    let r2 = place stage_link<UInt<8>, D, true, true>(clk: clk, rst: rst, up: m1)
 
-    -- Stage 3: Output register & convert back to Stream
-    reg out_reg: UInt<16> reset(rst, 0)
-    next out_reg := select {
-        s1.valid and !stall => alu_out,
-        default => out_reg,
-    }
+    signal sum2: UInt<8> := r2.payload + bias2
+    let m2 = place map_stage<UInt<8>, UInt<8>>(up: r2, mapped_payload: sum2)
+    let r3 = place stage_link<UInt<8>, D, true, true>(clk: clk, rst: rst, up: m2)
 
-    let s2 = place stage_link<UInt<16>, D>(clk: clk, rst: rst, up: s1)
-    let out_s = place stage_to_stream<UInt<16>>(stage: s2)
-    resp := out_s
+    let out_stream = place stage_to_stream<UInt<8>>(stage: r3)
+    down.valid := out_stream.valid
+    down.payload := out_stream.payload
+    out_stream.ready := down.ready
 }
 ```
 
-## Pipeline Control Patterns
+Check the module and emit SystemVerilog with `sylc`.
 
-### Backpressure Propagation
-
-When `resp.ready` is `0`, `stage_to_stream` deasserts its upstream ready signal, propagating backpressure through `stage_link` to `req.ready`.
-
-### Flushing on Branch Misprediction
-
-Insert `drop_link` before the commit stage so speculative transactions can be squashed in a single cycle without stalling the front-end:
-
-```syl
-let s_flushed = place drop_link<AluReq>(
-    up: s1,
-    drop: branch_mispredict,
-)
+```bash
+sylc check add_three_stage.syl
+sylc emit add_three_stage.syl --out AddThreeStage.sv
 ```
 
-### Summary of `std.stage` Primitives
+Notice how each stage separates payload transformation from register storage. Reading `s0.payload`, `r1.payload`, and `r2.payload` computes the next 8-bit sum, while `map_stage` passes `valid`, `ready`, and `cancel` straight through without creating a second driver on the upstream stage. Setting `HOLD_PAYLOAD` to `true` keeps `payload_reg` stable during idle cycles, and setting `COLLAPSE_BUBBLE` to `true` lets upstream stages fill empty slots while `down.ready` is `0`.
 
-| Primitive | Purpose | Registers? |
-| :--- | :--- | :--- |
-| `stage_from_stream` | Adapts `Stream<T>.sink` to `Stage<T>` | No |
-| `stage_to_stream` | Adapts `Stage<T>` to `Stream<T>.source` | No |
-| `stage_link` | Pipeline register boundary | Yes |
-| `halt_link` | Freezes upstream on `halt == 1` | No |
-| `drop_link` | Invalidates transaction on `drop == 1` | No |
+Because `stage_to_stream` drives `r3.cancel` to `0`, cancellation never propagates backward through `r3`, `r2`, or `r1`. Backpressure starts at `down.ready` and travels backward through `r3`, `r2`, and `r1` once all downstream stages are occupied.
+
+## Stalling, Dropping, and Priority Selection
+
+When a pipeline needs external pause control, transaction discard, or conditional arithmetic, combine `halt_link`, `drop_link`, and `select priority` ahead of the register boundary. Save the following cell as `guarded_add_pipe.syl`.
+
+```syl
+use std.stream.Stream
+use std.stage.Stage
+use std.stage.stage_from_stream
+use std.stage.stage_to_stream
+use std.pipeline.halt_link
+use std.pipeline.drop_link
+use std.pipeline.map_stage
+use std.pipeline.stage_link
+
+cell GuardedAddPipe<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    stall: in Bit,
+    flush: in Bit,
+    use_alt: in Bit,
+    step_a: in UInt<8>,
+    step_b: in UInt<8>,
+    up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<8>>.source {
+    let s0 = place stage_from_stream<UInt<8>>(stream: up)
+    let s0_halted = place halt_link<UInt<8>>(up: s0, halt: stall)
+
+    signal do_drop: Bit := flush and not stall
+    let s0_dropped = place drop_link<UInt<8>>(up: s0_halted, drop: do_drop)
+
+    signal selected_step: UInt<8>
+    selected_step := select priority {
+        use_alt => step_b,
+        default => step_a,
+    }
+    signal added: UInt<8> := s0_dropped.payload + selected_step
+
+    let s0_mapped = place map_stage<UInt<8>, UInt<8>>(
+        up: s0_dropped,
+        mapped_payload: added,
+    )
+    let r1 = place stage_link<UInt<8>, D, true, false>(
+        clk: clk,
+        rst: rst,
+        up: s0_mapped,
+    )
+
+    let out_stream = place stage_to_stream<UInt<8>>(stage: r1)
+    down.valid := out_stream.valid
+    down.payload := out_stream.payload
+    out_stream.ready := down.ready
+}
+```
+
+Validate and emit `GuardedAddPipe` with `sylc`.
+
+```bash
+sylc check guarded_add_pipe.syl
+sylc emit guarded_add_pipe.syl --out GuardedAddPipe.sv
+```
+
+Two details in `GuardedAddPipe` follow directly from `std.stage` and `std.pipeline`. First, `halt_link` masks `up.ready` with `not halt` while forwarding `up.cancel` directly from `down.cancel`, and `stage_from_stream` computes `stream.ready := out_stage.ready or out_stage.cancel`. Gating `do_drop` with `not stall` ensures that asserting `stall` genuinely holds `up.ready` at `0` even if `flush` rises at the same time. Second, `r1` sets `COLLAPSE_BUBBLE` to `false`, so `r1` only accepts a new transaction when `down.ready` is `1`.
+
+## Occupied Cancel-While-Ready Edge in `stage_link`
+
+At `syllang/syl` revision `89853af`, `std.pipeline.stage_link` contains a subtle edge case that can silently drop a replacement transaction when four conditions happen on the same rising clock edge.
+
+1. The stage register is already occupied (`valid_reg` is `1`).
+2. Downstream asserts `down.ready` (`1`).
+3. Downstream also asserts `down.cancel` (`1`).
+4. Upstream presents a valid replacement item (`up.valid` is `1`).
+
+Trace `stage_link` under those four conditions. Because `down.ready` is `1`, `accept_up` evaluates to `1` regardless of `COLLAPSE_BUBBLE`, so `up.ready` is `1`. Because `valid_reg` is `1`, `up.cancel := down.cancel and not valid_reg` evaluates to `0`. Upstream therefore observes `up.valid == 1`, `up.ready == 1`, and `up.cancel == 0`, so it treats the replacement transfer as committed and advances. Inside `stage_link`, `next payload_reg` latches the replacement payload, while `next valid_reg` runs `select priority` with `down.cancel => 0` ahead of `accept_up => up.valid`. That priority order clears `valid_reg` to `0`, discarding the accepted replacement item.
+
+Watch closely when placing `drop_link` downstream of `stage_link`. Because `drop_link` drives both `up.ready := down.ready or drop` and `up.cancel := down.cancel or drop`, asserting `drop` forces both `ready` and `cancel` high simultaneously on the preceding `stage_link`. If that `stage_link` is occupied while a new upstream item arrives, the replacement item is dropped.
+
+In `GuardedAddPipe` above, `drop_link` sits upstream of `r1` while `stage_to_stream` ties `r1`'s downstream `cancel` to `0`, so `r1` never encounters this edge. If your design must drive `cancel` into a `stage_link`, ensure that upstream `up.valid` is gated off whenever `down.cancel` and `down.ready` are high together, and avoid driving that simultaneous occupied cancel-while-ready case in simulation tests targeting revision `89853af`.
+
+## Review Exercises and Expected Results
+
+Use these short checks to confirm your understanding with `sylc` and cycle-level hand traces.
+
+1. **Disable empty-slot acceptance in `add_three_stage.syl`.** Change the fourth generic argument of `r1`, `r2`, and `r3` from `true` to `false`, then run `sylc check add_three_stage.syl` and `sylc emit add_three_stage.syl --out AddThreeStage.sv`. Both commands succeed. In simulation, holding `down.ready` at `0` immediately drives `up.ready` to `0` even right after reset when all three stages are empty.
+2. **Trace `AddThreeStage` arithmetic and stall handling.** Set `bias0` to `1`, `bias1` to `2`, and `bias2` to `4`, then drive `up.valid = 1` with `up.payload = 10` for one cycle while keeping `down.ready = 1`. The result `17` appears on `down.payload` with `down.valid = 1` after three rising edges of `clk`. If `down.ready` drops to `0` for two cycles while the transaction is in flight, `down.valid` stays held until `down.ready` returns to `1`, preserving `17` with two extra cycles of latency.
+3. **Inspect `halt_link` interaction with `drop_link`.** In `guarded_add_pipe.syl`, trace what happens if `do_drop` is replaced by `flush` directly while `stall` and `flush` are both `1`. `drop_link` asserts `s0_halted.cancel = 1`, `halt_link` forwards `s0.cancel = 1`, and `stage_from_stream` drives `up.ready = 1`, consuming input data despite `stall` being high. Keeping `do_drop := flush and not stall` prevents that loss.
+
+To buffer bursts between pipelines or cross between independent clock domains, continue to [Synthesizable RAM & FIFO](/docs/how-to/synthesizable-ram-fifo).

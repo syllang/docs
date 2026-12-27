@@ -1,249 +1,186 @@
 ---
 title: 流水线
-description: 多级流水线的构建和控制——使用标准库的 Stage 和 Pipeline 组件。
+description: 使用 Syl 标准库中的 std.stage 与 std.pipeline 构建支持背压的多级流水线，涵盖 stage_link 参数、控制连接与取消边界条件。
 ---
 
-# 流水线
+硬件流水线将组合逻辑拆分到多个寄存级中，使多笔事务并发推进，并通过握手信号协调背压。在 `syllang/syl` 提交 `89853af` 中，`sylc` 内置了 `std.*` 标准库，会自动解析来自 `std.stream`、`std.stage` 与 `std.pipeline` 的导入，无需额外路径参数。
 
-流水线是数字硬件设计中的常见模式。它将一个处理过程拆分为多个阶段，每个阶段在一个时钟周期内完成一部分工作。多个阶段同时工作，提高整体吞吐量。
+本指南介绍如何将外部 `Stream<T>` 端口接入内部 `Stage<T>` 连接，如何配置 `std.pipeline.stage_link`，如何安全处理暂停与丢弃，以及如何使用 `sylc check` 和 `sylc emit` 验证每个源文件。
 
-本文说明如何使用 Syl 标准库的 Stage 组件构建流水线。
+## 模块与原语
 
----
+Syl 将流水线组件分布在两个标准库模块中。分清模块归属可以避免在连接流边界与寄存级时出现导入错误。
 
-## 流水线的概念
+`std.stage` 模块定义了 `Stage<T>` 接口、观测映射 `fire` 与 `moving`，以及流边界适配单元 `stage_from_stream` 和 `stage_to_stream`。`std.pipeline` 模块定义了级间连接单元 `direct_link`、`map_stage`、`stage_link`、`halt_link` 和 `drop_link`。
 
-非流水线设计：每个操作需要 N 个时钟周期完成，下一个操作必须等前一个完成才能开始。
+| 原语 | 所属模块 | 作用 | 是否包含寄存器 |
+| --- | --- | --- | --- |
+| `stage_from_stream` | `std.stage` | 将 `Stream<T>.sink` 适配为 `Stage<T>.source` | 否 |
+| `stage_to_stream` | `std.stage` | 将 `Stage<T>.sink` 适配为 `Stream<T>.source` 并将 `cancel` 固定为 `0` | 否 |
+| `direct_link` | `std.pipeline` | 以组合逻辑直接透传 `Stage<T>` 全部字段 | 否 |
+| `map_stage` | `std.pipeline` | 将负载类型 `A` 替换为计算得到的负载 `B` 同时保留握手控制 | 否 |
+| `stage_link` | `std.pipeline` | 在时钟边沿寄存 `valid` 与 `payload` | 是 |
+| `halt_link` | `std.pipeline` | 当 `halt` 为 `1` 时阻塞 `valid` 与 `ready` | 否 |
+| `drop_link` | `std.pipeline` | 当 `drop` 为 `1` 时清零 `valid` 并向上游拉高 `ready` 与 `cancel` | 否 |
 
-流水线设计：每个操作需要 N 个时钟周期完成，但每周期可以开始一个新的操作。N 个操作同时在不同阶段进行。
+每个 `Stage<T>` 接口包含四个信号（`payload`、`valid`、`ready` 和 `cancel`）以及三种视图。`.source` 视图驱动 `payload` 与 `valid` 并读取 `ready` 与 `cancel`。`.sink` 视图读取 `payload` 与 `valid` 并驱动 `ready` 与 `cancel`。`.tap` 视图只读全部四个信号且不驱动任何信号，使编译器能够对用户单元与标准库单元统一检查单驱动归属。
 
-流水线的关键是每一级保存自己的状态，级与级之间传递数据。
+## 理解 `fire` 与 `moving`
 
-## 标准库 Stage 组件
+`std.stage` 模块在 `Stage<T>.tap` 上提供两个组合谓词，用于区分真正提交的传输与被取消的离级事件。
 
-标准库提供流水线阶段组件，位于 `std.stage` 包中。
+- **`std.stage.fire`** 计算 `stage.valid and stage.ready and not stage.cancel`。只有有效事务未被取消且成功送往下游时才为 `1`。
+- **`std.stage.moving`** 计算 `stage.valid and (stage.ready or stage.cancel)`。只要有效事务离开当前级，无论是前进到下游还是被取消，该信号都为 `1`。
+
+两个映射都声明了 `this stage: Stage<T>.tap`，只会观测级内信号。统计已完成事务的计数器应当依据 `fire`，因为被取消的事务不会在下游生效。跟踪级内占用情况的逻辑应当依据 `moving`，因为被取消的事务同样会腾出当前级。
+
+## 配置 `std.pipeline.stage_link`
+
+每个寄存级边界都通过 `std.pipeline.stage_link` 建立，它接受四个泛型参数。
+
+- **`T`** 指定存入 `payload_reg` 的负载类型。
+- **`D: Domain`** 将 `clk: in Clock<D>` 与 `rst: in Reset<D>` 绑定到同一时钟域。
+- **`HOLD_PAYLOAD: bool = false`** 控制 `payload_reg` 的更新时机。设为 `true` 时，只有 `up.valid and accept_up` 为 `1` 才会锁存 `up.payload`，空闲周期保持旧值不变。设为 `false` 时，只要 `accept_up` 为 `1` 就会锁存 `up.payload`。
+- **`COLLAPSE_BUBBLE: bool = true`** 控制空级状态下 `accept_up` 的行为。设为 `true` 时，`accept_up` 为 `down.ready or not valid_reg`，即使下游反压，空闲的当前级仍可接收一笔上游数据。设为 `false` 时，`accept_up` 等于 `down.ready`，即使 `valid_reg` 为 `0`，下游反压也会阻止上游进入。
+
+在 `rst` 有效时，`stage_link` 将 `valid_reg` 清零并将 `payload_reg` 复位为 `zero<T>()`。`Stage<T>` 和 `stage_link` 都不提供隐式的固定延迟保证。在 `down.ready` 持续为 `1` 的无阻塞流下，每个 `stage_link` 引入一个上升沿的寄存延迟。一旦下游拉低 `down.ready`，事务就会停留在寄存级中直到背压解除，因此下游逻辑必须以 `valid` 和 `ready` 握手为准。
+
+## 完整的三级 `UInt<8>` 加法流水线
+
+下面示例通过三个寄存级依次加上三个可配置的 8 位校准偏置（`bias0`、`bias1` 和 `bias2`），执行按模 256 回绕的 `UInt<8>` 加法并支持端到端背压。将以下单元保存为 `add_three_stage.syl`。
 
 ```syl
+use std.stream.Stream
 use std.stage.Stage
 use std.stage.stage_from_stream
 use std.stage.stage_to_stream
-use std.stage.stage_link
-use std.stage.halt_link
-use std.stage.drop_link
-```
+use std.pipeline.map_stage
+use std.pipeline.stage_link
 
-### Stage 接口
-
-`Stage` 是一个基本的流水线阶段。它有输入和输出，数据在时钟边沿从输入传递到输出。
-
-### stage_from_stream
-
-从 Stream 创建流水线输入阶段。它将 Stream 的 valid-ready 握手转换为流水线内部的传递信号。
-
-```syl
-use std.stream.Stream
-use std.stage.stage_from_stream
-
-let in_stage = place stage_from_stream<UInt<8>>(
-    stream: input_stream,
-)
-```
-
-### stage_to_stream
-
-从流水线输出阶段创建 Stream。它将流水线内部的传递信号转换回 valid-ready 握手。
-
-```syl
-use std.stage.stage_to_stream
-
-let out_stream = place stage_to_stream<UInt<8>>(
-    stage: last_stage,
-)
-```
-
-### stage_link
-
-连接两个流水线阶段。数据在时钟边沿从上游传递到下游。两个阶段之间可以插入组合逻辑。
-
-```syl
-use std.stage.stage_link
-
-let linked = place stage_link<UInt<8>, D>(
-    clk: clk,
-    rst: rst,
-    up: in_stage,
-)
-```
-
-### halt_link
-
-可暂停的流水线连接。`halt` 信号为 1 时，流水线的上游阶段暂停，保持当前数据不变。
-
-```syl
-let halted = place halt_link<UInt<8>>(
-    up: in_stage,
-    halt: stall_signal,
-)
-```
-
-### drop_link
-
-可丢弃数据的流水线连接。`drop` 信号为 1 时，当前数据被丢弃，不传递到下游。
-
-```syl
-let dropped = place drop_link<UInt<8>>(
-    up: in_stage,
-    drop: flush_signal,
-)
-```
-
-## 完整示例：流水线 ALU
-
-下面是一个完整的流水线 ALU 示例。它有三个阶段：指令解码、执行和结果输出。
-
-```syl
-use std.stream.Stream
-use std.stage.stage_from_stream
-use std.stage.stage_link
-use std.stage.stage_to_stream
-
-// 数据类型定义
-bundle AluCmd<W: Nat> {
-    op: UInt<4>,
-    a: UInt<W>,
-    b: UInt<W>,
-}
-
-bundle Decoded<W: Nat> {
-    add: Bit,
-    a: UInt<W>,
-    b: UInt<W>,
-}
-
-bundle AluRsp<W: Nat> {
-    data: UInt<W>,
-}
-
-// 组合逻辑：指令解码
-map decode_cmd<W: Nat>(cmd: AluCmd<W>) -> Decoded<W> =
-    Decoded<W> {
-        add: cmd.op == 0,
-        a: cmd.a,
-        b: cmd.b,
-    }
-
-// 组合逻辑：执行
-map execute_cmd<W: Nat>(cmd: Decoded<W>) -> UInt<W> =
-    select unique {
-        cmd.add => cmd.a + cmd.b,
-        default => cmd.a xor cmd.b,
-    }
-
-// 流水线 ALU 主模块
-cell PipelinedAlu<W: Nat, D: Domain>(
+cell AddThreeStage<D: Domain>(
     clk: in Clock<D>,
     rst: in Reset<D>,
-    stall_decode: in Bit,
-    cmd_in: in Stream<AluCmd<W>>.sink,
-    rsp_out: out Stream<AluRsp<W>>.source,
-) {
-    // 阶段 1：输入
-    let in_stage = place stage_from_stream<AluCmd<W>>(
-        stream: cmd_in,
-    )
+    bias0: in UInt<8>,
+    bias1: in UInt<8>,
+    bias2: in UInt<8>,
+    up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<8>>.source {
+    let s0 = place stage_from_stream<UInt<8>>(stream: up)
 
-    // 阶段 1→2：可暂停的连接
-    let decode_ctrl = place halt_link<AluCmd<W>>(
-        up: in_stage,
-        halt: stall_decode,
-    )
+    signal sum0: UInt<8> := s0.payload + bias0
+    let m0 = place map_stage<UInt<8>, UInt<8>>(up: s0, mapped_payload: sum0)
+    let r1 = place stage_link<UInt<8>, D, true, true>(clk: clk, rst: rst, up: m0)
 
-    // 阶段 2：执行（带时钟的流水线级）
-    let execute_stage = place stage_link<AluCmd<W>, D>(
-        clk: clk,
-        rst: rst,
-        up: decode_ctrl,
-    )
+    signal sum1: UInt<8> := r1.payload + bias1
+    let m1 = place map_stage<UInt<8>, UInt<8>>(up: r1, mapped_payload: sum1)
+    let r2 = place stage_link<UInt<8>, D, true, true>(clk: clk, rst: rst, up: m1)
 
-    // 阶段 3：输出
-    let out_stream = place stage_to_stream<AluCmd<W>>(
-        stage: execute_stage,
-    )
+    signal sum2: UInt<8> := r2.payload + bias2
+    let m2 = place map_stage<UInt<8>, UInt<8>>(up: r2, mapped_payload: sum2)
+    let r3 = place stage_link<UInt<8>, D, true, true>(clk: clk, rst: rst, up: m2)
 
-    // 组合逻辑：在阶段间处理数据
-    rsp_out.valid := out_stream.valid
-    rsp_out.payload := AluRsp<W> {
-        data: execute_cmd<W>(decode_cmd<W>(out_stream.payload)),
-    }
-    out_stream.ready := rsp_out.ready
+    let out_stream = place stage_to_stream<UInt<8>>(stage: r3)
+    down.valid := out_stream.valid
+    down.payload := out_stream.payload
+    out_stream.ready := down.ready
 }
 ```
 
-## 流水线的控制
+使用 `sylc` 执行静态检查并生成 SystemVerilog。
 
-### 暂停
-
-暂停流水线意味着保持所有级的状态不变。暂停通常由下游的 backpressure 引起。
-
-```syl
-let ctrl = place halt_link<Cmd>(
-    up: in_stage,
-    halt: downstream_busy,
-)
+```bash
+sylc check add_three_stage.syl
+sylc emit add_three_stage.syl --out AddThreeStage.sv
 ```
 
-`halt` 为 1 时，上游数据不会进入下一级。
+每一级都将负载运算与寄存存储分开。读取 `s0.payload`、`r1.payload` 和 `r2.payload` 计算下一级 8 位和，再由 `map_stage` 透传 `valid`、`ready` 和 `cancel`，不会对上游阶段产生重复驱动。将 `HOLD_PAYLOAD` 设为 `true` 可以在空闲周期保持 `payload_reg` 稳定，将 `COLLAPSE_BUBBLE` 设为 `true` 则允许上游在 `down.ready` 为 `0` 时填满空余寄存级。
 
-### 刷新
+由于 `stage_to_stream` 将 `r3.cancel` 固定为 `0`，取消信号不会反向传入 `r3`、`r2` 或 `r1`。当所有下游寄存级被占满时，来自 `down.ready` 的背压会逐级传回 `r3`、`r2`、`r1` 直至 `up.ready`。
 
-刷新（flush）意味着丢弃当前数据。刷新通常由分支预测错误或异常引起。
+## 暂停、丢弃与优先级选择
 
-```syl
-let ctrl = place drop_link<Cmd>(
-    up: execute_stage,
-    drop: flush_signal,
-)
-```
-
-`drop` 为 1 时，当前级的数据被丢弃。
-
-## 多个流水线级
-
-可以通过串联多个 `stage_link` 实现多级流水线：
+当流水线需要外部暂停、主动丢弃事务或条件运算时，可以在寄存边界之前组合 `halt_link`、`drop_link` 与 `select priority`。将以下单元保存为 `guarded_add_pipe.syl`。
 
 ```syl
-let s1 = place stage_link<T, D>(clk: clk, rst: rst, up: input)
-let s2 = place stage_link<T, D>(clk: clk, rst: rst, up: s1)
-let s3 = place stage_link<T, D>(clk: clk, rst: rst, up: s2)
+use std.stream.Stream
+use std.stage.Stage
+use std.stage.stage_from_stream
+use std.stage.stage_to_stream
+use std.pipeline.halt_link
+use std.pipeline.drop_link
+use std.pipeline.map_stage
+use std.pipeline.stage_link
+
+cell GuardedAddPipe<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    stall: in Bit,
+    flush: in Bit,
+    use_alt: in Bit,
+    step_a: in UInt<8>,
+    step_b: in UInt<8>,
+    up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<8>>.source {
+    let s0 = place stage_from_stream<UInt<8>>(stream: up)
+    let s0_halted = place halt_link<UInt<8>>(up: s0, halt: stall)
+
+    signal do_drop: Bit := flush and not stall
+    let s0_dropped = place drop_link<UInt<8>>(up: s0_halted, drop: do_drop)
+
+    signal selected_step: UInt<8>
+    selected_step := select priority {
+        use_alt => step_b,
+        default => step_a,
+    }
+    signal added: UInt<8> := s0_dropped.payload + selected_step
+
+    let s0_mapped = place map_stage<UInt<8>, UInt<8>>(
+        up: s0_dropped,
+        mapped_payload: added,
+    )
+    let r1 = place stage_link<UInt<8>, D, true, false>(
+        clk: clk,
+        rst: rst,
+        up: s0_mapped,
+    )
+
+    let out_stream = place stage_to_stream<UInt<8>>(stage: r1)
+    down.valid := out_stream.valid
+    down.payload := out_stream.payload
+    out_stream.ready := down.ready
+}
 ```
 
-三级流水线，每级一个时钟周期。
+使用 `sylc` 检查并生成 `GuardedAddPipe`。
 
-## 流水线深度和吞吐量
-
-流水线深度（阶段数量）和吞吐量（每周期处理的数据量）之间的关系：
-
-- 三级流水线：每周期可以开始一个新操作，但每个操作需要 3 个周期完成
-- 延迟增加了，但吞吐量提高了
-
-Syl 的流水线组件通过 valid-ready 握手处理背压。当下游无法接收时，上游自动暂停。这种设计让流水线的控制逻辑由握手协议自动管理。
-
-## 常见错误
-
-### 阶段间数据丢失
-
-每个 `stage_link` 保存一个时钟周期的数据。如果两个阶段之间的组合逻辑需要多个时钟周期完成，需要额外的流水线级。
-
-### 暂停和刷新同时使用
-
-```syl
-# halt 和 drop 可以串联使用
-let ctrl = place halt_link<T>(up: input, halt: stall)
-let drop_ctrl = place drop_link<T>(up: ctrl, drop: flush)
+```bash
+sylc check guarded_add_pipe.syl
+sylc emit guarded_add_pipe.syl --out GuardedAddPipe.sv
 ```
 
-`halt` 在 `drop` 之前。暂停优先于刷新。
+`GuardedAddPipe` 中的两处写法直接对应 `std.stage` 与 `std.pipeline` 的源码行为。第一，`halt_link` 只用 `not halt` 屏蔽 `up.ready`，同时将 `down.cancel` 原样传给 `up.cancel`，而 `stage_from_stream` 会计算 `stream.ready := out_stage.ready or out_stage.cancel`。因此用 `not stall` 门控 `do_drop` 才能保证在 `stall` 与 `flush` 同时拉高时 `up.ready` 维持为 `0`。第二，`r1` 将 `COLLAPSE_BUBBLE` 设为 `false`，因此 `r1` 只在 `down.ready` 为 `1` 时接收新事务。
 
-### 复位不当
+## `stage_link` 在 `89853af` 中的已占用同拍取消边界
 
-所有流水线阶段（`stage_link`）都需要时钟和复位信号。如果某个阶段缺少复位，它的初始状态不确定。
+在 `syllang/syl` 提交 `89853af` 中，当同一时钟上升沿同时满足以下四个条件时，`std.pipeline.stage_link` 会静默丢弃进入的新替代事务。
+
+1. 当前寄存级已被占用（`valid_reg` 为 `1`）。
+2. 下游拉高 `down.ready`（`1`）。
+3. 下游同时拉高 `down.cancel`（`1`）。
+4. 上游送入一笔新的有效替代事务（`up.valid` 为 `1`）。
+
+按源码逐步追踪这四个条件。因为 `down.ready` 为 `1`，无论 `COLLAPSE_BUBBLE` 取何值，`accept_up` 都为 `1`，因此 `up.ready` 为 `1`。因为 `valid_reg` 为 `1`，`up.cancel := down.cancel and not valid_reg` 计算结果为 `0`。上游此时看到 `up.valid == 1`、`up.ready == 1` 且 `up.cancel == 0`，便认为这笔替代传输已经提交并继续推进。而在 `stage_link` 内部，`next payload_reg` 锁存了替代负载，但 `next valid_reg` 的 `select priority` 将 `down.cancel => 0` 排在 `accept_up => up.valid` 之前，导致 `valid_reg` 被清零，刚刚接收的替代事务随即丢失。
+
+在 `stage_link` 下游直接放置 `drop_link` 时需要格外小心。`drop_link` 同时驱动 `up.ready := down.ready or drop` 和 `up.cancel := down.cancel or drop`，一旦 `drop` 为 `1`，前级 `stage_link` 就会同时收到高电平的 `ready` 与 `cancel`。如果该 `stage_link` 正处于占用状态且上游同时递交新数据，替代数据就会被丢弃。
+
+在上面的 `GuardedAddPipe` 中，`drop_link` 位于 `r1` 上游，而 `stage_to_stream` 将 `r1` 下游的 `cancel` 固定为 `0`，因此 `r1` 不会触发该边界。如果设计确实需要向 `stage_link` 驱动 `cancel`，必须保证下游同时拉高 `down.cancel` 与 `down.ready` 时上游不送出 `up.valid`，并在针对 `89853af` 版本的仿真测试中避开这种已占用状态下同拍既就绪又取消的激励。
+
+## 练习与预期结果
+
+通过以下练习结合 `sylc` 与按拍手推核对流水线行为。
+
+1. **关闭 `add_three_stage.syl` 的空级接收。** 将 `r1`、`r2` 和 `r3` 的第四个泛型参数由 `true` 改为 `false`，再执行 `sylc check add_three_stage.syl` 与 `sylc emit add_three_stage.syl --out AddThreeStage.sv`。两条命令都会顺利通过。仿真时将 `down.ready` 保持为 `0`，即使刚复位后三级均为空，也会立刻看到 `up.ready` 为 `0`。
+2. **追踪 `AddThreeStage` 的运算与反压。** 将 `bias0`、`bias1`、`bias2` 分别设为 `1`、`2`、`4`，在 `down.ready = 1` 时单拍输入 `up.valid = 1` 与 `up.payload = 10`。经过三个 `clk` 上升沿后，`down.valid = 1` 且 `down.payload` 输出 `17`。若事务在流水线中行进时将 `down.ready` 拉低两拍，`down.valid` 会保持到 `down.ready` 恢复为 `1`，输出仍为 `17` 且总延迟增加两拍。
+3. **核对 `halt_link` 与 `drop_link` 的交互。** 在 `guarded_add_pipe.syl` 中，推演将 `do_drop` 直接改为 `flush` 且同时置位 `stall = 1` 与 `flush = 1` 时的信号变化。`drop_link` 会拉高 `s0_halted.cancel = 1`，`halt_link` 透传 `s0.cancel = 1`，`stage_from_stream` 随之拉高 `up.ready = 1`，导致暂停期间仍然消费了输入数据。保留 `do_drop := flush and not stall` 可以消除这一问题。
+
+若需要在流水线之间缓存突发数据或跨越独立时钟域，请继续阅读 [可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)。
