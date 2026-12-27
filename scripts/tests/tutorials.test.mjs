@@ -278,10 +278,6 @@ const standalone = {
     fences: 'mermaid syl bash syl bash syl bash syl bash cpp bash',
     modules: ['StreamLinkDemo', 'StreamTapCounter', 'PacketIngressBuffer', 'StreamSkidDemo'],
   },
-  'how-to/pipeline': {
-    fences: 'syl bash syl bash',
-    modules: ['AddThreeStage', 'GuardedAddPipe'],
-  },
   'how-to/synthesizable-ram-fifo': {
     fences: 'syl bash syl bash syl bash syl bash syl bash',
     modules: ['RawSdpRam', 'GuardedSdpRam', 'ConfigTableRam', 'PacketQueue', 'DualClockFifo'],
