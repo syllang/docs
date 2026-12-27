@@ -259,24 +259,48 @@ for (const [lesson, { fences, examples }] of Object.entries(lessons)) {
   });
 }
 
-// The first reference fence is an import-only example. Its emitted library
-// must include SkidBuffer. The other fences each build a named user cell.
-const reference = {
-  'standard-library': ['SkidBuffer', 'ByteSkid', 'HoldStage', 'TwoWayMux'],
-  'standard-library-storage': ['CrossDomainByteQueue', 'SyncResetSkid'],
+// Each source in these guides is a standalone file. The first reference
+// example imports SkidBuffer. The others each define their own top module.
+const standalone = {
+  'reference/standard-library': {
+    fences: 'syl syl syl syl',
+    modules: ['SkidBuffer', 'ByteSkid', 'HoldStage', 'TwoWayMux'],
+  },
+  'reference/standard-library-storage': {
+    fences: 'syl syl',
+    modules: ['CrossDomainByteQueue', 'SyncResetSkid'],
+  },
+  'how-to/standard-library': {
+    fences: 'syl bash syl bash syl bash',
+    modules: ['SkidFifoIngress', 'SourcePulseShaper', 'MaybeCounterStep'],
+  },
+  'how-to/stream': {
+    fences: 'mermaid syl bash syl bash syl bash syl bash cpp bash',
+    modules: ['StreamLinkDemo', 'StreamTapCounter', 'PacketIngressBuffer', 'StreamSkidDemo'],
+  },
+  'how-to/pipeline': {
+    fences: 'syl bash syl bash',
+    modules: ['AddThreeStage', 'GuardedAddPipe'],
+  },
+  'how-to/synthesizable-ram-fifo': {
+    fences: 'syl bash syl bash syl bash syl bash syl bash',
+    modules: ['RawSdpRam', 'GuardedSdpRam', 'ConfigTableRam', 'PacketQueue', 'DualClockFifo'],
+  },
 };
 
-for (const [name, modules] of Object.entries(reference)) {
+for (const [name, { fences, modules }] of Object.entries(standalone)) {
   test(name, async (t) => {
-    const pages = ['', '.zh'].map((locale) => examplesIn(`docs/reference/${name}${locale}.mdx`));
-    checkPair(pages[0], pages[1], modules.map(() => 'syl'));
+    const pages = ['', '.zh'].map((locale) => examplesIn(`docs/${name}${locale}.mdx`));
+    checkPair(pages[0], pages[1], fences.split(' '));
 
     for (const page of pages) {
-      for (const [i, block] of page.blocks.entries()) {
+      const sources = page.blocks.filter((block) => block.language === 'syl');
+      assert.equal(sources.length, modules.length, `${page.file} uncovered examples`);
+      for (const [i, block] of sources.entries()) {
         const top = modules[i];
         await t.test(`${block.where} ${top} check and emit`, (subtest) => {
           const cwd = workspace(subtest);
-          const file = 'reference_test.syl';
+          const file = 'example_test.syl';
           writeFileSync(join(cwd, file), block.source + '\n');
           sylc(cwd, ['check', file]);
           const { stdout } = sylc(cwd, ['emit', file]);
