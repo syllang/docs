@@ -10,10 +10,6 @@ const compiler = process.env.SYLC ? resolve(process.env.SYLC) : 'sylc';
 const versions = { verilator: '--version', iverilog: '-V', vvp: '-V', yosys: '-V' };
 const available = new Map();
 const env = { ...process.env, SYL_STD_ROOT: undefined };
-// Keep the project in the caller's temp directory. ABC can misread spaces
-// or # in file names. Verilator can emit invalid JSON for non-ASCII paths.
-// In either case use the system default for child tools' private scratch files.
-if (/[^a-zA-Z0-9_./-]/.test(env.TMPDIR ?? '')) delete env.TMPDIR;
 
 export const read = (file) => readFileSync(file, 'utf8');
 export const json = (file) => JSON.parse(read(file));
