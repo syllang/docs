@@ -16,7 +16,7 @@ jobs:
   quality:
     name: Typecheck and build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout
@@ -38,6 +38,33 @@ jobs:
 
       - name: Run project checks
         run: pnpm check
+
+      # Keep the compiler's editor sources outside the site's TypeScript build.
+      - name: Checkout tutorial compiler
+        id: syl
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: syllang/syl
+          ref: 89853afc76926ff229d83443f3bd0506816af1e6
+          path: .syl-compiler
+          persist-credentials: false
+
+      - name: Build sylc with its locked dependencies
+        working-directory: .syl-compiler
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --no-self-update
+          cargo +1.96.0 build --locked --jobs 2 -p sylc
+          # An executable inside the checkout would find examples/std first.
+          cp target/debug/sylc "$RUNNER_TEMP/sylc"
+
+      - name: Test English and Chinese tutorials
+        env:
+          SYLC: ${{ runner.temp }}/sylc
+          SYL_TUTORIAL_COMMIT: ${{ steps.syl.outputs.commit }}
+        run: pnpm check:tutorials
 
   commits:
     name: Commit message policy
