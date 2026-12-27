@@ -71,16 +71,22 @@ export function sylcHelp(cwd, command) {
   return run(cwd, compiler, [command, '--help'], 0).stdout;
 }
 
+export function sylcUsageError(cwd, args, binary = compiler) {
+  const { stdout, stderr } = run(cwd, binary, args, 2);
+  assert.equal(stdout, '');
+  return stderr;
+}
+
 export function sylc(cwd, args, error) {
   const { stdout, diagnostics } = sylcResult(cwd, args, error);
   return error ? diagnostics[0].message : stdout;
 }
 
 // A failing trace can carry both a JSON comparison on stdout and a diagnostic.
-export function sylcResult(cwd, args, error, options) {
+export function sylcResult(cwd, args, error, { binary = compiler, ...options } = {}) {
   const expected = Array.isArray(error) ? error : error ? [error] : [];
   const argv = ['--diagnostics-format', 'json', ...args];
-  const { stdout, stderr } = run(cwd, compiler, argv, expected.length ? 1 : 0, options);
+  const { stdout, stderr } = run(cwd, binary, argv, expected.length ? 1 : 0, options);
   const { schema_version, diagnostics } = JSON.parse(stderr);
   assert.equal(schema_version, 1);
   assert.deepEqual(diagnostics.map((d) => [d.severity, d.code]), expected.map((code) => ['error', code]), stderr);
