@@ -3,7 +3,7 @@ title: Synthesizable RAM & FIFO
 description: Model synchronous and distributed memories, SyncFifo, and AsyncFifo in Syl using mem primitives, std.mem, and std.fifo with compile-time width checks.
 ---
 
-Declaring large buffers as register arrays forces every storage bit into flip-flops. Syl provides dedicated memory primitives (`mem`, `mem_write`, and `mem_read_sync`) together with standard library wrappers in `std.mem` and `std.fifo`. At `syllang/syl` revision `89853af`, `sylc` bundles `std.*` implicitly, so you can import these cells directly and validate depth and width constraints during `sylc check`.
+Declaring large buffers as register arrays forces every storage bit into flip-flops. Syl provides dedicated memory primitives (`mem`, `mem_write`, and `mem_read_sync`) together with standard library wrappers in `std.mem` and `std.fifo`. At `syllang/syl` revision `2e1e1ac`, `sylc` bundles `std.*` implicitly, so you can import these cells directly and validate depth and width constraints during `sylc check`.
 
 ## Memory Primitives and `std.mem` Topologies
 
@@ -133,7 +133,7 @@ Inside `std.mem.ByteMaskedRam`, disabled byte lanes feed back their previous val
 
 `std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>` provides a first-word fall-through (FWFT) single-clock queue. Its first generic argument `T` is a Syl type such as `UInt<16>`, and its depth supports single-entry and non-power-of-two sizes.
 
-The `PacketQueue` wrapper below calls `CheckSyncFifo` directly with the same dimensions as the queue. On revision `89853af`, `sylc check` can miss an invalid width supplied only to a nested FIFO. The explicit `inplace` call checks all three constraints during elaboration.
+The `SyncFifo` inside `PacketQueue` calls `CheckSyncFifo` automatically. During elaboration, `sylc check` validates all three dimensions supplied to the instance.
 
 - **`DEPTH`** must be at least `1`.
 - **`ADDR_W`** must be at least `1` and at least `clog2(DEPTH)`.
@@ -144,7 +144,6 @@ Acceptance uses the pre-edge occupancy `used`. When `full` is `1`, `push` is ign
 Save this 6-entry queue (where `clog2(6)` is `3` and `clog2(7)` is `3`) as `sync_fifo_queue.syl`.
 
 ```syl
-use std.fifo.CheckSyncFifo
 use std.fifo.SyncFifo
 
 cell PacketQueue<D: Domain>(
@@ -158,7 +157,6 @@ cell PacketQueue<D: Domain>(
     empty: out Bit,
     count: out UInt<3>,
 ) {
-    let last_addr = inplace CheckSyncFifo<6, 3, 3>()
     place SyncFifo<UInt<16>, 6, 3, 3, D>(
         clk: clk,
         rst: rst,
@@ -199,11 +197,10 @@ Notice two details from the trace. On cycle 1, FWFT presents `0x1111` on `rdata`
 
 To pass words across unrelated clock domains `W_DOM` and `R_DOM`, use `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>` or its stream wrapper `std.fifo.StreamAsyncFifo`.
 
-An asynchronous FIFO needs `ADDR_W` of at least `1` and a depth of exactly `2^ADDR_W`. Save the following eight-entry queue as `async_fifo_top.syl`. Keep the depth and address width in `CheckAsyncFifo` and `AsyncFifo` identical so the explicit check covers the queue you build.
+An asynchronous FIFO needs `ADDR_W` of at least `1` and a depth of exactly `2^ADDR_W`. `AsyncFifo` checks these conditions automatically through `CheckAsyncFifo`. Save the following eight-entry queue as `async_fifo_top.syl`.
 
 ```syl
 use std.fifo.AsyncFifo
-use std.fifo.CheckAsyncFifo
 
 cell DualClockFifo<W_DOM: Domain, R_DOM: Domain>(
     wclk: in Clock<W_DOM>,
@@ -217,7 +214,6 @@ cell DualClockFifo<W_DOM: Domain, R_DOM: Domain>(
     empty: out Bit,
     rdata: out UInt<16>,
 ) {
-    inplace CheckAsyncFifo<8, 3>()
     place AsyncFifo<UInt<16>, 8, 3, W_DOM, R_DOM>(
         wclk: wclk,
         wrst: wrst,
@@ -250,7 +246,7 @@ Observe three clock-domain and physical constraints documented in `std.cdc` and 
 
 ## Educational Negative Change
 
-In `async_fifo_top.syl`, try `CheckAsyncFifo<6, 3>()` together with `AsyncFifo<UInt<16>, 6, 3, W_DOM, R_DOM>`. Run `sylc check async_fifo_top.syl`. The explicit check reports `E_MIDDLE_INVALID_ELAB_EXPR` in `CheckAsyncFifo`. Restore both argument lists before continuing.
+In `async_fifo_top.syl`, try `AsyncFifo<UInt<16>, 6, 3, W_DOM, R_DOM>`. Run `sylc check async_fifo_top.syl`. The compiler reports `E_MIDDLE_COMPILE_ERROR` in `CheckAsyncFifo`. Restore the depth to `8` before continuing.
 
 Here is why the checker rejects it. For `DEPTH = 6`, `clog2(6)` equals `3` and `clog2(7)` equals `3`, so `MIN_COUNT` does not equal `MIN_ADDR + 1`, triggering `compile_error("AsyncFifo requires DEPTH == 2^ADDR_W and ADDR_W >= 1")`. In hardware, `AsyncFifo` detects full status with `wgray eq (rgray_w xor (DEPTH + DEPTH / 2))`. That Gray-code comparison relies on binary pointer wraparound at `2^ADDR_W` so that every increment changes exactly one Gray bit and a distance of `DEPTH` flips the top two Gray bits.
 
@@ -258,8 +254,8 @@ Here is why the checker rejects it. For `DEPTH = 6`, `clog2(6)` equals `3` and `
 
 Try these modifications locally and confirm each result with `sylc`.
 
-1. **Resize `PacketQueue` to depth 8.** In `sync_fifo_queue.syl`, use `CheckSyncFifo<8, 3, 4>()` and `SyncFifo<UInt<16>, 8, 3, 4, D>` with `count` set to `UInt<4>`. Run `sylc check sync_fifo_queue.syl`. This passes because `count` can represent all nine values from `0` through `8`. Try `CheckSyncFifo<8, 3, 3>()` and `SyncFifo<UInt<16>, 8, 3, 3, D>` with `count` set to `UInt<3>`. The check reports `E_MIDDLE_INVALID_ELAB_EXPR` because three bits can only count up to `7`.
-2. **Scale `DualClockFifo` to depth 16.** In `async_fifo_top.syl`, use `CheckAsyncFifo<16, 4>()` and `AsyncFifo<UInt<16>, 16, 4, W_DOM, R_DOM>`. Both `sylc check async_fifo_top.syl` and `sylc emit async_fifo_top.syl --out DualClockFifo.sv` succeed. The internal Gray pointers grow from four to five bits.
+1. **Resize `PacketQueue` to depth 8.** In `sync_fifo_queue.syl`, use `SyncFifo<UInt<16>, 8, 3, 4, D>` with `count` set to `UInt<4>`. Run `sylc check sync_fifo_queue.syl`. This passes because `count` can represent all nine values from `0` through `8`. Try `SyncFifo<UInt<16>, 8, 3, 3, D>` with `count` set to `UInt<3>`. The check reports `E_MIDDLE_COMPILE_ERROR` because three bits can only count up to `7`.
+2. **Scale `DualClockFifo` to depth 16.** In `async_fifo_top.syl`, use `AsyncFifo<UInt<16>, 16, 4, W_DOM, R_DOM>`. Both `sylc check async_fifo_top.syl` and `sylc emit async_fifo_top.syl --out DualClockFifo.sv` succeed. The internal Gray pointers grow from four to five bits.
 3. **Trace `GuardedSdpRam` immediately after reset.** After releasing `rst` with `re = 0`, `read_seen` stays `0` and `rdata` outputs `0`. After writing address `3` and pulsing `re = 1` on address `3`, `read_seen` becomes `1` on the rising edge and `rdata` exposes the synchronous word from `SimpleDualPortRam`.
 
 To build multi-stage datapaths that feed these memories and queues with backpressure, see [Pipeline](/docs/how-to/pipeline).

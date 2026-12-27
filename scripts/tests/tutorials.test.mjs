@@ -79,7 +79,7 @@ function sylc(cwd, args, errors = []) {
 }
 
 test('both tutorial indexes cover the tested lessons and starter workflow', () => {
-  const revision = process.env.SYL_TUTORIAL_COMMIT?.slice(0, 7) ?? '89853af';
+  const revision = process.env.SYL_TUTORIAL_COMMIT?.slice(0, 7) ?? '2e1e1ac';
   for (const locale of ['', '.zh']) {
     const pages = JSON.parse(read(`docs/tutorials/meta${locale}.json`)).pages;
     assert.deepEqual(pages, ['index', ...Object.keys(lessons)]);
@@ -163,10 +163,11 @@ function simulate(cwd, top, input, steps = stimulus[top]) {
 const edits = {
   PulseSkidTop: ['src.frontend.ButtonPulse', 'frontend.ButtonPulse', 'E_IMPORT_RESOLVE'],
   TwoStagePipe: ['s2.ready := down.ready', 'down.ready := s2.ready', 'E_MIDDLE_NOT_DRIVABLE'],
+  CdcFifoBridge: ['dst_rst: rst_b', 'dst_rst: rst_a', 'E_MIDDLE_TYPE_MISMATCH'],
   AsyncStreamBridge: [
-    'inplace CheckAsyncFifo<8, 3>()',
-    'inplace CheckAsyncFifo<6, 3>()',
-    'E_MIDDLE_INVALID_ELAB_EXPR',
+    'AsyncFifo<UInt<8>, 8, 3, A, B>',
+    'AsyncFifo<UInt<8>, 6, 3, A, B>',
+    'E_MIDDLE_COMPILE_ERROR',
   ],
 };
 
@@ -292,15 +293,15 @@ const standalone = {
 const queueEdits = {
   SkidFifoIngress: {
     sizes: ['8, 3, 4', '6, 3, 3', '6, 2, 3'],
-    calls: (size) => [`CheckSyncFifo<${size}>()`, `StreamSyncFifo<UInt<8>, ${size}, D>`],
+    call: (size) => `StreamSyncFifo<UInt<8>, ${size}, D>`,
   },
   PacketQueue: {
     sizes: ['6, 3, 3', '8, 3, 4', '8, 3, 3'],
-    calls: (size) => [`CheckSyncFifo<${size}>()`, `SyncFifo<UInt<16>, ${size}, D>`],
+    call: (size) => `SyncFifo<UInt<16>, ${size}, D>`,
   },
   DualClockFifo: {
     sizes: ['8, 3', '16, 4', '6, 3'],
-    calls: (size) => [`CheckAsyncFifo<${size}>()`, `AsyncFifo<UInt<16>, ${size}, W_DOM, R_DOM>`],
+    call: (size) => `AsyncFifo<UInt<16>, ${size}, W_DOM, R_DOM>`,
   },
 };
 
@@ -316,16 +317,12 @@ function checkGuideEdits(cwd, page, top, file, source) {
   }
 
   if (!queueEdits[top]) return;
-  const { sizes: [base, valid, invalid], calls } = queueEdits[top];
-  const code = 'E_MIDDLE_INVALID_ELAB_EXPR';
+  const { sizes: [base, valid, invalid], call } = queueEdits[top];
+  const code = 'E_MIDDLE_COMPILE_ERROR';
   assert.ok(page.inline.has(code), code);
   for (const size of [valid, invalid]) {
-    let variant = source;
-    for (const [i, text] of calls(size).entries()) {
-      const before = calls(base)[i];
-      assert.ok(variant.includes(before) && page.inline.has(text), `${before} → ${text}`);
-      variant = variant.replace(before, text);
-    }
+    assert.ok(source.includes(call(base)) && page.inline.has(call(size)), call(size));
+    let variant = source.replace(call(base), call(size));
     if (top === 'PacketQueue' && size === valid) {
       variant = variant.replace('count: out UInt<3>', 'count: out UInt<4>');
     }

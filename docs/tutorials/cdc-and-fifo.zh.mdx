@@ -142,7 +142,7 @@ cell CdcFifoBridge<A: Domain, B: Domain>(
 
 - **首字直通（FWFT）**：只要 `empty` 为低，`rdata` 就会在时钟沿之前直接呈现队首数据。
 - **沿前占用判定**：`full` 会阻断写入、`empty` 会阻断读出，即使在同一拍同时拉高 `push` 和 `pop` 也是如此。
-- **位宽约束**：`ADDR_W` 与 `CNT_W` 必须为正整数，`ADDR_W` 需能寻址 `DEPTH - 1`，`CNT_W` 需能表示 `DEPTH`。因此 8 深度需要 `8, 3, 4`（6 深度需要 `6, 3, 3`）。你也可以在具体调用点使用 `std.fifo` 中的 `inplace CheckSyncFifo<8, 3, 4>()`，在 `sylc check` 与 `sylc emit` 阶段即时校验参数。
+- **位宽约束。** `SyncFifo` 会自动校验位宽。`ADDR_W` 和 `CNT_W` 都必须为正整数，前者能表示 `DEPTH - 1`，后者能表示 `DEPTH`。8 个槽位可用 `8, 3, 4`，6 个槽位可用 `6, 3, 3`。
 
 运行 `sylc check` 并发射 SystemVerilog：
 
@@ -165,7 +165,6 @@ sylc emit cdc_fifo.syl > CdcFifoBridge.sv
 
 ```syl
 use std.fifo.AsyncFifo
-use std.fifo.CheckAsyncFifo
 use std.stream.Stream
 
 cell AsyncStreamBridge<A: Domain, B: Domain>(
@@ -175,7 +174,6 @@ cell AsyncStreamBridge<A: Domain, B: Domain>(
     clk_b: in Clock<B>,
     rst_b: in Reset<B>,
 ) -> down: Stream<UInt<8>>.source {
-    inplace CheckAsyncFifo<8, 3>()
     signal full: Bit
     signal empty: Bit
 
@@ -210,7 +208,7 @@ sylc emit async_stream_bridge.syl > AsyncStreamBridge.sv
 
 静态检查识别出了第 1 步中的直接跨域连接。使用异步 FIFO 时还需要审阅时钟、复位和后端物理时序。
 
-1. **2 的幂深度要求**：`AsyncFifo` 要求 `DEPTH == 2^ADDR_W` 且 `ADDR_W >= 1`（至少两个槽位）。如果你把参数检查改为非 2 的幂（例如 `inplace CheckAsyncFifo<6, 3>()`），`sylc check` 会在编译期报错 `E_MIDDLE_INVALID_ELAB_EXPR`。
+1. **深度必须是 2 的幂。** `AsyncFifo` 在展开时自动检查 `DEPTH == 2^ADDR_W` 和 `ADDR_W >= 1`。在 `async_stream_bridge.syl` 中试用 `AsyncFifo<UInt<8>, 6, 3, A, B>`，运行 `sylc check async_stream_bridge.syl` 会报告 `E_MIDDLE_COMPILE_ERROR`。继续之前，请将深度恢复为 `8`。
 2. **双域协同复位**：必须同时拉高两侧的同步复位（`rst_a` 与 `rst_b`），并在**每个**时钟域中至少持续两个时钟沿；每次重启都应同时清空两侧。单独复位一侧会破坏读写指针一致性。撤销复位时应在各自时钟域内本地同步释放（例如配合 `std.cdc.ResetSynchronizer<D>`）。
 3. **远端状态的同步延迟**：由于指针经由两级 `GraySync` 同步跨越时钟域，`A` 域看到的 `full` 与 `B` 域看到的 `empty` 都反映的是延迟后的远端指针。这种保守状态只会导致读出后短时仍报 `full` 或写入后短时仍报 `empty`，不会造成数据覆盖或读出无效值。
 4. **格雷码总线偏斜与布局约束**：在后端实现中，必须将每组格雷码指针总线的跨时钟域偏斜约束为严格小于一个源时钟周期，以防目标域采到跨越多次跳变的混合值，并将每对两级同步器寄存器紧邻布局。
@@ -234,7 +232,7 @@ yosys -q -p "read_verilog -sv AsyncStreamBridge.sv; synth -top AsyncStreamBridge
 
 ## 常见踩坑与排障
 
-- 将 `TwoStageBitSync<B>` 的复位端接到目标域的 `rst_b`。请手动核对这条连线。在提交 `89853af` 中，本例误接 `dst_rst: rst_a` 也能通过检查。
+- 将 `TwoStageBitSync<B>` 的复位端接到 `rst_b`。在 `cdc_fifo.syl` 中误接为 `dst_rst: rst_a` 会触发 `E_MIDDLE_TYPE_MISMATCH`，因为端口需要 `Reset<B>`，而 `rst_a` 的类型是 `Reset<A>`。
 - **误以为 `SyncFifo` 可以跨时钟域**：`SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` 仅属于单一时钟域 `D`。只要读写两端位于不同时钟域，就必须使用 `AsyncFifo`（或 `StreamAsyncFifo`）。
 - **用 `TwoStageBitSync` 同步多位宽总线或单周期脉冲**：`TwoStageBitSync` 仅适用于单比特电平信号。孤立的单周期脉冲应使用 `std.cdc.PulseSynchronizer`（相邻事件至少间隔三个目标时钟沿，且双域同时复位）；多位宽数据流请使用 `std.fifo.AsyncFifo`。
 

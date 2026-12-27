@@ -142,7 +142,7 @@ Key `SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` semantics:
 
 - **First-word fall-through (FWFT)**: `rdata` presents the oldest queued word before the clock edge whenever `empty` is low.
 - **Pre-edge occupancy**: `full` blocks writes and `empty` blocks reads, including on cycles where `push` and `pop` are both high.
-- **Width rules**: `ADDR_W` and `CNT_W` must be positive, `ADDR_W` must fit `DEPTH - 1`, and `CNT_W` must fit `DEPTH`. For 8 entries, `8, 3, 4` is required (for 6 entries, `6, 3, 3`). You can also place `inplace CheckSyncFifo<8, 3, 4>()` from `std.fifo` at a concrete call site to validate those parameters during `sylc check` and `sylc emit`.
+- **Width rules.** `SyncFifo` checks the widths automatically. Both must be positive. `ADDR_W` must represent `DEPTH - 1` and `CNT_W` must represent `DEPTH`. For eight entries, use `8, 3, 4`. Six entries fit in `6, 3, 3`.
 
 Run `sylc check` and emit SystemVerilog:
 
@@ -165,7 +165,6 @@ Create `async_stream_bridge.syl` to cross a ready/valid `Stream<UInt<8>>` from d
 
 ```syl
 use std.fifo.AsyncFifo
-use std.fifo.CheckAsyncFifo
 use std.stream.Stream
 
 cell AsyncStreamBridge<A: Domain, B: Domain>(
@@ -175,7 +174,6 @@ cell AsyncStreamBridge<A: Domain, B: Domain>(
     clk_b: in Clock<B>,
     rst_b: in Reset<B>,
 ) -> down: Stream<UInt<8>>.source {
-    inplace CheckAsyncFifo<8, 3>()
     signal full: Bit
     signal empty: Bit
 
@@ -210,7 +208,7 @@ sylc emit async_stream_bridge.syl > AsyncStreamBridge.sv
 
 The check caught the direct connection in step 1. A real asynchronous FIFO also requires careful review of clocking, resets, and physical timing.
 
-1. **Power-of-two depth**: `AsyncFifo` requires `DEPTH == 2^ADDR_W` with `ADDR_W >= 1` (at least two entries). If you change the guard to an invalid non-power-of-two configuration such as `inplace CheckAsyncFifo<6, 3>()`, `sylc check` rejects it with the compile-time error `E_MIDDLE_INVALID_ELAB_EXPR`.
+1. **Power-of-two depth.** `AsyncFifo` checks `DEPTH == 2^ADDR_W` and `ADDR_W >= 1` during elaboration. In `async_stream_bridge.syl`, try `AsyncFifo<UInt<8>, 6, 3, A, B>`. Running `sylc check async_stream_bridge.syl` reports `E_MIDDLE_COMPILE_ERROR`. Restore the depth to `8` before continuing.
 2. **Coordinated reset**: Assert both synchronous resets (`rst_a` and `rst_b`) together for at least two clock edges in **each** domain, and flush both sides on any restart. Resetting only one side loses pointer coherence. Deassert each reset locally in its own domain (for example, using `std.cdc.ResetSynchronizer<D>`).
 3. **Delayed remote status**: Because pointers cross via two-stage `GraySync` synchronizers, `full` (in `A`) and `empty` (in `B`) reflect delayed remote pointers. The flags are conservative—temporarily reporting `full` after a read or `empty` after a write—never overwriting unread data or reading invalid entries.
 4. **Gray bus skew and placement**: Constrain the routing skew of each Gray-coded pointer bus to strictly less than one source clock period so the destination never samples a mixed transition, and place each synchronizer register pair together in the backend flow.
@@ -234,7 +232,7 @@ A zero exit status for each command means that Yosys synthesized both examples. 
 
 ## Common Pitfalls
 
-- Connect `TwoStageBitSync<B>` to the destination reset `rst_b`. Check this wiring explicitly. Commit `89853af` accepts `dst_rst: rst_a` in this example, even though it feeds the wrong reset domain.
+- Connect `TwoStageBitSync<B>` to `rst_b`. Changing the connection to `dst_rst: rst_a` in `cdc_fifo.syl` triggers `E_MIDDLE_TYPE_MISMATCH` because the port expects `Reset<B>` and `rst_a` supplies `Reset<A>`.
 - **Expecting `SyncFifo` to cross clock domains**: `SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` has a single clock domain `D`. Use `AsyncFifo` (or `StreamAsyncFifo`) whenever write and read sides run on different clocks.
 - **Using `TwoStageBitSync` for multi-bit buses or single-cycle pulses**: `TwoStageBitSync` is for single-bit level signals only. For isolated single-cycle pulses, use `std.cdc.PulseSynchronizer` (space events by at least three destination edges and reset both domains together); for multi-bit streams, use `std.fifo.AsyncFifo`.
 

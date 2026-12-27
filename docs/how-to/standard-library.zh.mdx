@@ -3,7 +3,7 @@ title: 标准库
 description: 实用指南，帮助你在 Syl 中选用并组合全部 14 个内置 std.* 标准库模块。
 ---
 
-Syl 内置了包含 14 个模块的 `std.*` 标准库。在 `syllang/syl` 的 `89853af` 版本中，`sylc` 已经打包了标准库，会在执行 `sylc check` 和 `sylc emit` 时自动解析 `use std.<module>.<Item>` 导入路径。日常使用时不需要额外传递查找参数。
+Syl 内置了包含 14 个模块的 `std.*` 标准库。在 `syllang/syl` 的 `2e1e1ac` 版本中，`sylc` 已经打包了标准库，会在执行 `sylc check` 和 `sylc emit` 时自动解析 `use std.<module>.<Item>` 导入路径。日常使用时不需要额外传递查找参数。
 
 标准库中的每个模块都是普通的 Syl 源码。编译器对 `std.*` 单元执行与用户代码完全相同的类型、时钟域、视图权限和驱动归属检查。你可以按本指南选择合适模块，并运行完整的可编译示例。若需查阅完整参数列表与端口定义，请参阅[标准库参考](/zh/docs/reference/standard-library)和[标准库存储参考](/zh/docs/reference/standard-library-storage)。
 
@@ -63,7 +63,6 @@ Syl 内置了包含 14 个模块的 `std.*` 标准库。在 `syllang/syl` 的 `8
 ```syl
 use std.stream.Stream
 use std.skid.SkidBuffer
-use std.fifo.CheckSyncFifo
 use std.fifo.StreamSyncFifo
 
 cell ForwardByteStream(
@@ -81,7 +80,6 @@ cell SkidFifoIngress<D: Domain>(
     up: in Stream<UInt<8>>.sink,
     down: out Stream<UInt<8>>.source,
 ) {
-    let last_addr = inplace CheckSyncFifo<8, 3, 4>()
     let skidded = place SkidBuffer<UInt<8>, D>(
         clk: clk,
         rst: rst,
@@ -106,7 +104,7 @@ sylc check skid_fifo_ingress.syl
 sylc emit skid_fifo_ingress.syl --out SkidFifoIngress.sv
 ```
 
-每个 `place` 都按名称绑定端口。`StreamSyncFifo<UInt<8>, 8, 3, 4, D>` 中的三个数字依次表示深度、地址位宽和计数位宽。修改时，记得同步更新 `CheckSyncFifo` 的三个参数。`inplace` 调用会在展开时校验这些具体数值，并返回最后一个地址 `7`。在 `89853af` 版本中，如果只改嵌套的 FIFO 实例，编译器可能漏掉位宽错误。
+每个 `place` 都按名称绑定端口。`StreamSyncFifo<UInt<8>, 8, 3, 4, D>` 中的三个数字依次表示深度、地址位宽和计数位宽。底层的 `SyncFifo` 会自动调用 `CheckSyncFifo`，因此即使使用流接口封装，`sylc check` 也会校验这些数值。
 
 ## 示例 2：源端边沿检测与脉冲展宽
 
@@ -184,7 +182,7 @@ sylc emit maybe_counter_step.syl --out MaybeCounterStep.sv
 
 通过以下三项简短练习，可以确认 `sylc` 如何校验标准库参数和端口连接。
 
-1. **尝试深度为 6 的 FIFO。** 在 `skid_fifo_ingress.syl` 中使用 `CheckSyncFifo<6, 3, 3>()` 和 `StreamSyncFifo<UInt<8>, 6, 3, 3, D>`，再运行 `sylc check skid_fifo_ingress.syl`。3 位足以表示地址 `0` 到 `5` 和计数值 `0` 到 `6`，因此检查通过。接着改用 `CheckSyncFifo<6, 2, 3>()` 和 `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`。2 位地址只能选中 4 个槽位，编译器会报告 `E_MIDDLE_INVALID_ELAB_EXPR`，并指向标准库中包含 `SyncFifo ADDR_W too small` 的那一行。
+1. **尝试深度为 6 的 FIFO。** 在 `skid_fifo_ingress.syl` 中使用 `StreamSyncFifo<UInt<8>, 6, 3, 3, D>`，再运行 `sylc check skid_fifo_ingress.syl`。3 位足以表示地址 `0` 到 `5` 和计数值 `0` 到 `6`，因此检查通过。接着改用 `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`。2 位地址只能选中 4 个槽位，编译器会报告 `E_MIDDLE_COMPILE_ERROR` 并提示 `SyncFifo ADDR_W too small`。
 2. **检查脉冲计数器位宽。** 在 `source_pulse_shaper.syl` 中，将 `PulseStretcher<4, 3, D>` 改为 `PulseStretcher<8, 4, D>`，然后依次运行 `sylc check source_pulse_shaper.syl` 与 `sylc emit source_pulse_shaper.syl --out SourcePulseShaper.sv`。预期结果：两条命令均通过，生成的 `remaining` 寄存器位宽变为 4 比特，重装值 `8` 不会回绕为 `0`。
 3. **切换为全边沿检测。** 将 `source_pulse_shaper.syl` 中的 `RisingEdgeDetector` 替换为 `std.pulse.EdgeDetector`，在 `SourcePulseShaper` 上新增 `falling_pulse: out Bit` 与 `any_pulse: out Bit` 端口，并显式连接 `rising`、`falling` 和 `any_edge`。预期结果：所有输出端口都连接到有效驱动目标后，`sylc check` 即可通过。
 

@@ -3,7 +3,7 @@ title: Standard Library
 description: Practical guide to selecting and composing all 14 bundled std.* modules in Syl.
 ---
 
-Syl ships with a bundled `std.*` standard library covering 14 modules. In `syllang/syl` commit `89853af`, `sylc` embeds the library and resolves `use std.<module>.<Item>` imports automatically during `sylc check` and `sylc emit`. Users do not need extra flags to locate `std.*` in normal workflows.
+Syl ships with a bundled `std.*` standard library covering 14 modules. In `syllang/syl` commit `2e1e1ac`, `sylc` embeds the library and resolves `use std.<module>.<Item>` imports automatically during `sylc check` and `sylc emit`. Users do not need extra flags to locate `std.*` in normal workflows.
 
 Every standard library module is ordinary Syl source code. The compiler runs the same type, clock-domain, view-capability, and driver-ownership checks on `std.*` cells as it runs on user code. Use this guide to pick the right module for a task and inspect complete compilable examples. For full parameter lists and port tables, see the [Standard Library Reference](/docs/reference/standard-library) and the [Standard Library Storage Reference](/docs/reference/standard-library-storage).
 
@@ -63,7 +63,6 @@ A common ingress design places `SkidBuffer` at the cell boundary to register `up
 ```syl
 use std.stream.Stream
 use std.skid.SkidBuffer
-use std.fifo.CheckSyncFifo
 use std.fifo.StreamSyncFifo
 
 cell ForwardByteStream(
@@ -81,7 +80,6 @@ cell SkidFifoIngress<D: Domain>(
     up: in Stream<UInt<8>>.sink,
     down: out Stream<UInt<8>>.source,
 ) {
-    let last_addr = inplace CheckSyncFifo<8, 3, 4>()
     let skidded = place SkidBuffer<UInt<8>, D>(
         clk: clk,
         rst: rst,
@@ -106,7 +104,7 @@ sylc check skid_fifo_ingress.syl
 sylc emit skid_fifo_ingress.syl --out SkidFifoIngress.sv
 ```
 
-Each `place` binds ports by name. In `StreamSyncFifo<UInt<8>, 8, 3, 4, D>`, the three numbers give the depth, address width and count width. Keep those numbers in sync with `CheckSyncFifo`. Its `inplace` call checks the concrete values during elaboration and returns the last address, `7`. At revision `89853af`, changing the nested FIFO alone can leave an invalid width undetected.
+Each `place` binds ports by name. In `StreamSyncFifo<UInt<8>, 8, 3, 4, D>`, the three numbers give the depth, address width and count width. The underlying `SyncFifo` calls `CheckSyncFifo` automatically, so `sylc check` validates these numbers even through the stream wrapper.
 
 ## Example 2. Source pulse detection and stretching
 
@@ -184,7 +182,7 @@ When `enable` is `1`, `some<UInt<8>>(stepped)` sets `result.value` to `current_w
 
 Work through these three short checks to verify how `sylc` validates standard library parameters and ports.
 
-1. **Try a six-entry FIFO.** In `skid_fifo_ingress.syl`, use `CheckSyncFifo<6, 3, 3>()` with `StreamSyncFifo<UInt<8>, 6, 3, 3, D>`. Run `sylc check skid_fifo_ingress.syl`. Three bits cover addresses `0` through `5` and counts `0` through `6`, so the check passes. Now try `CheckSyncFifo<6, 2, 3>()` and `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`. The check reports `E_MIDDLE_INVALID_ELAB_EXPR` at the library line containing `SyncFifo ADDR_W too small`. Two bits can address only four entries.
+1. **Try a six-entry FIFO.** In `skid_fifo_ingress.syl`, use `StreamSyncFifo<UInt<8>, 6, 3, 3, D>`. Run `sylc check skid_fifo_ingress.syl`. Three bits cover addresses `0` through `5` and counts `0` through `6`, so the check passes. Now try `StreamSyncFifo<UInt<8>, 6, 2, 3, D>`. The check reports `E_MIDDLE_COMPILE_ERROR` with `SyncFifo ADDR_W too small`. Two bits can address only four entries.
 2. **Verify pulse counter bit width.** In `source_pulse_shaper.syl`, update `PulseStretcher<4, 3, D>` to `PulseStretcher<8, 4, D>` and run `sylc check source_pulse_shaper.syl` followed by `sylc emit source_pulse_shaper.syl --out SourcePulseShaper.sv`. Expected result. Both commands succeed, and the emitted `remaining` register widens to 4 bits so the reload value `8` does not wrap to `0`.
 3. **Switch to full edge detection.** Replace `RisingEdgeDetector` in `source_pulse_shaper.syl` with `std.pulse.EdgeDetector`, add `falling_pulse: out Bit` and `any_pulse: out Bit` ports on `SourcePulseShaper`, and wire `rising`, `falling`, and `any_edge` explicitly. Expected result. `sylc check` passes once every output port of `EdgeDetector` is connected to a driven output or signal.
 
