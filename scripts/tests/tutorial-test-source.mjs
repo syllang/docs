@@ -5,7 +5,7 @@ import test from 'node:test';
 import { eda, json, read, requireTools, workspace } from './tutorial-test-eda.mjs';
 import { checkPair, readExamples } from './tutorial-test-reader.mjs';
 
-export function tutorialCommit() {
+function tutorialCommit() {
   const pin = process.env.SYL_TUTORIAL_COMMIT ??
     read('.github/workflows/ci.yml').match(/repository:\s*syllang\/syl\s+ref:\s*([a-f0-9]{40})\b/)?.[1];
   assert.match(pin, /^[a-f0-9]{40}$/, 'Expected a full Syl tutorial commit');
@@ -29,15 +29,20 @@ function checkout(t) {
   return { root, pin };
 }
 
+function guidePages(name, languages) {
+  const pages = ['', '.zh'].map((locale) => {
+    const file = `docs/how-to/${name}${locale}.mdx`;
+    return readExamples(file, read(file));
+  });
+  checkPair(pages[0], pages[1], languages);
+  return pages;
+}
+
 // Check displayed commands even on a machine without a compiler source tree.
 // Neither shell text nor paths from the page are used to launch a process.
 export function sourceGuide(name, inventory, commands, exercise) {
   test('how-to/' + name, async (t) => {
-    const pages = ['', '.zh'].map((locale) => {
-      const file = `docs/how-to/${name}${locale}.mdx`;
-      return readExamples(file, read(file));
-    });
-    checkPair(pages[0], pages[1], inventory.split(' '));
+    const pages = guidePages(name, inventory.split(' '));
     for (const page of pages) {
       const shown = page.blocks.filter((b) => b.language === 'bash')
         .flatMap((b) => b.source.replace(/[ \t]*\\\n\s*/g, ' ').split('\n')).filter(Boolean);
@@ -68,4 +73,28 @@ export function fixture(source, cwd, name, block) {
     assert.equal(block.source, read(from).trimEnd(), block.where);
   }
   writeFileSync(to, block.source + '\n');
+}
+
+// Self-contained labs run without Git. Compare every displayed file with
+// a reviewed copy before invoking the compiler.
+export function projectGuide(name, files, commands, exercise) {
+  test('how-to/' + name, async (t) => {
+    const pages = guidePages(name, [...files.map(([language]) => language), 'bash']);
+    for (const page of pages) {
+      await t.test(page.file, (sub) => {
+        assert.ok(page.inline.has(tutorialCommit().slice(0, 7)), page.file);
+        assert.deepEqual(page.blocks.at(-1).source.split('\n'), commands, page.file);
+        const cwd = workspace(sub);
+        for (const [i, [, path, reviewed]] of files.entries()) {
+          const block = page.blocks[i];
+          const from = join('scripts/tests', reviewed);
+          assert.ok(page.inline.has(path), `${page.file} missing ${path}`);
+          assert.equal(block.source + '\n', read(from), block.where);
+          mkdirSync(dirname(join(cwd, path)), { recursive: true });
+          copyFileSync(from, join(cwd, path));
+        }
+        return exercise(cwd);
+      });
+    }
+  });
 }
