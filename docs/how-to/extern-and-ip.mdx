@@ -1,126 +1,169 @@
 ---
 title: Extern Modules and IP Integration
-description: Integrate vendor IP and Verilog modules in Syl using extern cell, JSON/TOML Opaque Summaries (schema_version = 1), domain_behavior, and cdc_crossings.
+description: Import an untouched SystemVerilog module with sylc import-sv, link it with sylc build, simulate with Icarus Verilog, and synthesize with Yosys.
 ---
 
-Syl interoperates with existing Verilog/SystemVerilog IP cores and pre-compiled vendor macros via `extern cell` declarations and **Opaque Summary** metadata files.
+Hardware projects frequently include vendor SystemVerilog RTL that teams must keep untouched. Typing an external signature by hand risks mismatched bit widths, wrong signedness, inverted reset polarity, and inconsistent file lists across tools.
 
-## Declaring an `extern cell`
+At `syllang/syl` revision `d5d5d7a`, `sylc import-sv` elaborates one concrete SystemVerilog module through `verilator` and emits a typed Syl `extern cell`, a SystemVerilog adapter, and a JSON binding manifest validated by `sylc build` and `sylc synth`.
 
-An `extern cell` declares the typed port signature of an external module without a body:
+Start in an empty directory with `sylc` and `verilator` on `PATH`. Importing requires `verilator`, and the verification steps below also use `iverilog`, `vvp`, and `yosys`. Because `sylc import-sv` produces no native Syl simulation model, functional checks run in a SystemVerilog simulator on the emitted bundle.
+
+## Create the vendor module
+
+Save the following SystemVerilog module as `vendor.sv` and normally leave it unchanged apart from the optional exercise later in this guide.
+
+```verilog
+module Vendor #(
+  parameter int W = 6,
+  parameter signed [3:0] BIAS = -1,
+  parameter bit ENABLE = 1'b1
+) (
+  input wire clk, input wire rst_n,
+  input logic signed [W-1:0] signal,
+  output logic signed [W-1:0] result
+);
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) result <= '0;
+    else if (ENABLE) result <= signal + W'(BIAS);
+  end
+endmodule
+```
+
+`Vendor` registers a signed bias addition on rising edges of `clk` when `ENABLE` is high and clears `result` asynchronously when `rst_n` is low. Its `signal` port is a Syl keyword, so the import step renames it.
+
+## Import the module and verify the binding
+
+Run `sylc import-sv` to specialize `W` and `BIAS`, bind the clock and reset to a shared `Domain`, and write the generated files into `generated`.
+
+```bash
+sylc import-sv vendor.sv --top Vendor --name Bias --out-dir generated --param W=8 --param BIAS=-2 --port signal=x --domain D --clock clk --reset rst_n:async-low
+```
+
+Each flag defines part of the boundary.
+
+- `--top Vendor` selects the SystemVerilog module by its raw unescaped name.
+- `--name Bias` sets the Syl `extern cell` and adapter module name.
+- `--out-dir generated` sets the directory for `Bias.syl`, `Bias.sv`, and `Bias.json`.
+- `--param W=8` and `--param BIAS=-2` specialize two integral parameters while `ENABLE` keeps its default `1'b1`.
+- `--port signal=x` renames the SystemVerilog `signal` port to `x` at the Syl boundary.
+- `--domain D`, `--clock clk`, and `--reset rst_n:async-low` type control ports as `Clock<D>` and `Reset<D, Async, ActiveLow>`.
+
+Repeat the command with `--check` to verify that the generated files match the recorded content hashes. This mode may use temporary files while leaving the generated files unchanged.
+
+```bash
+sylc import-sv vendor.sv --top Vendor --name Bias --out-dir generated --param W=8 --param BIAS=-2 --port signal=x --domain D --clock clk --reset rst_n:async-low --check
+```
+
+Exit status `0` with no output confirms every generated artifact matches `vendor.sv`.
+
+## Inspect the generated files
+
+Inspect `generated/Bias.syl`, `generated/Bias.sv`, and `generated/Bias.json` before writing Syl code.
+
+`generated/Bias.syl` begins with a generated-file notice and an ABI SHA-256 hash comment, then declares `extern cell Bias<D: Domain>` with `clk` as `in Clock<D>`, `rst_n` as `in Reset<D, Async, ActiveLow>`, `x` as `in SInt<8>`, and `result` as `out SInt<8>`.
+
+`generated/Bias.sv` carries the same header comments and defines `module Bias` with `input wire clk`, `input wire rst_n`, `input wire signed [7:0] x`, and `output wire signed [7:0] result`. It instantiates `Vendor` as `syl$ip` with explicit sized overrides `.W(32'sh8)` and `.BIAS(4'she)`, leaves unoverridden `ENABLE` at its default, and maps `.signal(x)` alongside `clk`, `rst_n`, and `result`. Because `$` is invalid in Syl identifiers, `syl$ip` cannot collide with any port.
+
+`generated/Bias.json` stores the canonical ABI (module, cell, domain, all three parameters with widths, signedness, decimal values, literals, and override flags, plus every port's names, direction, role, Syl type, width, and packed range). Relative to its own folder, `sources` lists only `../vendor.sv`, `adapter.path` is `Bias.sv`, and `declaration.path` is `Bias.syl`, along with SHA-256 content hashes used as consistency checks.
+
+## Write the top cell and testbench
+
+Create `top.syl` to import `Bias` from `generated/Bias.syl` and place it inside `Top`.
 
 ```syl
-extern cell VendorSyncFifo<D_W: Domain, D_R: Domain>(
-    wclk: in Clock<D_W>,
-    rclk: in Clock<D_R>,
-    wdata: in UInt<8>,
-    wen: in Bit,
-    rdata: out UInt<8>,
-    ren: in Bit,
-    empty: out Bit,
-    full: out Bit,
-)
-```
-
-Instantiate it with `place` just like any Syl `cell`:
-
-```syl
-cell Top<D_W: Domain, D_R: Domain>(
-    wclk: in Clock<D_W>,
-    rclk: in Clock<D_R>,
-    wdata: in UInt<8>,
-    wen: in Bit,
-    ren: in Bit,
-    rdata: out UInt<8>,
-) {
-    signal empty: Bit
-    signal full: Bit
-    let fifo = place VendorSyncFifo(
-        wclk: wclk,
-        rclk: rclk,
-        wdata: wdata,
-        wen: wen,
-        rdata: rdata,
-        ren: ren,
-        empty: empty,
-        full: full,
-    )
-}
-```
-
-## Opaque Summaries (`schema_version = 1`)
-
-By default, `sylc` infers a conservative summary from the `extern cell` signature (`out` ports are assumed driven). For vendor IP that crosses clock domains or has specific combinational/sequential behavior, supply an **Opaque Summary** in JSON or TOML and register it in `syl.toml` under `[paths].opaque_summaries`.
-
-### TOML Example (`ip/vendor_fifo.toml`)
-
-```toml
-schema_version = 1
-
-[[modules]]
-name = "VendorSyncFifo"
-domain_behavior = "cdc_boundary"
-
-[[modules.cdc_crossings]]
-from_domain = "D_W"
-to_domain = "D_R"
-kind = "fifo_gray"
-```
-
-### JSON Example (`ip/vendor_fifo.json`)
-
-```json
-{
-  "schema_version": 1,
-  "modules": [
-    {
-      "name": "VendorSyncFifo",
-      "domain_behavior": "cdc_boundary",
-      "cdc_crossings": [
-        {
-          "from_domain": "D_W",
-          "to_domain": "D_R",
-          "kind": "fifo_gray"
-        }
-      ]
-    }
-  ]
-}
-```
-
-### Registering in `syl.toml` and Verifying
-
-Add the summary path to `syl.toml`:
-
-```toml
-[project]
-name = "ip_demo"
-
-[paths]
-workspace_roots = ["src"]
-opaque_summaries = ["ip/vendor_fifo.toml"]
-```
-
-Then run `sylc check --manifest syl.toml src/top.syl`. `sylc` loads the Opaque Summary at the VFS boundary and uses `domain_behavior` and `cdc_crossings` during CDC DRC.
-
-## Common Use Cases
-
-### Third-Party IP Cores
-
-```syl
-extern cell DDRController<D: Domain>(
+use generated.Bias.Bias
+cell Top<D: Domain>(
     clk: in Clock<D>,
-    addr: in UInt<32>,
-    data: inout UInt<64>,
-    ready: out Bit,
-)
+    rst: in Reset<D, Async, ActiveLow>,
+    x: in SInt<8>,
+    y: out SInt<8>,
+) {
+    let bias = place Bias<D>(clk: clk, rst_n: rst, x: x, result: y)
+}
 ```
 
-### Wrapping Legacy Verilog Modules
+Create `bench.sv` in the same directory to simulate `Top`.
 
-Declare the Verilog module's ports as an `extern cell`, instantiate it in Syl, and pass both the legacy `.v`/`.sv` files and `sylc emit` output to your synthesis or simulation tool.
+```verilog
+module tb;
+  reg clk=0, rst=0;
+  reg signed [7:0] x = -17;
+  wire signed [7:0] y;
+  Top dut(.*);
+  initial begin
+    #1 clk = 1; #1 if (y !== 0) $fatal(1,"bad reset");
+    clk = 0; rst=1;
+    #1 clk = 1; #1 if (y !== -19) $fatal(1,"bad signed value");
+    rst = 0; #1 if (y !== 0) $fatal(1,"asynchronous reset missing");
+    $display("PASS");
+  end
+endmodule
+```
 
-## Caveats
+Typecheck `top.syl` with `sylc check`.
 
-- Syl cannot inspect the internal logic of an `extern cell`.
-- Port names, widths, and directions in `extern cell` must match the underlying Verilog/SV module exactly; mismatches cause downstream synthesis or simulation failures.
+```bash
+sylc check top.syl
+```
+
+`sylc check` resolves `use generated.Bias.Bias`, checks that `clk` and `rst` share `Domain` `D` with `Reset<D, Async, ActiveLow>`, and verifies `SInt<8>` on `x` and `y`.
+
+## Build, lint, and simulate
+
+Run `sylc build` with `--binding generated/Bias.json` to link the external RTL into a self-contained `rtl` directory.
+
+```bash
+sylc build --top Top top.syl --binding generated/Bias.json --out-dir rtl --source-map rtl/map.json --json
+```
+
+`sylc build` checks every binding hash and input path before writing outputs. It prints the JSON report to stdout and writes `external.0.sv` (from `vendor.sv`), `external.1.sv` (from `generated/Bias.sv`), `Top.sv`, `filelist.f`, `interface.md`, `report.json`, and `map.json` into `rtl`. In the report, `filelist` lists `external.0.sv`, `external.1.sv`, and `Top.sv`, and `bindings` is an array containing an entry with `cell` set to `Bias` and `sources` listing `external.0.sv` and `external.1.sv`. See [SystemVerilog emission](/docs/how-to/systemverilog-emission) for details on emitted RTL and source maps.
+
+Lint the staged bundle with `verilator`, then simulate `bench.sv` with `iverilog` and `vvp`.
+
+```bash
+(cd rtl && verilator --lint-only --sv --top-module Top -f filelist.f)
+(cd rtl && iverilog -g2012 -s tb -o test -f filelist.f ../bench.sv && vvp test)
+```
+
+`verilator` exits with status `0`, and `vvp test` prints `PASS`. The testbench checks reset and signed arithmetic under a stall-free clock. At the first rising edge of `clk`, low `rst` holds `y` at `0`. Next, `rst` rises to `1` with `x` set to `-17`. Because the clock runs without a stall gate and `ENABLE` stays `1'b1`, the rising edge latches `signal + W'(BIAS)`, adding `-17` and sign-extended 8-bit `-2` to drive `y` to `-19`. Dropping `rst` to `0` while `clk` stays high clears `y` immediately to `0`, confirming asynchronous active-low reset.
+
+## Synthesize and inspect the report
+
+Synthesize the linked design with `sylc synth` and read back the stored report with `sylc report`.
+
+```bash
+sylc synth --top Top top.syl --binding generated/Bias.json --out-dir mapped
+sylc report mapped --json
+```
+
+`sylc synth` runs `yosys` inside a separate temporary workspace and publishes the final files, including `mapped/report.json`, into `mapped`. Because reading the saved report with `sylc report mapped --json` is standalone, it remains readable even if `vendor.sv` later moves. In the JSON output, `synthesis.resources.ff` equals `8`, matching the 8-bit `result` register. See [Verilator and Yosys](/docs/how-to/verilator-and-yosys) for synthesis options.
+
+## Exercise stale-source detection and regeneration
+
+You can verify stale-binding detection without permanently changing vendor IP. Content hashes act as consistency checks, so even adding one newline to `vendor.sv`, `generated/Bias.syl`, or `generated/Bias.sv` causes both `sylc import-sv --check` and `sylc build` to fail with `E_IMPORT_SV` containing `stale binding` and `missing or modified file` followed by the modified path, and `sylc build` writes no outputs.
+
+When only `vendor.sv` changed and the generated files remain intact, re-running the original `sylc import-sv` command without `--check` regenerates `generated/Bias.syl`, `generated/Bias.sv`, and `generated/Bias.json`. If `generated/Bias.syl` or `generated/Bias.sv` was deliberately edited, `sylc import-sv` refuses to overwrite the modified files. In that case, preserve your edits and restore the original generated files first, or regenerate into a new empty output directory and update your imports and `--binding` path to match. Re-run `--check` to confirm exit status `0`, then rebuild.
+
+The SHA-256 content hashes in `Bias.json` detect accidental edits and stale artifacts during local and CI builds. Treat them as a build consistency check. Use separate tooling for security or provenance verification.
+
+## Importer rules and manual extern cells
+
+Writing an `extern cell` manually lets `sylc check` typecheck a signature when you compile SystemVerilog files externally. Running `sylc import-sv` adds `verilator` elaboration, a checked adapter, and the `CELL.json` manifest required by `sylc build` and `sylc synth`. Every reachable imported `extern cell` requires a `--binding` flag matching the exact `.syl` file loaded by Syl.
+
+Keep these importer constraints in mind.
+
+- One concrete SystemVerilog module is imported per `sylc import-sv` call. Pass all required `.sv` files explicitly in compilation order. Include search paths and SystemVerilog type parameters are unsupported.
+- `--name` defaults to `Syl_` followed by the `--top` name and must be a valid Syl identifier distinct from `--top` and every Syl port. Reserved SystemVerilog words are escaped in `CELL.sv`.
+- `--param NAME=INTEGER` accepts signed or unsigned 64-bit decimals. Unpacked array parameters, widths above 64 bits, and values that change at the elaborated SV width are rejected with `E_IMPORT_SV`.
+- Packed unsigned 1-bit ports map to `Bit`, wider unsigned ports map to `UInt<W>`, and signed ports map to `SInt<W>`. Unpacked `in` and `out` arrays flatten to `[L] T` using ascending indices with the rightmost dimension fastest and lane `0` at the LSB. Unpacked `inout` ports are rejected, so expose bidirectional buses as packed vectors.
+- `--reset` and `--domain` require `--clock`, and clock and reset must be distinct 1-bit unsigned packed inputs. `sylc import-sv` checks top-module event edges through `verilator`, including generated blocks, while you declare synchronous polarity and forwarded signal roles.
+- Binding manifests enforce strict schemas that refuse unknown metadata fields, and `sylc report` rejects invalid relative paths such as parent-directory escapes in the `sources` field of any entry in the `bindings` array.
+
+## Debugging tips
+
+When `sylc import-sv` fails with `E_IMPORT_SV`, inspect the reported identifier or value. Syl keywords such as `signal` require `--port SV=SYL`, and module collisions require `--name`. Parameter errors print the elaborated value and width so you can check whether a narrow signed parameter like `BIAS` (4-bit signed, `-8` to `7`) overflowed. Control port errors indicate a non-scalar, signed, or mismatched clock or reset edge.
+
+When `sylc build` fails with `E_BUILD`, check the binding inputs. A `loaded Syl declaration` error means `top.syl` imported a copied `.syl` file from another path. A `conflicting SV compilation orders` error means two bindings list shared `.sv` files in opposite orders, fixed by passing shared files in one order to every `sylc import-sv` call. Missing, duplicate, or unused `--binding` flags and outputs targeting any binding input are rejected before writing.
+
+For RTL or simulation issues, inspect `rtl/filelist.f`, `rtl/external.0.sv`, `rtl/external.1.sv`, and `rtl/Top.sv` to check port connections and sized parameter literals. Use `rtl/map.json` (and optionally `--source-comments` on `sylc build`) to trace emitted names in `Top.sv` to lines in `top.syl`, and verify register counts in `sylc report mapped --json`.

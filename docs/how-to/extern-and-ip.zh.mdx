@@ -1,126 +1,169 @@
 ---
 title: 外部模块与 IP 集成
-description: 在 Syl 中使用 extern cell、JSON/TOML Opaque Summary（schema_version = 1）、domain_behavior 与 cdc_crossings 集成外部 IP 核。
+description: 使用 sylc import-sv 导入保持原样的 SystemVerilog 模块，通过 sylc build 链接，并使用 Icarus Verilog 仿真与 Yosys 综合。
 ---
 
-Syl 通过 `extern cell` 声明与 **Opaque Summary（不透明摘要）** 元数据文件，与现有的 Verilog/SystemVerilog IP 核及预编译厂商宏无缝协同工作。
+硬件工程常常需要集成必须保持原样的第三方 SystemVerilog RTL。手工编写外部接口签名容易引发位宽不匹配、符号属性错误、复位极性相反，以及各工具之间文件列表不一致的问题。
 
-## 声明 `extern cell`
+在 `syllang/syl` 的 `d5d5d7a` 版本中，`sylc import-sv` 会通过 `verilator` 展开单个具体 SystemVerilog 模块，并生成带类型的 Syl `extern cell` 声明、SystemVerilog 适配器模块，以及供 `sylc build` 和 `sylc synth` 校验的 JSON 绑定清单。
 
-`extern cell` 仅声明外部模块的端口签名，不包含实现体：
+请在空目录中开始操作，并确保 `sylc` 与 `verilator` 位于 `PATH` 中。导入步骤必须安装 `verilator`，后续验证步骤还会使用 `iverilog`、`vvp` 和 `yosys`。由于 `sylc import-sv` 不会生成原生的 Syl 仿真模型，功能验证需要在 SystemVerilog 仿真器中针对输出的 RTL 包执行。
+
+## 创建第三方模块
+
+将下面的 SystemVerilog 代码保存为 `vendor.sv`，除本指南后文的可选练习外，其余步骤中保持其内容不变。
+
+```verilog
+module Vendor #(
+  parameter int W = 6,
+  parameter signed [3:0] BIAS = -1,
+  parameter bit ENABLE = 1'b1
+) (
+  input wire clk, input wire rst_n,
+  input logic signed [W-1:0] signal,
+  output logic signed [W-1:0] result
+);
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) result <= '0;
+    else if (ENABLE) result <= signal + W'(BIAS);
+  end
+endmodule
+```
+
+`Vendor` 在 `ENABLE` 为高电平时于每个 `clk` 上升沿寄存一次有符号偏置加法，并在 `rst_n` 为低电平时异步清零 `result`。由于输入端口 `signal` 是 Syl 关键字，导入步骤需要对其进行重命名。
+
+## 导入模块并校验绑定
+
+运行 `sylc import-sv`，将 `W` 和 `BIAS` 特化为具体值，把时钟与复位绑定到共享的 `Domain`，并将生成的文件输出到 `generated` 目录。
+
+```bash
+sylc import-sv vendor.sv --top Vendor --name Bias --out-dir generated --param W=8 --param BIAS=-2 --port signal=x --domain D --clock clk --reset rst_n:async-low
+```
+
+各个命令行选项分别控制接口边界的不同部分。
+
+- `--top Vendor` 使用未经转义的原始名称指定目标 SystemVerilog 模块。
+- `--name Bias` 同时设定 Syl `extern cell` 名称与适配器模块名称。
+- `--out-dir generated` 指定 `Bias.syl`、`Bias.sv` 和 `Bias.json` 的输出目录。
+- `--param W=8` 与 `--param BIAS=-2` 特化这两个整型参数，同时保留 `ENABLE` 的默认值 `1'b1`。
+- `--port signal=x` 在 Syl 与适配器边界将 SystemVerilog 的 `signal` 端口重命名为 `x`。
+- `--domain D`、`--clock clk` 与 `--reset rst_n:async-low` 将控制端口类型分别设为 `Clock<D>` 与 `Reset<D, Async, ActiveLow>`。
+
+加上 `--check` 再次执行同一命令，校验生成文件与记录的内容哈希是否一致。该模式可能会使用临时文件，同时保持已生成的文件不变。
+
+```bash
+sylc import-sv vendor.sv --top Vendor --name Bias --out-dir generated --param W=8 --param BIAS=-2 --port signal=x --domain D --clock clk --reset rst_n:async-low --check
+```
+
+当所有生成产物与 `vendor.sv` 一致时，该命令会以退出码 `0` 结束且无输出。
+
+## 检查生成的文件
+
+在编写 Syl 代码之前，先检查 `generated/Bias.syl`、`generated/Bias.sv` 和 `generated/Bias.json`。
+
+`generated/Bias.syl` 顶部包含自动生成提示与规范 ABI 的 SHA-256 哈希注释，随后声明 `extern cell Bias<D: Domain>`，其中 `clk` 为 `in Clock<D>`，`rst_n` 为 `in Reset<D, Async, ActiveLow>`，`x` 为 `in SInt<8>`，`result` 为 `out SInt<8>`。
+
+`generated/Bias.sv` 带有相同的头部注释，并定义包含 `input wire clk`、`input wire rst_n`、`input wire signed [7:0] x` 和 `output wire signed [7:0] result` 的 `module Bias`。模块内部将 `Vendor` 例化为 `syl$ip`，使用显式带位宽字面量覆写 `.W(32'sh8)` 与 `.BIAS(4'she)`，保留未覆写的 `ENABLE` 默认值，并将 `.signal(x)` 与 `clk`、`rst_n`、`result` 一并连接。由于 Syl 标识符不允许包含 `$`，`syl$ip` 不会与任何端口名冲突。
+
+`generated/Bias.json` 记录了完整的规范 ABI（包括模块名、单元名、时钟域、全部三个参数的位宽、符号属性、十进制字符串值、SystemVerilog 字面量与覆写标记，以及每个端口的名称、方向、角色、Syl 类型、位宽与打包范围）。相对于其所在目录，`sources` 仅列出 `../vendor.sv`，`adapter.path` 为 `Bias.sv`，`declaration.path` 为 `Bias.syl`，同时保存用于一致性校验的 SHA-256 内容哈希。
+
+## 编写顶层单元与测试平台
+
+创建 `top.syl`，从 `generated/Bias.syl` 引入 `Bias` 并在 `Top` 中例化。
 
 ```syl
-extern cell VendorSyncFifo<D_W: Domain, D_R: Domain>(
-    wclk: in Clock<D_W>,
-    rclk: in Clock<D_R>,
-    wdata: in UInt<8>,
-    wen: in Bit,
-    rdata: out UInt<8>,
-    ren: in Bit,
-    empty: out Bit,
-    full: out Bit,
-)
-```
-
-使用 `place` 实例化外部模块，方式与普通 Syl `cell` 完全一致：
-
-```syl
-cell Top<D_W: Domain, D_R: Domain>(
-    wclk: in Clock<D_W>,
-    rclk: in Clock<D_R>,
-    wdata: in UInt<8>,
-    wen: in Bit,
-    ren: in Bit,
-    rdata: out UInt<8>,
-) {
-    signal empty: Bit
-    signal full: Bit
-    let fifo = place VendorSyncFifo(
-        wclk: wclk,
-        rclk: rclk,
-        wdata: wdata,
-        wen: wen,
-        rdata: rdata,
-        ren: ren,
-        empty: empty,
-        full: full,
-    )
-}
-```
-
-## Opaque Summary（`schema_version = 1`）
-
-默认情况下，`sylc` 会根据 `extern cell` 签名推断保守摘要（默认 `out` 端口均被驱动）。对于跨时钟域 IP 或具有特定组合/时序行为的模块，请编写 JSON 或 TOML 格式的 **Opaque Summary**，并在 `syl.toml` 的 `[paths].opaque_summaries` 中注册。
-
-### TOML 示例（`ip/vendor_fifo.toml`）
-
-```toml
-schema_version = 1
-
-[[modules]]
-name = "VendorSyncFifo"
-domain_behavior = "cdc_boundary"
-
-[[modules.cdc_crossings]]
-from_domain = "D_W"
-to_domain = "D_R"
-kind = "fifo_gray"
-```
-
-### JSON 示例（`ip/vendor_fifo.json`）
-
-```json
-{
-  "schema_version": 1,
-  "modules": [
-    {
-      "name": "VendorSyncFifo",
-      "domain_behavior": "cdc_boundary",
-      "cdc_crossings": [
-        {
-          "from_domain": "D_W",
-          "to_domain": "D_R",
-          "kind": "fifo_gray"
-        }
-      ]
-    }
-  ]
-}
-```
-
-### 在 `syl.toml` 中注册并实测
-
-将摘要文件路径加入 `syl.toml`：
-
-```toml
-[project]
-name = "ip_demo"
-
-[paths]
-workspace_roots = ["src"]
-opaque_summaries = ["ip/vendor_fifo.toml"]
-```
-
-随后运行 `sylc check --manifest syl.toml src/top.syl`。`sylc` 会在 VFS 边界加载该摘要，并在 CDC DRC 阶段使用 `domain_behavior` 与 `cdc_crossings` 进行跨时钟域检查。
-
-## 常见使用场景
-
-### 第三方 IP 核
-
-```syl
-extern cell DDRController<D: Domain>(
+use generated.Bias.Bias
+cell Top<D: Domain>(
     clk: in Clock<D>,
-    addr: in UInt<32>,
-    data: inout UInt<64>,
-    ready: out Bit,
-)
+    rst: in Reset<D, Async, ActiveLow>,
+    x: in SInt<8>,
+    y: out SInt<8>,
+) {
+    let bias = place Bias<D>(clk: clk, rst_n: rst, x: x, result: y)
+}
 ```
 
-### 包装既有 Verilog 模块
+在同一目录下创建 `bench.sv` 用于仿真 `Top`。
 
-将既有 Verilog 模块的端口声明为 `extern cell`，在 Syl 中实例化；综合或仿真时，将原 `.v`/`.sv` 文件与 `sylc emit` 的输出一并交给下游工具即可。
+```verilog
+module tb;
+  reg clk=0, rst=0;
+  reg signed [7:0] x = -17;
+  wire signed [7:0] y;
+  Top dut(.*);
+  initial begin
+    #1 clk = 1; #1 if (y !== 0) $fatal(1,"bad reset");
+    clk = 0; rst=1;
+    #1 clk = 1; #1 if (y !== -19) $fatal(1,"bad signed value");
+    rst = 0; #1 if (y !== 0) $fatal(1,"asynchronous reset missing");
+    $display("PASS");
+  end
+endmodule
+```
 
-## 注意事项
+使用 `sylc check` 对 `top.syl` 进行类型检查。
 
-- 外部模块的实现不在 Syl 中，编译器无法检查其内部逻辑。
-- `extern cell` 的端口名、位宽与方向必须与实际 Verilog/SV 模块严格一致，否则会导致综合报错或仿真失败。
+```bash
+sylc check top.syl
+```
+
+`sylc check` 会解析 `use generated.Bias.Bias`，确认 `clk` 和 `rst` 在 `Reset<D, Async, ActiveLow>` 下共享 `Domain` 参数 `D`，并校验 `x` 和 `y` 均为 `SInt<8>`。
+
+## 构建、Lint 与仿真
+
+运行 `sylc build` 并传入 `--binding generated/Bias.json`，将外部 RTL 链接到自包含的 `rtl` 目录中。
+
+```bash
+sylc build --top Top top.syl --binding generated/Bias.json --out-dir rtl --source-map rtl/map.json --json
+```
+
+`sylc build` 在写入任何输出前都会校验所有绑定哈希与输入路径。执行成功后，它会向标准输出打印 JSON 报告，并在 `rtl` 目录下写入 `external.0.sv`（复制自 `vendor.sv`）、`external.1.sv`（复制自 `generated/Bias.sv`）、`Top.sv`、`filelist.f`、`interface.md`、`report.json` 和 `map.json`。在报告中，`filelist` 按顺序列出 `external.0.sv`、`external.1.sv` 与 `Top.sv`，`bindings` 是一个数组，其中包含一项 `cell` 为 `Bias` 且 `sources` 列出 `external.0.sv` 与 `external.1.sv` 的条目。有关输出 RTL 与源码映射的详情，请参阅[SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)。
+
+使用 `verilator` 对暂存包执行 Lint 检查，随后用 `iverilog` 和 `vvp` 编译并运行 `bench.sv`。
+
+```bash
+(cd rtl && verilator --lint-only --sv --top-module Top -f filelist.f)
+(cd rtl && iverilog -g2012 -s tb -o test -f filelist.f ../bench.sv && vvp test)
+```
+
+`verilator` 会以退出码 `0` 完成检查，`vvp test` 会输出 `PASS`。测试平台验证了无停顿时钟下的复位行为与有符号算术运算。在第一个 `clk` 上升沿，低电平 `rst` 使 `y` 保持为 `0`。下一周期 `rst` 拉高为 `1` 且 `x` 为 `-17`。由于时钟持续推进且没有停顿门控，同时 `ENABLE` 保持 `1'b1`，上升沿锁存 `signal + W'(BIAS)`，将 `-17` 与符号扩展为 8 位的 `-2` 相加并在 `y` 上输出 `-19`。随后在 `clk` 保持高电平时将 `rst` 拉低为 `0`，`y` 立即清零为 `0`，验证了异步低电平有效复位路径。
+
+## 综合并查看报告
+
+使用 `sylc synth` 综合已链接的设计，并通过 `sylc report` 读取保存的报告。
+
+```bash
+sylc synth --top Top top.syl --binding generated/Bias.json --out-dir mapped
+sylc report mapped --json
+```
+
+`sylc synth` 会在独立的临时工作目录中运行 `yosys`，然后将包括 `mapped/report.json` 在内的最终文件发布到 `mapped`。由于通过 `sylc report mapped --json` 读取已保存的报告是独立进行的，即使 `vendor.sv` 之后移动了位置，该报告依然可以正常读取。在 JSON 输出中，`synthesis.resources.ff` 等于 `8`，与 8 位 `result` 寄存器一致。更多综合选项请参阅[Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。
+
+## 练习过期源文件检测与重新生成
+
+你可以在不永久改动第三方 IP 的前提下验证过期绑定检测机制。内容哈希用于一致性校验，哪怕仅向 `vendor.sv`、`generated/Bias.syl` 或 `generated/Bias.sv` 追加一个换行符，`sylc import-sv --check` 与 `sylc build` 都会以 `E_IMPORT_SV` 失败，诊断信息包含 `stale binding` 以及后接对应文件路径的 `missing or modified file`，同时 `sylc build` 不会写入任何输出文件。
+
+当仅修改了 `vendor.sv` 且生成文件保持原样时，去掉 `--check` 重新执行原始 `sylc import-sv` 命令即可重新生成 `generated/Bias.syl`、`generated/Bias.sv` 和 `generated/Bias.json`。如果手工编辑过 `generated/Bias.syl` 或 `generated/Bias.sv`，`sylc import-sv` 会拒绝覆盖这些已修改的文件。遇到这种情况时，请先保留你的改动并恢复原始生成文件，或者改用一个新的空输出目录重新生成，并相应更新代码中的导入路径与 `--binding` 路径。随后再次运行 `--check` 确认退出码为 `0`，再重新构建即可。
+
+`Bias.json` 中记录的 SHA-256 内容哈希用于在本地与 CI 构建期间检测意外修改和过期产物。请将其视为构建一致性检查机制。安全审计或来源可信验证需要使用独立工具完成。
+
+## 导入器规则与手工 `extern cell`
+
+当你仅希望用 `sylc check` 对接口签名做类型检查并在外部自行编译 SystemVerilog 文件时，可以手工编写 `extern cell`。使用 `sylc import-sv` 则会补充 `verilator` 展开、经过校验的适配器以及 `sylc build` 与 `sylc synth` 所需的 `CELL.json` 清单。每个可达的已导入 `extern cell` 都必须提供 `--binding` 参数，并且指向生成 Syl 所加载的同一个 `.syl` 文件的清单。
+
+集成外部 RTL 时请留意以下导入器约束。
+
+- 每次调用 `sylc import-sv` 只导入一个具体 SystemVerilog 模块。请在命令行上按编译顺序显式列出所有必需的 `.sv` 文件。导入器不支持头文件搜索路径与 SystemVerilog 类型参数。
+- `--name` 默认取 `Syl_` 拼接 `--top` 名称，且必须是合法的 Syl 标识符，并区别于 `--top` 以及所有 Syl 端口名。SystemVerilog 保留字会在 `CELL.sv` 中自动转义。
+- `--param NAME=INTEGER` 接受 64 位有符号或无符号十进制整数。非打包数组参数、位宽超过 64 位的参数，以及按声明位宽展开后数值发生变化的覆写都会以 `E_IMPORT_SV` 报错拒绝。
+- 1 位打包无符号端口映射为 `Bit`，多位无符号端口映射为 `UInt<W>`，有符号端口映射为 `SInt<W>`。非打包的 `in` 和 `out` 数组会展平为 `[L] T`，采用索引升序、最右侧维度变化最快、第 `0` 通道位于最低有效位的布局。导入器拒绝非打包 `inout` 端口，因此双向总线需要以打包向量形式暴露。
+- `--reset` 与 `--domain` 必须配合 `--clock` 使用，且时钟与复位必须是互不相同的 1 位无符号打包输入。`sylc import-sv` 会通过 `verilator` 检查顶层模块的事件边沿（包含 generate 块），同时由你显式声明同步复位极性与转发信号角色。
+- 绑定清单采用严格模式并拒绝未知元数据字段，`sylc report` 也会拒绝 `bindings` 数组中任意条目的 `sources` 字段包含上级目录逃逸等非法相对路径的报告。
+
+## 调试提示
+
+当 `sylc import-sv` 报 `E_IMPORT_SV` 时，先检查报错中的标识符或数值。遇到 `signal` 这类 Syl 关键字需要添加 `--port SV=SYL`，遇到模块同名冲突需要指定 `--name`。参数错误会打印展开后的实际值与位宽，方便排查 `BIAS`（4 位有符号，范围 `-8` 到 `7`）这类窄位宽参数是否发生溢出。控制端口错误通常表示时钟或复位端口位宽不为 1、带符号或事件边沿不匹配。
+
+当 `sylc build` 报 `E_BUILD` 时，重点核对绑定输入。出现 `loaded Syl declaration` 错误说明 `top.syl` 引入了复制到其他路径下的 `.syl` 文件。出现 `conflicting SV compilation orders` 错误说明两个绑定按相反顺序列出了共享的 `.sv` 文件，只需在每次 `sylc import-sv` 调用中保持共享文件顺序一致即可解决。缺失、重复或未使用的 `--binding` 参数，以及指向任意绑定输入文件的输出路径，都会在写盘前被拒绝。
+
+遇到 RTL 或仿真异常时，直接检查 `rtl/filelist.f`、`rtl/external.0.sv`、`rtl/external.1.sv` 和 `rtl/Top.sv` 中的端口连接与带位宽参数字面量。结合 `rtl/map.json`（以及 `sylc build` 可选的 `--source-comments` 选项）将 `Top.sv` 中的输出标识符回溯到 `top.syl` 的对应行，并用 `sylc report mapped --json` 核对综合寄存器数量。

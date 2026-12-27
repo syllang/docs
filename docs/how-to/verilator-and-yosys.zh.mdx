@@ -1,99 +1,199 @@
 ---
-title: Verilator 与 Yosys 验证
-description: 使用 scripts/check_std_sim.sh、编写 C++17 Verilator 周期级仿真 testbench，并通过 Yosys 进行综合验证。
+title: Verilator 与 Yosys
+description: 使用 Verilator 执行静态 lint，使用 Yosys 检查网表，通过 sylc build 打包 RTL 产物，通过 sylc synth 综合参数变体，并通过 sylc report 对比硬件报告。
 ---
 
-Verilator 用 C++ 测试台运行生成的 SystemVerilog，Yosys 检查综合与资源推断。若要在展开后的设计上直接使用四态激励、按种子运行 CPU/GPU 批处理或回放断言，可使用[原生仿真](/zh/docs/how-to/native-simulation)。
+生成语法正确的 SystemVerilog 只是硬件验证流程中的一个检查点。工程团队还需要独立的静态 lint、网表展开检查、可复现的 RTL 交付包，以及不同参数配置之间的定量综合对比，同时严格区分纯逻辑综合估算与物理布局布线结果。
 
-## 运行标准库验证套件（`scripts/check_std_sim.sh`）
+本文基于 `syllang/syl` 公开源码修订版 `d5d5d7a`，完整演示 `sylc emit`、`sylc build`、`sylc synth` 与 `sylc report` 的外部工具工作流。所有命令均可从空白工作目录复现。关于源码映射、命名消歧与 `place` 层级细节，请参阅[SystemVerilog 发射](/zh/docs/how-to/systemverilog-emission)。关于使用 `--binding` 链接外部 SystemVerilog 模块，请参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)。
 
-Syl 仓库自带 `scripts/check_std_sim.sh`，用于端到端验证所有 `std.*` 模块：
+## 必需的已安装工具
 
-```bash
-./scripts/check_std_sim.sh
-```
-
-该脚本自动完成以下三步：
-1. 调用 `sylc emit --out-dir ... --filelist ...` 发射 SystemVerilog。
-2. 编译 C++17 Verilator 仿真可执行文件并逐周期断言输出。
-3. 运行 Yosys 综合检查（`proc; memory; check -assert; stat`）。
-
-## 编写 C++17 Verilator Testbench
-
-首先发射 SystemVerilog 与按依赖排序的 `filelist.f`：
+在执行下文命令前，请先确保 `PATH` 中已安装 `sylc`、`verilator` 与 `yosys`。仅当搭配 `ice40` 板级清单运行 `sylc synth --place-route` 时，才需要额外安装 `nextpnr-ice40`。在当前终端中确认 `verilator` 与 `yosys` 可用。
 
 ```bash
-sylc emit --std-root examples/std --out-dir build/sv --source-comments src/counter.syl
+verilator --version
+yosys -V
 ```
 
-随后编写 C++17 Verilator 驱动（`tb_counter.cpp`）：
+当 `PATH` 中缺少 `yosys` 时，`sylc synth` 会在写出任何产物前报告工具缺失错误，同时完好保留 Syl 源文件以及先前成功生成的 `build/report.json`。
 
-```cpp
-#include "VCounter.h"
-#include "verilated.h"
-#include <cassert>
+## 创建示例设计
 
-int main(int argc, char** argv) {
-    Verilated::commandArgs(argc, argv);
-    auto* dut = new VCounter;
+在空白目录中新建文件 `counter.syl`，并保存以下硬件设计。
 
-    auto tick = [&]() {
-        dut->clk = 0; dut->eval();
-        dut->clk = 1; dut->eval();
-    };
+```syl
+cell Counter<W: nat, D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    enable: in Bit,
+    clear: in Bit,
+) -> value: UInt<W> {
+    reg count: UInt<W> reset(rst, 0)
 
-    // 复位
-    dut->rst = 1; dut->en = 0;
-    tick();
-    assert(dut->count == 0);
+    signal count_next: UInt<W> :=
+        select priority {
+            clear => 0,
+            enable => count + 1,
+            default => count,
+        }
 
-    // 计数 5 个周期
-    dut->rst = 0; dut->en = 1;
-    for (int i = 1; i <= 5; ++i) {
-        tick();
-        assert(dut->count == i);
-    }
+    next count := count_next
+    value := count
+}
 
-    delete dut;
-    return 0;
+cell CounterPair<W: nat = 16, D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    enable_left: in Bit,
+    enable_right: in Bit,
+    clear: in Bit,
+) -> sum: UInt<W> {
+    signal left: UInt<W> :=
+        place Counter<W, D>(
+            clk: clk,
+            rst: rst,
+            enable: enable_left,
+            clear: clear,
+        )
+
+    signal right: UInt<W> :=
+        place Counter<W, D>(
+            clk: clk,
+            rst: rst,
+            enable: enable_right,
+            clear: clear,
+        )
+
+    sum := left + right
 }
 ```
 
-使用 Verilator 编译并运行：
+`CounterPair` 的默认位宽 `W` 为 `16`，内部实例化两个 `Counter<W, D>` 单元（每个单元包含一个 `W` 位寄存器）并将两者输出相加。调整 `W` 可以直接观测综合后触发器与组合逻辑资源的变化幅度。
+
+## 发射 RTL、读取文件列表与独立工具检查
+
+先检查 `counter.syl`，并将拆分后的 SystemVerilog 文件发射到 `rtl` 目录。
 
 ```bash
-verilator --cc --exe --build -j 0 -Wall -CFLAGS "-std=c++17" \
-  -f build/sv/filelist.f tb_counter.cpp --top-module Counter
-./obj_dir/VCounter
+sylc check counter.syl
+sylc emit counter.syl --top CounterPair --out-dir rtl --source-comments
 ```
 
-## 使用 Yosys 进行综合验证
+在把文件交给外部工具前先查看 `rtl/filelist.f`，其中记录了准确的依赖顺序。
 
-以批处理模式运行 Yosys，检查是否存在意外锁存器（latch）、未驱动线网或不可综合的存储器：
+```text
+Counter.sv
+CounterPair.sv
+```
+
+在 `rtl` 目录中直接使用 `filelist.f` 运行独立的 Verilator lint 检查。
 
 ```bash
-yosys -p "read_verilog -sv build/sv/*.sv; hierarchy -top Counter; proc; memory; check -assert; stat"
+(cd rtl && verilator --lint-only --sv --top-module CounterPair -f filelist.f)
 ```
 
-- `proc`：将 `always_ff` / `always_comb` 过程块降级为网表触发器与多路选择器。
-- `memory`：将 `mem` 阵列降级为可综合存储单元。
-- `check -assert`：若存在组合环路、锁存器或未驱动线网则立即报错退出。
-- `stat`：输出触发器、逻辑门与存储器单元统计信息，用于面积跟踪。
-
-## 在 Verilator 中开启波形跟踪（VCD）
-
-添加 `--trace` 参数即可生成 `.vcd` 波形文件，供 GTKWave 或 Surfer 查看：
+随后在 `rtl` 目录中按 `rtl/filelist.f` 的相同顺序手动执行 Yosys 检查。
 
 ```bash
-verilator --cc --exe --build --trace -j 0 -Wall -CFLAGS "-std=c++17" \
-  -f build/sv/filelist.f tb_counter.cpp --top-module Counter
+(cd rtl && yosys -p 'read_verilog -sv Counter.sv CounterPair.sv; hierarchy -check -top CounterPair; proc; check -assert')
 ```
 
-## Verilator 与 Yosys 常见报错排查
+这条 Yosys 命令中的每个阶段都有明确作用。`read_verilog -sv Counter.sv CounterPair.sv` 按依赖顺序读入两个模块。`hierarchy -check -top CounterPair` 按默认参数 `W=16` 展开 `CounterPair` 并检查模块层次，但子单元端口位宽不匹配可能仅发出警告并自动调整位宽。`proc` 将过程块降级为寄存器与多路选择器。`check -assert` 会在存在组合环路或驱动冲突等问题时失败。由于 `proc; check -assert` 允许推断出的锁存器通过，若需拦截锁存器，可在 `proc` 之后加上 `select -assert-none t:$dlatch t:$adlatch t:$dlatchsr`。对于无误的 `counter.syl` 输出，Verilator 与 Yosys 均以状态码 `0` 退出。
 
-| 工具 | 报错 / 警告 | 原因与解决方法 |
+## 使用 `sylc build` 打包 RTL 交付产物
+
+需要将 RTL 交付给下游脚本或文档流程时，使用 `sylc build` 一次性发布按依赖排序的 RTL 包、接口文档以及版本 `1` 的报告文件。
+
+```bash
+sylc build counter.syl --top CounterPair --out-dir build
+```
+
+`sylc build` 在正式写出前会对所有产物执行预检，拒绝覆盖非常规文件并保护输入源码。发布的 `build` 目录包含 `Counter.sv`、`CounterPair.sv`、`filelist.f`、`interface.md` 与 `report.json`。追加 `--json` 可将 `report.json` 直接输出到标准输出，追加 `--source-map PATH` 与 `--source-comments` 可附带源码回溯信息，追加一个或多个 `--binding PATH` 可链接可达的 `extern cell` 模块（详见[外部单元与 IP](/zh/docs/how-to/extern-and-ip)）。由于 `sylc build` 仅生成 RTL 且不调用 Yosys，其文本摘要会明确提示 `Synthesis and timing unavailable for an RTL-only build.`。
+
+当设计包含基于文件的存储器初始化镜像时，`sylc build` 会将这些镜像文件复制到输出产物包中并在 `report.json` 的 `memory_images` 字段中登记，为空时则省略 `memory_images`。在 `sylc synth` 阶段，编译器在启动 Yosys 前仅对活跃的特化存储器镜像进行规范化处理。`filelist.f` 与生成的 `synth.ys` 均采用产物目录内部的相对路径，即使输出目录路径包含空格或标点符号，整个构建包也能在不同工作目录之间可移植地复现。`CounterPair` 不包含任何 RTL 存储器阵列，存储器比特数为 `0`。
+
+## 综合不同位宽变体并对比报告
+
+使用 `sylc synth` 可以特化顶层参数、运行可复现的 Yosys 脚本、与 Syl 原生特化器交叉核对端口位宽，并将映射后的原语计数写入 `report.json`。在 `generic` 目标上分别以 `W=8` 与 `W=16` 综合 `CounterPair`。
+
+```bash
+sylc synth counter.syl --top CounterPair --param W=8 --target generic --out-dir width8 --json
+```
+
+```bash
+sylc synth counter.syl --top CounterPair --param W=16 --target generic --out-dir width16 --json
+```
+
+使用 `sylc report` 将 `width16` 报告与 `width8` 报告进行对比。
+
+```bash
+sylc report width16 --compare width8 --json
+```
+
+在 `width8` 与 `width16` 目录中，`sylc synth` 会写出 `Counter.sv`、`CounterPair.sv`、`filelist.f`、`interface.md`、`synth.ys`、`rtl.json`、`rtl-path.txt`、`netlist.json`、`yosys.log` 与 `report.json`。在调用 Yosys 前，`sylc synth` 会先运行 Syl 原生特化器，确保非法参数覆写在启动外部工具前即被拦截。生成的 `synth.ys` 依次执行 `read_verilog -sv`、将所有 `--param` 覆写合并为单条带多个 `-set` 参数对的 `chparam`、`hierarchy -check -simcheck -top CounterPair`、`proc`、`flatten`、`tribuf -logic`、`opt`、通过 `select -assert-none t:$dlatch t:$adlatch t:$dlatchsr` 断言零锁存器、`check -assert`、写出映射前网表 `rtl.json` 与 `rtl-path.txt`（`ltp -noff`），再运行所选目标的工艺映射、再次执行 `check -assert` 并写出 `netlist.json`。随后 `sylc` 核对映射前 `rtl.json` 中的端口位宽与原生特化结果一致，再发布 `report.json`。
+
+`sylc report` 将已保存的报告视作纯数据读取。读取 `width16` 或 `width16/report.json` 不会重新加载 `counter.syl`、不会启动外部工具，也不会访问报告中记录的任何路径。它会校验版本 `1` 结构并验证 `resources` 汇总与 `cells` 计数一致。使用 `--compare` 时，`sylc report` 会针对具有相同顶层、规范路径、综合目标与板级映射器的两份综合报告，计算带符号的资源差值（当前报告减去先前报告），其 JSON 输出会平铺当前报告字段，并附加包含这些差值以及先前报告参数与版本的 `delta` 对象。
+
+下表给出在本地 `Yosys 0.66` 环境下对 `--target generic` 实测得到的一组验证示例数据。这些数据仅作示例参考，具体的 LUT 数量与单元拆分会随已安装的 Yosys 版本变化。
+
+| 指标 | `width8`（`W=8`） | `width16`（`W=16`） | `width16` 减 `width8` |
+| :--- | :--- | :--- | :--- |
+| `FF` | `16` | `32` | `+16` |
+| `LUT` | `37` | `77` | `+40` |
+| `RTL memory bits` | `0` | `0` | `0` |
+| `BRAM` / `DSP` | `n/a`（`null`） | `n/a`（`null`） | `n/a`（`null`） |
+
+## 支持的综合目标、逻辑估算与 iCE40 板级清单要求
+
+`sylc synth` 支持以下四种 `--target` 目标。
+
+| `--target` | Yosys 映射命令 | 报告资源 |
 | :--- | :--- | :--- |
-| Verilator | `UNOPTFLAT` / 组合环路 | 检查 `Stream` 的 `ready` 组合路径，插入 `std.skid.SkidBuffer` 打断环路。 |
-| Verilator | `WIDTH` 位宽不匹配 | 确认 `sylc check` 通过后再执行 `sylc emit`，检查外部 testbench 端口位宽。 |
-| Yosys | `Latch inferred for signal ...` | 合法 Syl 代码不会产生锁存器；检查 `extern cell` 包装的外部 Verilog。 |
-| Yosys | `Wire ... has no driver` | 确认所有 `out` 端口均已驱动（`sylc check` 会静态拦截）。 |
+| `generic` | `synth -flatten -lut 4` | 4 输入查找表（`$lut`）与触发器，`bram` 与 `dsp` 报告为 `n/a`（`null`） |
+| `xc7` | `synth_xilinx -flatten -family xc7` | 示例计数，包括查找表、触发器、Xilinx 7 系列 `RAMB18E1` 与 `RAMB36E1` BRAM 以及 `DSP48E1` DSP 块 |
+| `ecp5` | `synth_ecp5` | 示例计数，包括查找表、触发器、Lattice ECP5 `DP16KD` 与 `PDPW16KD` BRAM 以及 `MULT18X18D` DSP 块 |
+| `ice40` | `synth_ice40` 或板级指定映射器 | 示例计数，包括查找表、触发器、Lattice iCE40 `SB_RAM40_4K` 及其变体 BRAM 以及 `SB_MAC16` DSP 块 |
+
+务必区分纯逻辑综合估算与物理实现结果。未指定 `--place-route` 的 `sylc synth` 会报告综合后的映射原语计数以及可用的 `ltp -noff` 映射前组合路径深度，在文本输出中打印 `Physical timing unavailable without place and route.`，并在 JSON 中输出 `place_route: null`。引脚约束在布局布线前就已指定，而布线拥塞与估算的布线后时钟频率来自物理布局布线，若 `nextpnr-ice40` 未返回时钟路径则无法提供 `Fmax` 估算。
+
+当通过 `--board` 提供完整的 `ice40` 板级清单时，可以执行物理布局布线。向 `sylc build` 或 `sylc synth` 传入 `board.toml` 文件或其所在目录时，编译器会根据特化后的顶层端口位宽校验板级定义，要求顶层具有单个 `Clock` 输入并实现完整的 PCF 引脚覆盖，即使不执行布局布线也要求 `--target` 与板级目标（`ice40`）一致，并生成 `board.pcf` 与 `board.sdc`。仅 `sylc synth` 支持 `--place-route`，该选项需要配合 `--board` 使用，调用 `nextpnr-ice40` 并写出 `routed.asc`、`route.json` 以及 `report.json` 中的 `place_route` 数据，在 `nextpnr-ice40` 返回时钟路径时报告估算的 `Fmax`。本文中的 `CounterPair` 仅作为独立逻辑模块示例，并未分配任何硬件引脚。`sylc` 也不提供自动比特流打包或硬件烧录功能，器件编程需交由外部板级工具完成。
+
+## 带符号对比与校验保护练习
+
+在包含 `counter.syl`、`build`、`width8` 与 `width16` 的同一目录中运行以下三项验证。
+
+首先调换对比方向，查看人类可读的带符号资源差值。
+
+```bash
+sylc report width8 --compare width16
+```
+
+预期输出先打印 `width8` 摘要，随后输出 `Resource change (current minus previous)`、负号差值（`FF -16`，在 `Yosys 0.66` 示例中为 `LUT -40`），以及提示 `Parameter values differ.`。
+
+其次将综合报告与 `sylc build` 生成的纯 RTL 产物目录进行对比。
+
+```bash
+sylc report width16 --compare build
+```
+
+预期输出为命令以非零状态码退出，并提示 `--compare` 需要两份综合报告。对比不同综合目标或不同顶层模块的报告也会以同样方式被拒绝。
+
+最后向 `sylc synth` 传入非法的零位宽参数。
+
+```bash
+sylc synth counter.syl --top Counter --param W=0 --out-dir bad_width
+```
+
+预期输出为命令在启动 Yosys 之前的特化阶段即以非零状态码失败，且不会创建 `bad_width` 目录。
+
+## 排错策略
+
+当 lint、综合或报告校验失败时，按以下顺序定位问题。
+
+1. 先运行 `verilator --version` 与 `yosys -V`，确认两个外部工具均在当前 `PATH` 中可用。
+2. 运行 `sylc check counter.syl` 并对 `rtl/filelist.f` 执行独立 Verilator lint，在进入综合日志分析前排除 Syl 语义错误与 SystemVerilog lint 报错。
+3. 查看 `width16/synth.ys` 以核对执行的 Yosys 步骤，并检查 `width16/yosys.log` 中是否存在 `report.json` 汇总的 `Warning:` 信息。由于 Yosys 以静默模式运行，在无警告的构建中（如上文两个示例）`yosys.log` 为空。
+4. 在 `rtl` 目录中手动运行 Yosys 检查命令（`read_verilog -sv Counter.sv CounterPair.sv; hierarchy -check -top CounterPair; proc; select -assert-none t:$dlatch t:$adlatch t:$dlatchsr; check -assert`），将结构展开或锁存器问题与特定目标工艺映射问题区分开来，因为单独运行 `proc; check -assert` 允许推断出的锁存器通过，且 `hierarchy -check` 在调整不匹配的子单元输入位宽时可能仅发出警告。
+5. 综合如 `Counter` 这样不带默认值的单元时确认已提供 `--param`（例如 `--param W=8`），同时注意 `sylc report` 会拒绝手动篡改且 `resources` 与 `cells` 不一致的 `report.json`。
+6. 需要通过 `--source-map` 追踪生成的 SystemVerilog 声明标识符时请参阅[SystemVerilog 发射](/zh/docs/how-to/systemverilog-emission)，需要为外部单元添加 `--binding` 时请参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)。经 Yosys 优化后的网表名称不包含在 `--source-map` 映射范围内。

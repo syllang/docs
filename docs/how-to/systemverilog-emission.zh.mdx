@@ -1,71 +1,168 @@
 ---
 title: SystemVerilog 发射
-description: 使用 --out-dir、--filelist、--source-comments 进行多文件 SystemVerilog 发射，以及确定性跨模块命名消歧。
+description: 检查 Syl 源码，生成单文件与多文件 SystemVerilog、filelist 及可校验源码映射，并使用 Verilator 执行静态 lint。
 ---
 
-`sylc emit` 将展开后的 Syl 硬件模块降级为清晰、可综合的 SystemVerilog 代码。本文说明端口与赋值映射、多文件发射、filelist 生成以及确定性命名规则。
+通过 Syl 静态检查的硬件设计仍需接入下游的 SystemVerilog lint 工具、仿真器与综合器。这些工具需要按依赖顺序提供的模块输入与稳定的全局模块命名。可选的源码映射还可以帮助你从生成的 RTL 回溯到原始 Syl 源码。
 
-## 端口与赋值映射
+本文基于 `syllang/syl` 公开源码修订版 `d5d5d7a`，演示 `sylc check` 与 `sylc emit` 的完整用法。所有步骤均可从空白工作目录复现。如需打包 RTL 构建产物、运行 Yosys 综合与资源对比，请继续阅读[Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。如需接入 `extern cell` 声明的外部 Verilog 模块，请参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)。
 
-每个 Syl `cell` 对应一个 SystemVerilog `module`。端口方向与硬件原语的映射关系如下：
+## 创建示例设计
 
-| Syl | SystemVerilog |
-| :--- | :--- |
-| `in Bit` | `input wire` |
-| `out Bit` | `output wire` |
-| `inout Bit` | `inout wire` |
-| `in UInt<W>` | `input [W-1:0]` |
-| `out UInt<W>` | `output [W-1:0]` |
-| `y := expr` | `assign y = expr;` |
-| `next r := expr` | `always_ff @(posedge clk) r <= expr;` |
-| `reg r reset(rst, val)` | `always_ff @(posedge clk ...) if (rst) r <= val; else ...` |
+在空白目录中新建文件 `counter.syl`，并保存以下两个硬件单元。
 
-## 单文件与多文件发射
+```syl
+cell Counter<W: nat, D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    enable: in Bit,
+    clear: in Bit,
+) -> value: UInt<W> {
+    reg count: UInt<W> reset(rst, 0)
 
-### 单文件发射（`--out`）
+    signal count_next: UInt<W> :=
+        select priority {
+            clear => 0,
+            enable => count + 1,
+            default => count,
+        }
 
-```bash
-sylc emit --out build/design.sv src/top.syl
+    next count := count_next
+    value := count
+}
+
+cell CounterPair<W: nat = 16, D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    enable_left: in Bit,
+    enable_right: in Bit,
+    clear: in Bit,
+) -> sum: UInt<W> {
+    signal left: UInt<W> :=
+        place Counter<W, D>(
+            clk: clk,
+            rst: rst,
+            enable: enable_left,
+            clear: clear,
+        )
+
+    signal right: UInt<W> :=
+        place Counter<W, D>(
+            clk: clk,
+            rst: rst,
+            enable: enable_right,
+            clear: clear,
+        )
+
+    sum := left + right
+}
 ```
 
-所有展开后的模块按依赖顺序写入单个 `build/design.sv` 文件。
+`Counter` 在 Syl 中接受无默认值的自然数位宽参数 `W` 与 `Domain` 类型的时钟域参数 `D`。它声明了一个绑定到 `rst` 且复位值为 `0` 的 `UInt<W>` 寄存器 `count`，通过 `select priority` 计算下一拍值，并将寄存器值驱动到 `value`。`CounterPair` 将默认位宽 `W` 设为 `16`，将自身的 `W` 传入通过 `place` 实例化的两个 `Counter<W, D>` 并绑定到 `left` 与 `right`，最后将两者的 `W` 位和输出到 `sum`，该加法在溢出时会回绕。
 
-### 多文件发射（`--out-dir` 与 `--filelist`）
+## 检查源码并发射单文件 SystemVerilog
 
-对于中大型设计，综合器与 Verilator 通常更适合"单模块单文件 + 依赖排序 filelist"的组织方式：
-
-```bash
-sylc emit --out-dir build/sv --filelist build/sv/filelist.f src/top.syl
-```
-
-- `--out-dir <DIR>`：在 `<DIR>` 下为每个展开后的模块生成独立的 `<ModuleName>.sv`。
-- `--filelist <PATH>`：生成按依赖拓扑排序的 `.sv` 路径列表（默认为 `<out-dir>/filelist.f`），可直接传给 `verilator -f build/sv/filelist.f` 或 Vivado/Yosys。
-
-## 源码位置注释（`--source-comments`）
-
-添加 `--source-comments` 可在生成的 SystemVerilog 中嵌入原始 Syl 文件路径与行号注释：
+先执行 `sylc check`，在不写出任何 RTL 文件的前提下完成类型检查、时钟复位域检查与展开设计规则检查。
 
 ```bash
-sylc emit --out-dir build/sv --source-comments src/top.syl
+sylc check counter.syl
 ```
 
-这在定位综合警告或对照仿真波形回溯 `.syl` 源码时非常有用。
+检查通过后命令以状态码 `0` 退出且无输出。接着使用 `--out` 将 `CounterPair` 及其可达依赖 `Counter` 发射到单个 SystemVerilog 文件中。
 
-## 确定性跨模块命名消歧
+```bash
+sylc emit counter.syl --top CounterPair --out counter_pair.sv
+```
 
-当同一个泛型 `cell`（如 `Fifo<W, D>`）以多组不同参数实例化，或不同包中存在同名模块时，`sylc` 会对生成的 SystemVerilog 模块名进行**确定性消歧**（例如编码参数值或包前缀），确保：
+`sylc emit` 会读取该显式 `--top` 对应的已检查硬件图，先写出 `Counter`，再写出 `CounterPair` 到 `counter_pair.sv`。对于指定了显式 `--top` 的无环设计，被依赖的子模块位于实例化它的父模块之前，但省略 `--top` 或使用受保护递归时模块顺序可能不同。若同时省略 `--out` 与 `--out-dir`，编译器会将相同的合并 SystemVerilog 输出到标准输出。
 
-1. 相同源码在任意机器、任意次运行下生成的模块名与 `filelist.f` 完全一致。
-2. 不同的展开实例在扁平的 SystemVerilog 全局模块命名空间中绝不冲突。
+## 多文件发射、文件列表与叶子模块选择
 
-## 质量保证与已知限制
+多数验证与综合流程采用单模块单文件配合按依赖排序的命令文件。使用 `--out-dir` 生成拆分文件与 `filelist.f`，并同时启用 `--source-map` 和 `--source-comments` 保留回溯信息。
 
-在输出 `.sv` 文件前，编译器会执行以下检查：
+```bash
+sylc emit counter.syl --top CounterPair --out-dir rtl --source-map rtl/map.json --source-comments
+```
 
-1. **SV AST 验证**：检查降级后的 SystemVerilog 中间表示的结构完整性。
-2. **文本完整性验证**：检查括号匹配与模块闭合。
-3. **Verilator 与 Yosys 烟雾测试**：标准库与示例输出在 CI 中持续通过仿真与综合检查。
+查看 `rtl/filelist.f`，其中按准确的编译顺序列出生成的两个文件。
 
-**已知限制**：
-- 输出的 SystemVerilog 风格直接忠实于源码结构，面积与时序优化交由下游综合工具完成。
-- 不支持输出 VHDL，也不支持自定义输出模板。
+```text
+Counter.sv
+CounterPair.sv
+```
+
+接下来仅发射叶子单元 `Counter` 到独立输出目录，使其产物与 `rtl` 保持隔离。
+
+```bash
+sylc emit counter.syl --top Counter --out-dir leaf_rtl --source-map leaf_rtl/map.json --source-comments
+```
+
+由于 `Counter` 不包含任何子单元依赖，`leaf_rtl/filelist.f` 仅包含 `Counter.sv`。在指定相同显式 `--top` 的情况下，单文件发射（`--out`）与多文件发射（`--out-dir`）采用与 `filelist.f` 相同的模块顺序。若未指定显式 `--top`，单文件输出与分文件输出之间的模块顺序可能不同。
+
+默认情况下，`sylc emit` 会在 `--out-dir` 内写出 `filelist.f`，并使用如 `Counter.sv` 这样的相对文件名。`--filelist` 需要配合 `--out-dir` 使用，且与 `--out` 冲突。当 `--filelist` 指向 `--out-dir` 之外的目录时，`sylc` 会写入输出模块文件的绝对路径，并拒绝包含双引号（`"`）、CR 或 LF 换行符，或 `$` 后紧跟 ASCII 字母数字、`_`、`{` 或 `(` 的输出模块路径。单引号（`'`）可以正常使用。
+
+复用已有的 `--out-dir` 时需要注意残留输出文件。向已有目录发射更小的顶层会覆盖同名模块文件并更新 `filelist.f`，但先前其他顶层遗留的旧 `.sv` 文件仍会保留在目录中。向下游工具传递 `filelist.f` 或为每个顶层指定独立目录（例如 `leaf_rtl`）可避免编译旧文件。此外，`sylc` 会在写入前检查所有输入源文件，拒绝覆盖任何输入路径或其硬链接别名。如果后续写入源码映射或文件列表等产物时出现 `E_IO` 错误，此前已写出的 RTL 文件会保留，不会自动回滚。
+
+## 展开模型、层级边界、参数位宽与复位
+
+在展开阶段，`sylc` 会检查每个 `cell`、解析时钟域绑定，并构建供发射阶段使用的硬件中间图。生成的 SystemVerilog 层级边界取决于调用方使用的是 `place` 还是 `inplace`。
+
+`place` 表达式会在 SystemVerilog 中创建物理子模块实例边界。在 `rtl/CounterPair.sv` 中，绑定到 `signal left` 与 `signal right` 的两个 `place Counter<W, D>` 表达式会生成名为 `left_inst` 与 `right_inst` 的两个 `Counter` 物理实例。相对地，`inplace` 表达式会将被调单元逻辑直接展开到外层模块内部，在 `--source-comments` 与源码映射中记录展开调用链，同时保留被调单元内部嵌套的物理 `place` 实例边界。
+
+诸如 `UInt<W>` 上的 `W` 等位宽参数在生成的 SystemVerilog 模块头中保持参数化。`CounterPair.sv` 保留默认位宽 `W=16`，并将自身的 `W` 传递给每个 `Counter` 实例。原始 `Counter.sv` 显式输出 `parameter W = 1` 作为 SystemVerilog 回退默认值，但在 Syl 中单独综合 `Counter` 时仍需显式指定 `W` 参数。`D` 这类 `Domain` 参数仅在编译期检查 `Clock<D>` 与 `Reset<D>` 的域一致性，不会生成运行时硬件端口。
+
+在 `Counter.sv` 中，`reg count: UInt<W> reset(rst, 0)` 会降级为由 `clk` 驱动并由 `rst` 复位到 `0` 的同步触发器逻辑。`select priority` 按顺序优先判断 `clear` 再判断 `enable`，在 `default` 分支保持 `count`，由 `next count := count_next` 在有效时钟沿锁存下一拍状态。
+
+## 命名映射与无歧义顶层选择
+
+普通单元名称如 `Counter` 与 `CounterPair` 会直接发射为 `Counter` 与 `CounterPair`。当两个源文件定义了同名的短单元名时，`sylc` 会在扁平的 SystemVerilog 全局模块命名空间中进行确定性消歧，可能会使用带限定前缀的名称（例如 `a__Fifo` 与 `b__Fifo`）。若 Syl 的 `cell` 名称与 SystemVerilog 保留关键字冲突（例如 `module`），`sylc` 会添加 `syl_` 前缀（无冲突时为 `syl_module`，若用户已定义 `syl_module` 则会附加哈希后缀，例如 `syl_module__h68e820cc`），同时在元数据中保留原始端口与参数名称，并在 SystemVerilog 语法需要的位置进行转义。实际发射的模块名与文件名应以 `filelist.f` 或 `map.json` 为准。
+
+`--top` 参数既接受发射后的模块名（`CounterPair`），也接受带点号的 Syl 源码路径（`counter.CounterPair`）。当同一次编译中的多个文件存在相同短名时，使用带点号的 Syl 源码路径可以无歧义地选中目标单元。
+
+```bash
+sylc emit counter.syl --top counter.CounterPair --out-dir rtl_qualified --source-map rtl_qualified/map.json --source-comments
+```
+
+该命令会在 `rtl_qualified` 中写出相同的 `Counter.sv`、`CounterPair.sv` 与 `filelist.f`，并在 `rtl_qualified/map.json` 中将发射顶层模块名记录为 `"CounterPair"`。`extern cell` 没有由 Syl 发射的 SystemVerilog 模块体，将其传给 `--top` 会被编译器拒绝。有关外部模块链接方式，请参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)。
+
+## 可校验源码映射与 Verilator 独立检查
+
+`rtl/map.json` 采用版本 `1` 的模式结构，记录 `top`、`source_comments` 开关、`layout`（`--out-dir` 为 `split`，`--out` 与标准输出为 `combined`）、`output`、`sources` 以及 `modules`。命令行传入 `--top counter.CounterPair` 时，`top` 字段记录实际发射出的模块名 `CounterPair`，未选择顶层时则为 `null`。`output` 字段在指定 `--out` 或 `--out-dir` 时记录绝对路径，输出到标准输出时则为 `null`。
+
+`sources` 中的每一项都包含源文件的 `uri` 与 `sha256` 摘要。内置标准库模块可能包含 `embedded_text`，用户源文件则不包含源码正文。`modules` 中的每一项记录发射模块名 `name`、`canonical_path`、`file`、`uri`、生成 `.sv` 的 `sha256` 摘要以及 `symbols` 列表，输出到标准输出时 `file` 与 `uri` 为 `null`。每个符号记录 `kind`、`name`、`scope`、`source_name`、`source` 与 `generated` 位置、`expansion_stack`、位宽与深度字符串、方向、目标信息及 `external` 标记，其中 `source`、`source_name`、位宽、深度、方向与目标字段均可能为 `null`。
+
+每个非空的 `source` 与 `generated` 位置同时包含半开区间的 UTF-8 字节偏移（`start_byte` 与 `end_byte`）以及从零开始的半开区间 UTF-16 行列坐标（`range` 中的 `line` 与 `character`），输出到标准输出时 `generated` 位置的 `uri` 为 `null`。核对 `sha256` 摘要仅用于验证磁盘上的 `counter.syl` 与 `.sv` 文件内容与 `rtl/map.json` 中记录的摘要一致。
+
+生成 `rtl/filelist.f` 后，使用 Verilator 对发射出的 SystemVerilog 执行独立静态 lint 检查。
+
+```bash
+(cd rtl && verilator --lint-only --sv --top-module CounterPair -f filelist.f)
+```
+
+Verilator 会先读取 `Counter.sv` 再读取 `CounterPair.sv`，按默认参数 `W=16` 展开 `CounterPair`，并以状态码 `0` 无警告退出。
+
+## 未知顶层模块练习
+
+验证当 `--top` 指定不存在的单元名时，`sylc emit` 如何保护输出目录。在包含 `counter.syl` 的目录中执行以下命令。
+
+```bash
+sylc emit counter.syl --top MissingTop --out-dir bad_out
+```
+
+预期行为为命令以非零状态码退出，在标准错误输出一条提示 `MissingTop` 为未知顶层模块的诊断信息，且既不创建 `bad_out` 目录也不写出任何 `.sv` 文件。运行以下命令确认 `bad_out` 不存在。
+
+```bash
+ls -d bad_out
+```
+
+`ls` 会报告 `bad_out` 不存在。若在自动化脚本中解析诊断，可追加 `--diagnostics-format json` 获取相同内容的结构化 JSON 输出。随后改用 `--top counter.CounterPair` 或 `--top CounterPair` 即可恢复正常发射。
+
+## 排错策略
+
+当发射或下游 lint 失败时，按以下顺序逐项排查。
+
+1. 先执行 `sylc check counter.syl`，将类型、位宽与时钟域错误同 `--top` 选择或输出路径问题隔离开。
+2. 当多个文件存在同名短单元时改用带点号的 Syl 源码路径（例如 `--top counter.CounterPair`），并确认目标是由 Syl 定义的 `cell`。
+3. 直接检查 `rtl/filelist.f` 内容并运行 `(cd rtl && verilator --lint-only --sv --top-module CounterPair -f filelist.f)`，确保目录内遗留的旧 `.sv` 文件不会混入编译。
+4. 在 `rtl/CounterPair.sv` 中查看 `--source-comments` 注释，并在核对 `sha256` 摘要与磁盘文件一致后，于 `rtl/map.json` 中检索 `left_inst` 或 `right_inst` 等实例名称回溯到源码位置。
+5. 若生成信号来自 `inplace` 展开单元，检查 `rtl/map.json` 中的 `expansion_stack` 展开栈，随后继续前往[Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)完成构建打包与 Yosys 综合检查。
