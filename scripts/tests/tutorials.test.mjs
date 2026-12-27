@@ -258,3 +258,31 @@ for (const [lesson, { fences, examples }] of Object.entries(lessons)) {
     }
   });
 }
+
+// The first reference fence is an import-only example. Its emitted library
+// must include SkidBuffer. The other fences each build a named user cell.
+const reference = {
+  'standard-library': ['SkidBuffer', 'ByteSkid', 'HoldStage', 'TwoWayMux'],
+  'standard-library-storage': ['CrossDomainByteQueue', 'SyncResetSkid'],
+};
+
+for (const [name, modules] of Object.entries(reference)) {
+  test(name, async (t) => {
+    const pages = ['', '.zh'].map((locale) => examplesIn(`docs/reference/${name}${locale}.mdx`));
+    checkPair(pages[0], pages[1], modules.map(() => 'syl'));
+
+    for (const page of pages) {
+      for (const [i, block] of page.blocks.entries()) {
+        const top = modules[i];
+        await t.test(`${block.where} ${top} check and emit`, (subtest) => {
+          const cwd = workspace(subtest);
+          const file = 'reference_test.syl';
+          writeFileSync(join(cwd, file), block.source + '\n');
+          sylc(cwd, ['check', file]);
+          const { stdout } = sylc(cwd, ['emit', file]);
+          assert.match(stdout, new RegExp(`^module ${top} `, 'm'));
+        });
+      }
+    }
+  });
+}
