@@ -5,6 +5,13 @@ import test from 'node:test';
 import { eda, json, read, requireTools, workspace } from './tutorial-test-eda.mjs';
 import { checkPair, readExamples } from './tutorial-test-reader.mjs';
 
+export function tutorialCommit() {
+  const pin = process.env.SYL_TUTORIAL_COMMIT ??
+    read('.github/workflows/ci.yml').match(/repository:\s*syllang\/syl\s+ref:\s*([a-f0-9]{40})\b/)?.[1];
+  assert.match(pin, /^[a-f0-9]{40}$/, 'Expected a full Syl tutorial commit');
+  return pin;
+}
+
 function checkout(t) {
   const dir = process.env.SYL_TUTORIAL_SOURCE ?? '.syl-compiler';
   if (!process.env.SYL_TUTORIAL_SOURCE && !existsSync(dir)) {
@@ -16,9 +23,7 @@ function checkout(t) {
   if (!requireTools(t, 'git')) return;
   const root = realpathSync(dir);
   assert.ok(existsSync(join(root, '.git')), `Expected a Syl checkout at ${root}`);
-  const pin = process.env.SYL_TUTORIAL_COMMIT ??
-    read('.github/workflows/ci.yml').match(/repository:\s*syllang\/syl\s+ref:\s*([a-f0-9]{40})\b/)?.[1];
-  assert.match(pin, /^[a-f0-9]{40}$/, 'Expected a full Syl tutorial commit');
+  const pin = tutorialCommit();
   assert.equal(eda(root, 'git', ['rev-parse', 'HEAD']).trim(), pin, 'Wrong Syl tutorial checkout');
   assert.equal(eda(root, 'git', ['diff', '--name-only', 'HEAD']).trim(), '', 'Modified Syl sources');
   return { root, pin };
