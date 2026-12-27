@@ -1,0 +1,148 @@
+---
+title: Register maps for firmware and RTL integration
+description: Generate checked SimpleBus CSR hardware, C and Rust constants, and Markdown documentation from one TOML register map.
+---
+
+Hardware peripherals and firmware drivers share one memory-mapped register layout. Maintaining an RTL bus decoder, a C header, a Rust constants file, and a register document separately lets byte offsets, bit positions, reset values, and access semantics diverge across edits.
+
+`sylc csr` generates all four outputs from one version-1 TOML register map after validating the layout. This guide uses `syllang/syl` at revision `a25c625` with `sylc` on `PATH`, plus `cc` and `rustc` to verify the generated headers. Run all commands from the repository root and leave `examples/csr/timer.toml` unmodified.
+
+## Inspect the timer register map
+
+The repository includes a 32-bit timer map in `examples/csr/timer.toml` with three registers in an 8-bit byte address space.
+
+```toml
+schema_version = 1
+name = "TimerCsr"
+description = "Timer control, live count and sticky interrupt flags."
+address_width = 8
+data_width = 32
+
+[[registers]]
+name = "control"
+offset = 0x00
+description = "The divider spans two byte lanes."
+fields = [
+    { name = "enable", lsb = 0, width = 1, access = "rw", reset = 0 },
+    { name = "divider", lsb = 4, width = 12, access = "rw", reset = 0x123 },
+    { name = "reload", lsb = 31, width = 1, access = "pulse", description = "Pulse the counter reload input." },
+]
+
+[[registers]]
+name = "status"
+offset = 0x04
+fields = [
+    { name = "busy", lsb = 0, width = 1, access = "ro" },
+    { name = "events", lsb = 7, width = 3, access = "w1c", reset = 0, description = "Expiry, capture and overflow in ascending bit order." },
+]
+
+[[registers]]
+name = "count"
+offset = 0x08
+fields = [
+    { name = "value", lsb = 0, width = 32, access = "ro", description = "Counter sampled when the read is accepted." },
+]
+```
+
+Each `[[registers]]` entry defines `name`, byte `offset`, and bit fields with `lsb`, `width`, and `access`. Stored `rw` and `w1c` fields require `reset`, while live `ro` inputs and one-cycle `pulse` outputs omit `reset`.
+
+| Register | Byte offset | Stored reset | Fields and bit ranges | Access kinds |
+| --- | --- | --- | --- | --- |
+| `control` | `0x00` | `0x00001230` | `enable` (`0`), `divider` (`15:4`), `reload` (`31`) | `rw`, `rw`, `pulse` |
+| `status` | `0x04` | `0x00000000` | `busy` (`0`), `events` (`9:7`) | `ro`, `w1c` |
+| `count` | `0x08` | live | `value` (`31:0`) | `ro` |
+
+## Validate, generate, check, and emit RTL
+
+Run these four commands from the repository root to validate the map, generate all CSR files under `target/csr`, check the generated Syl cell, and emit SystemVerilog.
+
+```bash
+sylc csr examples/csr/timer.toml --check --diagnostics-format json
+sylc csr examples/csr/timer.toml --out-dir target/csr
+sylc check target/csr/TimerCsr.syl
+sylc emit target/csr/TimerCsr.syl --top TimerCsr --out target/csr/TimerCsr.sv
+```
+
+The first command runs `sylc csr` with `--check` and `--diagnostics-format json`. It checks every schema rule in memory and writes zero files, exiting with status `0` when valid.
+
+The second command writes four files in `target/csr` using the map `name` value `TimerCsr`.
+
+- `target/csr/TimerCsr.syl` defines the synthesizable `TimerCsr` cell with `clk`, `rst`, `bus` (`SimpleBus<8, 32>.slave`), and field ports.
+- `target/csr/TimerCsr.h` defines freestanding C11 constants using `#include <stdint.h>` and the `SYL_TIMERCSR_` prefix.
+- `target/csr/TimerCsr.rs` defines matching `pub const` values for Rust modules or `include!` with `no_std` compatibility.
+- `target/csr/TimerCsr.md` renders the Markdown register reference with offsets, field masks, stored reset values, and hardware ports.
+
+The third command runs `sylc check` on `target/csr/TimerCsr.syl` to verify Syl types and semantics. The fourth command runs `sylc emit` with `--top TimerCsr` to write `target/csr/TimerCsr.sv`. See [SystemVerilog emission](/docs/how-to/systemverilog-emission) for emission options and lowering rules.
+
+## Offsets, reset values, and W1C masks
+
+In `examples/csr/timer.toml`, `address_width = 8` creates a 256-byte space (`0x00` through `0xff`), and `data_width = 32` sets each word to `32 / 8 = 4` bytes. Every `offset` must be a multiple of 4 bytes within `0x00` through `0xfc` (`256 - 4 = 252`). Thus `control` spans `0x00` through `0x03`, `status` spans `0x04` through `0x07`, and `count` spans `0x08` through `0x0b`, making `SYL_TIMERCSR_STATUS_OFFSET` equal `4`.
+
+`SYL_TIMERCSR_CONTROL_RESET` packs every stored reset value in `control`. `enable` at `lsb = 0` resets to `0`, and 12-bit `divider` at `lsb = 4` resets to `0x123`, shifting to `0x123 << 4 = 0x1230` (`291 * 16 = 4656`). The `pulse` bit `reload` (`31`) and reserved bits (`3:1`, `30:16`) read as `0`, giving `0x00001230`.
+
+In `status`, `events` starts at `lsb = 7` with `width = 3` (`9:7`). Its 3-bit mask `(1 << 3) - 1 = 0x7` shifts by `SYL_TIMERCSR_STATUS_EVENTS_SHIFT` (`7`) to give `SYL_TIMERCSR_STATUS_EVENTS_MASK = 0x7 << 7 = 0x380`. To clear expiry and overflow (bits `0` and `2` of `events`, value `5`), software computes `5 << 7 = 640 = 0x280` and masks with `0x380` (`0x280 & 0x380 = 0x280`).
+
+## Byte lanes, access semantics, and bus responses
+
+The `bus` port is `SimpleBus<8, 32>.slave` with 4-bit write strobe `bus.wstrb`. Strobe bits `0` through `3` gate lanes `7:0`, `15:8`, `23:16`, and `31:24`. Because `divider` spans bits `15:4`, bits `7:4` sit in lane 0 and bits `15:8` sit in lane 1. The cell expands `bus.wstrb` once into 32-bit payload and retention masks. From reset `0x123`, writing `0x8000abf1` to `control` with `bus.wstrb = 0x9` updates lanes 0 and 3, setting `enable` to `1`, changing `divider` to `0x12f` (leaving bits `15:8` at `0x12`), and pulsing `reload`. Writing `0xa000` with `bus.wstrb = 0x2` updates lane 1 only, changing `divider` to `0xa0f`. Updating all 12 bits of `divider` in one transfer requires strobe bits `0` and `1`.
+
+Each access kind maps to explicit register behavior in `TimerCsr.syl`.
+
+- `ro` fields (`status.busy`, `count.value`) sample live inputs when a read is accepted. Writes to mixed words like `status` ignore `ro` and reserved bits.
+- `rw` fields (`control.enable`, `control.divider`) store strobed bits and preserve unstrobed bits.
+- `w1c` fields (`status.events`) expose sticky output `w1c_status_events` and hardware set input `set_status_events`. On an accepted write, the cell clears strobed bits written as `1` and ORs `set_status_events`, so a hardware set wins a simultaneous clear. Reads sample pre-edge state, so a concurrent hardware set appears on the next read.
+- `pulse` fields (`control.reload`) drive their output to the strobed write bit for one cycle after an accepted write, then return to `0`. Reads of `control` return `0` in bit `31`, and writes with strobe bit `3` clear keep `reload` at `0`.
+
+`TimerCsr` holds one registered response slot (`response`, `fault`, `pending`). A rising `clk` edge accepts a request when `bus.req_valid` and `bus.req_ready` are both `1`. While a response is pending and `bus.rsp_ready` is `0`, `bus.req_ready` stays `0`, keeping `bus.rdata` and `bus.err` stable even when live inputs like `count.value` change, and preventing a held write from repeating. When `bus.rsp_ready` is `1`, the cell retires the response and can accept the next request on the same rising edge. Synchronous active-high `rst` suppresses handshakes, discards any pending response, and resets stored fields. Unmapped addresses (`0x0c`), misaligned addresses (`0x01`), and writes to wholly read-only words (`count` at `0x08`) return `bus.err = 1` and `bus.rdata = 0` while leaving stored state unchanged. Valid writes return `bus.err = 0` and `bus.rdata = 0`.
+
+## Verify the C and Rust constants
+
+`TimerCsr.h` and `TimerCsr.rs` define only compile-time integer constants (`ADDRESS_WIDTH`, `DATA_WIDTH`, `OFFSET`, `RESET`, access bit masks, `SHIFT`, `WIDTH`, and `MASK`). They make zero assumptions about physical or virtual base addresses, address decoding, or CPU MMIO primitives. Platform firmware supplies the base address and volatile read or write accessors, adds `SYL_TIMERCSR_*_OFFSET`, and applies the generated masks and shifts. Host compilers can therefore verify these constants directly.
+
+Save the C consumer test as `target/csr/timer_test.c`.
+
+```c
+#include "TimerCsr.h"
+
+_Static_assert(SYL_TIMERCSR_CONTROL_RESET == 0x1230u, "control reset");
+_Static_assert(SYL_TIMERCSR_STATUS_OFFSET == 4u, "status byte offset");
+
+int main(void) {
+    uint32_t clear = (5u << SYL_TIMERCSR_STATUS_EVENTS_SHIFT)
+                     & SYL_TIMERCSR_STATUS_EVENTS_MASK;
+    return clear == 0x280u ? 0 : 1;
+}
+```
+
+Save the Rust consumer test as `target/csr/timer_test.rs`.
+
+```rust
+include!("TimerCsr.rs");
+
+fn main() {
+    assert_eq!(SYL_TIMERCSR_CONTROL_RESET, 0x1230);
+    assert_eq!(SYL_TIMERCSR_STATUS_OFFSET, 4);
+    let clear = (5u32 << SYL_TIMERCSR_STATUS_EVENTS_SHIFT)
+        & SYL_TIMERCSR_STATUS_EVENTS_MASK;
+    assert_eq!(clear, 0x280);
+}
+```
+
+Compile and execute both consumers from the repository root.
+
+```bash
+cc -std=c11 -Wall -Werror target/csr/timer_test.c -o target/csr/timer_c
+target/csr/timer_c
+rustc --edition=2024 -Dwarnings target/csr/timer_test.rs -o target/csr/timer_rust
+target/csr/timer_rust
+```
+
+`cc -std=c11 -Wall -Werror` confirms `TimerCsr.h` builds cleanly under strict C11 warnings, and `_Static_assert` checks `SYL_TIMERCSR_CONTROL_RESET == 0x1230u` and `SYL_TIMERCSR_STATUS_OFFSET == 4u` at compile time. Running `target/csr/timer_c` confirms that `(5u << SYL_TIMERCSR_STATUS_EVENTS_SHIFT) & SYL_TIMERCSR_STATUS_EVENTS_MASK` evaluates to `0x280u`, exiting with status `0` and empty output. `rustc --edition=2024 -Dwarnings` confirms `TimerCsr.rs` includes cleanly with zero warnings, and running `target/csr/timer_rust` asserts the identical reset value `0x1230`, byte offset `4`, and W1C value `0x280`, exiting with status `0` and empty output.
+
+## Negative exercise and debugging strategy
+
+Keep `examples/csr/timer.toml` untouched, copy it to a scratch file such as `target/csr/scratch_timer.toml`, and run `sylc csr target/csr/scratch_timer.toml --check --diagnostics-format json` after each edit.
+
+First, change `status` `offset` from `0x04` to `0x02` in the scratch copy and run `--check`. Because each 32-bit word spans 4 bytes, `sylc csr` exits nonzero and emits `E_CSR_ALIGNMENT` plus `E_CSR_OVERLAP` with related info pointing to `control` (`0x00` through `0x03`). Changing `status` `offset` to `0x00` removes `E_CSR_ALIGNMENT` while keeping `E_CSR_OVERLAP`. Next, restore `status` `offset` to `0x04`, change `events` `lsb` from `7` to `0`, and re-run `--check`. The compiler exits nonzero and reports `E_CSR_OVERLAP` for overlapping fields, pointing to `busy` at bit `0`. Delete the scratch file when finished.
+
+For production maps, run `sylc csr` with `--check --diagnostics-format json` first and inspect each diagnostic code with its primary and related spans. Layout failures report `E_CSR_ALIGNMENT`, `E_CSR_RANGE`, `E_CSR_OVERLAP`, or `E_CSR_WIDTH`, while schema and naming failures report `E_CSR_SCHEMA`, `E_CSR_VERSION`, `E_CSR_ACCESS`, `E_CSR_RESET`, `E_CSR_DUPLICATE`, `E_CSR_NAME_COLLISION`, or `E_CSR_NAME`. After `--check` succeeds, regenerate `target/csr`, review `target/csr/TimerCsr.md`, and re-run `sylc check`, `sylc emit`, and both consumer binaries.

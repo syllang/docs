@@ -1,0 +1,148 @@
+---
+title: 用于固件与 RTL 集成的寄存器映射
+description: 从单个 TOML 寄存器映射生成经过校验的 SimpleBus CSR 硬件、C 与 Rust 常量以及 Markdown 参考文档。
+---
+
+硬件外设与固件驱动共用同一套内存映射寄存器布局。如果分别维护 RTL 总线译码器、C 头文件、Rust 常量文件和寄存器说明文档，字节偏移、位域位置、复位值与读写语义很容易在多次修改后产生不一致。
+
+`sylc csr` 会在校验单个版本 1 TOML 寄存器映射后，一次性生成全部四份同步产物。本指南基于 `syllang/syl` 修订版本 `a25c625`，假设 `sylc` 已位于 `PATH` 中，同时具备 `cc` 和 `rustc` 用于验证生成的软件头文件。所有命令均在仓库根目录执行，并保持 `examples/csr/timer.toml` 原样不变。
+
+## 检查定时器寄存器映射
+
+仓库中的 `examples/csr/timer.toml` 描述了一个 32 位定时器外设，它在 8 位字节地址空间内定义了三个寄存器。
+
+```toml
+schema_version = 1
+name = "TimerCsr"
+description = "Timer control, live count and sticky interrupt flags."
+address_width = 8
+data_width = 32
+
+[[registers]]
+name = "control"
+offset = 0x00
+description = "The divider spans two byte lanes."
+fields = [
+    { name = "enable", lsb = 0, width = 1, access = "rw", reset = 0 },
+    { name = "divider", lsb = 4, width = 12, access = "rw", reset = 0x123 },
+    { name = "reload", lsb = 31, width = 1, access = "pulse", description = "Pulse the counter reload input." },
+]
+
+[[registers]]
+name = "status"
+offset = 0x04
+fields = [
+    { name = "busy", lsb = 0, width = 1, access = "ro" },
+    { name = "events", lsb = 7, width = 3, access = "w1c", reset = 0, description = "Expiry, capture and overflow in ascending bit order." },
+]
+
+[[registers]]
+name = "count"
+offset = 0x08
+fields = [
+    { name = "value", lsb = 0, width = 32, access = "ro", description = "Counter sampled when the read is accepted." },
+]
+```
+
+每个 `[[registers]]` 条目声明寄存器 `name`、字节 `offset`，以及包含 `lsb`、`width` 和 `access` 的位域列表。带存储状态的 `rw` 与 `w1c` 位域必须提供 `reset`，实时输入 `ro` 与单周期脉冲输出 `pulse` 位域则省略 `reset`。
+
+| 寄存器 | 字节偏移 | 存储复位值 | 位域与位范围 | 访问类型 |
+| --- | --- | --- | --- | --- |
+| `control` | `0x00` | `0x00001230` | `enable`（`0`）、`divider`（`15:4`）、`reload`（`31`） | `rw`、`rw`、`pulse` |
+| `status` | `0x04` | `0x00000000` | `busy`（`0`）、`events`（`9:7`） | `ro`、`w1c` |
+| `count` | `0x08` | 实时输入 | `value`（`31:0`） | `ro` |
+
+## 校验、生成、检查并输出 RTL
+
+在仓库根目录依次执行以下四条命令，完成 TOML 架构校验、在 `target/csr` 下生成全部 CSR 文件、对生成的 Syl 单元进行类型检查以及输出 SystemVerilog。
+
+```bash
+sylc csr examples/csr/timer.toml --check --diagnostics-format json
+sylc csr examples/csr/timer.toml --out-dir target/csr
+sylc check target/csr/TimerCsr.syl
+sylc emit target/csr/TimerCsr.syl --top TimerCsr --out target/csr/TimerCsr.sv
+```
+
+第一条命令使用 `--check` 与 `--diagnostics-format json` 运行 `sylc csr`。它只在内存中检查所有架构规则并写入零个文件，映射合法时以状态码 `0` 退出。
+
+第二条命令根据映射中的 `name` 值 `TimerCsr`，在 `target/csr` 中生成四个文件。
+
+- `target/csr/TimerCsr.syl` 定义可综合的 `TimerCsr` 单元，包含 `clk`、`rst`、`bus`（`SimpleBus<8, 32>.slave`）以及各位域端口。
+- `target/csr/TimerCsr.h` 使用 `#include <stdint.h>` 和 `SYL_TIMERCSR_` 前缀定义独立 C11 常量。
+- `target/csr/TimerCsr.rs` 定义对应的 `pub const` 常量，适用于 Rust 模块或 `include!`，并兼容 `no_std`。
+- `target/csr/TimerCsr.md` 输出 Markdown 寄存器参考文档，列出字节偏移、位域掩码、存储复位值和硬件端口。
+
+第三条命令对 `target/csr/TimerCsr.syl` 执行 `sylc check`，确认生成的单元通过 Syl 类型与语义检查。第四条命令使用 `--top TimerCsr` 运行 `sylc emit`，写出 `target/csr/TimerCsr.sv`。有关顶层输出选项与降级规则，请参见 [SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)。
+
+## 偏移量、复位值与 W1C 掩码计算
+
+在 `examples/csr/timer.toml` 中，`address_width = 8` 表示 256 字节的地址空间（`0x00` 到 `0xff`），`data_width = 32` 使每个寄存器占 `32 / 8 = 4` 字节。每个 `offset` 必须是 4 字节的整数倍，且位于 `0x00` 到 `0xfc`（`256 - 4 = 252`）之间，确保完整的 4 字节字落在地址空间内。因此 `control` 占据 `0x00` 到 `0x03`，`status` 占据 `0x04` 到 `0x07`，`count` 占据 `0x08` 到 `0x0b`，生成的 `SYL_TIMERCSR_STATUS_OFFSET` 等于 `4`。
+
+`SYL_TIMERCSR_CONTROL_RESET` 将 `control` 中所有存储位域的复位值按位拼合。位于 `lsb = 0` 的 `enable` 复位为 `0`，位于 `lsb = 4` 的 12 位 `divider` 复位为 `0x123`，左移 4 位后得到 `0x123 << 4 = 0x1230`（`291 * 16 = 4656`）。位于位 `31` 的 `pulse` 位域 `reload` 以及保留位（`3:1`、`30:16`）读出为 `0`，合并结果为 `0x00001230`。
+
+在 `status` 中，`events` 起始于 `lsb = 7`、宽度为 `width = 3`（位 `9:7`）。其 3 位低位掩码为 `(1 << 3) - 1 = 0x7`，按 `SYL_TIMERCSR_STATUS_EVENTS_SHIFT`（`7`）左移后得到 `SYL_TIMERCSR_STATUS_EVENTS_MASK = 0x7 << 7 = 0x380`。要清除到期和溢出标志（`events` 的位 `0` 和位 `2`，二进制 `101` 即十进制 `5`），软件计算 `5 << 7 = 640 = 0x280`，再与 `0x380` 按位与确认结果为 `0x280 & 0x380 = 0x280`。
+
+## 字节通道、访问语义与总线响应
+
+`bus` 端口为 `SimpleBus<8, 32>.slave`，带有 4 位写选通信号 `bus.wstrb`。选通位 `0` 到 `3` 分别控制字节通道 `7:0`、`15:8`、`23:16` 和 `31:24`。由于 `divider` 跨越位 `15:4`，其低 4 位（`7:4`）位于字节通道 0，高 8 位（`15:8`）位于字节通道 1。生成单元会将 `bus.wstrb` 统一展开为 32 位写入数据掩码与保留掩码。从复位值 `0x123` 出发，使用 `bus.wstrb = 0x9` 向 `control` 写入 `0x8000abf1` 会更新通道 0 和通道 3，使 `enable` 变为 `1`、`divider` 变为 `0x12f`（位 `15:8` 保持 `0x12`），并触发 `reload` 脉冲。接着使用 `bus.wstrb = 0x2` 写入 `0xa000` 仅更新通道 1，使 `divider` 变为 `0xa0f`。要在单次传输中更新 `divider` 全部 12 位，必须同时置位选通位 `0` 和 `1`。
+
+四种访问类型在 `TimerCsr.syl` 中对应明确的寄存器行为。
+
+- `ro` 位域（`status.busy`、`count.value`）在读请求被接受时采样实时输入端口。对 `status` 这类混合寄存器写入时会忽略 `ro` 位与保留位。
+- `rw` 位域（`control.enable`、`control.divider`）存入选通字节的写数据，并保持未选通位不变。
+- `w1c` 位域（`status.events`）提供粘滞输出端口 `w1c_status_events` 与硬件置位输入端口 `set_status_events`。在写请求被接受时，单元先清除选通且写入 `1` 的位，再与 `set_status_events` 按位或，因此同时发生的硬件置位优先于软件清零。读操作采样时钟沿前的粘滞状态，同一拍到达的硬件置位会在下一次读出时可见。
+- `pulse` 位域（`control.reload`）在写请求被接受后的一个时钟周期内输出选通的写数据位，并在下一拍自动归 `0`。读取 `control` 时位 `31` 恒为 `0`，写选通位 `3` 为 `0` 时 `reload` 保持为 `0`。
+
+`TimerCsr` 使用 `response`、`fault` 和 `pending` 维护一个寄存响应槽。当 `bus.req_valid` 和 `bus.req_ready` 同时为 `1` 时，时钟 `clk` 上升沿接受请求。当响应尚未被取走且 `bus.rsp_ready` 为 `0` 时，`bus.req_ready` 保持为 `0`，已捕获的 `bus.rdata` 与 `bus.err` 保持稳定，即使 `count.value` 等实时输入发生变化也不会改写响应，且持续拉高的写请求不会重复执行。当 `bus.rsp_ready` 为 `1` 时，单元可在同一上升沿完成当前响应并接受下一条请求。高有效同步复位 `rst` 会抑制握手、丢弃挂起响应并恢复所有存储位域的复位值。访问未映射地址（例如 `0x0c`）、未对齐地址（例如 `0x01`）以及写入纯只读寄存器（例如位于 `0x08` 的 `count`）都会返回 `bus.err = 1` 与 `bus.rdata = 0`，且不改变任何存储状态。合法写操作返回 `bus.err = 0` 与 `bus.rdata = 0`。
+
+## 验证 C 与 Rust 常量
+
+`TimerCsr.h` 与 `TimerCsr.rs` 仅定义编译期整型常量（`ADDRESS_WIDTH`、`DATA_WIDTH`、`OFFSET`、`RESET`、访问位掩码、`SHIFT`、`WIDTH` 与 `MASK`）。这些文件对物理或虚拟基地址、地址译码方式以及目标 CPU 的 MMIO 原语不做任何假设。具体平台的固件负责提供外设基地址和易失性读写函数，再叠加 `SYL_TIMERCSR_*_OFFSET` 并使用生成的掩码与移位值。因此宿主机编译器可以直接验证这些常量。
+
+将以下 C 验证程序保存为 `target/csr/timer_test.c`。
+
+```c
+#include "TimerCsr.h"
+
+_Static_assert(SYL_TIMERCSR_CONTROL_RESET == 0x1230u, "control reset");
+_Static_assert(SYL_TIMERCSR_STATUS_OFFSET == 4u, "status byte offset");
+
+int main(void) {
+    uint32_t clear = (5u << SYL_TIMERCSR_STATUS_EVENTS_SHIFT)
+                     & SYL_TIMERCSR_STATUS_EVENTS_MASK;
+    return clear == 0x280u ? 0 : 1;
+}
+```
+
+将以下 Rust 验证程序保存为 `target/csr/timer_test.rs`。
+
+```rust
+include!("TimerCsr.rs");
+
+fn main() {
+    assert_eq!(SYL_TIMERCSR_CONTROL_RESET, 0x1230);
+    assert_eq!(SYL_TIMERCSR_STATUS_OFFSET, 4);
+    let clear = (5u32 << SYL_TIMERCSR_STATUS_EVENTS_SHIFT)
+        & SYL_TIMERCSR_STATUS_EVENTS_MASK;
+    assert_eq!(clear, 0x280);
+}
+```
+
+在仓库根目录编译并运行两份验证程序。
+
+```bash
+cc -std=c11 -Wall -Werror target/csr/timer_test.c -o target/csr/timer_c
+target/csr/timer_c
+rustc --edition=2024 -Dwarnings target/csr/timer_test.rs -o target/csr/timer_rust
+target/csr/timer_rust
+```
+
+`cc -std=c11 -Wall -Werror` 验证 `TimerCsr.h` 能在严格 C11 警告选项下顺利编译，并通过 `_Static_assert` 在编译期确认 `SYL_TIMERCSR_CONTROL_RESET == 0x1230u` 与 `SYL_TIMERCSR_STATUS_OFFSET == 4u`。运行 `target/csr/timer_c` 验证 `(5u << SYL_TIMERCSR_STATUS_EVENTS_SHIFT) & SYL_TIMERCSR_STATUS_EVENTS_MASK` 等于 `0x280u`，程序无输出并以状态码 `0` 退出。`rustc --edition=2024 -Dwarnings` 验证 `TimerCsr.rs` 在 Rust 2024 下零警告引入，运行 `target/csr/timer_rust` 断言相同的复位值 `0x1230`、字节偏移 `4` 与 W1C 值 `0x280`，同样无输出并以状态码 `0` 退出。
+
+## 负向练习与调试策略
+
+保持 `examples/csr/timer.toml` 不变，将其复制到临时路径（例如 `target/csr/scratch_timer.toml`），并在每次修改后执行 `sylc csr target/csr/scratch_timer.toml --check --diagnostics-format json`。
+
+首先将临时副本中 `status` 的 `offset` 从 `0x04` 改为 `0x02` 并运行 `--check`。由于 32 位寄存器占 4 字节，`sylc csr` 会返回非零状态码，并报告 `E_CSR_ALIGNMENT` 以及指向 `control`（`0x00` 到 `0x03`）关联位置的 `E_CSR_OVERLAP`。若将 `status` 的 `offset` 改为 `0x00`，`E_CSR_ALIGNMENT` 会消失而 `E_CSR_OVERLAP` 仍然保留。接着将 `status` 的 `offset` 改回 `0x04`，把 `events` 的 `lsb` 从 `7` 改为 `0` 后再次运行 `--check`。编译器会返回非零状态码并报告位域重叠错误 `E_CSR_OVERLAP`，同时关联指向位于位 `0` 的 `busy`。完成练习后删除该临时副本。
+
+调试实际项目的寄存器映射时，先使用 `--check --diagnostics-format json` 运行 `sylc csr`，结合诊断代码、主位置与关联位置定位问题。布局类错误对应 `E_CSR_ALIGNMENT`、`E_CSR_RANGE`、`E_CSR_OVERLAP` 或 `E_CSR_WIDTH`，架构与命名类错误对应 `E_CSR_SCHEMA`、`E_CSR_VERSION`、`E_CSR_ACCESS`、`E_CSR_RESET`、`E_CSR_DUPLICATE`、`E_CSR_NAME_COLLISION` 或 `E_CSR_NAME`。`--check` 通过后重新生成 `target/csr`，核对 `target/csr/TimerCsr.md`，再重新运行 `sylc check`、`sylc emit` 与两份固件常量测试程序。

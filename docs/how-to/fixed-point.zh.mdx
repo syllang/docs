@@ -1,0 +1,130 @@
+---
+title: 定点算术与 FIR 流水线
+description: 使用 Syl 定点类型、精确位宽增长单元、显式重缩放与周期精确仿真验证三抽头流水线 FIR 滤波器。
+---
+
+定点数字信号处理模块常在若干细节处出错，例如加法过程中小数点对齐偏移、乘积在累加前过早截断、舍入在负数上引入偏差，或者溢出时发生跨零回绕。流水线滤波器还可能在输入流出现空拍时破坏延迟链历史，或在复位期间遗留尚未排空的中间乘积。本指南面向 Syl 公开修订版本 `a25c625`，默认以对应的仓库检出目录为工作目录且 `sylc` 已位于 `PATH` 中。你将阅读 `examples/dsp/fir3.syl`，完成静态格式检查，并在不修改受控文件的前提下使用本地激励文件验证脉冲响应与空拍行为。
+
+## 定点格式与算术规则
+
+`std.fixed` 标准库提供两种 `@layout(packed)` 打包类型，分别是有符号的 `SFixed<W, F>` 与无符号的 `UFixed<W, F>`。两者都封装单个 `raw` 字段（对应 `SInt<W>` 或 `UInt<W>`）。打包数值表示有理数 `raw / 2^F`，即使两个信号的原始位宽相同，小数位宽 `F` 仍属于类型本身。对于 `SFixed<W, F>`，总位宽 `W` 包含符号位，因此满足 `W >= 1` 且 `F < W`。对于 `UFixed<W, F>`，全部位都可用于小数部分，因此满足 `W >= 1` 且 `F <= W`。运算单元在例化时通过 `compile_error` 检查小数位数。单独声明打包类型并不会触发这些检查。
+
+通过 `2^F` 解释原始整数可以让量纲清晰明确。在 `SFixed<12, 8>` 中，12 位有符号整数的范围是 `-2048` 到 `2047` 且包含 8 位小数，因此原始输入 `256` 表示 `256 / 256 = 1.0`，整体表示范围从 `-8.0` 到 `2047 / 256`。在 `SFixed<8, 6>` 中，8 位有符号整数的范围是 `-128` 到 `127` 且包含 6 位小数。将原始系数设为 `16`、`32` 和 `16`，即可得到 `16 / 64 = 1/4`、`32 / 64 = 1/2` 和 `16 / 64 = 1/4` 的抽头权重，构成对称的 `(1, 2, 1) / 4` 平滑滤波器。
+
+精确算术单元在加法与乘法中保留每一位结果。`SFixedAdd` 与 `UFixedAdd` 将格式为 `AW`、`AF` 与 `BW`、`BF` 的两个操作数对齐到公共小数位宽 `OUT_F = max(AF, BF)`，分别将 `a` 左移 `OUT_F - AF` 位、将 `b` 左移 `OUT_F - BF` 位并增加 1 位进位，使 `OUT_W = max(AW - AF, BW - BF) + max(AF, BF) + 1`。例如将 `SFixed<12, 8>` 与 `SFixed<8, 6>` 相加时，第二个操作数左移 2 位，结果类型为 `SFixed<13, 8>`。`SFixedMul` 与 `UFixedMul` 保留完整乘积，输出位宽满足 `OUT_W = AW + BW` 且 `OUT_F = AF + BF`。手动覆盖为非精确的 `OUT_W` 或 `OUT_F` 会触发 `compile_error`。
+
+`SFixedRescale` 与 `UFixedRescale` 根据两项静态布尔策略将 `SFixed<W, F>` 或 `UFixed<W, F>` 转换到 `OUT_W` 与 `OUT_F`，并且先舍入再收缩整数范围。当 `F > OUT_F` 时，`SFixedRescale` 对数值做 `SHIFT_DOWN = F - OUT_F` 位算术右移得到向下取整的商，再通过异或提取非负余数 `discarded`。采用 `ROUND_NEAREST_EVEN` 时，大于一半的余数向上进位，恰好处于中点的半步值向偶数取整，因此在 `F = 1` 到 `OUT_F = 0` 的缩放下，`+0.5` 与 `-0.5` 都舍入为 `0`，`+1.5` 舍入为 `2`，`-1.5` 舍入为 `-2`。采用 `ROUND_TOWARD_ZERO` 时，正数直接丢弃余数，而余数非零的负数会在向下取整的商上加 `1`，因此 `+1.5` 与 `+1.75` 都截断为 `1`，`-1.5` 与 `-1.75` 都截断为 `-1`。默认策略是最近偶数舍入和饱和。
+
+完成舍入及可能存在的左移 `SHIFT_UP = max(F, OUT_F) - F` 后，`SFixedRescale` 会检查截断为 `OUT_W` 位并符号扩展回工作位宽后的值是否与原值一致。发生溢出时，`SATURATE_OVERFLOW` 会将结果钳位到最近的可表示边界。在 `SFixed<12, 8>` 中，大于 `2047` 的值钳位到 `2047`，小于 `-2048` 的值钳位到 `-2048`。采用 `WRAP_OVERFLOW` 时，溢出结果保留低 `OUT_W` 位并按 `2^OUT_W` 取模，因此原始值 `2048` 会回绕为 `-2048`，`4096` 会回绕为 `0`。`UFixedRescale` 先把输入零扩展 1 位送入 `SFixedRescale`，随后去掉多余符号位，使无符号溢出在饱和时钳位到 `2^OUT_W - 1`，或在回绕时按 `2^OUT_W` 取模。
+
+## 剖析三抽头流水线 FIR
+
+文件 `examples/dsp/fir3.syl` 将上述基本单元组合成 `FixedFir3`，这是一个支持可编程有符号系数的两级流水线三抽头 FIR 滤波器。每个中间信号都保持精确的定点类型，舍入仅在三个抽头全部求和之后执行一次。
+
+```syl
+use std.fixed.SFixed
+use std.fixed.SFixedAdd
+use std.fixed.SFixedMul
+use std.fixed.SFixedRescale
+use std.fixed.ROUND_NEAREST_EVEN
+use std.fixed.SATURATE_OVERFLOW
+
+// Three-tap FIR with programmable signed coefficients. For example, raw
+// coefficients (16, 32, 16) give a symmetric (1, 2, 1) / 4 smoother.
+// A rising edge with sample_valid captures x and all coefficients. The next
+// rising edge presents the corresponding result and asserts result_valid.
+// Gaps leave the two-sample history intact. Synchronous reset flushes it
+// and discards any pending result.
+cell FixedFir3<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, sample_valid: in Bit,
+    x: in SFixed<12, 8>,
+    c0: in SFixed<8, 6>, c1: in SFixed<8, 6>, c2: in SFixed<8, 6>,
+    result_valid: out Bit, y: out SFixed<12, 8>,
+) {
+    reg z1: SFixed<12, 8> reset(rst, zero<SFixed<12, 8>>())
+    reg z2: SFixed<12, 8> reset(rst, zero<SFixed<12, 8>>())
+    next z1 := select priority { sample_valid => x, default => z1, }
+    next z2 := select priority { sample_valid => z1, default => z2, }
+
+    let tap0 = place SFixedMul<12, 8, 8, 6>(a: x, b: c0)
+    let tap1 = place SFixedMul<12, 8, 8, 6>(a: z1, b: c1)
+    let tap2 = place SFixedMul<12, 8, 8, 6>(a: z2, b: c2)
+    reg p0: SFixed<20, 14> reset(rst, zero<SFixed<20, 14>>())
+    reg p1: SFixed<20, 14> reset(rst, zero<SFixed<20, 14>>())
+    reg p2: SFixed<20, 14> reset(rst, zero<SFixed<20, 14>>())
+    reg pending: Bit reset(rst, 0)
+    next p0 := tap0
+    next p1 := tap1
+    next p2 := tap2
+    next pending := sample_valid
+
+    // Each sum adds one carry bit. Round only once, after all three terms.
+    let pair = place SFixedAdd<20, 14>(a: p0, b: p1)
+    let acc = place SFixedAdd<21, 14, 20, 14>(a: pair, b: p2)
+    let scaled = place SFixedRescale<22, 14, 12, 8, ROUND_NEAREST_EVEN, SATURATE_OVERFLOW>(x: acc)
+    reg result: SFixed<12, 8> reset(rst, zero<SFixed<12, 8>>())
+    reg valid: Bit reset(rst, 0)
+    next result := select priority { pending => scaled, default => result, }
+    next valid := pending
+    y := result
+    result_valid := valid
+}
+```
+
+追踪 `FixedFir3` 的实际中间格式可以明确数据通路中的每一处位宽。采样输入 `x` 与延迟寄存器 `z1`、`z2` 均为 `SFixed<12, 8>`，系数 `c0`、`c1`、`c2` 均为 `SFixed<8, 6>`。三个 `SFixedMul<12, 8, 8, 6>` 实例各自输出 `SFixed<20, 14>`，并连同 `pending` 标志一起寄存到 `p0`、`p1`、`p2`。第一级加法器 `SFixedAdd<20, 14>` 将 `p0` 与 `p1` 相加得到 `SFixed<21, 14>` 类型的 `pair`。第二级加法器 `SFixedAdd<21, 14, 20, 14>` 将 `pair` 与 `p2` 相加得到 `SFixed<22, 14>` 类型的 `acc`。最后，`SFixedRescale` 使用 `ROUND_NEAREST_EVEN` 与 `SATURATE_OVERFLOW` 将 `SFixed<22, 14>` 收缩为 `SFixed<12, 8>`。
+
+控制逻辑确保空拍期间样本历史保持完整。在 `rst=0` 且 `sample_valid=1` 的时钟上升沿，`FixedFir3` 将 `x` 与三个系数的乘积锁存进 `p0`、`p1`、`p2`，将 `x` 移入 `z1`、将 `z1` 移入 `z2`，并置位 `pending=1`。在下一个时钟上升沿，`result` 锁存 `scaled` 且 `result_valid` 拉高，因此在边沿 `n` 接收的样本会在边沿 `n+1` 输出对应结果。当 `sample_valid=0` 出现空拍时，`z1` 与 `z2` 保持原值不变，`pending` 清零为 `0`，并在下一个边沿输出一个 `result_valid=0` 的空泡，此时 `y` 上的输出数据无意义。同步复位会清空全部寄存器并丢弃尚未输出的挂起结果。
+
+在仓库检出根目录运行静态检查，在仿真前验证所有定点不变量、时钟域绑定与重缩放参数。
+
+```bash
+sylc check examples/dsp/fir3.syl
+```
+
+命令以状态码 `0` 退出且无诊断信息，表明所有 `SFixedMul`、`SFixedAdd` 与 `SFixedRescale` 实例均与其连接的寄存器及端口类型一致。
+
+## 仿真含空拍的脉冲激励
+
+在检出根目录新建本地文件 `impulse.json` 并写入以下七步激励。激励中驱动的信号在被覆盖前会保持不变，因此在边沿 `0` 设置 `c0=16`、`c1=32`、`c2=16` 即可为全部七个边沿配置 `(1, 2, 1) / 4` 平滑系数。
+
+```json
+[
+  {"drive":{"rst":1,"sample_valid":0,"x":0,"c0":16,"c1":32,"c2":16},"clocks":["clk"],"expect":{"result_valid":0}},
+  {"drive":{"rst":0,"sample_valid":1,"x":256},"clocks":["clk"],"expect":{"result_valid":0}},
+  {"drive":{"x":0},"clocks":["clk"],"expect":{"result_valid":1,"y":64}},
+  {"drive":{"sample_valid":0},"clocks":["clk"],"expect":{"result_valid":1,"y":128}},
+  {"drive":{"sample_valid":1},"clocks":["clk"],"expect":{"result_valid":0}},
+  {"drive":{"sample_valid":0},"clocks":["clk"],"expect":{"result_valid":1,"y":64}},
+  {"drive":{"rst":1},"clocks":["clk"],"expect":{"result_valid":0}}
+]
+```
+
+使用 `--fail-on-x` 运行 `FixedFir3`，检查采样时顶层输出中是否存在 `X` 或 `Z`。
+
+```bash
+sylc sim examples/dsp/fir3.syl --top FixedFir3 --stimulus impulse.json --fail-on-x
+```
+
+退出码为 `0` 表示每个上升沿后的输出均符合 `expect`，采样时输出都为已知值。在这七个边沿中，单位脉冲 `x=256` 依次在边沿 `2` 输出有效原始值 `64`（`0.25`），在边沿 `3` 输出 `128`（`0.5`），在边沿 `4` 输出空泡，随后在边沿 `5` 输出 `64`（`0.25`）。由于 `z1` 与 `z2` 在 `sample_valid=0` 期间保持原值，末抽头在空拍之后依然完整输出，最后由边沿 `6` 的 `rst=1` 清空流水线状态。
+
+| 边沿 | 变更输入 | 边沿后历史 | 预期输出 | 作用 |
+| --- | --- | --- | --- | --- |
+| `0` | `rst=1`, `sample_valid=0`, `x=0`, `c0=16`, `c1=32`, `c2=16` | `z1=0`, `z2=0` | `result_valid=0` | 同步复位清空状态 |
+| `1` | `rst=0`, `sample_valid=1`, `x=256` | `z1=256`, `z2=0` | `result_valid=0` | 接收单位脉冲 |
+| `2` | `x=0` | `z1=0`, `z2=256` | `result_valid=1`, `y=64` | 输出首抽头并接收零值 |
+| `3` | `sample_valid=0` | `z1=0`, `z2=256` | `result_valid=1`, `y=128` | 输出中心抽头并保持空拍 |
+| `4` | `sample_valid=1` | `z1=0`, `z2=0` | `result_valid=0` | 输出空泡并恢复采样 |
+| `5` | `sample_valid=0` | `z1=0`, `z2=0` | `result_valid=1`, `y=64` | 空拍后输出末抽头 |
+| `6` | `rst=1` | `z1=0`, `z2=0` | `result_valid=0` | 同步复位冲刷流水线 |
+
+为了验证失败诊断机制，请修改本地 `impulse.json` 中边沿 `3` 的预期 `y` 值，将其从 `128` 改为 `127`，然后重新运行同一条 `sylc sim` 命令。由于边沿 `3` 实际输出的原始值为 `128`（`0.5`），仿真器会以非零状态码退出并报告边沿 `3` 上 `y` 的预期不匹配。将 `impulse.json` 中的值改回 `128` 并再次运行，即可确认状态码恢复为 `0`。
+
+## 调试定点流水线
+
+每次排查都应先运行 `sylc check`。非法格式边界（如 `W = 0`、`SFixed` 上 `F >= W` 或 `UFixed` 上 `F > W`）以及 `SFixedAdd`、`UFixedAdd`、`SFixedMul`、`UFixedMul` 上不精确的 `OUT_W` 或 `OUT_F` 覆盖都会在仿真前于编译阶段失败，因此应先解决所有类型诊断。
+
+当 `sylc sim` 报告失败时，在核对算术之前先检查边沿索引与初始化状态。确认边沿 `0` 置位 `rst=1` 并驱动全部输入端口，使 `--fail-on-x` 在首个时钟边沿看到确定状态。确认在边沿 `n` 接收的输入对应于边沿 `n+1` 的预期输出，且在 `result_valid=0` 时不在 `expect` 中检查 `y`。
+
+遇到数值不匹配时，先在 `SFixed<22, 14>` 中计算精确整数点积 `c0 * x + c1 * z1 + c2 * z2` 并除以 `64`。对照 `ROUND_NEAREST_EVEN` 与 `ROUND_TOWARD_ZERO` 核对半步中点的舍入结果，再检查大幅值输入在 `SATURATE_OVERFLOW` 下是否钳位于 `-2048` 与 `2047`，或在 `WRAP_OVERFLOW` 下发生回绕。如果空拍后抽头位置发生错位，请检查 `z1`、`z2` 与 `pending`，确认延迟寄存器在 `sample_valid=0` 时保持不变，并且 `rst=1` 会清空全部八个寄存器。
+
+如需围绕 `FixedFir3` 这类设计组织更大规模的激励文件与多场景验证套件，请参阅[测试计划](/zh/docs/how-to/test-plans)。

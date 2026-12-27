@@ -1,0 +1,130 @@
+---
+title: Fixed-Point Arithmetic and FIR Pipelines
+description: Use Syl fixed-point types, exact growth cells, explicit rescaling, and cycle-accurate simulation to verify a three-tap pipelined FIR filter.
+---
+
+Fixed-point digital signal processing blocks frequently fail when binary points drift across additions, products truncate before accumulation, rounding biases negative values, or overflow wraps silently across zero. Pipelined filters also risk corrupting delay lines during idle cycles or leaving partial products active across reset. This guide targets Syl public revision `a25c625` and assumes the matching repository checkout as your working directory with `sylc` on `PATH`. You will inspect `examples/dsp/fir3.syl`, check its formats statically, and verify its impulse and gap behavior with a local stimulus file without modifying tracked files.
+
+## Fixed-point formats and arithmetic rules
+
+The `std.fixed` library defines two `@layout(packed)` bundles, `SFixed<W, F>` for signed values and `UFixed<W, F>` for unsigned values. Each wraps a `raw` field (`SInt<W>` or `UInt<W>`). A packed value equals `raw / 2^F`, keeping the binary point `F` in the type even when raw widths match. For `SFixed<W, F>`, `W` includes the sign bit, so `W >= 1` and `F < W`. For `UFixed<W, F>`, all bits can be fractional, so `W >= 1` and `F <= W`. The arithmetic cells enforce these fractional-width limits through `compile_error` when instantiated. Declaring a packed bundle alone does not run those checks.
+
+Interpreting raw integers via `2^F` keeps scaling explicit. In `SFixed<12, 8>`, signed 12-bit integers span `-2048` to `2047` with eight fractional bits, so raw `256` equals `256 / 256 = 1.0`, and the range spans `-8.0` to `2047 / 256`. In `SFixed<8, 6>`, signed 8-bit integers span `-128` to `127` with six fractional bits. Raw coefficients `16`, `32`, and `16` give weights `16 / 64 = 1/4`, `32 / 64 = 1/2`, and `16 / 64 = 1/4`, forming a symmetric `(1, 2, 1) / 4` smoother.
+
+Exact arithmetic cells keep every bit across additions and products. `SFixedAdd` and `UFixedAdd` align operands of formats `AW`, `AF` and `BW`, `BF` to `OUT_F = max(AF, BF)`, shifting `a` left by `OUT_F - AF` and `b` left by `OUT_F - BF` with one carry bit so `OUT_W = max(AW - AF, BW - BF) + max(AF, BF) + 1`. Adding `SFixed<12, 8>` and `SFixed<8, 6>` shifts the second operand by two bits and produces `SFixed<13, 8>`. `SFixedMul` and `UFixedMul` keep full products with `OUT_W = AW + BW` and `OUT_F = AF + BF`. Any inexact `OUT_W` or `OUT_F` override triggers `compile_error`.
+
+`SFixedRescale` and `UFixedRescale` convert `SFixed<W, F>` or `UFixed<W, F>` to `OUT_W` and `OUT_F` under two static boolean policies, rounding before range reduction. When `F > OUT_F`, `SFixedRescale` shifts right arithmetically by `SHIFT_DOWN = F - OUT_F` for the floor quotient and extracts a nonnegative remainder `discarded` via XOR. With `ROUND_NEAREST_EVEN`, remainders above half round up and half-step ties round to the even integer, mapping `+0.5` and `-0.5` to `0`, `+1.5` to `2`, and `-1.5` to `-2` when `F = 1` and `OUT_F = 0`. With `ROUND_TOWARD_ZERO`, positive remainders drop while negative inputs with nonzero remainders add `1` to the floored quotient, mapping `+1.5` and `+1.75` to `1`, and `-1.5` and `-1.75` to `-1`. The defaults select nearest-even rounding and saturation.
+
+After rounding and any left shift `SHIFT_UP = max(F, OUT_F) - F`, `SFixedRescale` checks whether sign-extending the truncated `OUT_W`-bit value preserves the result. On overflow, `SATURATE_OVERFLOW` clamps to the nearest bound. In `SFixed<12, 8>`, values above `2047` clamp to `2047` and values below `-2048` clamp to `-2048`. With `WRAP_OVERFLOW`, overflow retains the low `OUT_W` bits modulo `2^OUT_W`, turning raw `2048` into `-2048` and `4096` into `0`. `UFixedRescale` zero-extends its input by one bit into `SFixedRescale` and drops that sign bit afterward, clamping unsigned overflow to `2^OUT_W - 1` or wrapping modulo `2^OUT_W`.
+
+## Inspecting the three-tap pipelined FIR
+
+The file `examples/dsp/fir3.syl` assembles these cells into `FixedFir3`, a two-stage pipelined three-tap FIR filter with programmable signed coefficients. Every intermediate signal retains its exact fixed-point type, and rounding runs once after all three taps are summed.
+
+```syl
+use std.fixed.SFixed
+use std.fixed.SFixedAdd
+use std.fixed.SFixedMul
+use std.fixed.SFixedRescale
+use std.fixed.ROUND_NEAREST_EVEN
+use std.fixed.SATURATE_OVERFLOW
+
+// Three-tap FIR with programmable signed coefficients. For example, raw
+// coefficients (16, 32, 16) give a symmetric (1, 2, 1) / 4 smoother.
+// A rising edge with sample_valid captures x and all coefficients. The next
+// rising edge presents the corresponding result and asserts result_valid.
+// Gaps leave the two-sample history intact. Synchronous reset flushes it
+// and discards any pending result.
+cell FixedFir3<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, sample_valid: in Bit,
+    x: in SFixed<12, 8>,
+    c0: in SFixed<8, 6>, c1: in SFixed<8, 6>, c2: in SFixed<8, 6>,
+    result_valid: out Bit, y: out SFixed<12, 8>,
+) {
+    reg z1: SFixed<12, 8> reset(rst, zero<SFixed<12, 8>>())
+    reg z2: SFixed<12, 8> reset(rst, zero<SFixed<12, 8>>())
+    next z1 := select priority { sample_valid => x, default => z1, }
+    next z2 := select priority { sample_valid => z1, default => z2, }
+
+    let tap0 = place SFixedMul<12, 8, 8, 6>(a: x, b: c0)
+    let tap1 = place SFixedMul<12, 8, 8, 6>(a: z1, b: c1)
+    let tap2 = place SFixedMul<12, 8, 8, 6>(a: z2, b: c2)
+    reg p0: SFixed<20, 14> reset(rst, zero<SFixed<20, 14>>())
+    reg p1: SFixed<20, 14> reset(rst, zero<SFixed<20, 14>>())
+    reg p2: SFixed<20, 14> reset(rst, zero<SFixed<20, 14>>())
+    reg pending: Bit reset(rst, 0)
+    next p0 := tap0
+    next p1 := tap1
+    next p2 := tap2
+    next pending := sample_valid
+
+    // Each sum adds one carry bit. Round only once, after all three terms.
+    let pair = place SFixedAdd<20, 14>(a: p0, b: p1)
+    let acc = place SFixedAdd<21, 14, 20, 14>(a: pair, b: p2)
+    let scaled = place SFixedRescale<22, 14, 12, 8, ROUND_NEAREST_EVEN, SATURATE_OVERFLOW>(x: acc)
+    reg result: SFixed<12, 8> reset(rst, zero<SFixed<12, 8>>())
+    reg valid: Bit reset(rst, 0)
+    next result := select priority { pending => scaled, default => result, }
+    next valid := pending
+    y := result
+    result_valid := valid
+}
+```
+
+Tracing the actual intermediate formats in `FixedFir3` accounts for every datapath width. Input `x` and delay registers `z1` and `z2` use `SFixed<12, 8>`, while coefficients `c0`, `c1`, and `c2` use `SFixed<8, 6>`. Each `SFixedMul<12, 8, 8, 6>` produces `SFixed<20, 14>`, registered in `p0`, `p1`, and `p2` alongside `pending`. The first adder `SFixedAdd<20, 14>` sums `p0` and `p1` into `pair` as `SFixed<21, 14>`. The second adder `SFixedAdd<21, 14, 20, 14>` sums `pair` and `p2` into `acc` as `SFixed<22, 14>`. Finally, `SFixedRescale` narrows `SFixed<22, 14>` to `SFixed<12, 8>` with `ROUND_NEAREST_EVEN` and `SATURATE_OVERFLOW`.
+
+Control logic keeps sample history intact across idle gaps. On a rising clock edge with `rst=0` and `sample_valid=1`, `FixedFir3` captures `x` and all three coefficients into `p0`, `p1`, and `p2`, shifts `x` into `z1` and `z1` into `z2`, and sets `pending=1`. On the following rising edge, `result` latches `scaled` and `result_valid` rises, so an accepted sample at edge `n` produces its result at edge `n+1`. During a gap with `sample_valid=0`, `z1` and `z2` hold their stored values while `pending` drops to `0`, emitting a bubble one edge later where `result_valid=0` and output data on `y` is irrelevant. Synchronous reset clears every register and discards pending work.
+
+Run static checking from the repository checkout root to verify all fixed-point invariants, domain bindings, and rescale parameters before simulation.
+
+```bash
+sylc check examples/dsp/fir3.syl
+```
+
+An exit status of `0` with no diagnostics confirms that every `SFixedMul`, `SFixedAdd`, and `SFixedRescale` instance agrees with its connected registers and ports.
+
+## Simulating an impulse with an idle gap
+
+Save this seven-step fixture into a new local file named `impulse.json` in the checkout root. Driven fields persist across later steps until overwritten, so setting `c0=16`, `c1=32`, and `c2=16` on edge `0` configures the `(1, 2, 1) / 4` smoother for all seven edges.
+
+```json
+[
+  {"drive":{"rst":1,"sample_valid":0,"x":0,"c0":16,"c1":32,"c2":16},"clocks":["clk"],"expect":{"result_valid":0}},
+  {"drive":{"rst":0,"sample_valid":1,"x":256},"clocks":["clk"],"expect":{"result_valid":0}},
+  {"drive":{"x":0},"clocks":["clk"],"expect":{"result_valid":1,"y":64}},
+  {"drive":{"sample_valid":0},"clocks":["clk"],"expect":{"result_valid":1,"y":128}},
+  {"drive":{"sample_valid":1},"clocks":["clk"],"expect":{"result_valid":0}},
+  {"drive":{"sample_valid":0},"clocks":["clk"],"expect":{"result_valid":1,"y":64}},
+  {"drive":{"rst":1},"clocks":["clk"],"expect":{"result_valid":0}}
+]
+```
+
+Run `FixedFir3` with `--fail-on-x` to reject `X` or `Z` in the sampled top-level outputs.
+
+```bash
+sylc sim examples/dsp/fir3.syl --top FixedFir3 --stimulus impulse.json --fail-on-x
+```
+
+Exit status `0` means that every `expect` entry matched after its rising edge and the observed outputs remained known at each sample. Across the seven edges, the unit impulse `x=256` produces valid raw outputs `64` (`0.25`) at edge `2` and `128` (`0.5`) at edge `3`, a bubble at edge `4`, and `64` (`0.25`) at edge `5`. Because `z1` and `z2` hold during `sample_valid=0`, the final tap arrives intact after the gap, and edge `6` flushes all state with `rst=1`.
+
+| Edge | Inputs changed | History after edge | Expected output | Role |
+| --- | --- | --- | --- | --- |
+| `0` | `rst=1`, `sample_valid=0`, `x=0`, `c0=16`, `c1=32`, `c2=16` | `z1=0`, `z2=0` | `result_valid=0` | Synchronous reset clears state |
+| `1` | `rst=0`, `sample_valid=1`, `x=256` | `z1=256`, `z2=0` | `result_valid=0` | Accept unit impulse |
+| `2` | `x=0` | `z1=0`, `z2=256` | `result_valid=1`, `y=64` | Emit first tap, accept zero |
+| `3` | `sample_valid=0` | `z1=0`, `z2=256` | `result_valid=1`, `y=128` | Emit center tap, hold gap |
+| `4` | `sample_valid=1` | `z1=0`, `z2=0` | `result_valid=0` | Emit bubble, resume stream |
+| `5` | `sample_valid=0` | `z1=0`, `z2=0` | `result_valid=1`, `y=64` | Emit final tap after gap |
+| `6` | `rst=1` | `z1=0`, `z2=0` | `result_valid=0` | Flush pipeline with reset |
+
+To test mismatch reporting, edit your local `impulse.json` file to change the expected `y` value on edge `3` from `128` to `127` and re-run the same `sylc sim` command. Because edge `3` actually outputs raw `128` (`0.5`), the simulator exits with a non-zero status and reports an expectation mismatch on `y` at edge `3`. Restore `128` in `impulse.json` and re-run the command to verify that exit status `0` returns.
+
+## Debugging fixed-point pipelines
+
+Begin every debug pass with `sylc check`. Invalid format bounds (`W = 0`, `F >= W` on `SFixed`, or `F > W` on `UFixed`) and inexact `OUT_W` or `OUT_F` overrides on `SFixedAdd`, `UFixedAdd`, `SFixedMul`, and `UFixedMul` fail during compilation before simulation runs, so resolve all type diagnostics first.
+
+When `sylc sim` reports a failure, verify edge indexing and initialization before inspecting arithmetic. Confirm that edge `0` asserts `rst=1` and drives every input port so `--fail-on-x` sees defined state on the first clock edge. Check that each expected output sits at edge `n+1` for an input accepted at edge `n` and that `expect` omits `y` whenever `result_valid=0`.
+
+For numeric mismatches, compute the exact integer dot product `c0 * x + c1 * z1 + c2 * z2` in `SFixed<22, 14>` and divide by `64`. Compare half-step ties against `ROUND_NEAREST_EVEN` and `ROUND_TOWARD_ZERO`, and check whether large magnitudes clamp at `-2048` and `2047` under `SATURATE_OVERFLOW` or wrap under `WRAP_OVERFLOW`. If taps shift after idle cycles, inspect `z1`, `z2`, and `pending` to verify that delay registers hold during `sample_valid=0` and that `rst=1` clears all eight registers.
+
+To structure larger stimulus fixtures and multi-scenario verification suites around designs like `FixedFir3`, see [Test Plans](/docs/how-to/test-plans).
