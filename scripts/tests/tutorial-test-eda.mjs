@@ -7,7 +7,10 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const compiler = process.env.SYLC ? resolve(process.env.SYLC) : 'sylc';
-const versions = { verilator: '--version', iverilog: '-V', vvp: '-V', yosys: '-V' };
+const versions = {
+  verilator: '--version', iverilog: '-V', vvp: '-V', yosys: '-V',
+  git: '--version', cargo: '--version', python3: '--version',
+};
 const available = new Map();
 const env = { ...process.env, SYL_STD_ROOT: undefined };
 
@@ -36,19 +39,19 @@ export function requireTools(t, ...names) {
   }
   const missing = names.filter((name) => !available.get(name));
   if (!missing.length) return true;
-  const reason = `Missing EDA tools: ${missing.join(', ')}`;
+  const reason = `Missing tutorial tools: ${missing.join(', ')}`;
   if (process.env.SYL_REQUIRE_EDA === '1') assert.fail(reason);
   t.skip(reason);
   return false;
 }
 
 // All executable names and arguments are chosen in the test, never parsed from MDX.
-function run(cwd, program, args, status) {
+function run(cwd, program, args, status, { extraEnv, timeout = 90_000 } = {}) {
   const result = spawnSync(program, args, {
     cwd,
-    env,
+    env: { ...env, ...extraEnv },
     encoding: 'utf8',
-    timeout: 90_000,
+    timeout,
     maxBuffer: 4 * 1024 * 1024,
   });
   if (result.error) throw result.error;
@@ -59,8 +62,13 @@ function run(cwd, program, args, status) {
   return result;
 }
 
-export function eda(cwd, program, args) {
-  return run(cwd, program, args, 0).stdout;
+export function eda(cwd, program, args, options) {
+  return run(cwd, program, args, 0, options).stdout;
+}
+
+// Clap handles --help before the compiler initializes structured diagnostics.
+export function sylcHelp(cwd, command) {
+  return run(cwd, compiler, [command, '--help'], 0).stdout;
 }
 
 export function sylc(cwd, args, error) {
