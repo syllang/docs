@@ -1,0 +1,213 @@
+---
+title: FIFO、存储与时钟域
+description: 查阅 Syl 标准库的 FIFO、存储器、跨时钟域、脉冲、组合逻辑、断言与厂商原语。
+---
+
+# FIFO、存储与时钟域
+
+[标准库的上半部分](/zh/docs/reference/standard-library)介绍了导入、泛型负载与握手接口。本页继续介绍缓冲、存储与跨时钟域组件，以及组合逻辑、断言和器件原语。
+
+## 8. `std.fifo`
+
+同步 FWFT FIFO、双时钟异步 FIFO、对应的 `Stream<T>` 封装以及编译期参数检查 `cell`。
+
+### 声明
+
+- **`fn clog2(x: nat) -> nat`**：编译期位宽辅助函数，计算表示 `x - 1` 所需的位宽（符号参数下会降级为 SystemVerilog 的 `$clog2`）。
+- **`cell CheckSyncFifo<DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4>() -> last_addr: UInt<ADDR_W>`**：不产生任何硬件。检查 `DEPTH >= 1`、`ADDR_W >= 1 && ADDR_W >= clog2(DEPTH)`、`CNT_W >= 1 && CNT_W >= clog2(DEPTH + 1)`，并返回 `DEPTH - 1`。
+- **`cell CheckAsyncFifo<DEPTH: nat = 8, ADDR_W: nat = 3>()`**：不产生任何硬件。检查 `ADDR_W >= 1` 且 `DEPTH == 2^ADDR_W`。
+- **`cell SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, push: in Bit, pop: in Bit, wdata: in T, rdata: out T, full: out Bit, empty: out Bit, count: out UInt<CNT_W>)`**：同步首字直通（FWFT）FIFO。
+- **`cell StreamSyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`**：`SyncFifo` 的 `Stream<T>` 封装（`up.ready := not full and not rst`，`down.valid := not empty and not rst`）。
+- **`cell AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, push: in Bit, wdata: in T, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>, pop: in Bit, full: out Bit, empty: out Bit, rdata: out T)`**：基于格雷码指针与 `DualClockSdpRam` 的双时钟异步 FIFO。
+- **`cell StreamAsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, up: in Stream<T>.sink, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>) -> down: Stream<T>.source`**：`AsyncFifo` 的 `Stream<T>` 封装（`up.ready := not full and not wrst`，`down.valid := not empty and not rrst`）。
+
+### 契约与限制
+
+- **具体调用点参数检查**：`SyncFifo` 与 `AsyncFifo` 内部均调用了 `CheckSyncFifo` / `CheckAsyncFifo`。当编译器推迟泛型 `place` 的参数校验时，在具体 Syl 调用点显式写入 `inplace CheckSyncFifo<6, 3, 3>()` 或 `inplace CheckAsyncFifo<8, 3>()`，可确保在 `sylc check` 与 `sylc emit` 阶段即刻校验参数。
+- **`SyncFifo` 规则**：
+  - 支持单槽（`DEPTH = 1`）与非 2 的幂深度。`ADDR_W` 与 `CNT_W` 均须为正数，且分别能够容纳 `DEPTH - 1` 与 `DEPTH`（例如 6 槽深度应使用 `<T, 6, 3, 3, D>`）。
+  - **FWFT 与沿前占用判定**：在时钟沿之前即在 `rdata` 上呈现最旧数据（`empty` 时输出 `zero<T>()`）。接收判定基于沿前计数：`full` 时即便同时 `pop` 也会拒绝 `push`；`empty` 时即便同时 `push` 也会拒绝 `pop`；处于中间占用状态（`0 < count < DEPTH`）时，同时 `push` 与 `pop` 均可成功。
+  - 复位会清零读写指针与计数、抑制写入并丢弃队列中的已有数据。
+  - **存储器推断**：采用组合读 `storage[rptr]`，综合时通常映射为分布式 RAM 或寄存器堆，而非同步块 RAM（BRAM）。
+- **`AsyncFifo` 规则**：
+  - 要求 `DEPTH == 2^ADDR_W` 且 `ADDR_W >= 1`（至少 2 项）。
+  - 使用 `DualClockSdpRam` 存储数据，并通过 `GraySync<ADDR_W + 1, ...>` 跨时钟域传递已寄存的格雷码指针。读端将队头预取至同步 RAM 读寄存器，但仅在数据被消费（`pop and valid and not rrst`）时递增读指针，从而保留完整的 `DEPTH` 槽容量，并在 `empty` 时输出 `zero<T>()`。
+  - **复位要求**：必须**同时拉高 `wrst` 与 `rrst`**，并至少维持各自时钟域的 2 个时钟沿；任何重启都必须同时清空两端，再在各自主时钟域本地释放复位。单侧独立复位会破坏指针一致性。
+  - **CDC 与物理约束**：`full` 与 `empty` 反映延迟后的远端指针。须将格雷码总线偏斜（skew）约束为小于 1 个源时钟周期，并将同步器两级寄存器就近布局。数字仿真仅校验延迟与顺序，不模拟亚稳态。
+
+### 示例
+
+```syl
+use std.fifo.CheckAsyncFifo
+use std.fifo.StreamAsyncFifo
+use std.stream.Stream
+
+cell CrossDomainByteQueue<W_DOM: Domain, R_DOM: Domain>(
+    wclk: in Clock<W_DOM>,
+    wrst: in Reset<W_DOM>,
+    up: in Stream<UInt<8>>.sink,
+    rclk: in Clock<R_DOM>,
+    rrst: in Reset<R_DOM>,
+) -> down: Stream<UInt<8>>.source {
+    inplace CheckAsyncFifo<8, 3>()
+    let fifo = place StreamAsyncFifo<UInt<8>, 8, 3, W_DOM, R_DOM>(
+        wclk: wclk,
+        wrst: wrst,
+        up: up,
+        rclk: rclk,
+        rrst: rrst,
+    )
+    down.valid := fifo.valid
+    down.payload := fifo.payload
+    fifo.ready := down.ready
+}
+```
+
+---
+
+## 9. `std.mem`
+
+可综合的单时钟、双时钟、分布式与字节掩码 RAM 封装。
+
+### 声明
+
+- **`cell SinglePortRam<T, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(clk: in Clock<D>, en: in Bit, we: in Bit, addr: in UInt<ADDR_W>, wdata: in T) -> rdata: T`**：单端口同步 RAM。`en = 0` 时同时保持 `rdata` 与存储内容；写操作（`en = 1, we = 1`）期间同样保持 `rdata`。
+- **`cell SimpleDualPortRam<T, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`**：同一时钟域 `D` 下独立的同步写端口与同步读端口。
+- **`cell DistributedRam<T, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, raddr: in UInt<ADDR_W>) -> rdata: T`**：同步写、组合读（`rdata := storage[raddr]`）。
+- **`@cdc_sync(wdata, rdata, rclk) cell DualClockSdpRam<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, rclk: in Clock<R_DOM>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`**：双时钟简单双端口 RAM，`wclk` 同步写、`rclk` 同步读。
+- **`cell ByteMaskedRam<LANES: nat = 4, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in [LANES] UInt<8>, wmask: in UInt<LANES>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: [LANES] UInt<8>`**：带按字节写使能的简单双端口 RAM。
+- **辅助 `cell`**：
+  - `cell MergeBytes<LANES: nat>(wmask: in UInt<LANES>, wdata: in [LANES] UInt<8>, prev: in [LANES] UInt<8>) -> merged: [LANES] UInt<8>`
+  - `cell ByteLane(en: in Bit, data: in UInt<8>, old: in UInt<8>, y: out UInt<8>)`
+
+### 契约与存储器推断限制
+
+- **初始化与地址范围**：RAM 存储单元与同步读输出均**未初始化**。仅应读取此前已写入的地址，并确保所有地址在有效范围内（`DEPTH` 须落在 `ADDR_W` 位地址空间内；`std.mem` 本身不包含 `DEPTH`/`ADDR_W` 的编译期守卫）。
+- **读写冲突**：
+  - `SimpleDualPortRam` 在同地址同时读写时，仿真中返回旧值（先读后写）；实际物理 RAM 的冲突保证取决于综合目标工艺。
+  - `DualClockSdpRam` 要求调用方避免跨无关时钟对同一地址的并发访问；仅同步读端口负责将数据送入 `R_DOM`。
+- **推断行为**：
+  - `SinglePortRam`、`SimpleDualPortRam` 与 `DualClockSdpRam` 使用 `mem_read_sync`，面向同步块 RAM（BRAM）推断。
+  - `DistributedRam` 使用组合读 `storage[raddr]`，面向分布式 RAM / LUTRAM 或寄存器实现，不会推断为同步块 RAM。
+  - `ByteMaskedRam` 将 `wmask[0]` 映射到第 `0` 字节（低字节），读时序与 `SimpleDualPortRam` 一致。未使能的字节通道通过组合读取 `storage[waddr]` 并经由 `MergeBytes`/`ByteLane` 回写旧值；**综合时须先展平（flatten）再进行存储器推断**，以便 Yosys 将禁写字节的反馈多路器折叠为原生字节写使能。
+
+---
+
+## 10. `std.cdc`
+
+跨时钟域（CDC）同步器与复位同步器。
+
+### 声明
+
+- **`@cdc_sync(async_in, sync_out, dst_clk) cell TwoStageBitSync<D_DST: Domain>(dst_clk: in Clock<D_DST>, dst_rst: in Reset<D_DST>, async_in: in Bit) -> sync_out: Bit`**：同步高有效复位的两级触发器单比特电平同步器。
+- **`@cdc_sync(async_in, sync_out, dst_clk) cell Sync2FFAsyncLow<D_DST: Domain>(dst_clk: in Clock<D_DST>, dst_rst_n: in Reset<D_DST, Async, ActiveLow>, async_in: in Bit) -> sync_out: Bit`**：异步低有效复位的两级触发器单比特电平同步器。
+- **`cell PulseSynchronizer<D_SRC: Domain, D_DST: Domain>(src_clk: in Clock<D_SRC>, src_rst: in Reset<D_SRC>, src_pulse: in Bit, dst_clk: in Clock<D_DST>, dst_rst: in Reset<D_DST>) -> dst_pulse: Bit`**：跨任意时钟比例的翻转编码单周期脉冲同步器。
+- **`@cdc_sync(async_in, sync_out, dst_clk) cell GraySync<W: nat = 4, D: Domain>(dst_clk: in Clock<D>, dst_rst: in Reset<D>, async_in: in UInt<W>) -> sync_out: UInt<W>`**：面向已寄存格雷码向量的两级同步器。
+- **`@cdc_sync(sync_request, sync_rst, dst_clk) cell ResetRequestSync<D: Domain>(dst_clk: in Clock<D>, async_rst: in Reset<D, Async, ActiveHigh>, sync_request: in Bit, sync_rst: out Reset<D>)`**：带异步高有效置位（置 `1`）与可经 CDC 检查的 `sync_request` 路径的两级复位同步器。
+- **`cell ResetSynchronizer<D: Domain>(dst_clk: in Clock<D>, async_rst: in Reset<D, Async, ActiveHigh>) -> sync_rst: Reset<D>`**：将 `ResetRequestSync<D>` 的 `sync_request` 固定拉低为 `0` 的常用封装。
+
+### 同步器与复位细节
+
+- **`TwoStageBitSync` 与 `Sync2FFAsyncLow`**：输入电平必须保持稳定足够长时间，以覆盖至少 2 个目标时钟沿。数字仿真仅检验周期延迟，不模拟亚稳态。
+- **`PulseSynchronizer`**：采用翻转（toggle）编码，因此在快到慢或慢到快两种时钟比例下均可保留孤立单周期脉冲。相邻源脉冲须至少间隔 **3 个目标时钟沿**；复位时须**同时复位两个时钟域**以丢弃未完成翻转，单侧独立复位可能被对端误判为一次脉冲事件。
+- **`GraySync`**：**只能采样已寄存的格雷码**，不可用于组合表达式或各位独立变化的多比特数据。须将格雷码总线偏斜约束为小于 1 个源时钟周期，并将两级寄存器就近布局。
+- **`ResetRequestSync` 与 `ResetSynchronizer`**：当 `async_rst`（`Reset<D, Async, ActiveHigh>`）拉高时，两级触发器立即异步置 `1`。在 `ResetSynchronizer` 中由于 `sync_request` 恒为 `0`，输出 `sync_rst: Reset<D>`（同步高有效复位）会在 `async_rst` 撤销后的**第 2 个 `dst_clk` 上升沿**释放。若同时需要同步复位请求入口，可直接实例化 `ResetRequestSync`。
+
+### 示例
+
+```syl
+use std.cdc.ResetSynchronizer
+use std.skid.SkidBuffer
+use std.stream.Stream
+
+cell SyncResetSkid<D: Domain>(
+    clk: in Clock<D>,
+    async_rst: in Reset<D, Async, ActiveHigh>,
+    up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<8>>.source {
+    let sync_rst = place ResetSynchronizer<D>(
+        dst_clk: clk,
+        async_rst: async_rst,
+    )
+    let buf = place SkidBuffer<UInt<8>, D>(
+        clk: clk,
+        rst: sync_rst,
+        up: up,
+    )
+    down.valid := buf.valid
+    down.payload := buf.payload
+    buf.ready := down.ready
+}
+```
+
+---
+
+## 11. `std.pulse`
+
+边沿检测器与可重触发脉冲展宽器。
+
+### 声明
+
+- **`cell RisingEdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, rising: out Bit)`**：在 `0 -> 1` 跳变时输出单周期高电平（`level and not previous`）。
+- **`cell FallingEdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, falling: out Bit)`**：在 `1 -> 0` 跳变时输出单周期高电平（`previous and not level`）。
+- **`cell EdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, rising: out Bit, falling: out Bit, any_edge: out Bit)`**：同时输出上升沿、下降沿与双边沿（`level xor previous`）。
+- **`cell PulseStretcher<CYCLES: nat = 4, CNT_W: nat = 3, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, trigger: in Bit) -> pulse: Bit`**：每当 `trigger` 为高时将 `CNT_W` 位递减计数器重载为 `CYCLES`，并输出 `pulse := not (remaining eq 0)`。
+
+### 契约与限制
+
+- 边沿检测器中的 `previous` 在 `rst` 期间清零；若复位结束后的首个周期 `level` 即为 `1`，`rising` 会在该周期拉高一拍。
+- 在 `PulseStretcher` 中，`CYCLES` 必须为正数且能用 `CNT_W` 位表示（该 `cell` 内部无 `compile_error` 检查）。由于 `remaining` 为寄存器，`pulse` 在采到高电平 `trigger` 的下一拍拉高，且每次重新触发都会刷新剩余拍数。
+
+---
+
+## 12. `std.logic`
+
+精简的组合逻辑辅助 `map`。
+
+### 声明
+
+- **`map bit_mux(sel: Bit, when_true: Bit, when_false: Bit) -> Bit`**：`select unique { sel => when_true, default => when_false, }`
+- **`map bit_enable(value: Bit, enable: Bit) -> Bit`**：`value and enable`
+- **`map word_increment<W: nat>(value: UInt<W>) -> UInt<W>`**：`value + 1`
+
+---
+
+## 13. `std.assert`
+
+纯源码的流观测与厂商断言边界辅助单元。
+
+### 声明
+
+- **`map assert_pass(condition: Bit) -> Bit`**：返回 `condition`。
+- **`cell observe_stream<T>(stream: in Stream<T>.tap) -> observed: Bit`**：驱动 `observed := stream.valid and stream.ready`。
+- **`cell vendor_assert_stream_fire<T, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, stream: in Stream<T>.tap)`**：计算 `fire := stream.valid and stream.ready` 并实例化 `std.vendor.VendorAssertBit<D>`。
+
+### 限制
+
+- 这些单元均为普通纯源码 Syl 声明，遵循常规视图与读权限检查，并非专用形式化属性语法。
+
+---
+
+## 14. `std.vendor`
+
+用于厂商 IP 与验证钩子的外部黑盒声明。
+
+### 声明
+
+- **`extern cell VendorReadyValidSlice<W: nat, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, in_payload: in UInt<W>, in_valid: in Bit, in_ready: out Bit, out_payload: out UInt<W>, out_valid: out Bit, out_ready: in Bit)`**
+- **`extern cell VendorAssertBit<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, condition: in Bit)`**
+
+### 限制
+
+- `extern cell` 仅声明公开接口签名而不含实现体；可通过 `syl.toml` 中的 `[paths] opaque_summaries` 为其叠加可信延迟与驱动元数据。
+
+---
+
+## 组合路径、存储器推断与 CDC 限制汇总
+
+| 类别 | 关键约束 |
+| --- | --- |
+| **组合路径** | `FallThroughBuffer` 会将 `down.ready` 组合传至 `up.ready` 并在空槽时组合旁路；需要寄存反压请使用 `SkidBuffer`。`stage_link` 寄存了 `down.valid`/`down.payload`，但 `up.ready` 与 `up.cancel` 仍组合依赖于下游对应信号。`SimpleBusDecoder` 在 `accept` 之前即提供 `rsp_ready`，以支持同周期响应目标且避免组合环。 |
+| **三态多路器降级** | `OneHotMux`（被 `StreamPriorityArbiter`、`StreamRoundRobinArbiter`、`SimpleBusDecoder` 使用）内部通过 `inout` 三态驱动（`z<T>()`）选通，要求 `grant` 为全零或严格独热码。在 Yosys 中须运行 `proc; flatten; tribuf -logic` 将其降级为普通逻辑。 |
+| **存储器推断** | 所有 RAM 内容与同步读输出均未初始化，地址须保持在有效范围内。`DistributedRam` 与 `SyncFifo` 为组合读（映射为 LUTRAM/寄存器，而非同步 BRAM）。`SinglePortRam`、`SimpleDualPortRam` 与 `DualClockSdpRam` 使用 `mem_read_sync`。`ByteMaskedRam` 须在存储器推断前先展平，以便 Yosys 将禁写字节的反馈路径折叠为字节写使能。 |
+| **CDC 与复位** | 数字仿真仅检验延迟与顺序，不模拟亚稳态。`TwoStageBitSync` / `Sync2FFAsyncLow` 要求输入至少稳定覆盖 2 个目标时钟沿。`PulseSynchronizer` 要求源脉冲间隔至少 3 个目标时钟沿且两端联动复位。`GraySync` 与 `AsyncFifo` 要求输入为已寄存格雷码、总线偏斜小于 1 个源时钟周期、两级触发器就近布局，且 `AsyncFifo` 需两端同时复位。`ResetSynchronizer` 由 `Reset<D, Async, ActiveHigh>` 异步置位，并在撤销后第 2 个目标时钟沿释放同步高有效 `Reset<D>`。 |

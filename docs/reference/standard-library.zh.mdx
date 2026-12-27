@@ -1,128 +1,263 @@
 ---
 title: 标准库
-description: 全部 13 个 std.* 模块的完整参考——36 个公开 cell、bundle、interface 与 map。
+description: 查阅 Syl 标准库的泛型数据流、流水线、仲裁器和总线组件。
 ---
 
 # 标准库
 
-Syl 标准库（`std.*`）包含 13 个模块，共提供 36 个公开 `cell`（含 `std.vendor` 中的 2 个 `extern cell`），以及配套的 `interface`、`bundle` 与 `map` 定义。
+Syl 标准库（`std.*`）包含 14 个纯源码模块，共提供 51 个公开 `cell`（含 `std.fifo` 中的 2 个编译期检查 `cell` 以及 `std.vendor` 中的 2 个 `extern cell`）、4 个 `interface`、2 个 `bundle`、10 个 `map` 以及 1 个编译期函数 `fn`。所有声明均通过与用户自定义 Syl 代码完全相同的编译器规则进行检查和展开。
+
+## 导入方式、查找规则与泛型负载
+
+按模块路径导入标准库声明：
+
+```syl
+use std.stream.Stream
+use std.skid.SkidBuffer
+```
+
+- 未指定标准库根目录并启用自动查找时，`sylc` 先检查 `SYL_STD_ROOT`，再沿工作区根目录和编译器路径逐级向上查找 `share/syl/std` 或 `examples/std`。若仍未找到，则使用内置副本。使用 `--std-root examples/std` 或清单中的 `[paths] std_roots` 指定目录，传入 `--no-std` 可关闭自动查找。
+- **泛型负载参数 `T`**：以 `T` 为类型参数的 `cell` 接受任意硬件类型（如 `UInt<12>`、枚举、数组或 `bundle`）。在 Syl 中实例化泛型 `cell` 时，打包位宽会自动由 `T` 推导；若直接使用 `sylc sim` 将泛型 `cell` 本身作为 `--top` 进行仿真，需要通过 `--param T_WIDTH=<bits>` 显式指定打包位宽（例如 `--param T_WIDTH=12`）。
+
+| 模块 | 用途 |
+| --- | --- |
+| `std.stream` | Ready/Valid `Stream<T>` 接口、组合直连与单槽 `FallThroughBuffer` |
+| `std.skid` | 带寄存反压的两槽 `SkidBuffer<T, D>` |
+| `std.stage` | 可取消流水线 `Stage<T>` 接口、传输谓词与 `Stream<T>` 适配器 |
+| `std.pipeline` | `Stage<T>` 端点间的组合与寄存连接原语 |
+| `std.bundle` | `ReadyValid<T>` 快照包与 `Maybe<T>` 可选值包及构造函数 |
+| `std.arbiter` | 固定优先级与轮询仲裁器（原始与 `Stream<T>` 版本）及带类型 `OneHotMux` |
+| `std.bus` | `Axi4Lite` 与 `SimpleBus` 接口，以及单未决事务 `SimpleBusDecoder` |
+| `std.fifo` | 同步 FWFT FIFO、双时钟异步 FIFO（原始与 `Stream<T>` 版本）及参数检查 `cell` |
+| `std.mem` | 单端口、简单双端口、分布式、双时钟与字节掩码 RAM 封装 |
+| `std.cdc` | 两级单比特、格雷码、翻转脉冲与复位同步器 |
+| `std.pulse` | 上升沿/下降沿/双边沿检测器与可重触发 `PulseStretcher` |
+| `std.logic` | 组合位运算与字运算辅助 `map` |
+| `std.assert` | 纯源码流观测与厂商断言边界辅助单元 |
+| `std.vendor` | 面向可信不透明摘要的外部黑盒 `extern cell` 声明 |
 
 ---
 
+关于缓冲、存储、跨时钟域和辅助模块，请参阅[标准库的下半部分](/zh/docs/reference/standard-library-storage)。
+
 ## 1. `std.stream`
 
-Valid-Ready 流式握手接口与辅助单元。
+Ready/Valid 流式握手接口与单槽直通缓冲器。
 
-- **`interface Stream<T>`**：包含 `payload: T`、`valid: Bit`、`ready: Bit`，提供 `source`、`sink` 与 `tap` 视图。
+### 声明
+
+- **`interface Stream<T>`**：字段 `payload: T`、`valid: Bit`、`ready: Bit`。
+  - `view source`：`out payload`、`out valid`、`in ready`
+  - `view sink`：`in payload`、`in valid`、`out ready`
+  - `view tap`：`in payload`、`in valid`、`in ready`
 - **`map stream_fire<T>(stream: Stream<T>.tap) -> Bit`**：返回 `stream.valid and stream.ready`。
-- **`cell stream_connect<T>(...)`**：连接上游 `Stream<T>.sink` 与下游 `Stream<T>.source`。
-- **`cell stream_skid_buffer<T, D: Domain>(...)`**：带寄存器的 Skid Buffer，用于切断组合逻辑反压路径。
+- **`cell stream_connect<T>(up: in Stream<T>.sink) -> down: Stream<T>.source`**：`valid`、`payload` 与 `ready` 的组合直连。
+- **`cell FallThroughBuffer<T, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`**：单槽直通缓冲器，槽位为空时组合旁路输入。
 
-## 2. `std.stage`
+### 契约与限制
 
-流水线级接口与连接原语。
+- **握手契约**：在 `valid` 与 `ready` 同时为高的时钟上升沿完成一次传输。上游必须在 `ready` 拉高的上升沿之前保持 `valid` 为高且 `payload` 稳定不变。
+- **组合路径**：`FallThroughBuffer` 驱动 `up.ready := not full or down.ready`、`down.valid := full or up.valid`，并在 `full` 为低时将 `up.payload` 组合旁路至 `down.payload`。它**不会**切断反向 `ready` 或空槽前向组合路径；如需同时寄存前向输出与反向反压，请使用 `std.skid.SkidBuffer`。
 
-- **`interface Stage<T>`**：包含 `payload: T`、`valid: Bit`、`ready: Bit`，提供 `source`、`sink` 与 `tap` 视图。
-- **`map fire<T>(this stage: Stage<T>.tap) -> Bit`**：握手成功谓词。
-- **`map moving<T>(this stage: Stage<T>.tap) -> Bit`**：级间传输谓词。
-- **`cell stage_from_stream<T>(...)`**：将 `Stream<T>` 适配为 `Stage<T>`。
-- **`cell stage_to_stream<T>(...)`**：将 `Stage<T>` 适配为 `Stream<T>`。
-- **`cell direct_link<T>(...)`**：零延迟组合级间直连。
-- **`cell map_stage<A, B>(...)`**：将级间负载从类型 `A` 映射为 `B`。
-- **`cell stage_link<T, D: Domain>(...)`**：带寄存器的流水线级间连接。
-- **`cell halt_link<T>(...)`**：带暂停控制的流水线连接。
-- **`cell drop_link<T>(...)`**：带丢弃控制的流水线连接。
+---
 
-## 3. `std.pipeline`
+## 2. `std.skid`
 
-多级流水线辅助模块。
+两槽寄存弹性缓冲器，用于实现完整的前向与反向时序隔离。
 
-- **`interface Stage<T>`**：流水线级接口（`source`、`sink`、`tap`）。
-- **`map fire<T>(this stage: Stage<T>.tap) -> Bit`**
-- **`map moving<T>(this stage: Stage<T>.tap) -> Bit`**
-- **`cell stage_from_stream<T>(...)`**
-- **`cell stage_to_stream<T>(...)`**
-- **`cell direct_link<T>(...)`**
-- **`cell map_stage<A, B>(...)`**
-- **`cell stage_link<T, D: Domain>(...)`**
-- **`cell halt_link<T>(...)`**
-- **`cell drop_link<T>(...)`**
+### 声明
 
-## 4. `std.skid`
+- **`cell SkidBuffer<T, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`**
 
-用于解耦反压的 Skid Buffer。
+### 契约与限制
 
-- **`cell SkidBuffer<T, D: Domain>(...)`**：支持任意负载类型 `T` 的通用 Skid Buffer。
-- **`cell WordSkidBuffer<W: nat = 8, D: Domain>(...)`**：按字宽参数化的 Skid Buffer。
+- 内部包含两个寄存槽位（`head`、`tail`）与两个寄存状态标志（`valid`、`full`），复位时清零（数据复位为 `zero<T>()`）。
+- 驱动 `up.ready := not full`、`down.valid := valid`、`down.payload := head`。前向（`valid`/`payload`）与反向（`ready`）路径均为纯寄存输出，`up` 与 `down` 之间无组合穿透路径。
+- 在连续吞吐下可维持每周期一次传输，并在下游拉低 `ready` 时吸收一拍额外数据。
 
-## 5. `std.fifo`
+### 示例
 
-同步 FIFO。
+```syl
+use std.stream.Stream
+use std.skid.SkidBuffer
 
-- **`cell SyncFifo<W: nat = 8, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>(...)`**：支持推入/弹出、满/空标志与计数的同步 FIFO。
-- **`cell StreamSyncFifo<W: nat = 8, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>(...)`**：基于 `Stream<UInt<W>>` 接口封装的同步 FIFO。
+cell ByteSkid<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<8>>.source {
+    let buf = place SkidBuffer<UInt<8>, D>(
+        clk: clk,
+        rst: rst,
+        up: up,
+    )
+    down.valid := buf.valid
+    down.payload := buf.payload
+    buf.ready := down.ready
+}
+```
 
-## 6. `std.mem`
+---
 
-可综合存储器封装。
+## 3. `std.stage`
 
-- **`cell SinglePortRam<W: nat = 8, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(...)`**：单端口同步 RAM。
-- **`cell SimpleDualPortRam<W: nat = 8, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(...)`**：简单双端口 RAM（1 读端口、1 写端口）。
-- **`cell DistributedRam<W: nat = 8, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(...)`**：分布式/异步读 RAM。
+支持取消语义的流水线级接口、传输谓词与 `Stream<T>` 适配器。
 
-## 7. `std.cdc`
+### 声明
 
-标注了 `@cdc_sync` 的跨时钟域（CDC）同步器。
+- **`interface Stage<T>`**：字段 `payload: T`、`valid: Bit`、`ready: Bit`、`cancel: Bit`。
+  - `view source`：`out payload`、`out valid`、`in ready`、`in cancel`
+  - `view sink`：`in payload`、`in valid`、`out ready`、`out cancel`
+  - `view tap`：`in payload`、`in valid`、`in ready`、`in cancel`
+- **`map fire<T>(this stage: Stage<T>.tap) -> Bit`**：`stage.valid and stage.ready and not stage.cancel`。
+- **`map moving<T>(this stage: Stage<T>.tap) -> Bit`**：`stage.valid and (stage.ready or stage.cancel)`。
+- **`cell stage_from_stream<T>(stream: in Stream<T>.sink) -> out_stage: Stage<T>.source`**：将 `Stream<T>` 适配为 `Stage<T>`，透传 `valid` 与 `payload`，并驱动 `stream.ready := out_stage.ready or out_stage.cancel`。
+- **`cell stage_to_stream<T>(stage: in Stage<T>.sink) -> stream: Stream<T>.source`**：将 `Stage<T>` 适配为 `Stream<T>`，透传 `valid`、`payload` 与 `ready`，并将 `stage.cancel` 置为 `0`。
 
-- **`cell Sync2FF<D_DST: Domain>(...)`**：两级触发器同步器（同步高有效复位）。
-- **`cell Sync2FFAsyncLow<D_DST: Domain>(...)`**：异步低有效复位的两级触发器同步器。
-- **`cell PulseSynchronizer<D_SRC: Domain, D_DST: Domain>(...)`**：跨时钟域单周期脉冲同步器。
+### 契约与限制
 
-## 8. `std.arbiter`
+- 当下游拉高 `cancel` 时，`stage_from_stream` 会通过 `stream.ready := out_stage.ready or out_stage.cancel` 消费并丢弃上游流数据拍。
+- 两个适配器均为纯组合逻辑。
 
-仲裁器逻辑。
+---
 
-- **`map first_request(req: UInt<4>) -> UInt<4>`**：返回最低有效位的独热码授权。
-- **`cell FixedPriorityArbiter4(...)`**：4 输入固定优先级仲裁器。
-- **`cell RoundRobinArbiter4<D: Domain>(...)`**：4 输入轮询仲裁器。
+## 4. `std.pipeline`
 
-## 9. `std.pulse`
+用于连接 `Stage<T>` 端点的组合与寄存连接原语。
 
-边沿检测与脉冲展宽器。
+### 声明
 
-- **`cell RisingEdgeDetector<D: Domain>(...)`**：上升沿检测（`0 -> 1`）。
-- **`cell FallingEdgeDetector<D: Domain>(...)`**：下降沿检测（`1 -> 0`）。
-- **`cell EdgeDetector<D: Domain>(...)`**：双边沿检测。
-- **`cell PulseStretcher<CYCLES: nat = 4, CNT_W: nat = 3, D: Domain>(...)`**：将单周期脉冲展宽 `CYCLES` 个周期。
+- **`cell direct_link<T>(up: in Stage<T>.sink) -> down: Stage<T>.source`**：`valid`、`payload`、`ready`、`cancel` 的组合直连。
+- **`cell map_stage<A, B>(up: in Stage<A>.sink, mapped_payload: in B) -> down: Stage<B>.source`**：用 `mapped_payload` 替换负载，并组合透传 `valid`、`ready` 与 `cancel`。
+- **`cell stage_link<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<T>.sink) -> down: Stage<T>.source`**：带寄存器的流水线级边界。
+- **`cell halt_link<T>(up: in Stage<T>.sink, halt: in Bit) -> down: Stage<T>.source`**：当 `halt` 为高时暂停传输（`down.valid := up.valid and not halt`、`up.ready := down.ready and not halt`，透传 `payload` 与 `cancel`）。
+- **`cell drop_link<T>(up: in Stage<T>.sink, drop: in Bit) -> down: Stage<T>.source`**：当 `drop` 为高时丢弃上游传输（`down.valid := up.valid and not drop`、`up.ready := down.ready or drop`、`up.cancel := down.cancel or drop`，透传 `payload`）。
 
-## 10. `std.logic`
+### 契约与限制
 
-组合位运算与字运算辅助函数。
+- **`stage_link` 参数顺序**：严格为 `<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>`。
+  - `COLLAPSE_BUBBLE = true`（默认）：`accept_up := down.ready or not valid_reg`，允许气泡折叠；设为 `false` 时 `accept_up := down.ready`。
+  - `HOLD_PAYLOAD = true`：仅在 `up.valid and accept_up` 时更新 `payload_reg`，气泡期间保持上次有效负载；设为 `false`（默认）时只要 `accept_up` 为高即更新 `payload_reg`。
+  - `down.cancel` 优先于 `accept_up`，会将 `valid_reg` 清零。
+- **组合路径**：`stage_link` 寄存了 `down.valid` 与 `down.payload`，但 `up.ready`（即 `accept_up`）仍组合依赖于 `down.ready`，`up.cancel`（`down.cancel and not valid_reg`）仍组合依赖于 `down.cancel`。`std.pipeline` 中的其余 `cell` 均为纯组合逻辑。
 
-- **`map bit_mux(sel: Bit, when_true: Bit, when_false: Bit) -> Bit`**
-- **`map bit_enable(value: Bit, enable: Bit) -> Bit`**
-- **`map word_increment<W: nat>(value: UInt<W>) -> UInt<W>`**
+### 示例
 
-## 11. `std.bundle`
+```syl
+use std.pipeline.stage_link
+use std.stage.Stage
 
-常用 `bundle` 类型与构造函数。
+cell HoldStage<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    up: in Stage<UInt<16>>.sink,
+) -> down: Stage<UInt<16>>.source {
+    let linked = place stage_link<UInt<16>, D, true, true>(
+        clk: clk,
+        rst: rst,
+        up: up,
+    )
+    down.valid := linked.valid
+    down.payload := linked.payload
+    linked.ready := down.ready
+    linked.cancel := down.cancel
+}
+```
 
-- **`bundle ReadyValidWord<W: nat>`**：包含 `data: UInt<W>`、`valid: Bit`、`ready: Bit`。
-- **`bundle MaybeWord<W: nat>`**：包含 `valid: Bit`、`data: UInt<W>`。
-- **`map valid_word<W: nat>(value: UInt<W>) -> MaybeWord<W>`**
-- **`map invalid_word<W: nat>() -> MaybeWord<W>`**
+---
 
-## 12. `std.assert`
+## 5. `std.bundle`
 
-仿真与观测辅助单元。
+轻量级快照与可选值 `bundle` 定义。
 
-- **`map assert_pass(condition: Bit) -> Bit`**
-- **`cell observe_stream<T>(...)`**
-- **`cell vendor_assert_stream_fire<T, D: Domain>(...)`**
+### 声明
 
-## 13. `std.vendor`
+- **`@layout(packed) bundle ReadyValid<T>`**：字段 `payload: T`、`valid: Bit`、`ready: Bit`。用于被动值快照（与 `std.stream.Stream<T>` 不同，不带方向视图）。
+- **`bundle Maybe<T>`**：字段 `value: T`、`valid: Bit`。
+- **`map some<T>(value: T) -> Maybe<T>`**：构造 `Maybe<T> { value: value, valid: not zero<Bit>() }`。
+- **`map none<T>() -> Maybe<T>`**：返回 `zero<Maybe<T>>()`。
 
-外部厂商黑盒声明。
+---
 
-- **`extern cell VendorReadyValidSlice<W: nat, D: Domain>(...)`**
-- **`extern cell VendorAssertBit<D: Domain>(...)`**
+## 6. `std.arbiter`
+
+固定优先级与轮询仲裁器（原始与 `Stream<T>` 版本），以及带类型的独热码多路复用器和位打包辅助单元。
+
+### 声明
+
+- **`map first_request<N: nat>(req: UInt<N>) -> UInt<N>`**：计算 `req and (zero<UInt<N>>() - req)`，返回最低有效置位比特对应的独热码（通道 `0` 优先级最高）；`req` 为 `0` 时返回 `0`。
+- **`cell PriorityArbiter<N: nat = 4>(req: in UInt<N>) -> grant: UInt<N>`**：组合固定优先级仲裁器（通道 `0` 优先级最高）。编译期检查要求 `N >= 1`。
+- **`cell RoundRobinArbiter<N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, req: in UInt<N>, ready: in Bit, grant: out UInt<N>, grant_valid: out Bit)`**：带状态的轮询仲裁器，要求 `N >= 1`。
+- **`cell StreamPriorityArbiter<T, N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in [N] Stream<T>.sink) -> down: Stream<T>.source`**：`N` 路固定优先级流仲裁器，要求 `N >= 1`。
+- **`cell StreamRoundRobinArbiter<T, N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in [N] Stream<T>.sink) -> down: Stream<T>.source`**：`N` 路轮询流仲裁器（通过 `RoundRobinArbiter` 检查 `N >= 1`）。
+- **`cell OneHotMux<T, N: nat>(words: in [N] T, grant: in UInt<N>) -> word: T`**：按独热码 `grant[i]` 选择 `words[i]`，`grant eq 0` 时返回 `zero<T>()`。支持任意负载类型 `T`（含 `bundle` 与枚举）。
+- **内部/基础辅助 `cell`**：
+  - `cell GrantedLane<T>(sel: in Bit, data: in T, bus: inout T)`
+  - `cell GrantedLanes<T, N: nat>(words: in [N] T, grant: in UInt<N>, bus: inout T)`
+  - `cell WireBit(x: in Bit, y: out Bit)`
+  - `cell PackBits<N: nat>(lanes: in [N] Bit) -> bits: UInt<N>`
+  - `cell GrantReady<N: nat>(grant: in UInt<N>, ready: in Bit) -> accepts: [N] Bit`
+
+### 契约与限制
+
+- **握手契约**：请求方必须在获得授权并被接收前保持 `valid` 与负载稳定。`StreamPriorityArbiter`、`StreamRoundRobinArbiter`（以及 `RoundRobinArbiter`）都会锁存被反压阻塞的胜出者（`held`），在 `ready` 拉高前持续授权该通道，优先于新到达的竞争请求。`up[i].ready` 仅在 `down.ready` 为高时对胜出通道拉高。
+- **轮转与复位**：在 `RoundRobinArbiter` 与 `StreamRoundRobinArbiter` 中，优先级掩码仅在传输被接收（`valid and ready`）时轮转。`rst` 为高期间，`grant` 与 `valid` 均为 `0`。
+- **组合路径**：`up[i].valid` 组合驱动 `down.valid` 与 `down.payload`，`down.ready` 组合驱动 `up[i].ready`。如需切断组合时序路径，可在输入端或输出端接入 `SkidBuffer`。
+- **独热约束与 Yosys 三态降级**：`OneHotMux` 要求 `grant` 为全零或严格独热码（通过 `GrantedLane`/`z<T>()` 在共享 `inout` 线上最多使能一个驱动源）。在 Yosys 中综合 `OneHotMux`（或内部实例化了它的 `StreamPriorityArbiter`、`StreamRoundRobinArbiter`、`SimpleBusDecoder`）时，需执行 `proc; flatten; tribuf -logic` 将内部三态总线降级为普通多路复用逻辑。
+
+### 示例
+
+```syl
+use std.arbiter.StreamRoundRobinArbiter
+use std.stream.Stream
+
+cell TwoWayMux<D: Domain>(
+    clk: in Clock<D>,
+    rst: in Reset<D>,
+    up: in [2] Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<8>>.source {
+    let merged = place StreamRoundRobinArbiter<UInt<8>, 2, D>(
+        clk: clk,
+        rst: rst,
+        up: up,
+    )
+    down.valid := merged.valid
+    down.payload := merged.payload
+    merged.ready := down.ready
+}
+```
+
+---
+
+## 7. `std.bus`
+
+内存映射总线接口以及单未决事务 `SimpleBus` 地址译码器。
+
+### 声明
+
+- **`interface Axi4Lite<ADDR_W: nat, DATA_W: nat>`**：五通道 AXI4-Lite 接口，提供 `master` 与 `slave` 视图：
+  - 写地址通道：`awaddr: UInt<ADDR_W>`、`awprot: UInt<3>`、`awvalid: Bit`、`awready: Bit`
+  - 写数据通道：`wdata: UInt<DATA_W>`、`wstrb: [DATA_W / 8] Bit`、`wvalid: Bit`、`wready: Bit`
+  - 写响应通道：`bresp: UInt<2>`、`bvalid: Bit`、`bready: Bit`
+  - 读地址通道：`araddr: UInt<ADDR_W>`、`arprot: UInt<3>`、`arvalid: Bit`、`arready: Bit`
+  - 读数据通道：`rdata: UInt<DATA_W>`、`rresp: UInt<2>`、`rvalid: Bit`、`rready: Bit`
+- **`interface SimpleBus<ADDR_W: nat, DATA_W: nat>`**：分离请求/响应通道的精简总线接口，提供 `master` 与 `slave` 视图：
+  - 请求通道：`addr: UInt<ADDR_W>`、`write: Bit`、`wdata: UInt<DATA_W>`、`wstrb: [DATA_W / 8] Bit`、`req_valid: Bit`、`req_ready: Bit`
+  - 响应通道：`rdata: UInt<DATA_W>`、`err: Bit`、`rsp_valid: Bit`、`rsp_ready: Bit`
+- **`cell SimpleBusDecoder<ADDR_W: nat = 8, DATA_W: nat = 16, N: nat = 3, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, bases: in [N] UInt<ADDR_W>, masks: in [N] UInt<ADDR_W>, up: in SimpleBus<ADDR_W, DATA_W>.slave, ports: out [N] SimpleBus<ADDR_W, DATA_W>.master)`**：1 对 `N` 掩码地址译码器。编译期要求 `N >= 1`、`DATA_W >= 8` 且 `DATA_W % 8 == 0`。
+- **辅助 `cell`**：
+  - `cell AddressMatch<ADDR_W: nat>(addr: in UInt<ADDR_W>, base: in UInt<ADDR_W>, mask: in UInt<ADDR_W>, hit: out Bit)`
+  - `cell AddressDecode<ADDR_W: nat, N: nat>(addr: in UInt<ADDR_W>, bases: in [N] UInt<ADDR_W>, masks: in [N] UInt<ADDR_W>) -> hits: UInt<N>`
+  - `cell BusTarget<ADDR_W: nat, DATA_W: nat>(addr: in UInt<ADDR_W>, write: in Bit, wdata: in UInt<DATA_W>, wstrb: in [DATA_W / 8] Bit, issue: in Bit, selected: in Bit, returning: in Bit, ready: in Bit, port: out SimpleBus<ADDR_W, DATA_W>.master)`
+
+### 契约与限制
+
+- **`Axi4Lite` 范围**：`std.bus` 仅提供 `Axi4Lite` 接口与视图声明。五个通道各自独立通过 `valid`/`ready` 握手传输；写地址与写数据无需在同一时钟沿到达。`DATA_W` 为 `32` 或 `64`，`wstrb` 第 `0` 位对应低字节。
+- **`SimpleBus` 契约**：每次被接收的请求（包括写请求）都必须产生恰好一次响应。各有效通道及其数据信号必须在对应 `ready` 拉高前保持稳定。响应允许与请求接收发生在同一周期。
+- **`SimpleBusDecoder` 限制**：
+  - 同时**最多支持 1 笔未决事务**（支持同周期响应）。
+  - 地址匹配规则为 `(addr and mask) eq (base and mask)`，通过 `PriorityArbiter<N>` 选择**索引最小的匹配区域**。
+  - 在响应握手完成前锁存胜出目标（`owner`），即使期间 `up.addr` 发生变化也不会切换路由。
+  - 未命中任何区域的访问在空闲时被接收，并在本地以 `up.err := 1` 与 `up.rdata := zero<UInt<DATA_W>>()` 完成响应。
+  - **组合路径**：只要 `up.req_valid` 拉高即向下游提供 `rsp_ready`（不依赖 `accept`），从而允许同周期响应目标由 `rsp_ready` 推导 `req_ready` 而不产生组合环。
+  - **综合注意**：内部使用 `OneHotMux<UInt<DATA_W>, N>` 汇集 `rdata`，在 Yosys 中需运行 `proc; flatten; tribuf -logic`。
