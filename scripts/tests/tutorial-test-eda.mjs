@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 const compiler = process.env.SYLC ? resolve(process.env.SYLC) : 'sylc';
 const versions = {
   verilator: '--version', iverilog: '-V', vvp: '-V', yosys: '-V',
-  git: '--version', cargo: '--version', python3: '--version',
+  git: '--version', cargo: '--version', python3: '--version', cc: '--version', rustc: '--version',
 };
 const available = new Map();
 const env = { ...process.env, SYL_STD_ROOT: undefined };
@@ -78,10 +78,11 @@ export function sylc(cwd, args, error) {
 
 // A failing trace can carry both a JSON comparison on stdout and a diagnostic.
 export function sylcResult(cwd, args, error) {
-  const { stdout, stderr } = run(cwd, compiler, ['--diagnostics-format', 'json', ...args], error ? 1 : 0);
+  const expected = Array.isArray(error) ? error : error ? [error] : [];
+  const { stdout, stderr } = run(cwd, compiler, ['--diagnostics-format', 'json', ...args], expected.length ? 1 : 0);
   const { schema_version, diagnostics } = JSON.parse(stderr);
   assert.equal(schema_version, 1);
-  assert.deepEqual(diagnostics.map((d) => [d.severity, d.code]), error ? [['error', error]] : [], stderr);
+  assert.deepEqual(diagnostics.map((d) => [d.severity, d.code]), expected.map((code) => ['error', code]), stderr);
   return { stdout, diagnostics };
 }
 
