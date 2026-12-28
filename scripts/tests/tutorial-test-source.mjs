@@ -5,7 +5,7 @@ import test from 'node:test';
 import { eda, json, read, requireTools, workspace } from './tutorial-test-eda.mjs';
 import { checkPair, readExamples } from './tutorial-test-reader.mjs';
 
-function tutorialCommit() {
+export function tutorialCommit() {
   const pin = process.env.SYL_TUTORIAL_COMMIT ??
     read('.github/workflows/ci.yml').match(/repository:\s*syllang\/syl\s+ref:\s*([a-f0-9]{40})\b/)?.[1];
   assert.match(pin, /^[a-f0-9]{40}$/, 'Expected a full Syl tutorial commit');
