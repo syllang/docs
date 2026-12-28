@@ -7,7 +7,9 @@ description: 使用 sylc JSON 诊断、能力清单、测试计划与人工审�
 
 协助修改 Syl 硬件代码的 AI 助手经常猜测参数、误算源码偏移，或通过破坏电路逻辑来消除静态错误。当编译器接口发生变化时，静态提示词很快会过时。可靠的工作流将每一项建议建立在本地 `sylc` 输出的机器可读证据之上，通过可执行测试计划验证功能行为，并在修改源码前经过人工审查。
 
-本指南基于 `syllang/syl` 公开源码修订 `4efc96d` 演示该工作流。请保持同一个交互式 Shell，从 Syl 仓库根目录按顺序运行全部四个代码块，并假设使用默认的 Cargo 目标目录 `target/debug`。
+如果你有对应版本的工具链压缩包和 Python 3.11 或更高版本，解压后将包内的 `bin` 目录放在 `PATH` 最前面，在解压目录中运行 `python3 -I -B examples/agent/diagnose.py`（Windows 上为 `python -I -B examples/agent/diagnose.py`）。脚本可离线运行，无需模型、Cargo 或源码仓库，也不会改动你的文件。它会在隔离的临时示例中诊断并移除一个重复驱动，分别用 0 和 1 测试反相器，并将仿真、源码与生成的 RTL 关联起来。如果只想试用随工具链提供的示例，到这一步即可。
+
+本指南基于 `syllang/syl` 公开源码修订 `d41e51b` 演示该工作流。请保持同一个交互式 Shell，从 Syl 仓库根目录按顺序运行全部四个代码块，并假设使用默认的 Cargo 目标目录 `target/debug`。
 
 ## 构建编译器并检查能力清单
 
@@ -29,7 +31,7 @@ python3 -c 'import json; d=json.load(open("capabilities.json")); print(d["schema
 
 随后，`python3` 使用 `target/debug/sylc` 运行 `examples/agent/diagnose.py`。该示例完全离线运行，不需要任何 API 密钥或外部模型。脚本在临时目录中写入 `syl.toml` 与 `src/invert.syl`，读取 `sylc capabilities --json`，通过 `sylc check` 在第 `4` 行触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，查询 `sylc explain`，校验精确字节与 UTF-8 偏移，删除重复驱动行，并依次使用 `sylc test`、`sylc sim`、`sylc emit`、`sylc inspect` 与 `sylc trace` 完成验证。预期输出会打印 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER on line 4`、修复建议、`TestInvert passed in 5 cycles`、`Invert.y` 在 Syl 与 RTL 中的核对结果以及生成的 SystemVerilog 字节数。请将 `diagnose.py` 视为针对特定样例的演示脚本。它在临时目录中检查符号链接、硬链接数与精确字节，而主机隔离与执行审批策略仍由使用者负责。
 
-通过 `mktemp -d` 与 `cd "$work"` 进入独立工作目录后，`sylc capabilities --json` 直接导出 Clap 命令清单到 `capabilities.json`，不会探测项目文件或环境变量。紧接着的 `python3` 命令预期输出 `1 20 stderr 84`。在当前修订中，清单声明 `schema_version` 为 `1`、包含 `20` 个命令、诊断流为 `stderr`，并提供 `84` 个可解释诊断码。这 `84` 个代码仅覆盖内置说明条目，其他编译器错误并未全部列入其中。
+通过 `mktemp -d` 与 `cd "$work"` 进入独立工作目录后，`sylc capabilities --json` 直接导出 Clap 命令清单到 `capabilities.json`，不会探测项目文件或环境变量。紧接着的 `python3` 命令预期输出 `1 20 stderr 89`。在当前修订中，清单声明 `schema_version` 为 `1`、包含 `20` 个命令、诊断流为 `stderr`，并提供 `89` 个可解释诊断码。这 `89` 个代码仅覆盖内置说明条目，其他编译器错误并未全部列入其中。
 
 自动化调用前必须执行显式版本检查。请确认 `capabilities.json` 的 `schema_version` 为 `1`、`diagnostics.schema_version` 为 `1`，并依据 `when_present` 与 `when_absent` 匹配各命令的输出契约。例如 `sylc explain --json` 返回 `schema_version` 为 `1`，而 `sylc test --json` 在契约中将 `schema_version` 标为 `null`。一旦版本或必需字段不匹配，应立即中止。
 

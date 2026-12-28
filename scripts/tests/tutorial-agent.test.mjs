@@ -56,7 +56,7 @@ function discovery(cwd, binary) {
   const report = JSON.parse(read(file));
   const { commands, diagnostics } = report;
   assert.deepEqual([report.schema_version, commands.length, diagnostics.stream,
-    diagnostics.explainable_codes.length], [1, 20, 'stderr', 84]);
+    diagnostics.explainable_codes.length], [1, 20, 'stderr', 89]);
   assert.deepEqual(report.exit_codes, { success: 0, failure: 1, usage_error: 2 });
   assert.equal(diagnostics.unsupported_explanation, 'E_EXPLAIN');
   assert.equal(diagnostics.stdout_may_accompany_failure, true);

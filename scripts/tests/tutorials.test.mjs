@@ -79,7 +79,7 @@ function sylc(cwd, args, errors = []) {
 }
 
 test('both tutorial indexes cover the tested lessons and starter workflow', () => {
-  const revision = process.env.SYL_TUTORIAL_COMMIT?.slice(0, 7) ?? '4efc96d';
+  const revision = process.env.SYL_TUTORIAL_COMMIT?.slice(0, 7) ?? 'd41e51b';
   for (const locale of ['', '.zh']) {
     const pages = JSON.parse(read(`docs/tutorials/meta${locale}.json`)).pages;
     assert.deepEqual(pages, ['index', ...Object.keys(lessons)]);
