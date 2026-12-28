@@ -12,7 +12,7 @@ export function tutorialCommit() {
   return pin;
 }
 
-function checkout(t) {
+export function checkout(t) {
   const dir = process.env.SYL_TUTORIAL_SOURCE ?? '.syl-compiler';
   if (!process.env.SYL_TUTORIAL_SOURCE && !existsSync(dir)) {
     const reason = 'Set SYL_TUTORIAL_SOURCE to the pinned Syl checkout';
