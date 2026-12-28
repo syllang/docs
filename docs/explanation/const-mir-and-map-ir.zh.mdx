@@ -1,201 +1,128 @@
 ---
 title: 常量 MIR 与 Map IR
-description: 理解语义分析中的两种中间表示——常量 MIR（控制流图）和 Map IR（表达式树），以及 per-owner 增量查询隔离。
+description: 从总线位宽与条件递增两个例子追踪 Syl 源码如何生成 RTL，了解 Const MIR、Map IR 的 Rust 接口和增量展开的范围。
 ---
 
 # 常量 MIR 与 Map IR
 
-在语义分析阶段，除 TIR 外，编译器还会生成常量 MIR 与 Map IR 两种专用中间表示，分别服务于编译期常量求值与组合逻辑映射，并与 per-owner 增量查询协同工作。
+一次调用会在电路里留下什么？编译期函数 `fn` 可以决定端口的位宽。编译器沿着常量 MIR（Const MIR）中的控制流执行函数，算出一个值。组合逻辑 `map` 则可以根据输入信号的变化，随时决定端口输出什么值。Map IR 用表达式树表示 `map` 的主体，展开器把它代入调用方的电路。下面两个版本的 `Bus` 展示了这两种调用各自生成的 SystemVerilog。
 
----
+本页以 `4efc96d` 为准。请为每个代码块分别新建空目录，把这一段代码存为 `example.syl`，在该目录运行 `sylc check example.syl`。若要读取 JSON 诊断，可改用 `sylc --diagnostics-format json check example.syl`。第一、第三个示例检查通过，无诊断，退出码为 `0`。第二、第四个示例各有一处错误，退出码为 `1`。行号和列号均从 1 开始。
 
-## 它们解决什么问题
+## 计算总线位宽
 
-Syl 中有两种特殊的声明：`fn`（函数）和 `map`（组合映射）。它们都在编译期被求值，但求值方式不同。
-
-**`fn` 是一个可调用的函数。** 它包含控制流：条件分支、循环、返回语句。`fn` 在编译期执行，结果用于计算泛型参数和常量表达式。
-
-**`map` 是一个纯组合映射。** 它没有控制流，没有状态，没有副作用。`map` 在展开阶段被内联展开为组合逻辑。
-
-这两种声明需要不同的中间表示来描述它们的计算过程。
-
-## 常量 MIR
-
-常量 MIR（Constant Middle-level Intermediate Representation）是 `fn` 函数在编译期的执行表示。
-
-### 什么是控制流图
-
-常量 MIR 使用控制流图（Control Flow Graph）来表示函数。控制流图由基本块（Basic Block）组成。每个基本块包含一组顺序执行的语句，以一个终结指令结束。
-
-```mermaid
-flowchart TB
-    Entry["入口基本块"]
-    Cond["条件判断基本块"]
-    Then["then 分支基本块"]
-    Else["else 分支基本块"]
-    Merge["合并基本块"]
-    Ret["返回基本块"]
-
-    Entry --> Cond
-    Cond --> Then
-    Cond --> Else
-    Then --> Merge
-    Else --> Merge
-    Merge --> Ret
-```
-
-基本块之间通过终结指令连接：
-
-- **Goto**：无条件跳转到另一个基本块
-- **Branch**：根据条件跳转到 then 块或 else 块
-- **Return**：结束函数执行，返回一个值
-
-### 一个例子
-
-对于这段 Syl 代码：
+第一个 `Bus` 既要容得下有效数据，也要满足最小位宽的要求。函数 `port_width` 的两个参数和返回值都使用编译期自然数类型 `nat`。输入和输出端口都引用常量 `WIDTH`，因此编译器需要先求出调用结果，才能确定端口类型。
 
 ```syl
-fn max(a: Nat, b: Nat) -> Nat {
-    if a > b {
-        return a
+fn port_width(payload: nat, minimum: nat) -> nat {
+    if payload > minimum {
+        return payload
     } else {
-        return b
+        return minimum
     }
 }
-```
 
-常量 MIR 会生成三个基本块：
+const WIDTH: nat = port_width(5, 8)
 
-**入口基本块：**
-```
-local.0 = a
-local.1 = b
-→ Branch(cond: local.0 > local.1, then: B1, else: B2)
-```
-
-**then 分支（B1）：**
-```
-→ Return(local.0)
-```
-
-**else 分支（B2）：**
-```
-→ Return(local.1)
-```
-
-### 基本块内部
-
-每个基本块包含两部分：
-
-**语句列表。** 目前常量 MIR 只支持一种语句：`Assign`（赋值）。每条赋值语句将一个局部变量绑定到一个常量表达式。
-
-**终结指令。** 决定接下来执行哪个基本块。有三种终结指令：
-
-- `Goto(block)`：无条件跳转到指定基本块
-- `Branch { cond, then_block, else_block }`：条件跳转，根据 `cond` 的值选择分支
-- `Return(value)`：返回一个值
-
-### 求值过程
-
-常量 MIR 的求值由 `ConstEvaluator` 执行。它从入口基本块开始，按终结指令的指示依次执行基本块。如果遇到 `Branch`，根据条件值选择分支。如果遇到 `Return`，将值返回给调用方。为防止无限循环，求值器内置 `step_limit = 10_000` 步上限，超出时报告 `E_MIDDLE_CONST_STEP_LIMIT`。
-
-求值结果是一组常数值。这些值在展开阶段用于计算泛型参数和数组大小。
-
-## Map IR
-
-Map IR（Map Intermediate Representation）是 `map` 函数的中间表示。
-
-### 什么是表达式树
-
-Map IR 使用表达式树（Expression Tree）来表示 `map` 函数。表达式树是一棵树，叶子节点是字面量或参数引用，内部节点是运算符或函数调用。
-
-```mermaid
-flowchart TB
-    Param["参数引用 x"]
-    Param2["参数引用 y"]
-    Add["加法运算"]
-    Result["计算结果"]
-
-    Param --> Add
-    Param2 --> Add
-    Add --> Result
-```
-
-### 一个例子
-
-对于这段 Syl 代码：
-
-```syl
-map double(x: UInt<8>) -> UInt<8> = x + x
-```
-
-Map IR 生成的表达式树：
-
-```
-MapExpr::Binary {
-    op: Add,
-    left: MapExpr::Ident(x),
-    right: MapExpr::Ident(x)
+cell Bus(d: in UInt<WIDTH>) -> q: UInt<WIDTH> {
+    q := d
 }
 ```
 
-### 支持的表达式类型
+在 `port_width(5, 8)` 中，`payload > minimum` 为假，函数返回 `minimum`。两处 `UInt<WIDTH>` 因而都确定为 `UInt<8>`。还没给 `d` 施加任何信号时，参数 `5` 和 `8` 就已经确定。改变 `d` 上的比特只会改变 `q` 上的数据。
 
-Map IR 的表达式树包含这些节点类型：
+运行 `sylc inspect --top Bus --signal q example.syl`，可以看到 `q` 宽 8 位，由 `Bus.d` 连续驱动。报告中的延迟为 0 个周期，指的是这条路径上没有时钟驱动的存储单元，不能据此推断物理传播延迟。运行 `sylc emit example.syl`，可以看到两个 `[7:0]` 端口和 `assign q = d`。位宽比较已经在编译期完成，模块里没有比较器，也没有 `port_width` 实例。
 
-| 表达式类型 | 说明 | 示例 |
-|-----------|------|------|
-| `Ident` | 参数引用 | `x` |
-| `Int` | 整数字面量 | `42` |
-| `Bool` | 布尔字面量 | `true` |
-| `Str` | 字符串字面量 | `"hello"` |
-| `Unary` | 一元运算 | `-x`、`not x` |
-| `Binary` | 二元运算 | `a + b`、`a and b` |
-| `Call` | 函数调用 | `add(x, y)` |
-| `Aggregate` | 聚合构造 | `Pair { left: x, right: y }` |
-| `Field` | 字段访问 | `packet.payload` |
-| `Index` | 索引访问 | `arr[0]` |
-| `Match` | 模式匹配 | `match color { ... }` |
-| `Select` | 条件选择 | `select { a => x, b => y }` |
+## 在 map 与 cell 之间选择
 
-### 求值过程
+假设要实现一个 8 位递增器。即便 `cell` 内部只有组合逻辑，调用它仍会构造硬件结构。`map` 的主体必须是一个求值表达式。下面的文件只定义了 `advance`，没有调用它，也足以触发这条检查。
 
-Map IR 的求值由展开阶段执行。展开器接收一个 `map` 调用的参数值，沿着表达式树从叶子到根计算每个节点的值，最终得到输出。
+```syl
+cell Increment(d: in UInt<8>) -> q: UInt<8> {
+    q := d + 1
+}
 
-## 常量 MIR 和 Map IR 的区别
-
-| 特性 | 常量 MIR | Map IR |
-|------|---------|--------|
-| 适用声明 | `fn` | `map` |
-| 数据结构 | 控制流图（基本块） | 表达式树 |
-| 控制流 | 有（分支、循环、返回） | 无 |
-| 状态 | 有（局部变量） | 无 |
-| 副作用 | 不允许 | 不允许 |
-| 求值时机 | 编译期求值 | 展开期内联展开 |
-| 求值方式 | 解释执行 | 表达式计算 |
-
-两者的共同点：都不允许副作用，都在编译期或展开期完成，都定义在 `syl_sema` crate 中，都被 `syl_elab` crate 消费。
-
-## 和数据流与 Per-Owner 增量查询的关系
-
-```mermaid
-flowchart TB
-    AST["AST"]
-    HIR["HIR"]
-    TIR["TIR"]
-    CM["owner_const_mir\n(per-owner 常量 MIR)"]
-    MI["owner_map_ir\n(per-owner Map IR)"]
-    Elab["展开阶段"]
-
-    AST --> HIR
-    HIR --> TIR
-    TIR --> CM
-    TIR --> MI
-    CM --> Elab
-    MI --> Elab
-    TIR --> Elab
+map advance(d: UInt<8>) -> UInt<8> = Increment(d: d)
 ```
 
-常量 MIR 和 Map IR 都从 TIR 下降产生（TIR 已经完成了名字解析和类型检查）。在 Salsa 增量查询架构（`crates/syl_session/src/query/elab.rs`）中，两者按声明归属（per-owner）拆分为独立的追踪查询 `owner_const_mir`（调用 `HardwareCompiler::const_mir_stage`）与 `owner_map_ir`（调用 `HardwareCompiler::map_ir_stage`）。
+检查器在第 5 行第 38 列的 `Increment` 处报告 `E_MIDDLE_HW_GENERATOR_CALL_IN_MAP`。出错位置在 `map` 内部的调用处，修改子单元的运算内容也无法消除这次调用。如果设计需要单独的子实例，可以在父 `cell` 内使用 `place` 并连接子单元的端口。
 
-这意味着修改一个 `fn` 或 `map` 的体部时，只有该声明对应的 `owner_const_mir` 或 `owner_map_ir` 会重新计算，其他未修改的声明直接命中 Salsa 缓存。
+若只想复用递增表达式，可以把加法直接写在 `advance` 中。这个版本还增加了参数 `step`，由调用方控制是否递增。`select priority` 选取第一个条件为真的分支。如果所有条件都为假，就使用 `default` 分支的结果。优先级决定哪个值到达输出，各分支之间不需要等待时钟。
+
+```syl
+map advance(d: UInt<8>, step: Bit) -> UInt<8> =
+    select priority {
+        step => d + 1,
+        default => d,
+    }
+
+cell Bus(d: in UInt<8>, step: in Bit) -> q: UInt<8> {
+    q := advance(d, step)
+}
+```
+
+这里的 `step` 是 `Bus` 的输入信号，展开完成后仍可随时变化，因此硬件必须保留选择逻辑。运行 `sylc emit example.syl`，会在 `Bus` 内看到 `assign q = /* priority */ (step ? (d + 1) : d)`。生成的文件里没有单独的 `advance` 模块。
+
+要检查两个分支以及位宽的边界情况，可以把 `[{"drive":{"d":42,"step":0},"expect":{"q":42}},{"drive":{"d":42,"step":1},"expect":{"q":43}},{"drive":{"d":255,"step":1},"expect":{"q":0}}]` 存为与本例同目录的 `steps.json`，然后运行 `sylc sim --top Bus --stimulus steps.json example.syl`。
+
+保持 `d` 为 `42`，开启递增后，`q` 从 `42` 变为 `43`。给 `255` 加一，低 8 位全为零。这种回绕来自硬件结果的固定位宽。第一个例子中用来决定位宽的 `nat` 运算没有这层 8 位限制。三次检查都不需要时钟边沿，所以仿真器报告 `cycles=0`。
+
+## 估算常量求值所需步数
+
+编译期循环即便有明确的终止条件，仍可能超出求值步数上限。下面的 `count_to` 每次循环只把计数器加一，请求的位宽越大，需要执行的循环就越多。
+
+```syl
+fn count_to(n: nat) -> nat {
+    var i: nat = 0
+    while i < n {
+        i = i + 1
+    }
+    return i
+}
+
+const WIDTH: nat = count_to(20000)
+
+cell Bus(d: in UInt<WIDTH>) -> q: UInt<WIDTH> {
+    q := d
+}
+```
+
+`E_MIDDLE_CONST_STEP_LIMIT` 指向第 4 行第 13 列的 `i + 1`。求值器处理这组输入时，恰好在这里用完了步数。这个位置并不表示加法本身有误。
+
+每次调用 `ConstEvaluator::expr_value` 时，求值器获得 10,000 步预算。访问基本块、执行赋值、求表达式的值都会消耗步数。每次判断循环条件都要对比较表达式及其操作数求值。条件成立时，还要执行加法并更新 `i`。嵌套调用共享这次求值的预算，把循环拆进几个辅助函数也无法让计数器重新开始。
+
+把 `20000` 改为 `8`，重新运行 `sylc check example.syl` 和 `sylc emit example.syl`。循环可以在预算内结束，`Bus` 的两个端口都为 `[7:0]`。对于这个函数，直接返回 `n` 也能省去逐次累加的工作。
+
+## 追踪两种中间表示
+
+常量 MIR 的 Rust 类型定义在 `crates/syl_sema/src/ir/const_mir/mod.rs`。在 `crates/syl_sema/src/ir/const_mir/builder.rs` 中，`ConstMirBuilder` 构建出 `ConstMirProgram`。每个 `ConstFunction` 记录参数、局部变量、入口块和一组 `BasicBlock`。每个基本块可以包含零条或多条 `ConstStmt::Assign` 赋值语句，以一个 `Terminator` 结束。`Goto` 无条件跳到另一个块，`Branch` 依据条件选择后继块，`Return` 结束本次调用。
+
+从 `port_width` 的入口出发，一条分支到达 `return payload`，另一条到达 `return minimum`。调试摘要里的块数可能比这张简图多。`FunctionLowerer` 在构造控制流时，还会预先为顺序执行到函数末尾的路径创建出口块。
+
+`crates/syl_sema/src/ir/const_mir/eval.rs` 中的求值器绑定实参，沿当前输入选中的路径执行。`i = i + 1` 这样的赋值只更新求值环境中的局部变量，不会在 `Bus` 里产生寄存器。类型检查本身也可能需要函数调用的结果。在 `crates/syl_sema/src/tir/consts/call_eval.rs` 中，`const_call_value` 就会在构建带类型信息的设计时使用常量 MIR。
+
+在 `crates/syl_sema/src/ir/map_ir/mod.rs` 中，`MapIrBuilder` 构建以 `DefId` 为键的 `MapIrProgram`。每个 `MapFunction` 保存泛型参数、值参数和一棵 `MapExpr` 表达式树。沿着 `advance` 从根节点 `Select` 往下看，条件 `step` 和默认值 `d` 都是 `Ident` 节点。加法对应 `Binary` 节点，两个子节点分别是另一个 `Ident` 和表示字面量 `1` 的 `Int`。其他表达式形式还有 `Bool`、`Str`、`Unary`、`Match`、`Aggregate`、`Field`、`Index`、`BitCall` 和 `Call` 等。
+
+调用在什么时候消失？可以顺着 `crates/syl_elab/src/eir/build/maps.rs` 中的绑定代码追踪。展开器把每个形参绑定到相应的实参表达式，再把 `map` 主体转换成调用方的 `EirExpr`。回到 `Bus`，条件引用的就是调用方的输入端口 `step`，两个分支都读取它的输入端口 `d`。SystemVerilog 生成器接收到的是展开后的表达式。
+
+## 查看阶段结果与增量复用范围
+
+用 Rust 集成编译器时，可从 `crates/syl_elab/src/pipeline/compiler.rs` 中的 `HardwareCompiler` 入手。`const_mir_stage` 与 `map_ir_stage` 都接收 `&TirAnalysis`，两个构建器都会用到带类型信息的设计及其底层 HIR。成功后分别得到 `ConstMirStage` 和 `MapIrStage`。若只展开一个模块，调用 `module_eir_stage` 时传入同一份 TIR、这两个阶段的结果引用和模块的规范路径。`crates/syl_elab/src/pipeline/runner.rs` 中的实现会结合三种中间表示构建 EIR。
+
+`crates/syl_elab/src/pipeline/output.rs` 中的两个阶段结果都提供 `debug_dump()`。对于 Map IR，可以用 `map_count()` 和 `param_count()` 统计映射定义和值参数的个数。调试摘要单独列出泛型参数的个数。对于常量 MIR，可以在调试摘要中查看 `functions=` 字段。根据 `crates/syl_sema/src/ir/const_mir/metrics.rs`，`node_count()` 的计算还包括函数名和参数名的长度等因素，不能用它推算函数个数或求值开销。
+
+命令行没有直接导出这两种中间表示的子命令。可以用 `sylc inspect` 核对展开后的信号位宽和驱动源，再用 `sylc emit` 查看生成的模块保留了哪些运算。
+
+在增量会话中，这两种中间表示都按待展开的硬件模块复用。在 `crates/syl_session/src/query/elab.rs` 中，跟踪查询 `owner_const_mir` 和 `owner_map_ir` 共享该模块的 `elab_tir`。它的依赖包括所需的 `fn`、`map` 和 `inplace` 定义体，因此修改共用的辅助函数可能让多个模块的结果失效。
+
+通过 `place` 实例化的子单元有自己的查询。若仅修改子单元内部实现，父模块的 EIR 仍可能复用。使用 `inplace` 时，子单元的实现直接参与父模块的构建，同样的修改可能要求重新展开父模块。可以对照 `crates/syl_session/src/cutover_tests/elab_tests.rs` 中的 `place_child_body_edit_reuses_the_parent_module` 和 `inplace_child_body_edit_rebuilds_the_parent_module` 两项测试。
+
+查看 `ElaborationOutput` 时也要区分这两种范围。`output_from_modules` 把常量 MIR 和 Map IR 留在各模块的查询中。即使展开成功，在汇总结果上调用 `const_mir()` 和 `map_ir()` 也会得到 `None`。若要通过这两个可选访问器读取阶段结果，可以用 `output_for_tir` 对整份 TIR 运行展开。
+
+## 延伸阅读
+
+- 阅读 [HIR 与 TIR](/zh/docs/explanation/hir-and-tir)，回看 `TirAnalysis` 与 `HirDesign` 如何为两个 IR 构建器提供输入。
+- 继续阅读 [展开与 EIR](/zh/docs/explanation/elab-and-eir)，了解 `module_eir_stage` 如何消费 `Const MIR`、`Map IR` 与 TIR。
+- 参考 [展开与硬件](/zh/docs/how-to/elaboration-vs-hardware)，掌握在 `fn`、`map` 与 `cell` 之间划定边界的实用做法。
+- 查看 [原生仿真](/zh/docs/how-to/native-simulation)，对 `Bus` 等已展开模块运行数值检查。
+- 浏览 [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture)，了解共享辅助定义与 `place` 子单元的失效规则。

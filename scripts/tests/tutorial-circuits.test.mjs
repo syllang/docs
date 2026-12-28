@@ -290,3 +290,47 @@ circuitGuide('how-to/from-spinalhdl', [
   ok,
   ok,
 ]);
+
+circuitGuide('explanation/pipeline', [
+  ok,
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'y := not x')],
+  ok,
+  ok,
+]);
+
+circuitGuide('explanation/syntax-ast', [
+  ok,
+  [at('E_SYNTAX_PARSE', ';')],
+  ok,
+  ok,
+]);
+
+circuitGuide('explanation/hir-and-tir', [
+  ok,
+  [at('E_MIDDLE_RETURN_TYPE_MISMATCH', 'x')],
+  ok,
+  [at('E_MIDDLE_NOT_DRIVABLE', 'x')],
+  ok,
+]);
+
+circuitGuide('explanation/const-mir-and-map-ir', [
+  ok,
+  [at('E_MIDDLE_HW_GENERATOR_CALL_IN_MAP', 'Increment')],
+  ok,
+  [at('E_MIDDLE_CONST_STEP_LIMIT', 'i + 1')],
+]);
+
+circuitGuide('explanation/elab-and-eir', [
+  ok,
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'y := b')],
+  ok,
+  [at('E_MIDDLE_DUPLICATE_MEM_WRITE_PORT', 'mem_write(words, clk, clear, addr, 0)')],
+  ok,
+]);
+
+circuitGuide('explanation/hw-and-sv-ir', [
+  ok,
+  ok,
+  ok,
+  ok,
+]);

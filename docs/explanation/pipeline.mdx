@@ -1,296 +1,115 @@
 ---
 title: Compilation Pipeline
-description: Deep dive into the internal steps of each Syl compiler stage, Salsa query pipeline, and multi-file SystemVerilog emission.
+description: Follow a map and a placed cell from Syl source to hardware IR, diagnose a driver conflict, and inspect the emitted SystemVerilog.
 ---
 
 # Compilation Pipeline
 
-The Syl compilation pipeline transforms source code into SystemVerilog through discrete stages—each with defined inputs, checks, and outputs—orchestrated by Salsa 0.28.2 as a declaration-level incremental query pipeline.
+A `map` call and a `cell` instance can both appear in a design that adds one to an input. Only one of them shows up in the module hierarchy. To see why, follow the same design through three commands. `sylc check` checks the source and the resulting hardware structure. `sylc inspect` shows how instances and signals connect. `sylc emit` turns the hardware intermediate representation (HWIR) into SystemVerilog. Native simulation also starts from HWIR.
 
----
+Save each of the four examples separately as `example.syl` in an empty directory without a project manifest. Run `sylc check example.syl` for text diagnostics or `sylc --diagnostics-format json check example.syl` for JSON. On revision `4efc96d`, examples 1, 3, and 4 succeed silently in text mode and return an empty `diagnostics` array in JSON. Example 2 exits with status `1`.
 
-## From Source Code to SystemVerilog
+## A pure map and a placed cell
 
-Starting from source code, the Syl compiler runs through four major stages—Frontend, Semantic Analysis, Elaboration, and Backend—before emitting SystemVerilog (either as a single file or a multi-file `EmittedSvBundle` with `filelist.f`).
-
-```mermaid
-flowchart TB
-    Source["Syl Source Code"]
-    Front["Frontend\nSource → AST"]
-    Sema["Semantic Analysis\nAST → Typed IR"]
-    Elab["Elaboration\nTyped IR → Hardware Structure"]
-    Backend["Backend\nHardware Structure → SystemVerilog"]
-
-    Source --> Front
-    Front --> Sema
-    Sema --> Elab
-    Elab --> Backend
-    Elab --> Sim["Native simulation: syl_sim → SimDesign"]
-```
-
-Each arrow represents a data transformation that may also emit diagnostics (errors and warnings). In the `syl_session` architecture, these transformations are decomposed into fine-grained Salsa queries—such as single-parse deduplication via `Arc<ParsedFileOutput>`, per-owner `owner_const_mir` / `owner_map_ir`, and targeted `module_eir_stage`—so editing a file only recomputes affected declarations and modules.
-
-For `sylc sim`, `syl_sim` specializes the elaboration output into a word-level `SimDesign`. The reference, CPU SIMD and CUDA backends execute this design directly. [Simulation and GPU acceleration](/docs/explanation/simulation-and-gpu).
-
-## Frontend
-
-### Inputs and Outputs
-
-The frontend takes raw source text and produces an Abstract Syntax Tree (AST).
-
-The AST is a structured representation of the source code containing a list of top-level items (module definitions, function definitions, constant definitions, etc.). It carries no type information or name-resolution results.
-
-### Lexing
-
-The lexer splits source text into a sequence of tokens. Each token records three things: its kind (keyword, identifier, operator, etc.), its text slice, and its start/end span in the source file.
-
-Why lex first? Because the parser operates on meaningful syntactic units such as `:=` (the assignment operator) rather than raw characters `:` and `=`.
-
-### Parsing
-
-The parser groups the token stream into an AST according to Syl's grammar.
-
-At the top level, the parser dispatches on leading keywords: seeing `cell` expects a module name, port list, and body; seeing `fn` expects a function name, parameter list, and body.
-
-For a snippet of Syl code:
+The top cell fixes the width of its input and output at eight bits. Its child `Step` has a default width of eight and passes its width parameter on to `bump`.
 
 ```syl
-fn add(a: Nat, b: Nat) -> Nat {
-    return a + b
+map bump<W: nat>(x: UInt<W>) -> UInt<W> = x + 1
+
+cell Step<W: nat = 8>(x: in UInt<W>, y: out UInt<W>) {
+    y := bump<W>(x)
+}
+
+cell Top(x: in UInt<8>, y: out UInt<8>) {
+    place Step<8>(x: x, y: y)
 }
 ```
 
-The parser produces:
+Run `sylc inspect --top Top example.syl`. The hierarchy contains two entries, `Top` and `Top.Step_0`, with `W=8` on the child. Follow the signal entries from `Top.x` through `Top.Step_0.x` and `Top.Step_0.y` to `Top.y`. The connections at either end come from the `place` statement. The continuous drive inside the child comes from `y := bump<W>(x)`.
 
-- Top-level node: Function definition
-  - Name: `add`
-  - Parameter list: two parameters, each with name and type
-  - Return type: `Nat`
-  - Body: a block containing a `return` statement
+Next, run `sylc emit --top Top --out-dir rtl example.syl`. The file `rtl/filelist.f` lists `Step.sv` first and `Top.sv` second. Compare the two files.
 
-### Error Recovery
+- In `Step.sv`, the declaration still contains `parameter W = 8`. The body contains `assign y = (x + 1)`. The pure map has become combinational logic in the child, so there is no separate `bump` module file.
+- In `Top.sv`, `Step #(.W(8))` explicitly sets the parameter on the instance. That value happens to match the default. The hierarchy shows the width of this particular instance. The module definition stays parameterized.
 
-If the source contains syntax errors, the parser does not crash. It performs error recovery: skipping unparseable tokens, inserting an error placeholder node into the AST, and resuming at the next top-level declaration. A syntax error inside one module does not corrupt the modules that follow it.
+## Parsing and semantic analysis
 
-### Lossless Syntax Tree
+The CLI resolves the selected inputs in `crates/sylc/src/project.rs`. An `AnalysisHost` loads them into an `AnalysisSnapshot`. The CLI gathers the snapshot's initial diagnostics. If those contain no errors, it requests semantic diagnostics.
 
-Alongside the typed AST, the frontend produces a lossless syntax tree that preserves comments and whitespace so the original source can be reconstructed byte-for-byte. The typed AST serves semantic analysis (which ignores comments), while the lossless tree serves the editor/LSP (which needs to know which token sits under the cursor). Both trees come from a single parse pass and are deduplicated across Salsa queries via `Arc<ParsedFileOutput>`.
+The session's `parsed_file` query in `crates/syl_session/src/query.rs` calls the partial parser. It caches an abstract syntax tree (AST), a syntax node index, and diagnostics for the file. At this point the tree records the name `bump`, the argument `x`, and the explicit generic argument syntax `<W>`. Resolving those names and checking the call are separate tasks.
 
-## Semantic Analysis
+The analysis types in `crates/syl_sema/src/pipeline/analysis.rs` describe the next two representations. `HirAnalysis` retains the source structure and resolved names in high-level IR (HIR). `TirAnalysis` adds typed IR (TIR) with tables for expression types, evaluation phases, and bindings. In `Step`, for example, `W` is a compile-time parameter and `x` supplies the data to the adder. Semantic analysis also checks declarations and capabilities such as permission to drive an output.
 
-### Inputs and Outputs
+In `syl_session`, the `workspace_diagnostics` query requests elaboration only when both the HIR and TIR diagnostic lists are empty. This explains why `sylc check` can diagnose hardware structure even though it stops before SystemVerilog emission. If a name fails to resolve, fix that problem before looking for a complete set of driver diagnostics.
 
-Semantic analysis takes the AST and produces TIR (Typed Intermediate Representation), along with per-owner Const MIR and Map IR.
+## Two paths into elaboration
 
-```mermaid
-flowchart TB
-    AST["AST"]
-    HIR_step["HIR Lowering\nDesugaring + Stable IDs"]
-    Name["Name Resolution\nNames → Declarations + Unused Use"]
-    Type["Type Checking\nExprs → Types (incl. check_fn / check_map)"]
-    Cap["Capability Checking\nPort Directions + CDC / Reset Domains"]
-    Const["Const Evaluation\nCompile-time fn & const"]
-    TIR["TIR"]
+Elaboration constructs the hardware hierarchy and its connections in elaborated IR (EIR). Three methods of `HardwareCompiler` in `crates/syl_elab/src/pipeline/compiler.rs` illustrate how callers can request different results.
 
-    AST --> HIR_step
-    HIR_step --> Name
-    Name --> Type
-    Type --> Cap
-    Cap --> TIR
-    TIR --> Const
-```
+- `compile_tir` takes a `TirAnalysis` and returns a `ParametricHwDesign` on success or the first compilation error on failure.
+- `output_for_tir` starts from the same input and returns an `ElaborationOutput`. Callers can inspect diagnostics and the stages that completed, even if a later pass failed.
+- `output_from_modules` takes references to module build stages and a cancellation callback. It assembles the modules and runs the design-wide passes.
 
-### HIR Lowering
+The first two methods start the shared runner in `crates/syl_elab/src/pipeline/runner.rs` with TIR. It builds Const MIR and Map IR, then uses them to construct raw EIR. The program representations live in `crates/syl_sema/src/ir/const_mir/mod.rs` and `crates/syl_sema/src/ir/map_ir/mod.rs`. Const MIR represents function control flow for compile-time interpretation. Map IR represents pure expressions. Building the representation of `bump` lets elaboration apply it to `x` while keeping the addition in the hardware.
 
-HIR lowering converts the AST into HIR with two main responsibilities:
+The incremental session prepares module inputs before calling `output_from_modules`. In `crates/syl_session/src/query/elab.rs`, the Salsa queries `owner_const_mir`, `owner_map_ir`, and `owner_module_eir` work on one hardware declaration at a time. The inputs include the bodies of functions, maps, and `inplace` cells needed for expansion. The `place` in `Top` retains an instance of `Step`, which has its own module query. An `inplace` call expands the callee's body into the enclosing design. On this path, Const MIR and Map IR stay with the individual queries, so the assembled output can have HWIR even when `const_mir()` and `map_ir()` are empty.
 
-**Desugaring.** Syl offers multiple syntactic forms for assignments (`x := y`, `next x := y`, module return bindings). HIR normalizes them into a uniform internal representation so later stages do not care which surface syntax was used.
+## Validating and composing EIR
 
-**Stable IDs.** Every definition receives a `DefId`, every expression an `ExprId`, and every local binding a `LocalId`. These IDs remain stable across compilation stages.
+The two paths meet at validated EIR. For a whole TIR input, the runner validates the raw design. For individual modules, `module_eir_stage` in `crates/syl_elab/src/pipeline/module_stage.rs` validates each result and marks it as checked. Assembly works on copies so it can disambiguate module names and rewrite instance targets without changing cached inputs. The runner checks any unmarked inputs in their original modules.
 
-### Name Resolution
+This works because `crates/syl_elab/src/eir/validate.rs` checks module-local structures, including expressions, assignment targets, defaults, and bounds. Once those checks succeed, the compiler collects facts about objects, drives, and reads and combines them with the validated modules. A separate pass derives driver facts for design rule checking (DRC) in `crates/syl_elab/src/driver/drc/checker.rs`. The checker detects driver conflicts, gaps in drive coverage, and combinational feedback. It also checks memory ports and clock domain crossings.
 
-Name resolution binds every identifier to its declaration, answering:
+## Diagnosing a driver conflict
 
-- Is `x` a port, a signal, or a local variable?
-- Does `UInt` refer to a built-in type or a user-defined symbol?
-- Which symbol does `use std.stream.Stream` import, and are there unused `use` declarations or import cycles?
-
-Unresolved names produce structured compiler errors.
-
-### Type Checking
-
-Type checking computes the type of every expression and verifies assignment and call-site compatibility. In addition, `check_fn` and `check_map` type-check `fn` and `map` bodies directly at their declaration sites without waiting for a call site.
+Both expressions below have type `Bit`. What happens when they drive the same output?
 
 ```syl
-cell Bad(x: in Bit, y: out UInt<8>) {
+cell Route(x: in Bit, y: out Bit) {
     y := x
+    y := not x
 }
 ```
 
-Type checking sees `y: UInt<8>` and `x: Bit`, detects the mismatch, and emits a structured diagnostic with the expected/found types and source span.
+The two drives are unconditional. Source order gives neither drive priority. The checker reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` for `y` at `3:5`. In JSON, the `related` entries point to the previous drive at `2:5` and the conflicting drive at `3:5`. If you inspect `output_for_tir` for this design, `driver_facts()` is available, but the failed check leaves `drc()` and `hwir()` empty.
 
-### Capability and Domain Checking
-
-Syl ports have three directions: `in` (readable, not drivable), `out` (drivable, not readable), and `inout` (both). Capability checking enforces these rules inside every module body, while domain checking validates clock-domain crossing (CDC) boundaries and reset polarity constraints.
-
-### Constant Evaluation
-
-Constant evaluation executes `fn` functions and `const` expressions at compile time. Its results determine generic parameters and array sizes during elaboration.
-
-Constant evaluation runs on Const MIR, a basic-block control-flow graph designed for compile-time interpretation.
-
-## Elaboration
-
-### Inputs and Outputs
-
-Elaboration takes TIR and constant-evaluation results, and produces EIR (Elaborated IR) and HW IR (Hardware IR).
-
-Elaboration is the most complex stage of the compiler: it expands typed descriptions into concrete hardware structures and verifies that those structures are legal.
-
-```mermaid
-flowchart TB
-    TIR["TIR"]
-    CM["Const MIR Eval\nExpand fn calls"]
-    MI["Map IR Eval\nExpand map calls"]
-    EB["EIR Construction\nTargeted module_eir_stage"]
-    EV["EIR Validation\nStructural & Name Disambiguation"]
-    EF["Fact Collection\nCreate / Drive / Read"]
-    DF["Driver Facts\nDetailed Driver & CDC Graph"]
-    DRC["Design Rule Checks\nMulti-drive / Missing / CDC"]
-    HM["Hardware Metadata\nStructural Summary"]
-    HL["HW IR Lowering"]
-
-    TIR --> CM
-    CM --> MI
-    MI --> EB
-    EB --> EV
-    EV --> EF
-    EF --> DF
-    DF --> DRC
-    DRC --> HM
-    HM --> HL
-```
-
-### Const MIR Evaluation
-
-The elaborator invokes the constant evaluator on Const MIR (the CFG representation of `fn`) to compute compile-time values.
-
-### Map IR Evaluation
-
-Map IR represents `map` definitions as pure combinational expression trees with no state or side effects. The elaborator expands `map` calls into combinational logic.
-
-### EIR Construction
-
-EIR construction lowers TIR into concrete hardware objects. In the incremental pipeline, `module_eir_stage` builds EIR per canonical module path, resolving internal signals, expanding `place` instantiations, lowering `mem` primitives, wiring module connections, and running `EirNameDisambiguator` to guarantee unique cross-module hardware names.
-
-### EIR Validation
-
-Checks structural invariants on EIR: unique module names, unique signal names, and valid width declarations.
-
-### Fact Collection
-
-Analyzes three relationships for every object in EIR:
-
-- **Creation**: which `signal` and `reg` declarations instantiate which objects
-- **Driving**: which assignments connect drivers to targets
-- **Reading**: which expressions read each object
-
-### Driver Facts
-
-Builds detailed records for each driver operation: which module drives which signal, whether the drive is combinational or sequential, and which clock domain owns it.
-
-### Design Rule Checks (DRC)
-
-Uses driver facts to catch hardware rule violations:
-
-- **Multiple drivers**: the same signal driven by two distinct sources.
-- **Missing drivers**: an `out` port with no driver.
-- **Overlapping drivers**: multiple branches in `select unique` driving the same target simultaneously.
-- **CDC & reset domain violations**: unsynchronized cross-domain transfers without `@cdc_sync`, or reset polarity mismatches.
+If the intent is to choose between the input and its inverse, add a control input and express the choice in a single drive.
 
 ```syl
-cell DoubleDrive() -> y: Bit {
-    y := 0
-    y := 1
+cell Route(x: in Bit, invert: in Bit, y: out Bit) {
+    y := x xor invert
 }
 ```
 
-The compiler reports the conflict location along with both driving sources.
+With `invert` at `0`, the output follows `x`. With `invert` at `1`, it follows the inverse of `x`. The checker now sees one driver for `y`.
 
-### Hardware Metadata
+## External cells and opaque summaries
 
-Summarizes the elaborated structure: port lists per module, inline cell summaries, and aggregated driver facts.
+An external cell declares a hardware interface whose implementation lives outside Syl. Its connections still contribute to the design's reads and drives.
 
-### HW IR Lowering
+```syl
+extern cell VendorBuffer(i: in Bit, o: out Bit)
 
-Lowers EIR into the backend-independent Hardware IR (HW IR), stripping temporary elaboration state.
-
-## Opaque Summaries
-
-### Why Opaque Summaries Are Needed
-
-Sometimes the compiler cannot see a module's implementation:
-
-- An `extern cell` declaration with only a port signature
-- A precompiled third-party IP core
-
-The compiler needs a summary describing which signals the module drives and its CDC boundaries.
-
-### What a Summary Contains
-
-- **Endpoints**: port names, directions, types, and capabilities
-- **Driven fields**: which outputs the module drives internally
-- **CDC crossings (`OpaqueItemSummary::cdc_crossings`)**: legal internal clock-domain crossings
-- **Latency class**: combinational vs. sequential
-- **Trust boundary**: provenance of the summary (auto-generated from source, vendor-supplied, or user-registered)
-
-### Two Mechanisms
-
-**Declarative summaries.** Declared via `extern cell`; the compiler synthesizes a default summary from port directions (assuming `out` ports are driven).
-
-**Injected summaries.** External IP vendors supply a summary file describing exact behavior (including internal drives or backend constraints).
-
-### Impact on Elaboration
-
-Once registered, summaries participate in fact collection and DRC—their declared drives act as valid driver sources and participate in conflict and CDC graph checks.
-
-## Backend
-
-The backend takes HW IR and emits SystemVerilog (single-file or multi-file `EmittedSvBundle` with `filelist.f`).
-
-```mermaid
-flowchart TB
-    HWIR["HW IR"]
-    Norm["HW IR Normalization\nMonomorphize & Uniqueness"]
-    Lower["SV Lowering\nHardware → SV Syntax"]
-    Valid["SV Validation\nSyntactic Integrity"]
-
-    HWIR --> Norm
-    Norm --> Lower
-    Lower --> Valid
-    Valid --> SV["SystemVerilog / EmittedSvBundle"]
+cell Wired(x: in Bit, y: out Bit) {
+    place VendorBuffer(i: x, o: y)
+}
 ```
 
-### HW IR Normalization
+For this example, the direction of `i` makes the instance a reader of `x`, and the direction of `o` makes it a driver of `y`. Run `sylc emit --top Wired example.syl`. Standard output contains a `Wired` module with a `VendorBuffer` instance. Supply the corresponding implementation when integrating the design with an external simulator or synthesis tool.
 
-Checks that all referenced names exist, module names and bindings are unique, and monomorphizes parameterized modules into concrete instances.
+The fact collector in `crates/syl_elab/src/eir/facts.rs` consults a registered opaque summary for instance effects when available and otherwise uses the formal port directions. An `OpaqueItemSummary` can describe endpoints, driven and consumed fields, clock crossings, latency class, and the trust boundary. A whole-TIR build merges semantic summaries with any supplied overrides. The module path uses the summary table supplied to the compiler.
 
-### SV Lowering
+## From HWIR to output
 
-Maps normalized HW IR to SystemVerilog constructs: modules to `module`, ports to `input`/`output`/`inout`, continuous assignments to `assign`, synchronous/asynchronous and active-high/low reset polarities to `always_ff` sensitivity lists and branches, and synthesizable RAM primitives to standard memory arrays, complete with source-location comments.
+After DRC succeeds, the full output path also attempts to build hardware metadata. A metadata diagnostic can coexist with valid hardware, so inspect `diagnostics()` alongside `hwir()`. The strict `compile_tir` path skips metadata. The hardware lowerer in `crates/syl_elab/src/hw/lower.rs` produces a `ParametricHwDesign`.
 
-### SV Validation
+For SystemVerilog, `HwNormalizer` in `crates/syl_hw/src/validate.rs` calls `HwValidator` and wraps a borrowed design. Parameters can survive this step, as `Step.sv` shows. In `crates/syl_emit/src/`, `lib.rs` normalizes the design before optional top selection and conversion to SystemVerilog IR. The checks in `check.rs` cover backend structures and text properties such as balanced delimiters. For multi-file output, `files.rs` builds an `EmittedSvBundle`. External lint and synthesis remain separate steps.
 
-Validates the emitted code in two steps:
+For native simulation, `SimDesign::from_hwir` in `crates/syl_sim/src/design.rs` specializes the hardware for a selected top and parameter values. This path needs no emitted SystemVerilog files.
 
-1. Checks SV AST structural completeness (every module has an end marker).
-2. Checks balanced delimiters and module closures in the emitted text.
+## Further reading
 
-In CI, emitted SystemVerilog is also verified through Verilator simulation and Yosys synthesis gates.
-
-## Next Steps
-
-- [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture): declaration-level incremental queries and single-parse deduplication
-- [Syntax and AST](/docs/explanation/syntax-ast): deep dive into the frontend and AST construction
-- [HIR and TIR](/docs/explanation/hir-and-tir): deep dive into the two-layer semantic IR
+- [Syntax and AST](/docs/explanation/syntax-ast) and [HIR and TIR](/docs/explanation/hir-and-tir) follow the source through name resolution and type checking.
+- [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) explains dependencies between queries.
+- [Elaboration and EIR](/docs/explanation/elab-and-eir) and [Driver Overlap](/docs/explanation/driver-overlap) cover hardware structure and driver checks.
+- [HW IR and SV Backend](/docs/explanation/hw-and-sv-ir), [SystemVerilog Emission](/docs/how-to/systemverilog-emission), and [Native Simulation and GPU Acceleration](/docs/explanation/simulation-and-gpu) explore the two consumers of HWIR.
