@@ -1,86 +1,151 @@
 ---
 title: From Chisel
-description: Migrate from Chisel (Scala) to Syl, comparing Module, RegInit, Wire, MuxCase, Bundle, and elaboration-time generation.
+description: Port a Chisel counter to Syl, preserve update priority, test a stalled Decoupled stream, and elaborate a lane decoder.
 ---
 
-Chisel embeds hardware construction in Scala; Syl is a standalone language with a built-in elaboration phase. You get similar expressive power (`for` unrolling, `bundle`, `interface`, `Stream`) without JVM startup overhead or runtime-vs-elaboration confusion.
+# From Chisel
 
-## Concept Mapping
+## Run the examples
 
-| Chisel (Scala) | Syl | Notes |
-| :--- | :--- | :--- |
-| `class Foo extends Module` | `cell Foo<D: Domain>(...)` | Explicit `Clock<D>` and `Reset<D, ...>`. |
-| `IO(new Bundle { ... })` | `bundle` / `interface` | Directional `view` replaces `Flipped(...)`. |
-| `Wire(UInt(8.W))` | `signal x: UInt<8> := ...` | Single `:=` driver. |
-| `RegInit(0.U(8.W))` | `reg x: UInt<8> reset(rst, 0)` | Updated via `next x := ...`. |
-| `MuxCase` / `when` | `select priority { ... }` | Expression-oriented, always has `default`. |
-| `Decoupled(T)` | `std.stream.Stream<T>` | `source` and `sink` views. |
-| Scala `for (i <- 0 until n)` | `for i in 0..N { ... }` | Built-in elaboration loop. |
+Start with an enabled counter. If `enable` and `clear` are both high on the same edge, which update should win? A working port preserves that decision, the width at which the counter wraps, and the event that triggers each increment. Once the counter works in isolation, adapt it to count completed packets on a stream.
 
-## Key Differences
+These examples use Syl preview `4efc96d`. Save each of the four blocks as `example.syl` in a separate empty directory. Two blocks define a cell named `Counter`. Run `sylc check example.syl` in each directory, or use `sylc --diagnostics-format json check example.syl` for structured diagnostics. The first example intentionally fails. For the other three, use `sylc emit example.syl --out probe.sv` to inspect the generated SystemVerilog. The examples use the bundled standard library and need no `syl.toml`.
 
-- **No last-connect semantics**: Chisel's `when` / `:=` allows multiple assignments where the last one wins. Syl enforces a **single driver** (`:=` or `next`) per signal/register, using `select` for priority.
-- **Standalone compiler**: `sylc` compiles directly to SystemVerilog in milliseconds without SBT/JVM.
+## Porting modules, types, and clocked state
 
-## `when` / `.elsewhen` / `.otherwise` vs. `select`
+For a Chisel `Module` with `IO(new Bundle ...)`, list each port by name and direction in the Syl `cell` header. For example, `Input(Bool())` becomes `in Bit` and `Output(UInt(8.W))` becomes `out UInt<8>`. Bring the clock and reset into the header too. The parameter `D: Domain` relates `Clock<D>` and `Reset<D>`. The latter specifies a synchronous active-high reset. Check the original module’s reset mode and polarity before adopting that default.
 
-In Chisel, `when (cond) { out := a } .elsewhen (cond2) { out := b } .otherwise { out := c }` uses last-connect semantics. In Syl, every `signal` and `reg` has a **single driver**, and priority is expressed directly with `select priority`:
+Translate `UInt(w.W)` and `SInt(w.W)` to `UInt<W>` and `SInt<W>`. For `Vec(n, t)`, use the fixed array `[N] T`. If the Scala generator uses `VecInit`, preserve the element order and initial expressions as well as the array type. Review [numeric word types](/docs/reference/numeric-word-types) wherever a value changes width or signedness.
+
+A Scala `val` can name a wire, register, expression, or child module. Choose a declaration by what the name represents. Use `let` for a binding such as a placed child, `signal` for a wire like `Wire(UInt(8.W))`, and `reg` for state. To port `RegInit(0.U(8.W))` with the reset above, write `reg value: UInt<8> reset(rst, 0)` and describe its update with `next value`. See [sequential logic](/docs/reference/sequential-logic).
+
+## Catching duplicate register drivers
+
+Consider two independent Chisel `when` blocks assigning to the same register. The first increments on `enable` and the second writes zero on `clear`. With reset inactive and both conditions true, the later connection gives `clear` precedence. List all such overrides before translating a register, including defaults and assignments near the end of the module.
+
+The first translation gives each condition a separate assignment to the entire next state. Run `sylc check example.syl` to see the conflict.
 
 ```syl
-signal result: UInt<8> := select priority {
-    cond1 => a,
-    cond2 => b,
-    default => c,
+cell Counter<W: nat = 8, D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    enable: in Bit, clear: in Bit, count: out UInt<W>,
+) {
+    reg value: UInt<W> reset(rst, 0)
+    next value := select priority { enable => value + 1, default => value, }
+    next value := select priority { clear => 0, default => value, }
+    count := value
 }
 ```
 
-## `DecoupledIO` vs. `std.stream.Stream`
+The checker reports `E_MIDDLE_DUPLICATE_NEXT_DRIVER` at line 7, column 5. Line 6 already drives the complete next value, including the branch that holds it unchanged. Swapping the two statements leaves two drivers. Making the guards mutually exclusive would still leave a complete driver in each statement. See [driver overlap](/docs/explanation/driver-overlap).
 
-Chisel's `Decoupled(new MyBundle)` and `Flipped(Decoupled(...))` map to Syl's `Stream<MyBundle>.source` and `Stream<MyBundle>.sink`:
+## Merging priority branches and replaying simulation
+
+Use one `next value` with `select priority`. The first true guard wins, as in a `when` / `.elsewhen` chain or an ordered `MuxCase`. Here that means putting the former trailing override first. A two-way `Mux(c, a, b)` follows the same pattern with a single guard `c => a` and a fallback `default => b`.
+
+Check the corrected `Counter` in the second directory. Follow the three paths through the expression with reset inactive. Clear wins over increment, enable alone increments, and `default => value` holds the count when both controls are low.
+
+```syl
+cell Counter<W: nat = 8, D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    enable: in Bit, clear: in Bit, count: out UInt<W>,
+) {
+    reg value: UInt<W> reset(rst, 0)
+    signal incremented: UInt<W> := value + 1
+    next value := select priority {
+        clear => 0,
+        enable => incremented,
+        default => value,
+    }
+    count := value
+}
+```
+
+Both `value` and `incremented` have width `W`, which defaults to 8. The addition wraps at that width. For example, with `W` set to 2, reset gives 0 and four enabled edges with `clear` low give 1, 2, 3, 0. If your Chisel design keeps a carry bit, widen the operands before adding.
+
+For the default width, save this array as `trace.json` beside the second `example.syl`.
+
+`[{"drive": {"rst": 1, "clear": 0, "enable": 0}, "clocks": ["clk"], "expect": {"count": 0}}, {"drive": {"rst": 0, "enable": 1}, "clocks": ["clk"], "expect": {"count": 1}}, {"drive": {"clear": 1}, "clocks": ["clk"], "expect": {"count": 0}}]`
+
+Run `sylc sim example.syl --top Counter --stimulus trace.json --fail-on-x`. The trace resets the counter, increments it, then asserts `clear`. Omitted inputs retain their previous values, so `enable` remains high on the third edge. The final expectation tests the priority conflict directly. The output includes `Counter cycles=3` and `count=00000000`. In `probe.sv`, the outer branch of the next-state expression tests `clear` before the inner branch tests `enable`.
+
+## Porting `Decoupled` streams with `CheckedStream`
+
+A Chisel `Decoupled` port groups `bits`, `valid` and `ready`. With `Flipped(Decoupled(...))` the directions reverse. Keep the data layout in a Syl `bundle` and choose the handshake direction with a [stream view](/docs/how-to/interfaces). The upstream-facing `up` sink receives `valid` and `payload` and returns `ready`. The downstream-facing `down` source drives `valid` and `payload` and reads `ready`.
+
+In the third directory, check `PacketCounter`. Map `bits` to `payload`. If the original producer used `Cat(data, last)`, check the packing explicitly. In the nine-bit `Packet` below, the first field `data` occupies `[8:1]` and `last` occupies bit 0. A payload of 85 encodes data 42 and a set last bit.
 
 ```syl
 use std.stream.Stream
+use std.contract.CheckedStream
 
-bundle MyBundle {
-    data: UInt<32>,
+@layout(packed)
+bundle Packet {
+    data: UInt<8>,
     last: Bit,
 }
 
-cell PassThrough(
-    in_s: in Stream<MyBundle>.sink,
-    out_s: out Stream<MyBundle>.source,
+cell PacketCounter<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    up: in Stream<Packet>.sink, down: out Stream<Packet>.source,
+    count: out UInt<8>,
 ) {
-    out_s.payload := in_s.payload
-    out_s.valid := in_s.valid
-    in_s.ready := out_s.ready
+    let beat = place CheckedStream<Packet, D>(clk: clk, rst: rst, up: up)
+    down.valid := beat.valid
+    down.payload := beat.payload
+    beat.ready := down.ready
+
+    signal done: Bit := beat.valid and down.ready and beat.payload.last
+    reg value: UInt<8> reset(rst, 0)
+    next value := select priority { done => value + 1, default => value, }
+    count := value
 }
 ```
 
-## Elaboration: Scala Host vs. Built-in `fn` / `for` / `if`
+The data path through `CheckedStream` is combinational. Its monitor remembers a stalled offer. After an edge with `valid` high and `ready` low, the producer must hold `valid` high and preserve the payload through the edge that accepts it. Check this property on the original producer before inserting the monitor. The `Decoupled` port shape alone gives no such guarantee. The monitor cannot store a replacement beat or make a stalled consumer resume.
 
-In Chisel, you write Scala `for` loops and `if` statements that execute on the JVM to build FIRRTL. In Syl, `fn`, `const`, `for`, and `if` are built into the language and checked statically by `sylc`:
+Apply synchronous reset for an edge before traffic. The monitor masks its assertions during reset, but the pass-through still forwards signals. Keep `up_valid` low on that edge. Outside reset, `done` increments the counter only when the receiver accepts a beat with `last` set.
+
+Use the flattened port names in this third directory’s `trace.json`.
+
+`[{"drive": {"rst": 1, "up_valid": 0, "up_payload": 0, "down_ready": 0}, "clocks": ["clk"]}, {"drive": {"rst": 0, "up_valid": 1, "up_payload": 85}, "clocks": ["clk"], "expect": {"count": 0}}, {"clocks": ["clk"], "expect": {"count": 0}}, {"drive": {"down_ready": 1}, "clocks": ["clk"], "expect": {"count": 1}}]`
+
+Run `sylc sim example.syl --top PacketCounter --stimulus trace.json --fail-on-x`. Two stalled edges leave the count at 0. The final edge accepts the packet once and the count becomes 1. Now add `"drive": {"up_payload": 87}` to the third step, keeping the other fields. The changed payload triggers `E_SIM` on that edge. Inspect `examples/std/stream.syl` and `examples/std/contract.syl` for the views and the assertion that failed.
+
+## Elaborate a lane decoder
+
+When porting a Scala loop over `0 until n`, separate the choices made while building the circuit from the signals that vary at run time. Syl’s lowercase `nat` and `bool` describe elaboration values. A `fn` calculates the width, `if` checks a design constraint, and `for` expands the per-lane assignments. Hardware `index` and `enable` can change on every input transaction.
+
+Check `LaneDecode` in the fourth directory. Emit `probe.sv` and look for the four assignments to `selected`, one for each lane.
 
 ```syl
-fn is_pow2(n: Nat) -> Bool {
-    return n > 0 and (n & (n - 1)) == 0
+fn index_width(n: nat) -> nat {
+    return max(1, clog2(n))
 }
 
-cell FifoShell<DEPTH: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
+const LANES: nat = 4
+const WIDTH: nat = index_width(LANES)
+
+cell LaneDecode(
+    index: in UInt<WIDTH>, enable: in Bit, selected: out [LANES] Bit,
 ) {
-    if !is_pow2(DEPTH) {
-        compile_error("DEPTH must be a power of two")
+    if !is_pow2(LANES) { compile_error("LANES must be a power of two") }
+    for i in 0..LANES {
+        selected[i] := enable and (index eq i)
     }
 }
 ```
 
-## Migration Summary
+With four lanes, `index` is two bits wide. When `enable` is high and `index` is 2, `selected` is `0100`. Array element zero occupies the least significant bit. For one lane, `clog2(1)` is zero, so `max(1, clog2(n))` keeps the index one bit wide. Only index 0 can select that lane.
 
-| Chisel Concept | Syl Equivalent |
-| :--- | :--- |
-| `Module` + `IO(...)` | `cell` with typed `in`/`out`/`inout` ports |
-| `Wire` + `:=` (last-connect) | `signal` + `:=` (single driver) + `select` |
-| `RegInit` | `reg ... reset(rst, val)` + `next` |
-| `VecInit` / `Vec` | `[N] T` fixed-size array |
-| `BlackBox` | `extern cell` + Opaque Summary |
+Change `LANES` to 3 and run `sylc check example.syl`. The design’s power-of-two check produces `E_MIDDLE_COMPILE_ERROR` at line 11, column 26. Restore 4 to continue. See `docs/hardware-values-and-memory.md` for packing and width rules and [elaboration vs hardware](/docs/how-to/elaboration-vs-hardware) for the difference between an expanded loop and a hardware counter.
+
+For a Chisel `BlackBox`, declare the port boundary with `extern cell` as in `examples/std/vendor.syl`. Compare the emitted instance against the original module’s names, widths and clock connections. A trusted opaque summary describes the external contract to the compiler. Supply the corresponding RTL or model separately to the tool that needs it.
+
+## Check the port against the original
+
+- Compare reset, hold, rollover and simultaneous control cases with the original counter. Use [native simulation](/docs/how-to/native-simulation) to replay the same input sequence.
+- Compare accepted packet sequences, including stalls on the final beat. See [streams and backpressure](/docs/how-to/stream) before adding buffering.
+- Exercise the smallest supported lane count and one rejected configuration. See [compile-time constructs](/docs/reference/compile-time-constructs).
+- Check each external module contract against its implementation using [extern cells and IP](/docs/how-to/extern-and-ip).
+- Check the [opaque summary schema](/docs/reference/manifest-and-opaque-schema) before reusing metadata from another project.

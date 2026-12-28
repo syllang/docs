@@ -1,197 +1,151 @@
 ---
 title: 从 Chisel 迁移
-description: 面向 Chisel 开发者的 Syl 快速入门。
+description: 将 Chisel 计数器迁移到 Syl，保留更新优先级，验证 Decoupled 通道受背压时的行为，并在编译期展开通道译码器。
 ---
 
 # 从 Chisel 迁移
 
-从 Chisel 迁移到 Syl 时，常见硬件概念与语法对照如下。Chisel 与 Syl 在类型安全、参数化等设计理念上相近，但语法与实现方式不同。
+## 运行示例
 
----
+先看一个带使能的计数器。如果同一个时钟沿上 `enable` 和 `clear` 都为高，计数器应该递增还是清零？迁移时要保留这一优先级，还要确认计数到多少会回绕、什么事件能触发递增。验证完独立计数器后，再把它接入数据流，统计接收完成的数据包。
 
-## 基本类型对比
+示例使用 Syl 预览版 `4efc96d`。四段代码各自独立，其中两段都定义了 `Counter`。请为每段代码新建一个空目录，保存为 `example.syl`，在各自目录下执行 `sylc check example.syl`。需要结构化诊断时可以运行 `sylc --diagnostics-format json check example.syl`。第一段特意保留了一个错误。其余三段通过检查后，可执行 `sylc emit example.syl --out probe.sv` 查看生成的 SystemVerilog。示例使用编译器自带的标准库，无需创建 `syl.toml`。
 
-| Chisel | Syl |
-|--------|-----|
-| `Bool()` | `Bit` |
-| `UInt(width.W)` | `UInt<W>` |
-| `Vec(n, t)` | `[N] T` |
+## 映射模块、类型与寄存器
 
-Chisel 使用 `UInt(8.W)` 指定位宽，Syl 使用泛型参数 `UInt<8>`。Syl 的位宽是类型的一部分，`UInt<8>` 和 `UInt<16>` 是不同的类型。UInt 的位宽参数在编译期确定，类型安全由编译器保障。
+迁移通过 `IO(new Bundle ...)` 声明接口的 Chisel `Module` 时，把每个端口的名称和方向写进 Syl 的 `cell` 头部。例如，`Input(Bool())` 对应 `in Bit`，`Output(UInt(8.W))` 对应 `out UInt<8>`。时钟和复位也要列为端口。`D: Domain` 将 `Clock<D>` 和 `Reset<D>` 关联到同一时钟域。这里的 `Reset<D>` 表示同步高有效复位。采用这一默认值前，先核对原模块的复位方式与有效电平。
 
-## 模块声明
+将 `UInt(w.W)` 和 `SInt(w.W)` 分别映射到 `UInt<W>` 和 `SInt<W>`，将 `Vec(n, t)` 映射到定长数组 `[N] T`。如果 Scala 生成器使用了 `VecInit`，迁移时除了数组类型，还要保留元素顺序和各元素的初始化表达式。涉及位宽或符号变化时，请对照[数值字类型](/zh/docs/reference/numeric-word-types)。
 
-### Chisel
+Scala 的 `val` 可以给连线、寄存器、表达式或子模块命名。在 Syl 中，按名称所代表的对象选择声明方式。用 `let` 绑定子单元实例等局部名称，用 `signal` 声明类似 `Wire(UInt(8.W))` 的连线，用 `reg` 保存状态。采用上述复位配置时，可把 `RegInit(0.U(8.W))` 改写为 `reg value: UInt<8> reset(rst, 0)`，再用 `next value` 描述更新逻辑。详见[时序逻辑](/zh/docs/reference/sequential-logic)。
 
-```scala
-class Counter(width: Int) extends Module {
-    val io = IO(new Bundle {
-        val en = Input(Bool())
-        val count = Output(UInt(width.W))
-    })
-    val value = RegInit(0.U(width.W))
-    when(io.en) {
-        value := value + 1.U
-    }
-    io.count := value
-}
-```
+## 识别重复的次态驱动
 
-### Syl
+假设 Chisel 中有两个独立的 `when` 块写同一个寄存器。前一个在 `enable` 有效时递增，后一个在 `clear` 有效时写入零。复位无效且两个条件同时成立时，后写的清零操作优先。迁移前先找全这个寄存器的赋值位置，包括默认赋值和模块末尾的覆盖赋值。
+
+第一种写法给两个条件分别安排了一条完整的次态赋值。运行 `sylc check example.syl` 可以看到冲突。
 
 ```syl
-cell Counter<W: Nat>(
-    enable: in Bit,
-    count: out UInt<W>,
+cell Counter<W: nat = 8, D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    enable: in Bit, clear: in Bit, count: out UInt<W>,
 ) {
     reg value: UInt<W> reset(rst, 0)
-    next value := select { enable => value + 1, default => value }
+    next value := select priority { enable => value + 1, default => value, }
+    next value := select priority { clear => 0, default => value, }
     count := value
 }
 ```
 
-主要区别：
+检查器在第 7 行第 5 列报出 `E_MIDDLE_DUPLICATE_NEXT_DRIVER`。第 6 行已经完整描述了下一拍的值，连使能无效时保持原值的情况也包含在内。交换两条语句的顺序，依然有两个驱动。即使把两个条件改成互斥，只要两条语句各自给出了完整次态，冲突就仍然存在。详见[驱动重叠](/zh/docs/explanation/driver-overlap)。
 
-- Chisel 使用 Scala 类继承 `Module`，Syl 使用 `cell` 关键字
-- Chisel 的 IO 通过 `IO(...)` 创建，Syl 端口在括号中声明
-- Chisel 使用 `RegInit` 创建寄存器，Syl 使用 `reg ... reset(...)`
-- Chisel 使用 `when`，Syl 使用 `select`
+## 合并优先级分支并回放激励
 
-## 信号声明
+将所有分支合并到一条 `next value` 中。`select priority` 选取第一个成立的条件，类似 Chisel 的 `when` / `.elsewhen` 链或有序的 `MuxCase`。因此，原先写在最后的清零操作要移到最前面。迁移二选一的 `Mux(c, a, b)` 时，也可以用同样的结构，只保留一个条件分支 `c => a` 和一个默认分支 `default => b`。
 
-| Chisel | Syl |
-|--------|-----|
-| `Wire(UInt(8.W))` | `signal x: UInt<8>` |
-| `RegInit(0.U(8.W))` | `reg x: UInt<8> reset(rst, 0)` |
-| `val x = y` | `let x = y` |
-
-Chisel 的 `Wire` 和 `Reg` 创建硬件对象。Syl 的 `signal` 和 `reg` 也是创建硬件对象。Chisel 的 `val` 绑定在 Scala 中，Syl 的 `let` 是别名。
-
-## 条件赋值
-
-### Chisel
-
-```scala
-when(cond1) {
-    result := 1.U
-}.elsewhen(cond2) {
-    result := 2.U
-}.otherwise {
-    result := 0.U
-}
-```
-
-### Syl
+在第二个目录中检查修正后的 `Counter`。复位无效时，先判断是否清零，再判断是否使能递增。两个控制信号都为低时，`default => value` 保持原值。
 
 ```syl
-signal result: UInt<8> := select priority {
-    cond1 => 1,
-    cond2 => 2,
-    default => 0,
+cell Counter<W: nat = 8, D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    enable: in Bit, clear: in Bit, count: out UInt<W>,
+) {
+    reg value: UInt<W> reset(rst, 0)
+    signal incremented: UInt<W> := value + 1
+    next value := select priority {
+        clear => 0,
+        enable => incremented,
+        default => value,
+    }
+    count := value
 }
 ```
 
-Chisel 的 `when`/`elsewhen`/`otherwise` 链对应 Syl 的 `select priority`。Syl 的 `select` 是一个表达式，返回值给左侧的信号。
+`value` 和 `incremented` 的位宽都是 `W`，默认为 8。加法结果按这个位宽回绕。例如，将 `W` 设为 2，复位后计数为 0。之后让 `clear` 保持为低，连续使能四拍，就会依次得到 1、2、3、0。如果原 Chisel 电路要保留进位，应先扩展操作数的位宽再相加。
 
-## Bundle 和接口
+保留默认位宽，在第二个目录的 `example.syl` 旁创建 `trace.json`，写入下面的数组。
 
-### Chisel
+`[{"drive": {"rst": 1, "clear": 0, "enable": 0}, "clocks": ["clk"], "expect": {"count": 0}}, {"drive": {"rst": 0, "enable": 1}, "clocks": ["clk"], "expect": {"count": 1}}, {"drive": {"clear": 1}, "clocks": ["clk"], "expect": {"count": 0}}]`
 
-```scala
-class Packet extends Bundle {
-    val data = UInt(8.W)
-    val last = Bool()
-}
-```
+运行 `sylc sim example.syl --top Counter --stimulus trace.json --fail-on-x`。第一拍复位，第二拍递增，第三拍拉高 `clear`。后续步骤省略的输入会保留前值，因此第三拍的 `enable` 仍然为高。最后一个期望值直接检验了这两个操作的优先级。输出包含 `Counter cycles=3` 和 `count=00000000`。在 `probe.sv` 的次态表达式中，外层分支先判断 `clear`，内层分支才判断 `enable`。
 
-### Syl
+## 用 `CheckedStream` 检查 `Decoupled` 通道
+
+Chisel 的 `Decoupled` 端口包含 `bits`、`valid` 和 `ready`。使用 `Flipped(Decoupled(...))` 后，方向随之翻转。在 Syl 中，用 `bundle` 描述数据布局，用[接口视图](/zh/docs/how-to/interfaces)选择握手方向。面向上游的 `up` 是接收端，接收 `valid` 和 `payload`，返回 `ready`。面向下游的 `down` 是发送端，驱动 `valid` 和 `payload`，读取 `ready`。
+
+在第三个目录中检查 `PacketCounter`。将 `bits` 映射为 `payload`。如果原发送端通过 `Cat(data, last)` 拼接数据，需要核对打包后的位序。下面的 `Packet` 共 9 位，先声明的 `data` 占 `[8:1]`，`last` 占第 0 位。载荷 85 表示数据为 42，且这一拍是包的最后一拍。
 
 ```syl
+use std.stream.Stream
+use std.contract.CheckedStream
+
+@layout(packed)
 bundle Packet {
     data: UInt<8>,
     last: Bit,
 }
-```
 
-Syl 的 `bundle` 类似 Chisel 的 `Bundle`。Syl 的 `interface` 和 `view` 对应 Chisel 的 `Flipped` 和方向标记。
+cell PacketCounter<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    up: in Stream<Packet>.sink, down: out Stream<Packet>.source,
+    count: out UInt<8>,
+) {
+    let beat = place CheckedStream<Packet, D>(clk: clk, rst: rst, up: up)
+    down.valid := beat.valid
+    down.payload := beat.payload
+    beat.ready := down.ready
 
-## 参数化
-
-### Chisel
-
-```scala
-class Queue[T <: Data](width: Int) extends Module {
-    // ...
+    signal done: Bit := beat.valid and down.ready and beat.payload.last
+    reg value: UInt<8> reset(rst, 0)
+    next value := select priority { done => value + 1, default => value, }
+    count := value
 }
 ```
 
-### Syl
+`CheckedStream` 的数据通路是组合直通的。内部检查器会记住受阻的传输。如果某个时钟沿上 `valid` 为高而 `ready` 为低，发送端就要保持 `valid` 为高，且载荷不变，直到接收成功的那个时钟沿为止。`Decoupled` 的端口形式本身无法保证这一点，接入检查器前请确认原发送端的行为。检查器只负责检测违例，既不缓存新数据，也不保证接收端最终会恢复接收。
+
+发送数据前，先让同步复位信号在一个时钟沿上有效。复位期间断言会被屏蔽，但信号仍然直通，因此该拍应保持 `up_valid` 为低。复位结束后，只有接收端成功接收 `last` 为高的尾拍时，`done` 才会触发计数器递增。
+
+第三个目录的 `trace.json` 使用展开后的端口名。
+
+`[{"drive": {"rst": 1, "up_valid": 0, "up_payload": 0, "down_ready": 0}, "clocks": ["clk"]}, {"drive": {"rst": 0, "up_valid": 1, "up_payload": 85}, "clocks": ["clk"], "expect": {"count": 0}}, {"clocks": ["clk"], "expect": {"count": 0}}, {"drive": {"down_ready": 1}, "clocks": ["clk"], "expect": {"count": 1}}]`
+
+运行 `sylc sim example.syl --top PacketCounter --stimulus trace.json --fail-on-x`。停顿的两拍里计数一直为 0，第四拍接收尾拍，计数变为 1。现在给第三步加上 `"drive": {"up_payload": 87}`，保留其他字段。载荷在停顿期间发生变化，会在该拍触发 `E_SIM`。可在 `examples/std/stream.syl` 和 `examples/std/contract.syl` 中查看接口视图和触发的断言。
+
+## 展开通道译码器
+
+迁移 Scala 的 `0 until n` 循环时，先区分生成电路时就能确定的值和电路运行时才能得到的信号。Syl 用小写的 `nat`、`bool` 表示展开期的值。下面用 `fn` 计算位宽，用 `if` 检查设计约束，再用 `for` 展开每条通道的赋值。硬件信号 `index` 和 `enable` 可以随输入变化。
+
+在第四个目录中检查 `LaneDecode`。生成 `probe.sv`，找到分别驱动 `selected` 四个元素的四条赋值语句。
 
 ```syl
-cell Queue<T, W: Nat>(
-    // ...
-)
-```
+fn index_width(n: nat) -> nat {
+    return max(1, clog2(n))
+}
 
-Chisel 使用 Scala 泛型，Syl 使用自己的泛型参数语法。两者都支持类型参数。
+const LANES: nat = 4
+const WIDTH: nat = index_width(LANES)
 
-## 编译期计算
-
-### Chisel
-
-Chisel 的编译期计算利用 Scala 本身的表达能力：
-
-```scala
-def clog2(x: Int): Int = {
-    // Scala 代码
+cell LaneDecode(
+    index: in UInt<WIDTH>, enable: in Bit, selected: out [LANES] Bit,
+) {
+    if !is_pow2(LANES) { compile_error("LANES must be a power of two") }
+    for i in 0..LANES {
+        selected[i] := enable and (index eq i)
+    }
 }
 ```
 
-### Syl
+四条通道需要两位 `index`。`enable` 为高且 `index` 为 2 时，`selected` 为 `0100`。数组下标 0 对应最低位。只有一条通道时，`clog2(1)` 为零，`max(1, clog2(n))` 让索引位宽保持为 1，此时只有索引 0 能选中该通道。
 
-Syl 使用 `fn` 定义编译期函数：
+把 `LANES` 改为 3，再运行 `sylc check example.syl`。这个设计要求通道数为 2 的幂，因此第 11 行第 26 列会触发 `E_MIDDLE_COMPILE_ERROR`。改回 4 即可继续。打包顺序与位宽规则见 `docs/hardware-values-and-memory.md`。展开循环与硬件计数器的区别见[展开期与硬件期](/zh/docs/how-to/elaboration-vs-hardware)。
 
-```syl
-fn clog2(x: Nat) -> Nat {
-    // Syl 代码
-}
-```
+迁移 Chisel 的 `BlackBox` 时，可参考 `examples/std/vendor.syl`，用 `extern cell` 声明外部端口。对照原模块核查生成的实例所用的端口名、位宽和时钟连接。可信的不透明摘要向编译器描述外部模块的契约。使用该模块的工具仍需另行取得相应的 RTL 或模型。
 
-## Chisel 到 Syl 的映射表
+## 对照原设计验收
 
-| Chisel | Syl |
-|--------|-----|
-| `class Foo extends Module` | `cell Foo` |
-| `IO(Bundle(...))` | 括号内端口声明 |
-| `Input(Bool())` | `in Bit` |
-| `Output(UInt(8.W))` | `out UInt<8>` |
-| `Wire(UInt(8.W))` | `signal x: UInt<8>` |
-| `RegInit(0.U(8.W))` | `reg x: UInt<8> reset(rst, 0)` |
-| `when(c) { }.otherwise { }` | `select { c => ..., default => ... }` |
-| `switch(c) { is(v) { } }` | `match` |
-| `Mux(c, a, b)` | `select { c => a, default => b }` |
-| `Cat(a, b)` | bundle 构造 |
-| `Vec(n, t)` | `[N] T` |
-
-## 迁移实践建议
-
-从 Chisel 迁移到 Syl 的步骤：
-
-1. 理解 Chisel 的类型对应关系。`UInt(8.W)` 对应 `UInt<8>`，`Bool()` 对应 `Bit`。
-2. Chisel 的 `when`/`elsewhen`/`otherwise` 对应 Syl 的 `select priority`。
-3. Chisel 的 `RegInit` 对应 Syl 的 `reg ... reset(...)`。
-4. Chisel 的 `Module` 对应 Syl 的 `cell`。
-
-Chisel 和 Syl 在设计理念上相似度最高。两者都强调类型安全和参数化。关键区别在于实现方式：Chisel 用 Scala 类库包装硬件概念，Syl 把这些概念直接放在语言层面。这意味着 Chisel 中需要隐式转换和反射才能实现的功能，在 Syl 中可能是语法原生支持的。
-
-## 关键差异总结
-
-| 特性 | Chisel | Syl | 对设计者的实际影响 |
-|------|--------|-----|-------------------|
-| 宿主语言 | Scala | 独立语言 | Chisel 需要 Scala 工具链（sbt + JVM），Syl 只有一个二进制文件 |
-| 模块声明 | 类继承 Module | cell 关键字 | Chisel 的继承机制受 Scala 类层次约束；Syl 的 `cell` 是语法层级概念 |
-| 端口声明 | IO(Bundle(...)) | 括号内声明 | Chisel 通过 Scala 构造器创建端口，出错时看到的是 Scala 类的错误信息 |
-| 寄存器 | RegInit | reg ... reset(...) | Chisel 的 `RegInit` 是库函数调用，Syl 的 `reg` 是语言关键词 |
-| 条件赋值 | when/elsewhen | select | Chisel 是语句，Syl 是表达式（可以赋值给信号） |
-| 位宽指定 | 8.W 方法调用 | `UInt<8>` 类型参数 | Chisel 通过 Scala 方法调用设置宽度，错误信息经过 Scala 类型推断；Syl 的宽度是类型的一部分 |
-| 接口方向 | Flipped | view source/sink | Chisel 通过编译期反射标记方向；Syl 在语法层面声明 |
+- 对比复位、保持、回绕和多个控制信号同时有效的情形。用[原生仿真](/zh/docs/how-to/native-simulation)回放相同的输入序列。
+- 比较成功接收的数据包序列，覆盖尾拍遇到背压的情形。增加缓存前可参考[数据流与背压](/zh/docs/how-to/stream)。
+- 测试支持的最小通道数，再试一个不符合约束的配置。详见[编译期结构](/zh/docs/reference/compile-time-constructs)。
+- 参照[外部单元与 IP](/zh/docs/how-to/extern-and-ip)，逐项核对外部模块的契约与实现。
+- 从其他项目复用元数据前，先核对[不透明摘要格式](/zh/docs/reference/manifest-and-opaque-schema)。

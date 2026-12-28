@@ -259,3 +259,34 @@ circuitGuide('explanation/cdc-and-reset-domains', [
   [at('E_MIDDLE_INPLACE_ON_CDC_SYNC', 'inplace TwoStageBitSync<D>( dst_clk: clk, dst_rst: rst, async_in: x, )')],
   [at('E_MIDDLE_RESET_DOMAIN_MISMATCH', 'reg q: Bit reset(rst_a, 0)')],
 ]);
+
+circuitGuide('how-to/from-verilog', [
+  ok,
+  [at('E_MIDDLE_TYPE_MISMATCH', 'a + b')],
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('how-to/from-vhdl', [
+  ok,
+  [at('E_MIDDLE_TYPE_MISMATCH', 'raw')],
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('how-to/from-chisel', [
+  [at('E_MIDDLE_DUPLICATE_NEXT_DRIVER', 'next value := select priority { clear => 0, default => value, }')],
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('how-to/from-spinalhdl', [
+  ok,
+  [at('E_MIDDLE_CDC_VIOLATION', 'next seen := sent')],
+  ok,
+  ok,
+  ok,
+]);
