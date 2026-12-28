@@ -1,101 +1,152 @@
 ---
 title: 属性
-description: Syl 的声明属性——@layout 等。
+description: Syl 属性的参数、适用对象与检查规则，涵盖数据打包、状态机、流水线、跨时钟域同步和 SystemVerilog 元数据。
 ---
 
 # 属性
 
-属性是附加在声明上的元数据。它们以 `@name` 语法写在声明之前。
+属性为声明补充信息。在预览版本 `4efc96d` 中，属性的效果取决于属性名和标注对象。例如，`@layout(onehot)` 决定枚举编码，`@pipeline` 检查寄存器路径，`@sv_attr` 将元数据传给生成的 SystemVerilog。可以先按下表的标注对象查找适用的属性。
 
----
+每次取一个代码块，单独保存为空目录下的 `example.syl`。运行 `sylc check example.syl` 或 `sylc --diagnostics-format json check example.syl`。前三个示例和最后一个示例能通过检查。对于这些文件，可用 `sylc fmt --check example.syl` 检查排版，用 `sylc emit example.syl` 将 SystemVerilog 写到标准输出。第四个示例特意保留了一处跨时钟域错误。
 
-## 语法
+## 语法和作用范围
 
-属性使用 `@` 开头，放在声明之前：
+把 `@name` 或 `@name(positional_arguments)` 写在声明之前。相互兼容的属性可以连续标注，见后面的 `Delay` 示例。单元内部可以给 `signal`、`reg` 和 `mem` 声明加属性。语法分析器负责检查参数写法和部分标注位置。其他检查还需要知道声明的类型或实际电路结构。
 
-```syl
-@attribute_name
-bundle MyBundle { ... }
-```
+参数之间用逗号分隔，最后一个参数后面不能有逗号。例如，`@sv_attr("keep",)` 会报 `E_SYNTAX_PARSE`。属性按位置传参。写成 `@cdc_sync(in = raw, out = clean, dst_clk = clk)` 会在 `in` 处解析失败。应按顺序写出三个端口名，如 `@cdc_sync(raw, clean, clk)`。
 
-属性可以有参数：
+如果单元意外收到跨时钟域诊断，先检查属性名。当前版本会把 `@deprecated` 这类无法识别的单元属性交给跨时钟域检查器处理，并报 `E_MIDDLE_INVALID_CDC_ATTR`。要向特定综合工具传递提示，可用 `@sv_attr`。
 
-```syl
-@layout(packed)
-bundle PackedWord { ... }
-```
+## 标注对象与参数
 
-多个属性可以叠加：
+一个声明可以带有多种信息。例如，同一个单元可以同时要求检查电路结构，并携带综合提示。
 
-```syl
-@attr1
-@attr2(value)
-cell MyModule { ... }
-```
+| 属性 | 标注对象 | 参数 | 作用 |
+| --- | --- | --- | --- |
+| `@layout(packed)` | `bundle` | `packed` | 标明打包约定。由 `pack` 把值转换为位向量。 |
+| `@layout` | `enum` | `ordinal`、`flags` 或 `onehot` | 选择枚举成员的编码规则。 |
+| `@fsm` | 有实现的 `cell` | 枚举寄存器的名称 | 检查复位状态、显式转移和状态可达性。 |
+| `@pipeline` | 有实现的 `cell` | 四个端口名和延迟，后面可追加 `stall` 与 `flush` | 检查数据和有效信号路径的级数。 |
+| `@sv_attr` | `cell`、`extern cell`、`signal`、`reg`、`mem` | 字符串形式的键和可选值 | 在生成的 SystemVerilog 声明上添加属性。 |
+| `@cdc_sync` | `cell` 或 `extern cell` | 输入、输出或具名结果、目标时钟 | 声明跨时钟域边界。有实现时会检查内部结构。 |
+| `@mem_init_file` | `mem` | 一个非空路径字符串 | 为 `$readmemh` 和构建打包指定存储器镜像。 |
 
-## 支持的属性
+## 打包 `bundle` 字段
 
-### @layout(packed)
-
-控制 bundle 的位布局。`packed` 表示字段在内存中连续排列，没有填充位。
+设计协议头或寄存器映射时，先确定哪些字段占据高位。`Header` 依次声明了三位的 `kind` 和五位的 `count`。调用 `pack(header)` 会将两个字段拼成一个八位向量。
 
 ```syl
 @layout(packed)
-bundle Word {
-    high: UInt<4>,
-    low: UInt<4>,
+bundle Header {
+    kind: UInt<3>,
+    count: UInt<5>,
+}
+
+cell Encode(kind: in UInt<3>, count: in UInt<5>) -> word: Bits<8> {
+    let header = Header { kind: kind, count: count }
+    word := pack(header)
 }
 ```
 
-默认情况下，bundle 的字段按照声明的顺序排列。`@layout(packed)` 确保没有额外的填充位。
+运行 `sylc emit example.syl`，找到 `assign word = ($unsigned({kind, count}))`。第一个字段占 `[7:5]`，第二个字段占 `[4:0]`。当 `kind = 5`、`count = 3` 时，打包后的字节为 `0xA3`。若把 `pack(header)` 改成 `as_bits(header)`，会报 `E_MIDDLE_TYPE_MISMATCH`，因为 `as_bits` 要求输入为位向量。
 
-### @layout(...)
+`examples/std/bundle.syl` 也使用了 `@layout(packed)` 标记。在本例中，删掉这个标记不会改变生成的 RTL。重复标注或写成 `@layout(unpacked)`，生成的拼接方式也相同。不能用这种拼写来切换布局，也不能指望属性检查发现 `bundle` 上的布局拼写错误。请对照接口规范核对各字段的位段。详见[复合类型](/zh/docs/reference/composite-types)。
 
-布局控制。当前只支持 `packed`。未来可能支持其他布局方式。
+## 枚举编码与状态机
 
-### @cdc_sync(in, out, dst_clk)
+每个 `enum` 最多可以标注一次 `@layout`。默认的 `ordinal` 从 `0` 开始，每个未指定编码的成员取前一个值加一。`flags` 和 `onehot` 按声明位置分配从 `1` 开始的 2 的幂。显式指定 `flags` 值时，允许使用零或仅有一位为 1 的数。`onehot` 要求恰好有一位为 1。所有编码必须互不相同，且不能超出声明的位宽。给枚举重复标注 `@layout` 或写成 `@layout(packed)` 都会触发 `E_SYNTAX_PARSE`。
 
-声明跨时钟域（CDC）同步器边界。用于标注执行异步时钟域同步的 `cell` 或 `extern cell`：
+以下示例中，`@layout(onehot)` 标注枚举，`@fsm(phase)` 标注实现状态转移的单元 `Toggle`。
 
 ```syl
-@cdc_sync(in = src_sig, out = dst_sig, dst_clk = dst_clk)
-cell TwoStageSync<D_SRC: Domain, D_DST: Domain>(
-    dst_clk: in Clock<D_DST>,
-    src_sig: in Bit,
-    dst_sig: out Bit,
+@layout(onehot)
+enum Phase {
+    First,
+    Second,
+}
+
+@fsm(phase)
+cell Toggle<D: Domain>(clk: in Clock<D>, rst: in Reset<D>) -> state: Phase {
+    reg phase: Phase reset(rst, Phase.First)
+    next phase := match phase {
+        .First => Phase.Second,
+        .Second => Phase.First,
+        _ => Phase.First,
+    }
+    state := phase
+}
+```
+
+运行 `sylc emit example.syl`，可以看到两位寄存器 `phase`。复位时进入编码为 `1` 的 `First`。解除复位后，每个时钟上升沿都会使状态在 `First` 和编码为 `2` 的 `Second` 之间切换。通配分支 `_` 让未使用的编码在下一个上升沿回到 `First`。
+
+`@fsm(phase)` 要求在单元主体的最外层声明一个枚举寄存器，用具名枚举值指定复位状态，并通过一条无条件执行的 `next` 语句匹配该寄存器。每个已声明的状态都要有自己的分支。检查器从复位状态出发，沿可能的转移判断可达性，不考虑转移条件。检查通过也无法保证某一特定输入序列能够到达某个状态。
+
+可以分别尝试两处改动。删掉 `.Second` 分支，即使保留 `_`，仍会触发 `E_MIDDLE_FSM_MISSING_TRANSITION`。补回该分支，再把 `.First => Phase.Second` 改成 `.First => Phase.First`，这次 `E_MIDDLE_FSM_UNREACHABLE_STATE` 会指出 `Second` 不可达。恢复原来的转移即可修复。更完整的控制器见 `examples/mvp/job_controller.syl` 和[状态机](/zh/docs/how-to/state-machines)。
+
+## 流水线检查与综合提示
+
+在有实现的单元上写 `@pipeline(payload_in, valid_in, payload_out, valid_out, latency)`。每个角色都应使用独立端口，延迟必须是正整数字面量。检查器沿已声明的寄存器追踪两条路径。数据和有效信号经过的寄存器级数都要与声明的延迟一致，时钟和复位控制也要匹配。复位时必须清零所有有效位寄存器。
+
+七参数形式依次追加 `stall` 和 `flush`。此时，流水线暂停时各级应保持原值。即使同时请求暂停和清空，清空操作也要优先清除有效位。相应的 `select priority` 写法见 `examples/mvp/aligned_pipeline.syl`。
+
+`Delay` 示例还在两个层次使用了 `@sv_attr`。第一个字符串参数是键名，必须是简单的 SystemVerilog 标识符，不能是保留字，也不能包含 `$`。可选的值也要写成字符串，不能包含控制字符以及 `(*` 和 `*)` 这两个分隔符。例如，`@sv_attr("module")` 中的键是保留字，会触发 `E_SYNTAX_PARSE`。
+
+```syl
+@pipeline(x, valid_in, y, valid_out, 1)
+@sv_attr("keep_hierarchy", "yes")
+cell Delay<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    x: in UInt<8>, valid_in: in Bit, y: out UInt<8>, valid_out: out Bit,
 ) {
-    // 同步器实现
+    @sv_attr("keep") reg data: UInt<8> reset(rst, 0)
+    reg valid: Bit reset(rst, 0)
+    next data := x
+    next valid := valid_in
+    y := data
+    valid_out := valid
 }
 ```
 
-**校验规则：**
-- `in`、`out`、`dst_clk` 参数必须引用该 `cell` 的有效端口；参数缺失、重复或引用不存在的端口会触发 `E_MIDDLE_INVALID_CDC_ATTR`。
-- 标注了 `@cdc_sync` 的 `cell` 不允许使用 `inplace` 展开，否则触发 `E_MIDDLE_INPLACE_ON_CDC_SYNC`。
+生成的 RTL 在 `Delay` 模块上标注 `(* keep_hierarchy = "yes" *)`，在 `data` 寄存器上标注 `(* keep *)`。这些提示由下游工具解释。`extern cell` 可以接受 `@sv_attr`，但外部模块的定义由提供方给出。`sylc emit` 不会把外部签名上的属性转移到调用方的实例上。
 
-## 属性使用场景
+把延迟从 `1` 改成 `2` 会报 `E_MIDDLE_PIPELINE_LATENCY_MISMATCH`，因为两条路径仍各自只经过一级寄存器。改成 `0` 会报 `E_MIDDLE_INVALID_PIPELINE`。若要实现两级流水线，应在两条路径上各增加一级寄存器并更新声明的级数。检查器不会自动插入寄存器。详见[流水线设计](/zh/docs/how-to/pipeline)。
 
-### 协议接口
+## 跨时钟域同步器
 
-当 bundle 需要精确匹配硬件协议的位布局时，使用 `@layout(packed)`。
+`@cdc_sync(raw, clean, clk)` 依次指定输入端口、输出端口或具名结果，以及目标时钟域的 `Clock` 输入端口。把输入和输出方向写反、遗漏参数或把 `rst` 传到时钟位置，都会触发 `E_MIDDLE_INVALID_CDC_ATTR`。当前版本允许在这个单元上重复相同的标注。`extern cell` 也可以声明相同的边界。编译器能检查它的签名，但无法查看其内部电路。
+
+下面的单元使用了正确的参数列表。沿着 `raw` 到 `clean` 的路径，可以找到电路检查失败的原因。
 
 ```syl
-@layout(packed)
-bundle AxiAddress {
-    addr: UInt<32>,
-    len: UInt<8>,
-    size: UInt<3>,
-    burst: UInt<2>,
+@cdc_sync(raw, clean, clk)
+cell Sync<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, raw: in Bit) -> clean: Bit {
+    reg meta: Bit reset(rst, 0)
+    next meta := raw
+    clean := meta
 }
 ```
 
-### 寄存器映射
+`sylc check example.syl` 在 `1:1` 处报 `E_MIDDLE_CDC_VIOLATION`。路径只经过一个目标时钟域寄存器 `meta`。对于这里的电平同步器，最短路径至少需要经过两级目标时钟域寄存器。增加第二个由同一时钟驱动的寄存器，并用第二级的值驱动输出。
 
-当 bundle 映射到硬件寄存器时，精确的位布局很重要。
+```syl
+@cdc_sync(raw, clean, clk)
+cell Sync<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, raw: in Bit) -> clean: Bit {
+    reg meta: Bit reset(rst, 0)
+    reg stable: Bit reset(rst, 0)
+    next meta := raw
+    next stable := meta
+    clean := stable
+}
+```
 
-## 属性扩展
+修改后的电路可以通过检查。`meta` 采样 `raw`，`stable` 采样 `meta` 的前一个值。如果把输出赋值改成 `clean := stable or raw`，`raw` 就能绕过所有寄存器直接到达 `clean`，检查仍会失败。实例化 `Sync` 时使用 `place`。在上层单元中换用 `inplace` 会触发 `E_MIDDLE_INPLACE_ON_CDC_SYNC`。
 
-Syl 的属性系统是可扩展的。未来版本可能支持以下属性：
+这个电路同步单比特电平。源信号需要保持稳定，给目标时钟域留出足够的采样时间。短脉冲可能被漏采，结构检查也无法证明电路在实际器件上的亚稳态性能。可参考 `examples/std/cdc.syl`、[CDC 与复位域](/zh/docs/explanation/cdc-and-reset-domains)及[CDC 与异步复位](/zh/docs/how-to/cdc-and-async-reset)。
 
-- `@deprecated`：标记废弃的声明
-- `@inline`：强制内联
-- `@no_inline`：禁止内联
+## 存储器初始化
+
+在 `mem` 声明上使用一次 `@mem_init_file("boot.hex")`，传入一个非空路径，同时省略行内初值列表。若存储器名为 `data`，`sylc emit` 会生成 `initial $readmemh("boot.hex", data)`。`sylc check` 通过并不表示镜像文件已经存在。打包时，`sylc build` 要求路径相对于当前工作目录且可移植，随后读取文件并将其纳入构建产物。找不到 `boot.hex` 时会报 `E_BUILD`。
+
+排查诊断时，可以从 `crates/syl_syntax/src/parser/item.rs` 和 `crates/syl_syntax/src/parser/stmt.rs` 查看属性位置与参数规则。枚举编码和跨时钟域参数的检查见 `crates/syl_sema/src/tir/enum_layout.rs` 和 `crates/syl_sema/src/tir/check/cdc_attr.rs`。状态机与流水线检查见 `crates/syl_sema/src/tir/checked/fsm.rs` 和 `crates/syl_sema/src/tir/checked/pipeline/mod.rs`。同步器路径检查见 `crates/syl_elab/src/driver/drc/cdc/structure.rs`，镜像打包见 `crates/sylc/src/build/image.rs`。
+
+更多诊断说明见[诊断参考](/zh/docs/reference/diagnostics)。也可运行 `sylc explain E_MIDDLE_CDC_VIOLATION` 查看此诊断的内置解释。其他可查询的代码列在 `sylc capabilities --json` 返回的 `diagnostics.explainable_codes` 中。

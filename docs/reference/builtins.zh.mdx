@@ -1,204 +1,131 @@
 ---
-title: 内建类型和函数
-description: Syl 的内建类型、内建函数和特殊构造。
+title: 内建类型与原语
+description: 在 Syl 中选择信号位宽、读懂时钟沿上的日志，并连接只有一个写端口的存储器。
 ---
 
-# 内建类型和函数
+# 内建类型与原语
 
-Syl 提供一组内建类型和函数。它们由编译器直接提供，不需要导入。
+同样的三位编码 `111`，按无符号数解释是 `7`，按有符号数解释则是 `-1`。第一个示例演示如何在扩展位宽前选定数值的解释方式。后面的示例介绍 Syl 预览版 `4efc96d` 内建的时钟、复位、日志和存储器原语。
 
----
+每个示例都是一份完整的源文件。一次只取一段，保存为空目录中的 `example.syl`，再运行 `sylc check example.syl`。无需项目清单，也无需导入库。第四个示例故意为同一个存储器申请两个写端口，其余四个示例均可通过检查，成功时没有输出。
 
-## 内建类型
+## 编译期值与硬件位宽
 
-### Bit
+在展开阶段，用小写的 `nat` 表示自然数，用 `bool` 表示布尔值 `true` 和 `false`。如果 `DEPTH` 是自然数参数，`DEPTH > 1` 就是编译期可以判断的条件。组合这类条件时可使用 `&&`、`||` 和 `not`。硬件信号 `Bit` 占一位，支持 `and`、`or`、`xor`、`not` 和相等比较 `eq`。
 
-单比特硬件信号。值：`0` 或 `1`。
-
-```syl
-signal valid: Bit := 1
-```
-
-运算符：`and`、`or`、`xor`、`not`、`eq`。
-
-### Nat
-
-编译期非负整数。
+多位信号的位宽 `W` 必须是编译期确定的正整数。`UInt<W>` 表示无符号整数，`SInt<W>` 表示采用补码编码的有符号整数，`Bits<W>` 表示原始位串。下面的 `Sign` 根据可用地址的个数计算信号位宽。
 
 ```syl
-const W: Nat = 8
-```
+const DEPTH: nat = pow2(3)
+const W: nat = max(1, clog2(DEPTH))
 
-运算符：`+`、`-`、`*`、`/`、`%`、`<<`、`==`、`!=`、`<`、`>`、`<=`、`>=`。
-
-### Bool
-
-编译期布尔值。值：`true`、`false`。
-
-```syl
-const debug: Bool = true
-```
-
-运算符：`and`、`or`、`not`。
-
-### UInt\<W\>
-
-W 位无符号整数。W 必须是编译期 `Nat`。
-
-```syl
-signal data: UInt<8>
-```
-
-### Clock 和 Domain
-
-`Clock<D>` 是时钟信号。D 是 `Domain` 类型参数。
-
-```syl
-signal clk: Clock<A>
-```
-
-### Reset
-
-`Reset<D>` 是复位信号。D 必须和对应的 `Clock<D>` 一致。
-
-```syl
-signal rst: Reset<A>
-```
-
-### Domain
-
-时钟域标识。用于关联时钟、复位和寄存器。
-
-```syl
-cell Top<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-)
-```
-
-## 内建函数
-
-### zero\<T\>()
-
-返回类型 `T` 的零值。
-
-```syl
-reg data: UInt<8> reset(rst, zero<UInt<8>>())
-```
-
-### compile_error(message)
-
-在编译期报错并终止编译。
-
-```syl
-if W == 0 {
-    compile_error("width must be greater than 0")
+cell Sign() -> widened: Bits<8> {
+    signal word: UInt<W> := 7
+    widened := as_bits(sext<8>(as_sint(word)))
 }
 ```
 
-## 时序日志与断言
+`pow2(3)` 得到 8 个地址，编号从 0 到 7。`clog2(8)` 算出选中其中一个地址需要 3 位。一般来说，`clog2(n)` 对以 2 为底的对数向上取整，参数为 0 或 1 时都返回 0。即使存储器只有一个字，`max(1, clog2(DEPTH))` 也能为地址保留一位。深度本身仍需单独检查，确保它大于零。其他内建函数还有取较小值的 `min(a, b)` 和判断是否为 2 的幂的 `is_pow2(n)`。`pow2(n)` 的指数必须小于 64。
 
-```text
-log([clk: c,] [rst: r,] [when: cond,] "fmt", args...)
-assert([clk: c,] [rst: r,] cond[, "fmt", args...])
-```
+运行 `sylc sim example.syl --top Sign`。这是纯组合电路，输出为 `Sign cycles=0` 和 `widened=11111111`。从最内层开始读，`as_sint(word)` 把三位的 `111` 解释为 `-1`。`sext<8>` 将符号位复制到新增的五个高位上。最外层的 `as_bits` 取出最终的八位编码。
 
-两者都是独立的硬件语句。在 `c` 的上升沿，若 `Bit` 类型的守卫为 1（默认值），`log` 打印消息；若 `assert` 的 `Bit` 条件为 0，则报告失败，默认消息为 `assert failed`。复位按声明的极性有效时，两条语句都被屏蔽。
+如果想保留无符号数 7，把赋值右侧改为 `as_bits(zext<8>(word))`，再次仿真就会得到 `widened=00000111`。两次结果的差异来自高位的填充方式。`as_uint`、`as_sint` 和 `as_bits` 都保留原有位宽和每一位的值。
 
-省略 `clk:` 时，作用域中必须恰有一个独立的 `Clock<D>` 源。省略 `rst:` 时，编译器选取该时钟域内唯一的 `Reset<D>`；没有匹配的复位则无需复位屏蔽。`let` 别名或直接连线的控制信号均归并到同一来源，多级别名也如此。存在多个独立时钟时用 `clk:` 选择，选定域内存在多个独立复位时用 `rst:` 选择。CDC 检查覆盖复位、日志守卫或断言条件，以及内联表达式和位置参数读取的信号。
+设目标位宽为 `N`。`sext<N>` 和 `zext<N>` 要求目标位宽大于或等于输入位宽，`truncate<N>` 保留低位，要求目标位宽小于或等于输入位宽。`resize<N>` 可以双向调整位宽。缩窄时保留低位，扩展时对 `SInt` 复制符号位，对无符号数补零。缩窄后的数值可能发生变化。
 
-### 格式字符串
+## 在时钟沿记录日志和检查断言
 
-格式串必须是字符串字面量。`{data + data:#x}` 等内联字段在采样边沿对 Syl 表达式求值。`{}` 从索引 0 起依次取字面量之后的位置参数，`{0}` 显式引用第一个参数，可重复引用。`{{` 和 `}}` 分别输出字面花括号。每个位置参数都必须被引用。
+参数 `D: Domain` 标识时钟域。`Clock<D>` 和 `Reset<D>` 用同一个 `D` 关联时钟与复位。也可以使用不带类型参数的 `Clock` 和 `Reset`。下面用 `zero<UInt<4>>()` 将寄存器的各位复位为零。需要让 `inout` 端口的驱动端输出高阻态时，可使用 `z<T>()`。
 
 ```syl
-log(when: valid, "{{word}} {data:#x} {} {0:b}", ready)
-assert(ready, "stalled at {data:#x}")
-```
-
-| 说明符 | 输出 |
-| --- | --- |
-| 默认 | 位向量输出无符号十进制，`SInt` 输出有符号十进制，`bool` 输出 `true` 或 `false`。 |
-| `:d`、`:u` | 无符号十进制。十进制格式遇到 X 或 Z 位时回退为二进制位串。 |
-| `:s` | 按值的位宽，以补码解释并输出有符号十进制。 |
-| `:x`、`:X`、`:#x`、`:#X` | 小写或大写十六进制，带前缀的形式分别加上 `0x` 或 `0X`。 |
-| `:b`、`:#b` | 二进制位串，可带 `0b` 前缀。二进制和十六进制均可指定补零的最小宽度，例如 `:#06x`，宽度包含前缀。 |
-| `:?` | 位宽及编码，例如 `1'b1` 或 `8'h2a`。 |
-
-枚举默认输出变体名，如 `State.Busy`。调试格式附加编码，如 `State.Busy(2'd1)`。两者都将已知但未分配的编码显示为 `State(3)`，含未知位的编码显示为 `State(2'bxx)`。数值格式直接使用底层位。硬件 bundle 和展开期 struct 均按声明顺序递归展开，例如 `{ valid: 1, addr: 42 }` 或 `{ enabled: true, sub: { n: 7 } }`。对整个聚合值指定的说明符作用于各叶字段。
-
-### 仿真与生成的 RTL
-
-`sylc sim` 直接跟踪时实时输出符合条件的日志，再报告同一边沿的断言失败。加速批处理记录首错坐标，回放该轨迹时还原日志与格式化断言。`sylc emit` 生成的时序观测逻辑受 `` `ifndef SYNTHESIS `` 保护。在上升沿，`$display` 输出使能的日志，断言从同一组提交前的采样值捕获格式化消息。非阻塞赋值触发独立的 `$error` 报告逻辑，确保该边沿的日志先输出。
-
-## 内建构造
-
-### select
-
-条件选择。支持 `priority` 和 `unique` 模式。
-
-```syl
-signal s: UInt<8> := select priority {
-    a => 1,
-    b => 2,
-    default => 0,
+cell Counter<D: Domain>(clk: in Clock<D>, rst: in Reset<D>) -> count: UInt<4> {
+    reg q: UInt<4> reset(rst, zero<UInt<4>>())
+    next q := q + 1
+    count := q
+    log(clk: clk, rst: rst, when: q < 4, "{{q}} {q:#06x} {} {0:b}", q)
+    assert(q < 3, "limit {q:d}")
 }
 ```
 
-### match
+运行 `sylc sim example.syl --top Counter --cycles 4`。第一拍复位，`log` 和 `assert` 都不执行。随后的每个上升沿，两条语句先采样当前的 `q`，寄存器再更新为 `next q` 计算出的值。
 
-枚举匹配。必须覆盖所有变体。
+- `[cycle 2] Counter: {q} 0x0000 0 0000`
+- `[cycle 3] Counter: {q} 0x0001 1 0001`
+- `[cycle 4] Counter: {q} 0x0002 2 0010`
+- `Counter cycles=4`
+- `count=0011`
+
+最后一条日志记录的是 2，此时端口的最终值已经是 3。下一拍再检查 `q < 3` 就会失败。运行 `sylc sim example.syl --top Counter --cycles 5`，可以看到 `[cycle 5] Counter: {q} 0x0003 3 0011`，随后在第 6 行第 5 列报告 `error[E_SIM]: cycle 5, Counter.assert[0]: limit 3`。改变仿真周期数不会影响静态检查结果。
+
+`log` 和 `assert` 都是独立语句。可选的命名参数 `clk:` 和 `rst:` 放在最前面。只有 `log` 接受 `when:`，其类型为 `Bit`，省略时默认启用。后面依次是格式字符串字面量和所需的位置参数。`assert` 接受一个 `Bit` 条件和可选的消息。条件为 0 时断言失败，默认消息是 `assert failed`。
+
+省略 `clk:` 时，作用域中只能有一个独立时钟源。省略 `rst:` 时，编译器选取该时钟域内唯一的复位源。如果没有匹配的复位，两条语句都不受复位屏蔽。同一信号的直接别名只算一个来源。若存在多个独立候选项，就要显式指定。复位有效时，两条语句都被屏蔽，有效电平取决于声明的极性。跨时钟域检查覆盖复位、日志使能条件、断言条件和格式化时读取的信号。
+
+示例中的 `{{` 和 `}}` 在字母 q 两侧打印大括号。`{q:#06x}` 将 q 打印为带前缀的十六进制数，连同前缀在内至少占六个字符，不足时补零。`{}` 依次取用位置参数，`{0:b}` 再次取用第一个参数并以二进制显示。每个位置参数都必须用到。大括号中也可以直接写表达式，如 `{x + x:#x}`。
+
+位向量默认显示为无符号十进制数，`SInt` 默认显示为有符号十进制数，`bool` 显示为 `true` 或 `false`。指定 `:d` 或 `:u` 可按无符号十进制输出，`:s` 则按有符号十进制输出。若有任何一位为 X 或 Z，十进制格式会改用二进制显示。十六进制 `:x`、`:X` 和二进制 `:b` 都支持前缀和最小宽度。调试格式 `:?` 会显示位宽，例如 `8'h2a`。
+
+枚举值默认可显示为 `Phase.Busy`，调试格式则显示为 `Phase.Busy(2'd1)`。编码已知但未分配给任何成员时可能显示为 `Phase(3)`，含未知位时可能显示为 `Phase(2'bxx)`。数值格式使用枚举的底层编码。格式化 `bundle` 或编译期 `struct` 时，按声明顺序递归访问字段，并将格式应用到最内层的值。
+
+批量仿真出现失败时，仿真器可以重放失败的轨迹来还原消息。生成的 SystemVerilog 在仿真分支中用 `$display` 打印日志，稍后用 `$error` 报告失败。综合时会跳过这些语句，`FORMAL` 分支则保留断言。
+
+## 存储器读写
+
+`mem` 声明指定存储器的深度和每个字的类型。`Ram` 保存四个八位字。观察两个读端口的区别，`now` 随当前地址变化，`saved` 只在读使能有效的时钟沿更新。
 
 ```syl
-signal next: State := match state {
-    State.Idle => State.Run,
-    State.Run => State.Done,
-    State.Done => State.Idle,
+cell Ram<D: Domain>(
+    clk: in Clock<D>, we: in Bit, re: in Bit, addr: in UInt<2>, data: in UInt<8>,
+    now: out UInt<8>, saved: out UInt<8>,
+) {
+    mem words: [4] UInt<8>
+    mem_write(words, clk, we, addr, data)
+    mem_read_sync(words, clk, re, addr, saved)
+    now := mem_read_comb(words, addr)
 }
 ```
 
-### place
+两个同步操作都接受五个位置参数，前四个依次为存储器、时钟、使能和地址。`mem_write` 的最后一个参数是待写入的数据，`mem_read_sync` 的最后一个参数是接收读出数据的目标。两者都作为独立语句使用。组合读表达式 `mem_read_comb(words, addr)` 等价于 `words[addr]`。
 
-模块或 cell 实例化。
+存储器和 `saved` 起初都没有初始化。假设地址一直为 1，先在一个上升沿写入 11。下一个上升沿同时使能读写并写入 22。在仿真中，`saved` 采到原值 11，写入完成后 `now` 显示 22。接着将两个使能都置低，`saved` 仍保持 11。如果硬件设计依赖这一行为，需要核对目标存储器对同址读写冲突的规定。
 
-```syl
-let inst = place Counter<8>(enable: en, count: cnt)
-```
+地址必须小于存储器深度。若要分别控制各段的写入，可调用 `mem_write_masked(m, clk, en, mask, addr, data)`。`Bits` 或 `UInt` 类型的掩码中，每一位控制一个等宽的数据段。例如，两位掩码可以将一个八位字分成两个独立的四位段。
 
-### for
-
-编译期循环展开。
+每个存储器最多有一个写端口。下面的两个写操作即使用了不同的使能信号，仍会形成两个写端口。
 
 ```syl
-for i in 0..4 {
-    signal s: UInt<8>
+cell TwoWrites<D: Domain>(clk: in Clock<D>, a: in Bit, b: in Bit, addr: in UInt<2>) -> q: UInt<8> {
+    mem words: [4] UInt<8>
+    mem_write(words, clk, a, addr, 11)
+    mem_write(words, clk, b, addr, 22)
+    q := words[addr]
 }
 ```
 
-### if
-
-编译期条件分支。
+第二次调用在第 4 行第 5 列触发 `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`。要共用一个写端口，可以先选择数据，再将两个请求相或作为写使能。
 
 ```syl
-if W > 8 {
-    signal wide: UInt<16>
+cell OneWrite<D: Domain>(clk: in Clock<D>, a: in Bit, b: in Bit, addr: in UInt<2>) -> q: UInt<8> {
+    mem words: [4] UInt<8>
+    signal data: UInt<8> := select priority {
+        a => 11,
+        default => 22,
+    }
+    mem_write(words, clk, a or b, addr, data)
+    q := words[addr]
 }
 ```
 
-## 可综合存储器原语
+`select priority` 选中第一个条件为真的分支。两个请求同时有效时，`a` 优先，写入 11。仅 `b` 有效时，默认分支给出 22。两个请求都无效时，默认分支仍然给出 22，但 `a or b` 为 0，存储器不会写入。
 
-### mem
+## 选择、展开与诊断
 
-声明一个可综合存储器（块 RAM 或寄存器堆），元素类型必须为数组类型（否则触发 `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`）：
+对于互斥条件，可用 `select unique`。在仿真命令中加入 `--strict-unique`，就能检查本次运行中是否有多个条件同时为真。枚举分支用 `match`，模式写作 `.Busy` 等，剩余情况可用 `_` 覆盖。用 `pack(x)` 可以得到原始位串。若 x 的类型为 `T`，位宽就是 `bits_of<T>()`。`unpack<T>(bits)` 的输入必须是位宽恰好匹配的 `Bits`。
 
-```syl
-mem ram: [256] UInt<32>
-```
+编译期 `if` 根据 `bool` 条件选择要生成的硬件。例如，`if DEPTH == 0 { compile_error("empty memory") }` 在条件成立时拒绝该配置。展开重复结构时，`for i in 0..N` 不包含上界 N。用 `place` 实例化子单元，用 `inplace` 将子单元的主体展开到调用处。
 
-### mem_write(m, addr, data, en)
+`mem` 声明使用非数组类型时会触发 `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`。将普通数组传给同步存储器操作会触发 `E_MIDDLE_MEMORY_TARGET_NOT_MEM`。将同步操作嵌入表达式时可能看到 `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`。运行 `sylc capabilities --json`，查看 `diagnostics.explainable_codes` 列出哪些诊断有内建帮助。可运行 `sylc explain E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE` 查看修正示例。
 
-在时钟边沿向存储器 `m` 的 `addr` 地址写入 `data`（受 `en` 使能控制）。只能作为语句使用（`E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`），且同一存储器不能有重复写端口（`E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`）。
+## 相关参考
 
-### mem_read_sync(m, addr, en)
-
-在时钟边沿同步读取存储器 `m` 的 `addr` 地址数据。只能作为语句使用（`E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`），且目标必须为 `mem`（`E_MIDDLE_MEMORY_TARGET_NOT_MEM`）。
+字面量规则见[基本类型](/zh/docs/reference/basic-types)，打包布局见[复合类型](/zh/docs/reference/composite-types)，寄存器更新规则见[时序逻辑](/zh/docs/reference/sequential-logic)。[运行原生仿真](/zh/docs/how-to/native-simulation)介绍仿真参数，[可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)介绍 `examples/std/mem.syl` 等文件中的存储器设计。

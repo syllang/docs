@@ -1,349 +1,148 @@
 ---
 title: Composite Types
-description: Usage of bundle (structs), enum (enumerations), and array types in Syl.
+description: Pack fields into a word, select an array element, encode state and carry a bundle over a ready-valid interface.
 ---
 
 # Composite Types
 
-Syl's composite types group multiple values into a single unit. There are three composite types: `bundle` (struct-like), `enum` (enumeration), and `[N] T` (array).
+A packed word has two kinds of order to keep track of. In a `bundle` the first declared field occupies the high bits. In an array, element zero occupies the low bits. The first example in Syl preview `4efc96d` combines both rules to recover a three-bit payload from a sixteen-bit input.
 
----
+Save each block separately as `example.syl` in an empty directory. Run `sylc check example.syl` after saving each one. The first three examples pass without output. The last two each produce one diagnostic. Repeated type names belong to separate examples.
 
-## bundle
+## Bundles, packing and arrays
 
-`bundle` groups multiple named fields into a data structure, similar to a SystemVerilog `struct` or Chisel `Bundle`.
+Use a `bundle` for named hardware fields that travel together through a port, signal or register. Use a `struct` for data evaluated during elaboration, such as configuration settings. A bundle can take a natural parameter. In `Packet<W>`, changing `W` changes the width of the `data` field while `last` remains one bit.
 
-### Declaration
+The first cell packs one packet. The second selects one of four packed words, unpacks that word and returns its data field. Both cells share the same `Packet` declaration.
 
 ```syl
+bundle Packet<W: nat> {
+    data: UInt<W>,
+    last: Bit,
+}
+
+const WIRE_WIDTH: nat = bits_of<Packet<3>>()
+
+cell Encode() -> wire_bits: Bits<WIRE_WIDTH> {
+    signal p: Packet<3> := Packet<3> { data: 5, last: 0 }
+    wire_bits := pack(p)
+}
+
+cell Pick(x: in [4] Bits<4>, index: in UInt<2>) -> data: UInt<3> {
+    signal p: Packet<3> := unpack<Packet<3>>(x[index])
+    data := p.data
+}
+```
+
+`Packet<3>` contains three data bits and a one-bit flag. `bits_of<Packet<3>>()` therefore gives `WIRE_WIDTH` the value 4. The result of `pack(p)` has type `Bits<4>`. Run `sylc sim example.syl --top Encode` to see `Encode cycles=0` and `wire_bits=1010`. The high three bits `101` represent 5 and the low bit `0` represents `last`. There are no padding bits. Syl also accepts `@layout(packed)` on the bundle.
+
+A literal assigns values by field name. Give each declared field exactly one value of its declared type. Try reversing the fields in the literal to `Packet<3> { last: 0, data: 5 }`. The output stays `1010`. Now move the declaration of `last` above `data` in the bundle definition. The output changes to `0101` because the flag now occupies the high bit. Restore the original declaration before trying `Pick`. A change in declaration order can change a wire protocol even when the total width stays the same.
+
+`unpack<Packet<3>>` requires a `Bits<4>` argument. Both the type and width matter. Changing the array element in `Pick` to `Bits<5>` or `UInt<4>` gives `E_MIDDLE_TYPE_MISMATCH`. For an unsigned four-bit word whose encoding already matches the packet, `unpack<Packet<3>>(as_bits(x[index]))` supplies the required raw bits. The resulting `p.data` has type `UInt<3>`.
+
+An array type `[N] T` has a positive static length `N`. In `Pick`, `[4] Bits<4>` holds four words indexed 0 through 3. Element 0 occupies bits 3 through 0, and element 3 occupies bits 15 through 12. With the packed input `0xA321`, index 3 selects `1010`, so `data` is `101`. Index 0 selects `0001`, so `data` is `000` and the packet's flag is set.
+
+The Syl expression `x[index]` uses a hardware index. Run `sylc emit example.syl --top Pick` to find the SystemVerilog part-select `x[index*(4) +: (4)]`. The starting bit depends on the input, and the width stays four. A two-bit unsigned index covers exactly the four valid positions. With a three-element array, the same index could reach 3. Constrain the source or guard the access when the index can exceed the bounds.
+
+For static wiring, `for i in 0..N` visits each element once, excluding N. Arrays can contain arrays or bundles, and a bundle can contain an array. For example, with a field `slots: [2] Packet<3>` in a bundle named `Pair`, `pair.slots[1].data` reads the second packet's payload from a `Pair` value named `pair`.
+
+## Encoding and registering state
+
+An `enum` names a finite set of values. A register can hold an enum directly. Here the `Status` bundle carries the registered phase and an indicator computed from that phase.
+
+```syl
+@layout(onehot)
+enum Phase {
+    Idle, Busy, Done
+}
+
+bundle Status {
+    phase: Phase,
+    active: Bit,
+}
+
+cell CyclePhase<D: Domain>(clk: in Clock<D>, rst: in Reset<D>) -> status: Status {
+    reg phase: Phase reset(rst, Phase.Idle)
+    next phase := match phase {
+        .Idle => Phase.Busy,
+        .Busy => Phase.Done,
+        .Done => Phase.Idle,
+        _ => Phase.Idle,
+    }
+    status := Status { phase: phase, active: phase eq Phase.Busy }
+}
+```
+
+The register starts in `Phase.Idle` on reset. On each subsequent rising edge, the right-hand side of `next phase` reads the current phase to choose its successor. The output follows the current register value. Its low bit, `active`, is the result of `phase eq Phase.Busy`.
+
+Use `Phase.Idle` in a value expression, including a reset value or the result of a match arm. For the arm's pattern write `.Idle`. Writing `Phase.Idle =>` there causes a parse error. The fallback in `match` is `_`. In a `select` expression the fallback is `default`. Here each named phase has an explicit transition, and `_` sends unused one-hot encodings to Idle at the next update.
+
+`@layout(onehot)` assigns `001` to Idle, `010` to Busy and `100` to Done. Run `sylc sim example.syl --top CyclePhase --cycles 2`. The first cycle resets the register. The second moves it to Busy. The output reads `CyclePhase cycles=2` and `status=0101`, combining phase `010` with active `1`. Varying the cycle count to 1, 3 or 4 gives `0010`, `1000` or `0010` respectively.
+
+To compare layouts, remove `@layout(onehot)`. The three variants now use the binary values `00`, `01` and `10`. After three cycles the entire status is `100`, including the flag. With the attribute still removed, change the declaration to `enum Phase: UInt<3>`. Done now occupies three bits `010`, and the same run gives `status=0100`. An explicit width alone does not select one-hot encoding.
+
+To register the whole bundle in a cell with a clock and reset, give the register a complete reset value such as `reg saved: Status reset(rst, Status { phase: Phase.Idle, active: 0 })`. For an input `sample` of type `Status`, `next saved := sample` updates both fields together. This stores a snapshot of the pair. In `CyclePhase` only the phase occupies a register.
+
+## Stream views and payloads
+
+`Forward` uses the bundled standard library. The import `use std.stream.Stream` works without an extra library root or manifest. This example defines its own packet with eight data bits and one flag.
+
+```syl
+use std.stream.Stream
+
 bundle Packet {
     data: UInt<8>,
     last: Bit,
-    valid: Bit,
 }
 
-bundle AluCmd<W: Nat> {
-    op: AluOp,
-    a: UInt<W>,
-    b: UInt<W>,
-}
-```
-
-A `bundle` can take generic parameters, and field types may reference those parameters.
-
-### Construction
-
-Create a bundle value using aggregate literal syntax:
-
-```syl
-signal pkt: Packet := Packet {
-    data: 42,
-    last: 1,
-    valid: 1,
+cell Forward(up: in Stream<Packet>.sink) -> down: Stream<Packet>.source {
+    down.valid := up.valid
+    down.payload := up.payload
+    up.ready := down.ready
 }
 ```
 
-All fields must be initialized. The compiler checks that every field type matches.
+Follow the assignments in both directions. At the `.sink` endpoint, the cell reads `up.payload` and `up.valid` and drives `up.ready`. At the `.source` endpoint it drives `down.payload` and `down.valid` and reads `down.ready`. The nine-bit payload and its valid signal travel downstream. Readiness travels upstream.
 
-### Field Access
+The surrounding design transfers a word on a sampling edge when both `ready` and `valid` are high. If the receiver lowers `down.ready`, the sender sees `up.ready` go low through the same combinational path. Once the sender presents a valid word it must hold `valid` high and keep the payload stable until a transfer occurs. `Forward` has no storage and adds no clock cycle. For a buffered stage, see `examples/std/stream.syl` and `examples/mvp/stream_buffer.syl`.
 
-Access fields with dot notation:
+## Diagnosing missing cases and invalid indices
 
-```syl
-signal d: UInt<8> := pkt.data
-signal v: Bit := pkt.valid
-```
-
-### bundle as Port Type
-
-A `bundle` can be used as a module port type:
+The next cell omits one member of `Phase`. Check it independently of the one-hot example.
 
 ```syl
-cell ProcessPacket(
-    pkt_in: in Packet,
-    pkt_out: out Packet,
-) {
-    pkt_out.data := pkt_in.data + 1
-    pkt_out.last := pkt_in.last
-    pkt_out.valid := pkt_in.valid
-}
-```
-
-## enum
-
-`enum` defines a set of named variants, commonly used for state machines, instruction decoding, and mode selection.
-
-### Declaration
-
-```syl
-enum State {
-    Idle,
-    Running,
-    Done,
+enum Phase {
+    Idle, Busy, Done
 }
 
-enum AluOp {
-    Add,
-    Sub,
-    Xor,
-    Or,
-}
-```
-
-Enum variants are named constants without associated payload data.
-
-### Usage
-
-```syl
-signal state: State := State.Idle
-
-signal next_state: State := match state {
-    State.Idle => State.Running,
-    State.Running => State.Done,
-    State.Done => State.Idle,
-}
-
-signal result: UInt<8> := match op {
-    AluOp.Add => a + b,
-    AluOp.Sub => a - b,
-    AluOp.Xor => a xor b,
-    AluOp.Or => a or b,
-}
-```
-
-Enum variants must be qualified (e.g. `State.Idle`). Bare variant names are not supported.
-
-### Exhaustiveness Checking
-
-`match` expressions must cover all variants of the enum:
-
-```syl
-signal next: State := match state {
-    State.Idle => State.Running,
-    State.Running => State.Done,
-    // Error: missing State.Done branch
-}
-```
-
-The compiler verifies exhaustiveness and reports an error if any variant is missing.
-
-## Arrays
-
-`[N] T` holds `N` elements of type `T`, where `N` is determined at compile time.
-
-### Declaration
-
-```syl
-signal arr: [4] UInt<8>          // 4 8-bit unsigned integers
-signal matrix: [16] [16] Bit     // 16x16 Bit matrix
-```
-
-### Indexing
-
-Access elements by index:
-
-```syl
-signal first: UInt<8> := arr[0]
-signal second: UInt<8> := arr[1]
-arr[2] := 42
-```
-
-Indices must be compile-time constants or expressions resolvable during elaboration.
-
-### Iteration
-
-Use `for` to unroll iteration at compile time:
-
-```syl
-signal results: [4] UInt<8> := for i in 0..4 {
-    compute(inputs[i])
-}
-```
-
-`for` loops unroll at compile time, generating 4 independent `compute` instances.
-
-### Arrays as Ports
-
-```syl
-cell Crossbar<W: Nat, N: Nat>(
-    inputs: in [N] UInt<W>,
-    sel: in UInt<8>,
-    output: out UInt<W>,
-) {
-    output := inputs[sel]
-}
-```
-
-Array ports are useful in multi-channel designs.
-
-## Nesting Composite Types
-
-Composite types can be nested:
-
-```syl
-enum Color { Red, Green, Blue }
-
-bundle Pixel {
-    color: Color,
-    intensity: UInt<8>,
-}
-
-signal line: [64] Pixel
-signal first_pixel: Pixel := line[0]
-signal first_color: Color := first_pixel.color
-```
-
-## bundle Layout Control
-
-By default, Syl lays out bundle fields in declaration order. You can control layout with attributes:
-
-```syl
-@layout(packed)
-bundle PackedWord<W: Nat> {
-    data: UInt<W>,
-    last: Bit,
-}
-```
-
-`@layout(packed)` ensures fields are packed contiguously without padding bits, which is useful for protocol interfaces requiring exact bit layouts.
-
-## Pattern: State Machine
-
-State machines commonly combine `enum` and `bundle`:
-
-```syl
-enum State {
-    Idle,
-    Read,
-    Write,
-    Error,
-}
-
-bundle Control {
-    state: State,
-    addr: UInt<16>,
-    data: UInt<8>,
-}
-
-cell SimpleFSM(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    start: in Bit,
-    done: out Bit,
-) {
-    reg ctrl: Control
-    signal next_state: State := match ctrl.state {
-        State.Idle =>
-            select { start => State.Read, default => State.Idle },
-        State.Read => State.Write,
-        State.Write => State.Done,
-        State.Done => State.Idle,
-    }
-    next ctrl.state := next_state
-    done := ctrl.state == State.Done
-}
-```
-
-## Pattern: Registered bundle
-
-A `bundle` can be stored in a register as a whole:
-
-```syl
-bundle Channel {
-    data: UInt<8>,
-    valid: Bit,
-}
-
-cell ChannelReg(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    in_ch: in Channel,
-    out_ch: out Channel,
-) {
-    reg saved: Channel reset(rst, Channel { data: 0, valid: 0 })
-
-    next saved := in_ch
-    out_ch := saved
-}
-```
-
-All fields of `saved` update together on the clock edge.
-
-## Pattern: Streaming Packet
-
-```syl
-bundle Packet<W: Nat> {
-    data: UInt<W>,
-    last: Bit,
-}
-
-interface Stream<T> {
-    payload: T
-    valid: Bit
-    ready: Bit
-
-    view source {
-        out payload
-        out valid
-        in ready
-    }
-
-    view sink {
-        in payload
-        in valid
-        out ready
+cell Incomplete(phase: in Phase) -> active: Bit {
+    active := match phase {
+        .Idle => 0,
+        .Busy => 1,
     }
 }
+```
 
-cell PacketBuffer<W: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    in_stream: in Stream<Packet<W>>.sink,
-    out_stream: out Stream<Packet<W>>.source,
-) {
-    out_stream.payload.data := in_stream.payload.data + 1
-    out_stream.payload.last := in_stream.payload.last
-    out_stream.valid := in_stream.valid
-    in_stream.ready := out_stream.ready
+At line 6, column 21, `E_MIDDLE_INVALID_MATCH` reports `invalid match: non-exhaustive match on Phase missing .Done`. Add `.Done => 0,` after the Busy arm and rerun `sylc check example.syl`. The explicit pattern makes a new variant visible as a missing case if you extend the enum later. Use `_ => 0,` instead when all remaining cases should share that behavior.
+
+The next example uses a constant index. The compiler can determine the error from the declaration alone.
+
+```syl
+cell PastEnd(x: in [4] UInt<8>) -> data: UInt<8> {
+    data := x[4]
 }
 ```
 
-`Packet<W>` serves as the payload type of `Stream`, demonstrating composite types working with interfaces.
+The drive at line 2, column 5 gives `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` with `part(x,4,8) is outside the bounds of x`. The declaration gives a count of four, so the last valid index is 3. Change the right-hand side to `x[3]` and run the check again.
 
-## Common Errors
+## Checking aggregate definitions
 
-### Non-Exhaustive Enum Match
+For an incomplete literal, `E_MIDDLE_MISSING_AGGREGATE_FIELD` identifies an omitted field. `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` points to a name absent from the declaration. Check each field's type too. A hardware `Bit` supplied where a `UInt<8>` is required gives `E_MIDDLE_TYPE_MISMATCH`.
 
-```syl
-signal next: State := match state {
-    State.Idle => State.Running,
-    // Missing State.Running and State.Done
-}
-```
+By-value recursion gives a type no finite size. Check for a cycle through intermediate fields as well as a field of the enclosing type itself. The corresponding diagnostics are `E_MIDDLE_RECURSIVE_STRUCT` and `E_MIDDLE_RECURSIVE_BUNDLE`.
 
-The compiler reports an incomplete match. Add all variants or a `default` branch.
+Use `sylc explain E_MIDDLE_INVALID_MATCH` or `sylc explain E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` for a worked correction. To discover which codes have explanations in your compiler, look at `diagnostics.explainable_codes` in `sylc capabilities --json`.
 
-### Array Out of Bounds
+## Related references
 
-```syl
-signal arr: [4] UInt<8>
-signal x: UInt<8> := arr[4]    // Error: index out of range 0-3
-```
-
-Array indices must be less than the array length. The compiler checks statically visible out-of-bounds indices.
-
-### bundle Field Type Mismatch
-
-```syl
-bundle Pair { left: UInt<8>, right: UInt<8> }
-signal p: Pair := Pair { left: 42, right: 1 }    // OK
-
-bundle Wide { value: UInt<16> }
-# signal p: Pair := Pair { left: 42, right: Wide { value: 1 } }  // Error: type mismatch
-```
-
-Every field in a bundle literal must match its declared type.
-
-### Recursive Type Definitions (`E_MIDDLE_RECURSIVE_STRUCT` / `E_MIDDLE_RECURSIVE_BUNDLE`)
-
-`struct` and `bundle` declarations cannot directly or indirectly contain themselves, because hardware signals must have finite static bit widths. The semantic analyzer detects declaration cycles and reports `E_MIDDLE_RECURSIVE_STRUCT` or `E_MIDDLE_RECURSIVE_BUNDLE`.
+See [Built-in Types and Primitives](/docs/reference/builtins) for conversions, [Interfaces and Views](/docs/reference/interfaces-and-views) for port directions and [Standard Library Protocols and Datapaths](/docs/reference/standard-library-protocols) for stream helpers. [Aggregate Completeness](/docs/explanation/aggregate-completeness) and [Bounds and Indexing](/docs/explanation/bounds-and-indexing) explain the static checks. [Checked Finite State Machines](/docs/how-to/state-machines) covers state transitions in larger controllers.

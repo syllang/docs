@@ -1,111 +1,181 @@
 ---
 title: 语法
-description: Syl 的语法定义。
+description: Syl 声明、参数、端口、类型、硬件驱动与表达式优先级的写法和示例。
 ---
 
 # 语法
 
-本文使用类似 BNF 的风格定义 Syl 的语法。它服务于编译器实现者和需要精确理解语言的用户。
+Syl 源文件由一组声明组成。用 `fn` 声明编译期函数，用 `map` 定义以表达式为主体的映射，用 `cell` 描述带端口的硬件单元。三者的签名看起来相似，但参数、返回结果和主体的写法各有区别。
 
----
+本文对应预览版本 `4efc96d`。完整的硬件设计既要符合语法，还要通过类型检查，并且能转换为硬件。例如，语法分析器把 `place` 识别为表达式，生成硬件时对实例结果的使用位置还有进一步限制。
 
-## 顶层声明
+## 五个独立示例
 
-```
-file         ::= item*
-item         ::= use_item | const_item | fn_item | enum_item
-               | bundle_item | interface_item | map_item
-               | cell_item | module_item | extern_module_item
+每次取一个代码块，单独保存为空目录下的 `example.syl`。执行 `sylc check example.syl` 查看终端诊断，或执行 `sylc --diagnostics-format json check example.syl` 获取结构化错误信息。只有第一版 `Hold` 会报错。对另外四个示例，可用 `sylc fmt --check example.syl` 检查排版，用 `sylc emit example.syl` 将 SystemVerilog 写到标准输出。
 
-use_item     ::= "use" path ("." path)*
-const_item   ::= "const" ident ":" type_expr "=" expr
-fn_item      ::= "fn" ident generic_params? param_list ("->" type_expr)? block
-enum_item    ::= "enum" ident "{" ident ("," ident)* "}"
-bundle_item  ::= "bundle" ident generic_params? "{" field_decl* "}"
-interface_item ::= "interface" ident generic_params? "{" field_decl* view_decl* "}"
-map_item     ::= "map" ident generic_params? param_list ("->" type_expr)? "=" expr
-cell_item    ::= "cell" ident generic_params? param_list port_list? result_binding? block
-cell_item  ::= "cell" ident generic_params? param_list port_list? result_binding? block
-extern_cell_item ::= "extern" "cell" ident generic_params? param_list port_list? result_binding?
-```
+`Pick` 从一个字节中选择高四位或低四位。枚举 `Half` 决定走哪个分支，`Nibbles` 用两个字段分别保存高、低四位，`choose` 返回选中的值。
 
-## 参数和端口
+```syl
+enum Half {
+    Upper,
+    Lower,
+}
 
-```
-generic_params ::= "<" generic_param ("," generic_param)* ">"
-generic_param  ::= ident ":" type_expr ("=" expr)?
+bundle Nibbles {
+    hi: UInt<4>,
+    lo: UInt<4>,
+}
 
-param_list     ::= "(" param ("," param)* ")"
-param          ::= ident ":" ident         # 值参数
-               | ident ":" type_expr       # 类型参数
+map choose(which: Half, n: Nibbles) -> UInt<4> =
+    match which {
+        .Upper => n.hi,
+        .Lower => n.lo,
+    }
 
-port_list      ::= "(" port ("," port)* ")"
-port           ::= ident ":" direction type_expr
-direction      ::= "in" | "out" | "inout"
-
-result_binding ::= "->" ident ":" type_expr
+cell Pick(which: in Half, x: in UInt<8>) -> y: UInt<4> {
+    let parts = Nibbles { hi: x[7:4], lo: x[3:0] }
+    y := choose(which, parts)
+}
 ```
 
-## 类型
+位切片包含起止两端。具名字段 `hi` 和 `lo` 各接收四位数据。`choose(which, parts)` 按位置传递实参。输入为 `0xB6` 时，选择 `Upper` 得到 `0xB`，选择 `Lower` 得到 `0x6`。
 
-```
-type_expr      ::= ident                       # 命名类型
-                 | ident "<" type_arg ("," type_arg)* ">"  # 泛型类型
-                 | "[" expr "]" type_expr      # 数组类型
-                 | type_expr "." ident         # 视图选择
-type_arg       ::= type_expr | expr
-```
+构造 `Half` 类型的枚举值时写 `Half.Upper`。在 `match` 分支里，`.Upper` 匹配当前枚举的对应成员。去掉点号写成 `Upper` 会触发 `E_MIDDLE_INVALID_MATCH`。把 `Half.Upper` 写在模式位置则会导致语法错误。
 
-## 语句
+`Bank` 先计算通道数，再实例化硬件。注意对比 `twice` 内部给可变局部变量赋值的写法，以及单元中驱动 `result[i]` 的写法。
 
-```
-block          ::= "{" stmt* expr? "}"
-stmt           ::= let_stmt | signal_stmt | reg_stmt
-                 | next_stmt | assign_stmt
-                 | if_stmt | for_stmt | while_stmt
-                 | return_stmt | expr_stmt
+```syl
+fn twice(x: nat) -> nat {
+    var value: nat = x
+    value = value + x
+    return value
+}
 
-let_stmt       ::= "let" ident (":" type_expr)? ("=" expr)?
-signal_stmt    ::= "signal" ident ":" type_expr (":=" expr)?
-reg_stmt       ::= "reg" ident ":" type_expr ("reset" "(" expr "," expr ("," reset_mod)* ")")?
-reset_mod      ::= "sync" | "async" | "active_high" | "active_low"
-attr           ::= "@" ident ("(" attr_arg ("," attr_arg)* ")")?
-attr_arg       ::= ident ("=" expr)? | expr
-next_stmt      ::= "next" ident ":=" expr
-assign_stmt    ::= expr ":=" expr
-if_stmt        ::= "if" expr block ("else" block)?
-for_stmt       ::= "for" ident "in" expr ".." expr block
-return_stmt    ::= "return" expr?
+const LANES: nat = twice(2)
+
+cell Invert<W: nat = 8>(x: in UInt<W>) -> y: UInt<W> {
+    y := not x
+}
+
+cell Bank(words: in [LANES] UInt<8>) -> result: [LANES] UInt<8> {
+    for i in 0..LANES {
+        let inverted = place Invert<8>(x: words[i])
+        result[i] := inverted
+    }
+}
 ```
 
-## 表达式
+`twice(2)` 把局部变量初始化为 `2`，再加 `2`，返回 `4`。两个数组的长度由此确定。区间 `0..LANES` 不含上界，所以 `i` 依次取 `0`、`1`、`2` 和 `3`。每次展开循环，都把 `words[i]` 接到名为 `x` 的输入端口，再驱动 `result` 的相应元素。在生成的 `Bank` 模块中可以找到四个独立的 `Invert` 实例。
 
+在 `Invert<8>(x: words[i])` 中，尖括号内的实参指定泛型位宽，圆括号内的实参负责连接端口。这里省略显式位宽会采用声明中的默认值 `8`。
+
+第一版 `Hold` 的寄存器声明和更新语句都正确。请观察单元内的最后一条语句。
+
+```syl
+cell Hold<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, en: in Bit, x: in Bit,
+) -> y: Bit {
+    reg saved: Bit reset(rst, 0)
+    next saved := select priority { en => x, default => saved }
+    y = saved
+}
 ```
-expr           ::= primary
-                 | expr "." ident              # 字段访问
-                 | expr "[" expr "]"           # 索引
-                 | expr "(" call_arg ("," call_arg)* ")"  # 调用
-                 | expr "<" type_expr ("," type_expr)* ">" # 泛型调用
-                 | unary_op expr               # 一元运算
-                 | expr binary_op expr         # 二元运算
-                 | expr ":=" expr              # 赋值
-                 | "select" select_mode? "{" select_arm* "}"
-                 | "match" expr "{" match_arm* "}"
-                 | "place" expr "(" call_arg* ")"  # 实例化
 
-primary        ::= ident | int_literal | bool_literal | string_literal
-                 | "(" expr ")" | block
-                 | type_expr "{" field_init ("," field_init)* "}"
+检查器只报出一条 `E_SYNTAX_PARSE`，定位到第 6 行第 7 列，即 `y = saved` 中的 `=`。输出 `y` 需要硬件驱动。`=` 可用于初始化局部绑定，例如 `Bank` 内的 `let inverted = ...`，也可用于给可变局部变量重新赋值。
 
-select_mode    ::= "priority" | "unique"
-select_arm     ::= expr "=>" expr (",")?
-match_arm      ::= "." ident "=>" expr (",")?
-call_arg       ::= ident ":" expr
-field_init     ::= ident ":" expr
+只要把输出这一行的 `=` 改为 `:=`，就能通过检查。
 
-unary_op       ::= "-" | "not"
-binary_op      ::= "+" | "-" | "*" | "/" | "%"
-                 | "and" | "or" | "xor" | "eq"
-                 | "<<" | ">>"
-                 | "==" | "!=" | "<" | ">" | "<=" | ">="
+```syl
+cell Hold<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, en: in Bit, x: in Bit,
+) -> y: Bit {
+    reg saved: Bit reset(rst, 0)
+    next saved := select priority { en => x, default => saved }
+    y := saved
+}
 ```
+
+`next saved := ...` 指定下一个时钟上升沿要写入的值。复位优先级最高，会将 `saved` 清零。复位无效时，若 `en` 为高，寄存器载入 `x`，否则保持原值。最后一行用寄存器当前值持续驱动 `y`，不会再增加一个时钟周期的延迟。
+
+`Receiver` 将本地接口接到一个由外部提供实现的硬件单元。请把本例中的 `interface`、`extern cell` 和 `cell` 三条声明保存在同一文件中。
+
+```syl
+interface WirePair<T> {
+    data: T
+    ready: Bit
+    view sink {
+        in data
+        out ready
+    }
+}
+
+extern cell Parity(x: in UInt<8>) -> odd: Bit
+
+cell Receiver(src: in WirePair<UInt<8>>.sink) -> y: Bit {
+    src.ready := 1
+    let odd = place Parity(x: src.data)
+    y := odd
+}
+```
+
+通过 `sink` 视图，`Receiver` 可以读取 `src.data` 并驱动 `src.ready`。生成的模块把 `src_data` 暴露为输入，把 `src_ready` 暴露为输出。`Parity` 只声明签名。生成的 RTL 中有一个连接到 `src_data` 和 `odd` 的 `Parity` 实例。下游仿真或综合还需要相应的外部模块实现。
+
+## 声明与类型
+
+源文件可以包含零个或多个顶层声明。Syl 不支持以 `package` 或 `module` 开头的声明。`use` 后面写用点号分隔的路径，路径中的某一段可以是 `struct` 或 `bundle`。`const` 用 `=` 把名称绑定到表达式，省略 `: Type` 时编译器可以推导类型。`use` 和 `const` 末尾都可以加分号 `;`。
+
+枚举可以显式指定底层类型，例如 `enum Code: UInt<2> { Zero = 0, One = 1 }`。冒号后要写类型，在这里单独写 `2` 会报 `E_MIDDLE_UNKNOWN_TYPE`。各个枚举成员还可用 `= expression` 指定编码值。
+
+`struct`、`bundle` 与 `interface` 声明都包括名称、可选的泛型参数和花括号内的 `name: Type` 字段。`Pick` 示例中的硬件聚合类型应使用 `bundle`。单独把它改成 `struct` 会导致硬件生成失败。`interface` 还可以包含视图声明，每个视图字段的方向写在字段名之前。
+
+`fn` 包含圆括号内的参数列表和一个代码块。有返回值时，应写出匹配的 `-> Type`。解析器要求函数名后紧接 `(`，因此 `fn identity<T>` 会报 `expected LParen`。`map` 可以带泛型参数，主体写成 `= expression`。接收者参数形如 `this item: Item`，必须排在第一位且不带方向。接口视图和 `bundle` 上的映射支持接收者调用。对于 `map invert(this x: Bit) -> Bit = not x`，应写 `invert(x)`。当前版本无法为 `x.invert()` 这种写法生成硬件。
+
+`cell` 只有一个圆括号端口列表。端口声明写作 `name: direction Type`，方向必须是 `in`、`out` 或 `inout` 之一。端口列表可以为空，不能使用 `this`。可选的单元结果写作 `-> name: Type`。多写一组端口列表、省略端口方向或只写 `-> Bit` 而不给结果命名，都将导致解析失败。
+
+泛型声明中的 `T` 表示类型参数，`N: nat = 8` 为值参数指定默认值，`D: Domain` 声明时钟域参数。若参数列表为 `<N: nat = 8, D: Domain>`，调用时可写 `<_, D>`，为 `N` 选用默认值，同时传入必填的域参数。端口列表和泛型形参列表都允许尾随逗号，但类型实参列表中的 `UInt<8,>` 会解析失败。
+
+类型表达式包括路径、参数化整数 `UInt<W>`、定长数组 `[N] T` 和接口视图 `Bus<T>.sink`。类型实参只允许使用部分函数，例如 `UInt<clog2(N)>` 可以解析。在 `UInt<N + 1>` 中，解析器读完 `N` 后期待右尖括号 `>`，遇到 `+` 就会报 `expected Gt`。
+
+属性写在目标声明之前，使用位置参数。比如 `@layout(packed)` 带有一个参数。每种属性对可标注的声明和参数类型另有约束。
+
+## 语句与表达式
+
+花括号包围的代码块可以包含多条语句，块尾还可以有一个表达式。`let`、`var` 和 `const` 的初始化用 `=`，对可变局部变量重新赋值也用 `=`。函数中的 `while` 后接条件和花括号包围的循环体。有返回值时用 `return value`，无返回值时写 `return;`。
+
+硬件驱动和寄存器更新都属于语句。信号声明必须显式标注类型，也可以在声明时指定驱动，例如 `signal mask: UInt<8> := 15`。缺少类型会报 `E_MIDDLE_SIGNAL_REQUIRES_TYPE`。寄存器需要匹配的 `Clock` 端口。可选的 `reset(reset_input, value)` 子句还可以带一个复位模式 `sync` 或 `async`，以及一个极性 `active_high` 或 `active_low`。存储器声明允许给出初值，例如 `mem rom: [2] UInt<8> = [0, 1]`。
+
+硬件中的 `if` 在设计展开阶段选择电路结构，要求条件为 `bool`。使用 `Bit` 条件会报 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`。两个分支都要用花括号包围。若要连续判断，请把下一个 `if` 放入 `else` 块中。直接写 `else if` 会报 `expected LBrace`。
+
+要选择硬件值，可以使用 `select`、`select priority` 或 `select unique`。省略模式时默认为 `priority`。请提供 `default => value` 分支，否则会触发 `E_MIDDLE_SELECT_REQUIRES_DEFAULT`。`match` 支持枚举模式、整数（含负整数字面量）、布尔值以及通配符 `_`，还要通过类型检查和穷尽性检查。两种表达式的分支都可以用 `=>` 或 `->`。本页统一用 `=>` 引出分支结果，用 `->` 声明返回结果。
+
+调用可以按位置传参，也可以写 `name: value` 传入具名实参。实例化单元时，先用 `let v = place C(...)` 绑定结果，再用 `y := v` 驱动输出。直接写 `y := place C(...)` 可能导致 `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`。`inplace` 请求内联实例。带有 `@cdc_sync` 的同步器需要用 `place` 保留实例边界。
+
+表达式中，`.field` 选取字段，`[i]` 选取单个元素，`[hi:lo]` 选取包含两端的位切片，`[base +: width]` 从给定起点选取指定位宽的数据。
+
+二元运算符在同一级内从左向右结合。按优先级从低到高，第一组是 `||` 和 `or`，第二组是 `&&` 和 `and`，第三组是 `==`、`eq` 和 `!=`，第四组是 `<`、`<=`、`>` 和 `>=`，第五组是 `+`、`-` 和 `xor`，第六组是 `<<`、`>>`、`>>>`、`*`、`/` 和 `%`。前缀一元运算符 `-`、`!` 和 `not` 优先级更高，调用和字段、索引、切片等操作结合得最紧。
+
+例如，`x + 1 << 2` 会解析成 `x + (1 << 2)`。移位和乘法优先级相同，因此 `x << 1 * 2` 会解析成 `(x << 1) * 2`。运算顺序影响电路行为时，建议用括号明确写出。
+
+## 声明写法速查
+
+下表列出语法片段。仅在表中，后缀 `?` 表示前一部分可以省略。`params` 和 `ports` 分别代表上文介绍的参数列表和端口列表。
+
+| 声明 | 写法 | 限制 |
+| --- | --- | --- |
+| 导入 | `use path` | 用点号分隔路径。 |
+| 常量 | `const name annotation? = expr` | 类型标注以 `:` 开头。 |
+| 枚举 | `enum Name annotation? { variants }` | 每个枚举成员都可以指定编码值。 |
+| 聚合类型 | `bundle Name generics? { fields }` | `struct` 的字段语法相同。 |
+| 接口 | `interface Name generics? { members }` | 成员包括字段和视图。 |
+| 函数 | `fn name(params) result? { body }` | 有返回值时用 `-> Type`。 |
+| 映射 | `map name generics? (params) result? = expr` | 可选的接收者参数位于首位。 |
+| 单元 | `cell Name generics? (ports) result? { body }` | 结果写作 `-> name: Type`。 |
+| 外部单元 | `extern cell Name generics? (ports) result?` | 声明止于签名。 |
+
+## 相关参考
+
+词法单元的边界见[词法规则](/zh/docs/reference/lexical-syntax)，属性用法见[属性](/zh/docs/reference/attributes)。相关语义规则可查阅[结构化构造](/zh/docs/reference/structural-constructs)、[时序逻辑](/zh/docs/reference/sequential-logic)、[接口与视图](/zh/docs/reference/interfaces-and-views)及[编译期构造](/zh/docs/reference/compile-time-constructs)。
+
+遇到解析错误时，可以运行 `sylc explain E_SYNTAX_PARSE`。[诊断索引](/zh/docs/reference/diagnostics)介绍了输出内容。`sylc capabilities --json` 返回的 `diagnostics.explainable_codes` 列出了可查询内置解释的诊断代码。
+
+语法分析器位于 `crates/syl_syntax/src/parser/`。声明见 `item.rs`，参数与类型见 `type_expr.rs`，赋值语句见 `stmt.rs`，运算符优先级见 `expr.rs`。泛型尖括号的判定规则在 `crates/syl_syntax/src/angles.rs` 中。

@@ -1,269 +1,170 @@
 ---
 title: 编译期构造
-description: const、fn 和编译期 if/for 的使用方法。
+description: 用常量和函数计算位宽，用静态循环复制硬件，排查参数错误和常量循环依赖。
 ---
 
 # 编译期构造
 
-Syl 在编译期执行部分代码。这些代码不生成硬件，它们的结果用于确定硬件参数。编译期构造包括 `const` 常量、`fn` 函数、`if` 条件分支和 `for` 循环。
+同一个数值在电路设计中可以有两种用途。下面的 `Total` 先在编译期求和，用结果确定输出端口的位宽，再把这个结果作为端口的输出值。`Lanes` 则用参数决定要实例化多少个加法器，每个加法器处理一个硬件输入。区分哪些值在编译期就能确定，有助于选择函数、映射或生成语句。
 
----
+本文对应预览版本 `4efc96d`。每次取一个代码块，单独保存为空目录下的 `example.syl`，运行 `sylc check example.syl`。前三个示例可以通过检查。按文中的 `sylc sim` 和 `sylc emit` 命令，可以对照具体配置的仿真输出与生成的 SystemVerilog。最后两个示例各有一处故意保留的错误。
 
-## const
+## 如何选择构造
 
-`const` 声明一个编译期常量。它的值在编译期确定，不能修改。
+决定电路结构时使用静态值。对于电路运行期间可能变化的数据，使用硬件值。
 
-### 基本用法
+| 构造 | 作用 | 常见用法 |
+| --- | --- | --- |
+| `nat` | 无符号自然数 | 指定位宽、数量或循环边界。 |
+| `bool` | 静态布尔值 | 启用可选功能或选择分支。 |
+| `const` | 不可变绑定 | 为文件级或局部作用域中的计算结果命名。 |
+| `var` | 可变局部变量 | 在函数中累加结果。 |
+| `=` 与 `:=` | 赋值形式 | 用 `=` 初始化或更新局部变量，用 `:=` 驱动硬件。 |
+| `fn` | 编译期函数 | 通过语句和返回值完成静态计算。 |
+| `map` | 组合表达式 | 复用对硬件值的计算。 |
+| `struct` | 静态结构体 | 将相关维度放在一起。 |
+| `for` 与 `if` | 结构控制 | 复制硬件或选择连接方式。 |
+| `while` | 函数内部的循环 | 重复执行有限次计算。 |
+| `compile_error` | 配置检查 | 拒绝不支持的参数值并给出错误消息。 |
+| `clog2` 与 `max` | 内置函数 | 计算位宽并设定位宽下限。 |
 
-```syl
-const WIDTH: Nat = 8
-const DEPTH: Nat = 16
-const DEBUG: Bool = true
-```
+## 计算输出位宽
 
-常量可以参与编译期计算：
+`Total` 用 `const` 为不可变的值命名。第一个常量通过调用函数求值，第二个常量在算术表达式里引用第一个常量的结果。静态类型 `nat` 和 `bool` 都用小写。这里的计数值类型是 `nat`，`i <= n` 这类条件的类型是 `bool`。
 
-```syl
-const WORDS: Nat = 4
-const TOTAL_BITS: Nat = WORDS * WIDTH
-```
-
-### 常量作为类型参数
-
-常量的主要用途是作为类型参数的值：
-
-```syl
-const BUF_SIZE: Nat = 64
-
-cell Buffer(
-    data_in: in UInt<BUF_SIZE>,
-    data_out: out UInt<BUF_SIZE>,
-)
-```
-
-### 常量表达式
-
-常量的初始值可以是表达式，只要表达式在编译期可求值：
+请留意 `while` 循环中的两条赋值语句。累加器从零开始，循环变量从一开始。
 
 ```syl
-const ADDR_BITS: Nat = clog2(16)    // 调用编译期函数
-const MASK: Nat = (1 << 8) - 1       // 算术运算
-const IS_DEBUG: Bool = (WIDTH > 32)  // 比较运算
-```
-
-## fn
-
-`fn` 定义编译期执行的函数。它支持参数、条件和循环。
-
-### 基本定义
-
-```syl
-fn clog2(x: Nat) -> Nat {
-    var n: Nat = 0
-    var p: Nat = 1
-
-    while p < x {
-        p = p << 1
-        n = n + 1
-    }
-
-    return n
-}
-```
-
-### 调用
-
-```syl
-const W: Nat = clog2(64)     // W = 6
-const ADDR_W: Nat = clog2(16) // ADDR_W = 4
-```
-
-### fn 中的变量
-
-`fn` 内部使用 `var` 声明可变变量。变量只在 `fn` 的执行过程中存在，不生成硬件。
-
-```syl
-fn sum_to(n: Nat) -> Nat {
-    var result: Nat = 0
-    var i: Nat = 1
+fn sum_to(n: nat) -> nat {
+    var total: nat = 0
+    var i: nat = 1
     while i <= n {
-        result = result + i
+        total = total + i
         i = i + 1
     }
-    return result
+    return total
+}
+
+const VALUE: nat = sum_to(4)
+const W: nat = max(1, clog2(VALUE + 1))
+
+cell Total() -> y: UInt<W> {
+    y := VALUE
 }
 ```
 
-### fn 的限制
+`sum_to(4)` 返回 `1 + 2 + 3 + 4 = 10`。变量 `total` 和 `i` 只在求值期间存在，生成的模块中不会因此出现时钟、寄存器或反馈路径。函数内部的赋值用 `=`，驱动输出端口用 `:=`。
 
-`fn` 只能操作编译期类型（`Nat`、`Bool`）。不能直接操作硬件信号（`Bit`、`UInt<W>`）。如果需要在编译期分析硬件参数，`fn` 是合适的工具。如果需要处理硬件信号，使用 `map`。
+要表示从零到某个上限的全部整数，计算位宽时应把两端都算进去。从 `0` 到 `10` 共需 `11` 种编码，因此 `clog2(VALUE + 1)` 得到 `4`。当上限恰好是 2 的幂时，加一尤其重要。例如，八种编码足以表示 `0` 至 `7`，如果还要表示 `8`，就需要四位。
 
-## 编译期 if
+`clog2(0)` 和 `clog2(1)` 都得到 `0`。外层的 `max(1, ...)` 让输出至少保留一位。可以试着将 `sum_to(4)` 改成 `sum_to(0)`。这时循环体一次也不执行，结果为零，输出依然有一位。
 
-编译期 `if` 的条件必须是 `Bool`（编译期布尔值）。条件为 `true` 时保留 then 分支，为 `false` 时保留 else 分支。
+使用原始示例运行 `sylc sim example.syl --top Total`，会看到 `Total cycles=0` 和 `y=1010`。运行 `sylc emit example.syl --top Total`，输出中会出现 `output [3:0] y` 和 `assign y = 10`。更多位宽计算方法见[内置函数](/zh/docs/reference/builtins)。
 
-```syl
-const HAS_TIMEOUT: Bool = true
+## 生成独立的数据通道
 
-cell Controller(
-    data_in: in UInt<8>,
-    data_out: out UInt<8>,
-) {
-    if HAS_TIMEOUT {
-        signal timeout: Bit
-        // 带超时的逻辑
-    } else {
-        // 不带超时的逻辑
-    }
-}
-```
+`Lanes` 声明两个自然数参数和一个布尔参数，默认值分别为 `N = 3`、`W = 4` 和 `INC = true`。区间 `0..N` 包含零，不含 `N`。在默认配置下，循环下标依次为 `0`、`1`、`2`。
 
-如果 `HAS_TIMEOUT` 是 `false`，编译器完全不生成 `timeout` 相关的硬件。这比在运行时检查条件效率更高。
-
-### if 用于参数验证
+静态条件 `if INC` 决定每条通道的连接方式。映射 `bump` 描述对实时输入数据的加法运算。若需要在电路运行期间根据硬件 `Bit` 的值在两路数据之间切换，应使用 `select priority` 等硬件表达式。
 
 ```syl
-cell Buffer<W: Nat>(data: in UInt<W>) {
-    if W == 0 {
-        compile_error("Buffer width must be greater than 0")
-    }
-    if W > 64 {
-        compile_error("Buffer width must not exceed 64")
-    }
-}
-```
+map bump<W: nat>(x: UInt<W>) -> UInt<W> = x + 1
 
-参数不合法时，编译器在编译期报错。
-
-## 编译期 for
-
-编译期 `for` 循环在编译期展开。循环次数必须是编译期常量。
-
-```syl
-signal values: [4] UInt<8> := for i in 0..4 {
-    inputs[i] + 1
-}
-```
-
-展开后等价于：
-
-```syl
-signal values_0: UInt<8> := inputs[0] + 1
-signal values_1: UInt<8> := inputs[1] + 1
-signal values_2: UInt<8> := inputs[2] + 1
-signal values_3: UInt<8> := inputs[3] + 1
-```
-
-### 在模块体中使用 for
-
-```syl
-cell ArrayAdd<N: Nat, W: Nat>(
-    inputs: in [N] UInt<W>,
-    outputs: out [N] UInt<W>,
-) {
+cell Lanes<N: nat = 3, W: nat = 4, INC: bool = true>(
+    x: in [N] UInt<W>,
+) -> y: [N] UInt<W> {
     for i in 0..N {
-        outputs[i] := inputs[i] + 1
+        if INC {
+            y[i] := bump<W>(x[i])
+        } else {
+            y[i] := x[i]
+        }
     }
 }
 ```
 
-`N` 是泛型参数。实例化 `ArrayAdd<4, 8>` 时生成 4 个加法器。
+运行 `sylc sim example.syl --top Lanes`，默认输入全零。仿真输出为 `Lanes cycles=0` 和 `y=000100010001`。按每四位一组拆开看，三组的值都是一。三条通道分别执行各自的加法运算。
 
-### 嵌套 for
+再试试 `sylc sim example.syl --top Lanes --param INC=false`。旁路分支把每个输入直接连到对应输出，得到 `y=000000000000`。另行运行 `sylc sim example.syl --top Lanes --param N=2 --param W=3`，加一功能仍然开启，结果为 `y=001001`，即两组数据，每组占三位。
+
+接着运行 `sylc emit example.syl --top Lanes`。生成的 SystemVerilog 保留了参数 `N`、`W`、`INC`，以及 `generate` 循环和条件分支。下游工具可以根据具体参数展开模块。循环描述的是并行硬件，增大 `N` 会增加通道数，无需安排更多时钟周期。详见[参数化设计](/zh/docs/how-to/parameterization)和[设计展开与硬件](/zh/docs/how-to/elaboration-vs-hardware)。
+
+## 静态结构体与嵌套循环
+
+`Grid` 用名为 `Shape` 的 `struct` 保存数组的两个维度。编译器根据初值推导 `SIZE` 的类型。两个字段分别为内外两层循环提供静态上界。可以把这两层循环与 `[2] [3] UInt<4>` 中的两个长度对照起来看。
 
 ```syl
-for i in 0..4 {
-    for j in 0..4 {
-        matrix[i][j] := i * 4 + j
+struct Shape {
+    rows: nat
+    cols: nat
+}
+
+const SIZE = Shape {
+    rows: 2, cols: 3
+}
+
+cell Grid() -> y: [2] [3] UInt<4> {
+    for row in 0..SIZE.rows {
+        for col in 0..SIZE.cols {
+            const V: nat = row * SIZE.cols + col
+            y[row][col] := V
+        }
     }
 }
 ```
 
-嵌套 `for` 在内层和外层分别展开。总展开次数是内外次数的乘积。
+内层循环先用局部常量 `const V` 计算 `row * SIZE.cols + col`。这样，结构体字段访问和下标运算都在编译期完成。硬件驱动语句 `y[row][col] := V` 只使用算出的数值。调整维度后，也容易在这条语句处检查数值能否用四位表示。
 
-## compile_error
+第一行依次填入 `0`、`1`、`2`，第二行依次填入 `3`、`4`、`5`。两层循环的迭代次数相乘，共得到六条赋值语句。第一个元素 `y[0][0]` 占展平输出的 `[3:0]` 位，最后一个元素 `y[1][2]` 占 `[23:20]` 位。
 
-`compile_error(message)` 在编译期报错。它通常和编译期 `if` 配合使用，用于参数验证。
+运行 `sylc sim example.syl --top Grid` 会看到 `Grid cycles=0` 和 `y=010101000011001000010000`。从右往左，每四位读一组。本例的循环边界已经确定，运行 `sylc emit example.syl --top Grid` 会得到六条独立的赋值语句。若需要重复实例化子单元，可参考 `examples/mvp/lane_array.syl`。其中的 `let lanes = for ...` 表达式为每条通道实例化一个子单元。
+
+## 非法配置与常量循环依赖
+
+把参数检查放在声明该参数的单元内部。这样，每个实例都能根据自己的参数值进行检查。本例的 `CheckLanes` 接受一到四条通道，超出范围就调用 `compile_error`。
 
 ```syl
-cell FIFO<W: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    data_in: in UInt<W>,
-    data_out: out UInt<W>,
-) {
-    if W == 0 {
-        compile_error("FIFO width must be greater than 0")
+cell CheckLanes<N: nat>() {
+    if N < 1 || N > 4 {
+        compile_error("expected 1 to 4 lanes")
     }
-    if W > 1024 {
-        compile_error("FIFO width 1024 exceeds implementation limit")
-    }
+}
+
+cell Bad() {
+    place CheckLanes<5>()
 }
 ```
 
-## 设计和测试中的使用
+`Bad` 实例化了 `CheckLanes<5>()`，因此 `N > 4` 成立。检查器在第 3 行第 9 列报 `E_MIDDLE_COMPILE_ERROR`，消息为 `compile_error: expected 1 to 4 lanes`。把实参改成 `4`，再次运行 `sylc check example.syl`，文件即可通过检查。
 
-编译期构造在设计验证中也有用。下面是一个常见的模式：用 `fn` 实现参数检查，避免非法参数导致综合错误。
+端口类型非法时，编译器可能在执行单元内部的自定义检查之前就报错。请先确保签名里的位宽合法，再在单元内部检查其他设计约束。
+
+常量可以依赖其他常量，但依赖链需要有独立的初始值。在下面的文件中，计算 `A` 需要先知道 `A` 自己的值。
 
 ```syl
-fn valid_config(width: Nat, depth: Nat) -> Bool {
-    if width == 0 { return false }
-    if depth == 0 { return false }
-    if width > 64 { return false }
-    return true
-}
+const A: nat = A + 1
 
-const CFG_OK: Bool = valid_config(8, 16)
-
-cell Buffer<W: Nat, D: Nat>(
-    data_in: in UInt<W>,
-    data_out: out UInt<W>,
-) {
-    if not CFG_OK {
-        compile_error("invalid buffer configuration")
-    }
+cell Cycle() -> y: UInt<A> {
+    y := 0
 }
 ```
 
-参数检查在模块实例化时执行。如果参数不合法，编译立即失败。
+`=` 右侧对 `A` 的引用在第 1 行第 16 列触发 `E_MIDDLE_CONST_CYCLE`，消息为 `cyclic const definition involving A`。把定义改成 `const A: nat = 4`，就能通过检查。若多个常量形成循环依赖，编译器可能同时指出多处定义。沿着各个常量的初值表达式查找，直到找到需要移除的依赖。详见[循环与消歧](/zh/docs/explanation/cycles-and-disambiguation)。
 
-## 性能考虑
+## 类型检查与求值限制
 
-编译期计算对编译速度有影响。复杂的 `fn` 函数（嵌套循环、深度递归）会增加编译时间。
+在 `fn` 中给参数或局部 `const` 重新赋值，会触发 `E_MIDDLE_IMMUTABLE_ASSIGNMENT`。计算需要可修改的副本时，可以使用局部 `var`。在硬件块里，若用 `=` 给不可变的名称赋值，语法分析器可能会先报 `E_SYNTAX_PARSE`。
 
-不过这种影响通常是可接受的，因为编译期代码只执行一次。即使 `fn` 执行了数百万次操作，编译时间增加也只是毫秒级别。
+把硬件输入 `UInt` 用作循环上界会报 `E_MIDDLE_REQUIRES_NAT`。用 `Bit` 作为展开阶段 `if` 的条件会报 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`。反过来，用 `true` 直接驱动 `Bit` 也可能触发 `E_MIDDLE_BOOL_IN_HARDWARE_VALUE`。要驱动高电平请写 `1`。自然数还要能放进目标位宽。用 `256` 驱动 `UInt<8>`，无论直接写字面量还是通过自然数常量传递，都会报 `E_MIDDLE_LITERAL_OUT_OF_RANGE`。
 
-另外，编译期 `for` 循环展开会增加生成的硬件面积。`for i in 0..N` 展开为 N 份独立的逻辑。如果 N 很大（比如 1024），生成的门数也会很大。
+编译器也会检查未调用的 `fn` 和 `map` 的主体。函数中有分支缺少返回值时会报 `E_MIDDLE_MISSING_RETURN`。两种声明都可能因为返回类型不符而触发 `E_MIDDLE_RETURN_TYPE_MISMATCH`。在函数内声明 `signal` 会报 `E_MIDDLE_HARDWARE_STMT_IN_FN`。把硬件值直接传给 `fn` 可能会触发 `E_MIDDLE_UNKNOWN_HW_VALUE_CALL`。这类计算应使用 `map`。
 
-## 常见错误
+常量求值器用 `u64` 表示自然数。对较大的尺寸做加法或乘法之前，先检查数值范围。做减法之前，先决定结果为负时该如何处理。例如，在计算剩余容量的函数中，先写 `if used > total { return 0 }`，然后写 `return total - used`。如果超出容量属于非法配置，就用 `compile_error` 明确报错。
 
-### 编译期类型和硬件类型混用
+当前版本中，一次常量求值最多执行 `10,000` 个内部步骤。执行代码块、赋值和计算子表达式都会消耗步数，因此即使循环次数少于此数也可能超限。例如，把 `Total` 中的 `sum_to(4)` 改成 `sum_to(2000)` 会报 `E_MIDDLE_CONST_STEP_LIMIT`。先检查每次循环是否都更接近退出条件，再考虑能否用更少的运算求出结果。
 
-```syl
-# fn add(x: UInt<8>) -> UInt<8> { ... }  // 错误：fn 不能操作硬件类型
-```
+## 相关参考
 
-`fn` 只接受编译期类型。需要处理硬件信号的逻辑使用 `map`。
+常量求值器与步数限制见 `crates/syl_sema/src/ir/const_mir/eval.rs` 和 `crates/syl_sema/src/ir/const_mir/mod.rs`。函数检查、常量依赖与静态展开分别见 `crates/syl_sema/src/tir/check/fn_body.rs`、`crates/syl_sema/src/tir/check/cycles.rs` 和 `crates/syl_sema/src/tir/check/static_expansion.rs`。
 
-### for 范围不是常量
-
-```syl
-# for i in 0..variable { }   // 错误：variable 不是编译期常量
-```
-
-`for` 的循环次数必须在编译期确定。
-
-### 常量值超出硬件范围
-
-```syl
-const W: Nat = 256
-signal s: UInt<8> := W       // 错误：256 超出 UInt<8> 范围
-```
-
-常量值如果用于硬件信号，不能超出信号类型的表示范围。
-
-### `fn` 函数体完整检查、`map` 返回一致性与常量循环（`E_MIDDLE_CONST_CYCLE`）
-
-- **`fn` 函数体完整检查（`check_fn`）：** 编译器对 `fn` 函数体执行完整的语义与类型检查，包括参数类型、局部变量 `var` 赋值、不可变参数赋值（`E_MIDDLE_IMMUTABLE_ASSIGNMENT`）、`return` 缺失（`E_MIDDLE_MISSING_RETURN`）与返回类型不匹配（`E_MIDDLE_RETURN_TYPE_MISMATCH`），并禁止在 `fn` 中使用硬件语句（`E_MIDDLE_HARDWARE_STMT_IN_FN`）。
-- **`map` 返回一致性（`check_map`）：** 编译器检查 `map` 的所有分支与返回路径是否与声明的返回类型一致，并禁止在硬件值位置使用编译期 `Bool`（`E_MIDDLE_BOOL_IN_HARDWARE_VALUE`）。
-- **常量循环检测（`E_MIDDLE_CONST_CYCLE`）：** 如果 `const` 声明之间存在直接或间接的循环依赖，编译器在求值前检测并报告 `E_MIDDLE_CONST_CYCLE`。
+延伸阅读可参阅[常量 MIR 与映射 IR](/zh/docs/explanation/const-mir-and-map-ir)和[诊断参考](/zh/docs/reference/diagnostics)。运行 `sylc explain E_MIDDLE_CONST_CYCLE` 可以查看循环依赖的内置解释。其他有内置帮助的代码列在 `sylc capabilities --json` 返回的 `diagnostics.explainable_codes` 中。

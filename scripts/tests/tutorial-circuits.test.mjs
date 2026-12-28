@@ -131,3 +131,51 @@ circuitGuide('reference/diagnostics', [
   ok,
   ok,
 ]);
+
+circuitGuide('reference/lexical-syntax', [
+  ok,
+  [at('E_SYNTAX_UNEXPECTED_CHARACTER', '&')],
+  [at('E_SYNTAX_INTEGER_LITERAL', '0x_0F')],
+  ok,
+  ok,
+]);
+
+circuitGuide('reference/grammar', [
+  ok,
+  ok,
+  [at('E_SYNTAX_PARSE', '=')],
+  ok,
+  ok,
+]);
+
+circuitGuide('reference/attributes', [
+  ok,
+  ok,
+  ok,
+  [at('E_MIDDLE_CDC_VIOLATION', '@cdc_sync(raw, clean, clk) cell Sync<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, raw: in Bit) -> clean: Bit { reg meta: Bit reset(rst, 0) next meta := raw clean := meta }')],
+  ok,
+]);
+
+circuitGuide('reference/compile-time-constructs', [
+  ok,
+  ok,
+  ok,
+  [at('E_MIDDLE_COMPILE_ERROR', 'compile_error("expected 1 to 4 lanes")')],
+  [at('E_MIDDLE_CONST_CYCLE', 'A + 1')],
+]);
+
+circuitGuide('reference/builtins', [
+  ok,
+  ok,
+  ok,
+  [at('E_MIDDLE_DUPLICATE_MEM_WRITE_PORT', 'mem_write(words, clk, b, addr, 22)')],
+  ok,
+]);
+
+circuitGuide('reference/composite-types', [
+  ok,
+  ok,
+  ok,
+  [at('E_MIDDLE_INVALID_MATCH', 'phase')],
+  [at('E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS', 'data := x[4]')],
+]);

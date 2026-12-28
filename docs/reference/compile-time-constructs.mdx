@@ -1,241 +1,170 @@
 ---
 title: Compile-Time Constructs
-description: Usage of const, fn, and compile-time if and for in Syl.
+description: Compute widths with constants and functions, replicate hardware with static loops, and diagnose invalid parameters and constant dependencies.
 ---
 
 # Compile-Time Constructs
 
-Syl executes a subset of code at compile time. These constructs generate no runtime hardware; instead, their results determine hardware parameters, widths, and structural generation. Compile-time constructs include `const`, `fn`, `if`, and `for`.
+A design can use the same number in two different ways. In `Total` below, a compile-time sum determines how wide the output port must be. That sum also becomes the value on the output. In `Lanes`, a parameter decides how many adders to instantiate, and each adder processes a hardware input. The distinction matters when choosing between a function, a map and a generated block.
 
----
+This reference covers preview revision `4efc96d`. Save each block separately as `example.syl` in an empty directory and run `sylc check example.syl`. The first three examples pass without diagnostics. Use the accompanying `sylc sim` and `sylc emit` commands to compare concrete outputs with the generated SystemVerilog. Each of the last two examples produces one intentional error.
 
-## const
+## Choosing a construct
 
-`const` declares an immutable compile-time constant.
+Use static values for decisions about the shape of the circuit. Use hardware values for data that can change while the circuit runs.
 
-### Basic Usage
+| Construct | Role | Typical use |
+| --- | --- | --- |
+| `nat` | Unsigned natural number | Set a width, a count or a loop bound. |
+| `bool` | Static boolean | Enable an optional feature or select a branch. |
+| `const` | Immutable binding | Name a calculated value at file or local scope. |
+| `var` | Mutable local | Accumulate a result in a function. |
+| `=` and `:=` | Assignment forms | Initialize or update a local with `=` and drive hardware with `:=`. |
+| `fn` | Compile-time function | Compute a static result with statements and a return value. |
+| `map` | Combinational expression | Reuse a calculation over hardware values. |
+| `struct` | Static record | Keep related dimensions together. |
+| `for` and `if` | Structural control | Replicate hardware or choose which connections to make. |
+| `while` | Iteration inside a function | Repeat a finite computation. |
+| `compile_error` | Configuration check | Reject an unsupported parameter value with a message. |
+| `clog2` and `max` | Built-in functions | Calculate a width and enforce a lower bound. |
 
-```syl
-const WIDTH: Nat = 8
-const DEPTH: Nat = 16
-const DEBUG: Bool = true
-```
+## Computing an output width
 
-Constants can participate in compile-time arithmetic:
+`Total` uses a `const` to name an immutable value. Its initializer calls a function. Another constant uses that result in an arithmetic expression. The static types `nat` and `bool` are lowercase. Use `nat` for the count in this example and `bool` for a condition such as `i <= n`.
 
-```syl
-const WORDS: Nat = 4
-const TOTAL_BITS: Nat = WORDS * WIDTH
-```
-
-### Constants as Type Parameters
-
-```syl
-const BUF_SIZE: Nat = 64
-
-cell Buffer(
-    data_in: in UInt<BUF_SIZE>,
-    data_out: out UInt<BUF_SIZE>,
-)
-```
-
-### Constant Expressions
-
-Any expression evaluable at compile time can initialize a `const`:
+Follow the two assignments in the `while` body. The accumulator starts at zero, and the loop index starts at one.
 
 ```syl
-const ADDR_BITS: Nat = clog2(16)    // Compile-time function call
-const MASK: Nat = (1 << 8) - 1       // Arithmetic
-const IS_DEBUG: Bool = (WIDTH > 32)  // Comparison
-```
-
-## fn
-
-`fn` defines a compile-time function supporting parameters, conditionals, and loops.
-
-### Basic Definition
-
-```syl
-fn clog2(x: Nat) -> Nat {
-    var n: Nat = 0
-    var p: Nat = 1
-
-    while p < x {
-        p = p << 1
-        n = n + 1
-    }
-
-    return n
-}
-```
-
-### Calling fn
-
-```syl
-const W: Nat = clog2(64)     // W = 6
-const ADDR_W: Nat = clog2(16) // ADDR_W = 4
-```
-
-### Mutable Variables in fn
-
-Inside `fn`, `var` declares mutable local variables that exist only during compile-time evaluation:
-
-```syl
-fn sum_to(n: Nat) -> Nat {
-    var result: Nat = 0
-    var i: Nat = 1
+fn sum_to(n: nat) -> nat {
+    var total: nat = 0
+    var i: nat = 1
     while i <= n {
-        result = result + i
+        total = total + i
         i = i + 1
     }
-    return result
+    return total
+}
+
+const VALUE: nat = sum_to(4)
+const W: nat = max(1, clog2(VALUE + 1))
+
+cell Total() -> y: UInt<W> {
+    y := VALUE
 }
 ```
 
-### Restrictions on fn
+`sum_to(4)` returns `1 + 2 + 3 + 4 = 10`. The variables `total` and `i` only exist during evaluation. They leave no clock, register or feedback path in the emitted module. The assignments inside the function use `=`. The output driver uses `:=`.
 
-`fn` operates only on compile-time types (`Nat`, `Bool`). It cannot manipulate hardware signals (`Bit`, `UInt<W>`). Use `map` for combinational hardware functions.
+To encode an inclusive range starting at zero, count the possible values before computing the width. The range `0` through `10` has `11` values, so `clog2(VALUE + 1)` gives `4`. The extra one matters at a power of two. For example, eight encodings suffice for `0` through `7`, but representing `8` as well requires four bits.
 
-## Compile-Time if
+Both `clog2(0)` and `clog2(1)` yield `0`. The outer `max(1, ...)` keeps the output at least one bit wide. Try changing `sum_to(4)` to `sum_to(0)`. The loop body never runs, the result is zero, and the output still has one bit.
 
-Compile-time `if` requires a `Bool` condition. The compiler keeps only the active branch.
+With the original file, `sylc sim example.syl --top Total` prints `Total cycles=0` and `y=1010`. The command `sylc emit example.syl --top Total` shows `output [3:0] y` and `assign y = 10`. See [Built-ins](/docs/reference/builtins) for other functions available in width calculations.
 
-```syl
-const HAS_TIMEOUT: Bool = true
+## Generating independent lanes
 
-cell Controller(
-    data_in: in UInt<8>,
-    data_out: out UInt<8>,
-) {
-    if HAS_TIMEOUT {
-        signal timeout: Bit
-        // Logic with timeout
-    } else {
-        // Logic without timeout
-    }
-}
-```
+`Lanes` declares two natural number parameters and one boolean parameter. The defaults are `N = 3`, `W = 4` and `INC = true`. The range `0..N` includes zero and excludes `N`. It supplies the indices `0`, `1` and `2` in the default configuration.
 
-If `HAS_TIMEOUT` is `false`, no `timeout` hardware is generated.
-
-### Parameter Validation with if
+The static `if INC` chooses the wiring for each lane. The map `bump` describes the addition that acts on a live input. To switch between two values in response to a hardware `Bit` while the circuit runs, use a hardware expression such as `select priority`.
 
 ```syl
-cell Buffer<W: Nat>(data: in UInt<W>) {
-    if W == 0 {
-        compile_error("Buffer width must be greater than 0")
-    }
-    if W > 64 {
-        compile_error("Buffer width must not exceed 64")
-    }
-}
-```
+map bump<W: nat>(x: UInt<W>) -> UInt<W> = x + 1
 
-## Compile-Time for
-
-Compile-time `for` loops unroll during elaboration. Bounds must be compile-time constants.
-
-```syl
-signal values: [4] UInt<8> := for i in 0..4 {
-    inputs[i] + 1
-}
-```
-
-Unrolls to 4 independent assignments.
-
-### for in Module Bodies
-
-```syl
-cell ArrayAdd<N: Nat, W: Nat>(
-    inputs: in [N] UInt<W>,
-    outputs: out [N] UInt<W>,
-) {
+cell Lanes<N: nat = 3, W: nat = 4, INC: bool = true>(
+    x: in [N] UInt<W>,
+) -> y: [N] UInt<W> {
     for i in 0..N {
-        outputs[i] := inputs[i] + 1
+        if INC {
+            y[i] := bump<W>(x[i])
+        } else {
+            y[i] := x[i]
+        }
     }
 }
 ```
 
-### Nested for
+Run `sylc sim example.syl --top Lanes`. The inputs default to zero. The simulator prints `Lanes cycles=0` and `y=000100010001`. Read the output as three four-bit groups, each containing one. All three additions are independent.
+
+Try `sylc sim example.syl --top Lanes --param INC=false`. The bypass branch connects each input directly to its output, giving `y=000000000000`. A separate run with `sylc sim example.syl --top Lanes --param N=2 --param W=3` keeps incrementing enabled and gives `y=001001`, two three-bit groups.
+
+Now run `sylc emit example.syl --top Lanes`. The SystemVerilog retains `N`, `W` and `INC` as parameters, a `generate` loop and a conditional. A downstream tool can specialize that module for different values. The loop describes parallel hardware. Increasing `N` increases the number of lanes without scheduling more clock cycles. See [Parameterization](/docs/how-to/parameterization) and [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware).
+
+## Static records and nested loops
+
+`Grid` stores the dimensions of an array in a `struct` called `Shape`. The compiler infers the type of `SIZE` from its initializer. Each field supplies a static upper bound. Compare the two loops with the two lengths in `[2] [3] UInt<4>`.
 
 ```syl
-for i in 0..4 {
-    for j in 0..4 {
-        matrix[i][j] := i * 4 + j
+struct Shape {
+    rows: nat
+    cols: nat
+}
+
+const SIZE = Shape {
+    rows: 2, cols: 3
+}
+
+cell Grid() -> y: [2] [3] UInt<4> {
+    for row in 0..SIZE.rows {
+        for col in 0..SIZE.cols {
+            const V: nat = row * SIZE.cols + col
+            y[row][col] := V
+        }
     }
 }
 ```
 
-## compile_error
+The inner loop computes `row * SIZE.cols + col` in a local `const V`. This keeps record access and index arithmetic in the static calculation. Only the resulting number crosses into the hardware drive `y[row][col] := V`. Keeping that binding also makes the conversion to four bits easy to locate if the dimensions change.
 
-`compile_error(message)` aborts compilation with an error message, typically paired with compile-time `if` for parameter validation:
+The first row receives `0`, `1`, `2` and the second receives `3`, `4`, `5`. The two loop bounds multiply, giving six assignments. The first element `y[0][0]` occupies bits `[3:0]` of the flattened output. The last element `y[1][2]` occupies bits `[23:20]`.
+
+Run `sylc sim example.syl --top Grid` to see `Grid cycles=0` and `y=010101000011001000010000`. Read from the right in groups of four bits. With these fixed bounds, `sylc emit example.syl --top Grid` produces six separate assignments. For a design that repeats child instances, see `examples/mvp/lane_array.syl`. Its `let lanes = for ...` expression places one child per lane.
+
+## Invalid configurations and constant cycles
+
+Put a parameter check inside the cell that owns the parameter. Each specialization then checks its own argument. Here `CheckLanes` accepts one through four lanes and calls `compile_error` outside that range.
 
 ```syl
-cell FIFO<W: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    data_in: in UInt<W>,
-    data_out: out UInt<W>,
-) {
-    if W == 0 {
-        compile_error("FIFO width must be greater than 0")
+cell CheckLanes<N: nat>() {
+    if N < 1 || N > 4 {
+        compile_error("expected 1 to 4 lanes")
     }
-    if W > 1024 {
-        compile_error("FIFO width 1024 exceeds implementation limit")
-    }
+}
+
+cell Bad() {
+    place CheckLanes<5>()
 }
 ```
 
-## Design Validation Pattern
+`Bad` places `CheckLanes<5>()`, so `N > 4` is true. The checker reports `E_MIDDLE_COMPILE_ERROR` at line 3, column 9 with the message `compile_error: expected 1 to 4 lanes`. Change the argument to `4` and run `sylc check example.syl` again. The file passes.
+
+A check in the body cannot guarantee that an invalid port type will reach your custom diagnostic. Keep widths in the signature well formed and check any additional design restrictions in the body.
+
+A constant can depend on another constant, but the dependency chain needs an independent starting value. In the next file, computing `A` would first require its own value.
 
 ```syl
-fn valid_config(width: Nat, depth: Nat) -> Bool {
-    if width == 0 { return false }
-    if depth == 0 { return false }
-    if width > 64 { return false }
-    return true
-}
+const A: nat = A + 1
 
-const CFG_OK: Bool = valid_config(8, 16)
-
-cell Buffer<W: Nat, D: Nat>(
-    data_in: in UInt<W>,
-    data_out: out UInt<W>,
-) {
-    if not CFG_OK {
-        compile_error("invalid buffer configuration")
-    }
+cell Cycle() -> y: UInt<A> {
+    y := 0
 }
 ```
 
-## Performance Considerations
+The reference to `A` on the right of `=` produces `E_MIDDLE_CONST_CYCLE` at line 1, column 16 with the message `cyclic const definition involving A`. Replace the definition with `const A: nat = 4` and the file passes. If several constants form a cycle, the compiler can report multiple definitions. Trace their initializers until you find the dependency to remove. See [Cycles and Disambiguation](/docs/explanation/cycles-and-disambiguation).
 
-- Compile-time `fn` evaluation runs once during compilation and adds minimal overhead.
-- Compile-time `for` unrolling duplicates hardware logic `N` times; large `N` increases generated area.
+## Type checks and evaluation limits
 
-## Common Errors
+Inside `fn`, assigning to a parameter or a local `const` yields `E_MIDDLE_IMMUTABLE_ASSIGNMENT`. Use a local `var` when the calculation needs a working copy. In a hardware block, the parser can reject a bare `=` on an immutable name earlier with `E_SYNTAX_PARSE`.
 
-### Mixing Compile-Time and Hardware Types
+A `UInt` hardware input used as a loop bound gives `E_MIDDLE_REQUIRES_NAT`. Using a `Bit` as the condition of an elaboration `if` gives `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`. In the other direction, driving a `Bit` with `true` can trigger `E_MIDDLE_BOOL_IN_HARDWARE_VALUE`. Use `1` for a high bit. A natural number must fit the destination width. Driving `UInt<8>` with `256`, directly or through a natural constant, produces `E_MIDDLE_LITERAL_OUT_OF_RANGE`.
 
-```syl
-# fn add(x: UInt<8>) -> UInt<8> { ... }  // Error: fn cannot operate on hardware types
-```
+The checker examines unused `fn` and `map` bodies too. Missing return paths in a function give `E_MIDDLE_MISSING_RETURN`. A wrong return type in either form yields `E_MIDDLE_RETURN_TYPE_MISMATCH`. A `signal` declaration inside a function gives `E_MIDDLE_HARDWARE_STMT_IN_FN`. Passing a hardware value directly to a function declared with `fn` can yield `E_MIDDLE_UNKNOWN_HW_VALUE_CALL`. Use a `map` for that calculation.
 
-### Non-Constant for Bounds
+The constant evaluator represents natural numbers with `u64`. Check bounds before adding or multiplying large sizes. Before subtracting, decide what should happen if the result would be negative. For a remaining-capacity function, use `if used > total { return 0 }` followed by `return total - used`. If exceeding capacity is an invalid design, report it with `compile_error` instead.
 
-```syl
-# for i in 0..variable { }   // Error: variable is not a compile-time constant
-```
+This revision limits a constant evaluation to `10,000` internal steps. Blocks, assignments and subexpressions all consume steps, so a loop can exceed the limit even with fewer iterations. For example, replacing `sum_to(4)` with `sum_to(2000)` in `Total` triggers `E_MIDDLE_CONST_STEP_LIMIT`. Check that the loop makes progress, then look for a calculation that takes fewer operations.
 
-### Constant Exceeding Hardware Range
+## Related references
 
-```syl
-const W: Nat = 256
-signal s: UInt<8> := W       // Error: 256 exceeds UInt<8> range
-```
+The evaluator and its step limit are in `crates/syl_sema/src/ir/const_mir/eval.rs` and `crates/syl_sema/src/ir/const_mir/mod.rs`. Function checks, constant dependencies and static expansion are in `crates/syl_sema/src/tir/check/fn_body.rs`, `crates/syl_sema/src/tir/check/cycles.rs` and `crates/syl_sema/src/tir/check/static_expansion.rs`.
 
-### Full `fn` Body Checking, `map` Return Consistency, and Constant Cycles (`E_MIDDLE_CONST_CYCLE`)
-
-- **Full `fn` body checking (`check_fn`):** The compiler performs full type and semantic checking on `fn` bodies, including parameter types, `var` assignments, immutable parameter writes (`E_MIDDLE_IMMUTABLE_ASSIGNMENT`), missing `return` (`E_MIDDLE_MISSING_RETURN`), return type mismatches (`E_MIDDLE_RETURN_TYPE_MISMATCH`), and hardware statements inside `fn` (`E_MIDDLE_HARDWARE_STMT_IN_FN`).
-- **`map` return consistency (`check_map`):** All branches and return paths of a `map` must match its declared return type, and compile-time `Bool` cannot be used in hardware value positions (`E_MIDDLE_BOOL_IN_HARDWARE_VALUE`).
-- **Constant cycle detection (`E_MIDDLE_CONST_CYCLE`):** Direct or indirect cyclic dependencies between `const` declarations are detected and reported as `E_MIDDLE_CONST_CYCLE`.
+See [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) and [Diagnostics](/docs/reference/diagnostics). Try `sylc explain E_MIDDLE_CONST_CYCLE` or inspect `diagnostics.explainable_codes` in `sylc capabilities --json` to find other codes with built-in help.

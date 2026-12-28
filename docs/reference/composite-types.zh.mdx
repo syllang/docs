@@ -1,350 +1,148 @@
 ---
 title: 复合类型
-description: bundle（结构体）、enum（枚举）和数组类型的使用方法。
+description: 将字段打包成位串，选择数组元素，为状态编码，并通过带握手信号的流接口传输一组数据。
 ---
 
 # 复合类型
 
-Syl 的复合类型将多个值组合为一个整体。有三种复合类型：`bundle`（类似结构体）、`enum`（枚举）和 `[N] T`（数组）。
+读取打包后的数据时，要分清两种顺序。`bundle` 中最先声明的字段占高位，数组中下标为零的元素占低位。第一个示例会同时用到这两条规则，从十六位输入中取出三位数据。以下示例适用于 Syl 预览版 `4efc96d`。
 
----
+每次只取一个代码块，保存为空目录中的 `example.syl`，然后运行 `sylc check example.syl`。前三个示例通过时没有输出，最后两个示例各触发一条诊断。不同示例中有些类型同名，应分开检查。
 
-## bundle
+## 线束、打包与数组
 
-`bundle` 将多个字段组合为一个数据结构。它类似于 Verilog 的 `struct` 或 Chisel 的 `Bundle`。
+需要通过同一个端口、信号或寄存器传递一组有名称的硬件字段时，可以把它们组合成一个 `bundle`，也称为线束。配置参数等在展开阶段使用的数据可以存放在 `struct` 中。线束可以带自然数参数。例如，改变 `Packet<W>` 中的 `W` 会改变 `data` 字段的位宽，`last` 仍然只占一位。
 
-### 声明
+第一个单元将一个数据包打包成位串。第二个单元从四个位串中选出一个，解包后返回其中的数据字段。两个单元共用同一份 `Packet` 声明。
 
 ```syl
+bundle Packet<W: nat> {
+    data: UInt<W>,
+    last: Bit,
+}
+
+const WIRE_WIDTH: nat = bits_of<Packet<3>>()
+
+cell Encode() -> wire_bits: Bits<WIRE_WIDTH> {
+    signal p: Packet<3> := Packet<3> { data: 5, last: 0 }
+    wire_bits := pack(p)
+}
+
+cell Pick(x: in [4] Bits<4>, index: in UInt<2>) -> data: UInt<3> {
+    signal p: Packet<3> := unpack<Packet<3>>(x[index])
+    data := p.data
+}
+```
+
+`Packet<3>` 包含三位数据和一位标志，所以 `bits_of<Packet<3>>()` 算出的 `WIRE_WIDTH` 为 4。`pack(p)` 的结果类型是 `Bits<4>`。运行 `sylc sim example.syl --top Encode`，输出为 `Encode cycles=0` 和 `wire_bits=1010`。高三位 `101` 表示数值 5，最低位 `0` 是 `last` 的值。字段之间没有填充位。线束声明也可以带上 `@layout(packed)` 属性。
+
+构造线束时，按字段名为每个已声明字段提供一个类型匹配的值，每个字段只写一次。试着把字面量中的字段顺序改为 `Packet<3> { last: 0, data: 5 }`，输出仍为 `1010`。再把线束定义中 `last` 的声明移到 `data` 上面，输出就变成 `0101`，因为标志位现在占据最高位。即使总位宽相同，改变声明顺序也会改变线上各位的含义。继续试验 `Pick` 前，先恢复原来的声明顺序。
+
+`unpack<Packet<3>>` 要求参数类型为 `Bits<4>`，位宽和类型都要匹配。将 `Pick` 的数组元素类型改为 `Bits<5>` 或 `UInt<4>` 都会触发 `E_MIDDLE_TYPE_MISMATCH`。如果四位无符号数的编码已经符合数据包布局，可以写成 `unpack<Packet<3>>(as_bits(x[index]))`，先取出原始位串再解包。得到的 `p.data` 的类型是 `UInt<3>`。
+
+数组类型 `[N] T` 的长度 `N` 必须是编译期确定的正整数。`Pick` 的输入 `[4] Bits<4>` 包含四个字，下标从 0 到 3。元素 0 占第 3 至第 0 位，元素 3 占第 15 至第 12 位。假设打包后的输入是 `0xA321`，下标 3 选出 `1010`，所以 `data` 为 `101`。下标 0 选出 `0001`，此时 `data` 为 `000`，标志位为 1。
+
+Syl 表达式 `x[index]` 使用硬件信号作为下标。运行 `sylc emit example.syl --top Pick`，在生成的 SystemVerilog 中可以看到片选表达式 `x[index*(4) +: (4)]`。起始位置随输入变化，每次都取四位。两位无符号下标恰好覆盖四个有效位置。若数组只有三个元素，同样的下标仍可能取到 3。这时需要限制下标的来源，或在访问前检查范围。
+
+静态连线可用 `for i in 0..N` 逐个访问元素，上界 N 不包含在内。数组可以嵌套，也可以包含线束。线束字段同样可以是数组。例如，若 `Pair` 中有字段 `slots: [2] Packet<3>`，而 `pair` 的类型为 `Pair`，则 `pair.slots[1].data` 读出第二个数据包的数据字段。
+
+## 枚举编码与状态寄存器
+
+`enum` 为一组有限的取值分别命名。寄存器可以直接保存枚举值。下面的 `Status` 线束包含寄存器中保存的阶段，以及根据当前阶段计算出的指示位。
+
+```syl
+@layout(onehot)
+enum Phase {
+    Idle, Busy, Done
+}
+
+bundle Status {
+    phase: Phase,
+    active: Bit,
+}
+
+cell CyclePhase<D: Domain>(clk: in Clock<D>, rst: in Reset<D>) -> status: Status {
+    reg phase: Phase reset(rst, Phase.Idle)
+    next phase := match phase {
+        .Idle => Phase.Busy,
+        .Busy => Phase.Done,
+        .Done => Phase.Idle,
+        _ => Phase.Idle,
+    }
+    status := Status { phase: phase, active: phase eq Phase.Busy }
+}
+```
+
+复位时，寄存器进入 `Phase.Idle`。此后的每个上升沿，`next phase` 右侧的表达式根据当前阶段选择下一个阶段。输出跟随寄存器的当前值，最低位 `active` 由 `phase eq Phase.Busy` 的比较结果决定。
+
+在复位值、匹配分支的结果等值表达式中，写完整的 `Phase.Idle`。在分支左侧的模式中写 `.Idle`，写成 `Phase.Idle =>` 会引发解析错误。`match` 用 `_` 覆盖其余情况，`select` 的默认分支则写作 `default`。此处每个已命名的阶段都有明确的转移规则。遇到未使用的独热编码时，`_` 让寄存器在下一次更新时回到 Idle。
+
+`@layout(onehot)` 将 Idle、Busy 和 Done 分别编码为 `001`、`010` 和 `100`。运行 `sylc sim example.syl --top CyclePhase --cycles 2`。第一拍复位，第二拍进入 Busy。输出为 `CyclePhase cycles=2` 和 `status=0101`，其中高三位 `010` 是当前阶段，低位 `1` 表示正在忙。把周期数分别改为 1、3 和 4，可以得到 `0010`、`1000` 和 `0010`。
+
+要比较不同的编码，先去掉 `@layout(onehot)`。三个成员会采用二进制编码 `00`、`01` 和 `10`。运行三拍后，包含标志位的整个状态字为 `100`。继续保留这个改动，将声明改成 `enum Phase: UInt<3>`。这时 Done 的编码为三位的 `010`，再运行三拍得到 `status=0100`。显式指定位宽后仍按二进制顺序编码，独热编码需要单独指定。
+
+若要把整个线束存入寄存器，可在带时钟和复位输入的单元中给出完整复位值，例如 `reg saved: Status reset(rst, Status { phase: Phase.Idle, active: 0 })`。假设输入 `sample` 的类型为 `Status`，写下 `next saved := sample` 就能同时保存两个字段，记录同一拍的状态和标志。上面的 `CyclePhase` 只把阶段存入寄存器。
+
+## 用流接口传递线束
+
+`Forward` 使用随编译器提供的标准库。直接写 `use std.stream.Stream` 即可导入，无需额外指定标准库根目录或项目清单。此例单独定义了一个包含八位数据和一位标志的数据包。
+
+```syl
+use std.stream.Stream
+
 bundle Packet {
     data: UInt<8>,
     last: Bit,
-    valid: Bit,
 }
 
-bundle AluCmd<W: Nat> {
-    op: AluOp,
-    a: UInt<W>,
-    b: UInt<W>,
-}
-```
-
-`bundle` 可以携带泛型参数，字段类型可以使用这些参数。
-
-### 构造
-
-使用聚合语法创建 bundle 值：
-
-```syl
-signal pkt: Packet := Packet {
-    data: 42,
-    last: 1,
-    valid: 1,
+cell Forward(up: in Stream<Packet>.sink) -> down: Stream<Packet>.source {
+    down.valid := up.valid
+    down.payload := up.payload
+    up.ready := down.ready
 }
 ```
 
-所有字段都必须赋值。编译器检查每个字段的类型是否匹配。
+沿两个方向看这三条连线。在 `.sink` 端，单元读取 `up.payload` 和 `up.valid`，并驱动 `up.ready`。在 `.source` 端，单元驱动 `down.payload` 和 `down.valid`，并读取 `down.ready`。九位数据包和有效信号一起送往下游，就绪信号沿相反方向返回上游。
 
-### 访问
+在外部电路的采样沿，`ready` 和 `valid` 同时为高就完成一次传输。接收端拉低 `down.ready` 时，发送端会通过这条组合路径看到 `up.ready` 变低。发送端一旦给出有效数据，就要将 `valid` 保持为高，并让数据保持稳定，直到传输完成。`Forward` 没有存储，也不增加时钟周期。需要缓冲时，可参阅 `examples/std/stream.syl` 和 `examples/mvp/stream_buffer.syl`。
 
-使用点号访问字段：
+## 缺少枚举分支与数组越界
 
-```syl
-signal d: UInt<8> := pkt.data
-signal v: Bit := pkt.valid
-```
-
-### bundle 作为端口类型
-
-bundle 可以用作模块端口的类型：
+下面的单元遗漏了 `Phase` 的一个成员。请将它和前面的独热编码示例分开检查。
 
 ```syl
-cell ProcessPacket(
-    pkt_in: in Packet,
-    pkt_out: out Packet,
-) {
-    pkt_out.data := pkt_in.data + 1
-    pkt_out.last := pkt_in.last
-    pkt_out.valid := pkt_in.valid
-}
-```
-
-## enum
-
-`enum` 定义一组命名的值。它用于状态机、指令解码和模式选择。
-
-### 声明
-
-```syl
-enum State {
-    Idle,
-    Running,
-    Done,
+enum Phase {
+    Idle, Busy, Done
 }
 
-enum AluOp {
-    Add,
-    Sub,
-    Xor,
-    Or,
-}
-```
-
-枚举变体是名称，没有关联数据。
-
-### 使用
-
-```syl
-signal state: State := State.Idle
-
-signal next_state: State := match state {
-    State.Idle => State.Running,
-    State.Running => State.Done,
-    State.Done => State.Idle,
-}
-
-signal result: UInt<8> := match op {
-    AluOp.Add => a + b,
-    AluOp.Sub => a - b,
-    AluOp.Xor => a xor b,
-    AluOp.Or => a or b,
-}
-```
-
-引用枚举变体时必须使用限定名，例如 `State.Idle`。编译器从基础表达式确定变体所属的枚举类型，不支持和 Verilog 类似的裸变体名引用。
-
-### 匹配完整性检查
-
-`match` 表达式必须覆盖所有枚举变体：
-
-```syl
-signal next: State := match state {
-    State.Idle => State.Running,
-    State.Running => State.Done,
-    // 错误：缺少 State.Done 分支
-}
-```
-
-编译器检查匹配是否完整。缺少分支会导致编译错误。
-
-## 数组
-
-`[N] T` 包含 N 个类型为 T 的元素。N 在编译期确定。
-
-### 声明
-
-```syl
-signal arr: [4] UInt<8>          // 4 个 8 位无符号整数
-signal matrix: [16] [16] Bit     // 16x16 的 Bit 矩阵
-```
-
-### 访问
-
-使用索引访问数组元素：
-
-```syl
-signal first: UInt<8> := arr[0]
-signal second: UInt<8> := arr[1]
-arr[2] := 42
-```
-
-索引必须是编译期常量，或者在展开阶段可确定的表达式。
-
-### 遍历
-
-使用 `for` 在编译期展开遍历：
-
-```syl
-signal results: [4] UInt<8> := for i in 0..4 {
-    compute(inputs[i])
-}
-```
-
-`for` 循环在编译期展开，生成 4 份独立的 `compute` 实例。
-
-### 数组作为端口
-
-```syl
-cell Crossbar<W: Nat, N: Nat>(
-    inputs: in [N] UInt<W>,
-    sel: in UInt<8>,
-    output: out UInt<W>,
-) {
-    output := inputs[sel]
-}
-```
-
-数组端口在多通道设计中很有用。
-
-## 组合使用
-
-复合类型可以嵌套使用：
-
-```syl
-enum Color { Red, Green, Blue }
-
-bundle Pixel {
-    color: Color,
-    intensity: UInt<8>,
-}
-
-signal line: [64] Pixel
-signal first_pixel: Pixel := line[0]
-signal first_color: Color := first_pixel.color
-```
-
-## bundle 的布局控制
-
-Syl 默认按字段声明顺序排列 bundle 的位布局。可以通过属性控制布局：
-
-```syl
-@layout(packed)
-bundle PackedWord<W: Nat> {
-    data: UInt<W>,
-    last: Bit,
-}
-```
-
-`@layout(packed)` 确保字段在内存中连续排列，没有填充位。这对于需要精确控制位布局的协议接口很有用。
-
-## 使用模式：状态机
-
-状态机是 enum 和 bundle 配合使用的常见场景：
-
-```syl
-enum State {
-    Idle,
-    Read,
-    Write,
-    Error,
-}
-
-bundle Control {
-    state: State,
-    addr: UInt<16>,
-    data: UInt<8>,
-}
-
-cell SimpleFSM(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    start: in Bit,
-    done: out Bit,
-) {
-    reg ctrl: Control
-    signal next_state: State := match ctrl.state {
-        State.Idle =>
-            select { start => State.Read, default => State.Idle },
-        State.Read => State.Write,
-        State.Write => State.Done,
-        State.Done => State.Idle,
-    }
-    next ctrl.state := next_state
-    done := ctrl.state == State.Done
-}
-```
-
-## 使用模式：寄存 bundle
-
-bundle 可以整体存到寄存器中：
-
-```syl
-bundle Channel {
-    data: UInt<8>,
-    valid: Bit,
-}
-
-cell ChannelReg(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    in_ch: in Channel,
-    out_ch: out Channel,
-) {
-    reg saved: Channel reset(rst, Channel { data: 0, valid: 0 })
-
-    next saved := in_ch
-    out_ch := saved
-}
-```
-
-整个 bundle 作为寄存器值，所有字段同时更新。
-
-## 使用模式：流数据包
-
-```syl
-bundle Packet<W: Nat> {
-    data: UInt<W>,
-    last: Bit,
-}
-
-interface Stream<T> {
-    payload: T
-    valid: Bit
-    ready: Bit
-
-    view source {
-        out payload
-        out valid
-        in ready
-    }
-
-    view sink {
-        in payload
-        in valid
-        out ready
+cell Incomplete(phase: in Phase) -> active: Bit {
+    active := match phase {
+        .Idle => 0,
+        .Busy => 1,
     }
 }
+```
 
-cell PacketBuffer<W: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    in_stream: in Stream<Packet<W>>.sink,
-    out_stream: out Stream<Packet<W>>.source,
-) {
-    // 处理 Packet 数据
-    out_stream.payload.data := in_stream.payload.data + 1
-    out_stream.payload.last := in_stream.payload.last
-    out_stream.valid := in_stream.valid
-    in_stream.ready := out_stream.ready
+第 6 行第 21 列的 `E_MIDDLE_INVALID_MATCH` 会给出提示 `invalid match: non-exhaustive match on Phase missing .Done`。在 Busy 分支之后添加 `.Done => 0,`，再运行 `sylc check example.syl`。逐个列出成员的好处是，将来新增枚举成员时，检查器还能提示缺少分支。若所有其余情况都应返回同一个值，也可以写 `_ => 0,`。
+
+下一个示例使用常量下标，编译器根据声明就能判断是否越界。
+
+```syl
+cell PastEnd(x: in [4] UInt<8>) -> data: UInt<8> {
+    data := x[4]
 }
 ```
 
-`Packet<W>` 作为 `Stream` 接口的负载类型，展示复合类型和接口的配合使用。
+第 2 行第 5 列的赋值触发 `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`，详细信息为 `part(x,4,8) is outside the bounds of x`。数组声明中的 4 是元素个数，所以最后一个有效下标是 3。把赋值右侧改为 `x[3]` 后重新检查即可。
 
-## 常见错误
+## 检查聚合类型定义
 
-### 未覆盖的枚举分支
+构造值时，`E_MIDDLE_MISSING_AGGREGATE_FIELD` 指出遗漏的字段，`E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` 则表示声明中找不到这个名称。还要核对各字段的类型。例如，需要 `UInt<8>` 的位置传入了硬件 `Bit`，就会触发 `E_MIDDLE_TYPE_MISMATCH`。
 
-```syl
-signal next: State := match state {
-    .Idle => .Running,
-    // 缺少 .Running 和 .Done
-}
-```
+一个类型若按值包含自身，就无法确定有限的大小。除了检查字段是否直接使用了外层类型，还要检查经过其他字段的间接循环。相关诊断为 `E_MIDDLE_RECURSIVE_STRUCT` 和 `E_MIDDLE_RECURSIVE_BUNDLE`。
 
-编译器报告匹配不完整。需要添加所有分支，或添加 `default` 分支。
+运行 `sylc explain E_MIDDLE_INVALID_MATCH` 或 `sylc explain E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` 可查看修正示例。要了解当前编译器为哪些诊断提供了说明，可在 `sylc capabilities --json` 的输出中查找 `diagnostics.explainable_codes`。
 
-### 数组越界
+## 相关参考
 
-```syl
-signal arr: [4] UInt<8>
-signal x: UInt<8> := arr[4]    // 错误：索引超出范围 0-3
-```
-
-数组索引必须小于数组长度。编译器检查编译期可见的越界索引。
-
-### bundle 字段类型不匹配
-
-```syl
-bundle Pair { left: UInt<8>, right: UInt<8> }
-signal p: Pair := Pair { left: 42, right: 1 }    // 正确
-
-bundle Wide { value: UInt<16> }
-# signal p: Pair := Pair { left: 42, right: Wide { value: 1 } }  // 错误：类型不匹配
-```
-
-构造 bundle 时每个字段的类型必须匹配声明。
-
-### 递归类型定义（`E_MIDDLE_RECURSIVE_STRUCT` / `E_MIDDLE_RECURSIVE_BUNDLE`）
-
-`struct` 和 `bundle` 不允许直接或间接包含自身，因为硬件信号必须具有有限的静态位宽。编译器在语义检查阶段会检测声明循环，并分别报告 `E_MIDDLE_RECURSIVE_STRUCT` 或 `E_MIDDLE_RECURSIVE_BUNDLE` 错误。
+类型转换见[内建类型与原语](/zh/docs/reference/builtins)，端口方向见[接口与视图](/zh/docs/reference/interfaces-and-views)，流接口辅助函数见[标准库协议与数据通路](/zh/docs/reference/standard-library-protocols)。[聚合完整性](/zh/docs/explanation/aggregate-completeness)与[边界与索引](/zh/docs/explanation/bounds-and-indexing)解释静态检查的依据，[受检有限状态机](/zh/docs/how-to/state-machines)介绍更复杂的控制器如何描述状态转移。

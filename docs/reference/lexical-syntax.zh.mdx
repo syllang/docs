@@ -1,123 +1,131 @@
 ---
-title: 词法语法
-description: Syl 的 Token 定义和词法规则。
+title: 词法规则
+description: Syl 的源码编码、标识符、关键字、文档注释、字面量、运算符和分隔符。
 ---
 
-# 词法语法
+# 词法规则
 
-本文定义 Syl 的词法规则。它服务于编译器实现者和需要精确理解语言的用户。
+Syl 把 UTF-8 源码切分成词法单元，包括名称、关键字、字面量、运算符和分隔符。例如，词法分析器能识别十进制整数 `256`。等检查器确定目标类型是 `UInt<8>` 后，才会发现这个数超出了表示范围。区分出错的阶段，有助于判断该改字面量的写法，还是调整电路中的位宽。
 
----
+本文对应预览版本 `4efc96d`。词法单元定义在 `crates/syl_syntax/src/token.rs` 中，名称、数字与字符串的扫描规则见 `crates/syl_syntax/src/lexer/scanner.rs`。
 
-## 字符集
+## 读懂掩码并修复词法错误
 
-Syl 源代码使用 UTF-8 编码。有效字符包括：
+以下五个代码块分别是独立示例。每次取一个代码块，单独保存为空目录中的 `example.syl`。执行 `sylc check example.syl` 查看终端诊断，或使用 `sylc --diagnostics-format json check example.syl` 获取结构化结果。JSON 中的 `location.start_line` 和 `location.start_column` 分别表示起始行号和列号，都从 1 开始。检查通过时，默认模式没有输出，JSON 模式则返回空的 `diagnostics` 数组。
 
-- ASCII 字母：`a-z`、`A-Z`
-- 数字：`0-9`
-- 下划线：`_`
-- 运算符和分隔符：`+ - * / % = ! < > & | ^ ~ . , : ; ( ) [ ] { } @ #`
-- 空白：空格、制表符、换行符
+对通过检查的示例，运行 `sylc fmt --check example.syl` 可以在不改动文件的情况下检查排版。运行 `sylc emit example.syl` 会将 SystemVerilog 写到标准输出，便于对照源码中的常量和运算符在 RTL 中的写法。
 
-注释使用 `//` 开头，直到行尾。
+`MaskByte` 用十进制表示移位量，用二进制和十六进制表示掩码，还用到了一个八进制常量。前两行分别是文件和声明的文档注释。
 
-## 关键字
-
-Syl 的关键字列表。关键字不能用作标识符。
-
-```
-cell  extern  fn  map  const  let  var  signal  reg
-in  out  inout  next  place  return
-if  else  for  while
-select  priority  unique  match
-enum  bundle  interface  view
-use  package
-true  false
-and  or  not  xor  eq
-Domain  Nat  Bool  Bit  Clock  Reset
-compile_error
+```syl
+//! Byte masks.
+/// Move bits 4 through 1 into the low nibble and set bit 7.
+cell MaskByte(data_in: in UInt<8>) -> masked: UInt<8> {
+    const SHIFT: nat = 1
+    signal low: UInt<8> := 0b0000_1111
+    signal high: UInt<8> := 0xF0
+    masked := ((data_in >> SHIFT) and low) or (0o200 and high)
+}
 ```
 
-## 标识符
+右移一位后，输入的第 `4` 至 `1` 位落在输出的低四位。与低位掩码做按位与，得到的结果只保留这四位。八进制 `0o200` 只有第 `7` 位为 1，因此第二项将输出的最高位置为 1，第 `6` 至 `4` 位仍为 0。例如输入 `0xB6`，右移得到 `0x5B`，取低四位得到 `0x0B`，最终结果是 `0x8B`。在生成的 RTL 中可以找到十进制常量 `15`、`240` 和 `128`。
 
-标识符以字母或下划线开头，后跟字母、数字或下划线。
+下面两版 `Nibble` 各有一处不同的错误。第一版用单个 `&` 表示按位与。
 
-```
-counter  data_in  FIFO  _internal  Stream_8
-```
-
-标识符区分大小写。`counter` 和 `Counter` 是不同的标识符。
-
-## 字面量
-
-### 整数字面量
-
-```
-42       // 十进制
-0xFF     // 十六进制
-0b1010   // 二进制
+```syl
+cell Nibble(x: in UInt<8>) -> y: UInt<8> {
+    y := x & 0x0F
+}
 ```
 
-整数字面量可以是十进制、十六进制或二进制。数字中可以使用下划线分隔：`1_000_000`。
+`sylc check example.syl` 在 `2:12` 报出 `E_SYNTAX_UNEXPECTED_CHARACTER`，位置正是 `&`。这类硬件掩码运算应写作 `and`。即使换成词法分析器能识别的 `&&`，这里的硬件表达式仍会报错。
 
-### 布尔字面量
+第二版使用了正确的运算符，但在十六进制前缀后面多写了一个下划线。
 
-```
-true    false
-```
-
-### 字符串字面量
-
-```
-"hello"   "data"
+```syl
+cell Nibble(x: in UInt<8>) -> y: UInt<8> {
+    y := x and 0x_0F
+}
 ```
 
-字符串用于编译期诊断信息。
+扫描器会先读完整个 `0x_0F`，再检查分隔符的位置。因此 `2:16` 处的 `E_SYNTAX_INTEGER_LITERAL` 覆盖整个字面量。下划线两侧都要有当前进制的有效数字。
 
-## 运算符
+让十六进制数字紧跟 `0x`，即可得到能通过检查的版本。
 
-### 硬件运算符
-
-```
-and   or   xor   not   eq       // 逻辑/按位运算
-+     -    *     /     %        // 算术
-<<    >>                        // 移位
-==    !=    <    >    <=   >=   // 比较
-:=                               // 连续赋值
+```syl
+cell Nibble(x: in UInt<8>) -> y: UInt<8> {
+    y := x and 0x0F
+}
 ```
 
-### 编译期运算符
+输出 `y` 保留 `x` 的低四位，高四位清零。生成的赋值语句是 `assign y = (x & 15)`。这里的 `&` 是 SystemVerilog 的按位与运算符。写 Syl 源码时仍要用 `and`。
 
-```
-and   or   not                  // 逻辑运算
-+     -    *     /     %        // 算术
-<<                              // 移位
-==    !=    <    >    <=   >=   // 比较
-```
+`CheckWidth` 演示了诊断字符串中的两种转义写法。
 
-## 分隔符
-
-```
-( )    // 分组和参数列表
-{ }    // 代码块
-[ ]    // 数组访问和泛型参数
-:      // 类型声明
-,      // 分隔
-.      // 字段访问和枚举变体
-;      // 语句结束（可选）
-->     // 返回值声明
-=>     // 选择/匹配分支
-:=     // 连续赋值
+```syl
+cell CheckWidth<N: nat = 8>() {
+    if N == 0 { compile_error("expected \"N\" > 0\ncheck width") }
+}
 ```
 
-## 注释
+转义双引号 `\"` 为消息中的字母 N 加上引号，`\n` 让后面的文字另起一行。`N` 默认为 `8`，条件 `N == 0` 不成立。生成的模块保留了这段条件检查，便于下游实例覆盖参数后继续检查。
 
-```
-// 这是单行注释
-```
+## 源码与注释
 
-Syl 只支持单行注释。
+标识符区分大小写，首字符只能是 ASCII 字母或下划线 `_`，后续字符可以是 ASCII 字母、数字和下划线。`count` 和 `Count` 是两个名称。自动生成名称时要注意一个特例。如果首字符是 `_`，第二个字符是 ASCII 数字，词法分析器就会尝试读取数字。因此 `_1state` 不合法，`_en`、`lane_1` 和 `__1state` 都是合法名称。`Café` 中的 `é` 不能用于标识符，注释和双引号字符串可以包含 Unicode 文本。
 
-## 空白
+空白字符按 Rust 的 `char::is_whitespace` 判断，包括空格、制表符、换行符和不间断空格。代码块的边界由花括号确定。缩进可以调整，但在多字符运算符内部插入空格可能改变分词结果。
 
-空白（空格、制表符、换行符）用于分隔 Token。Syl 不依赖缩进，但建议使用一致的缩进风格。
+单行注释以 `//` 开头，到行尾结束。无损词法分析器分别保留注释正文和行尾字符，使用 CRLF 的文件也一样。Syl 不支持 `/* */` 块注释。
+
+文件级文档注释用 `//!`，要写在文件的第一个语法符号之前。声明文档用 `///`，紧贴声明上方。连续几行文档注释会合并，紧随其后的普通 `//` 注释也能续写文档。若在 `///` 和声明之间留空行，或者在声明之后才写 `//!`，都会触发 `E_SYNTAX_DOC_COMMENT`。注释与声明的关联规则见 `crates/syl_syntax/src/parser/doc.rs`。
+
+## 关键字与名称
+
+扫描器识别以下关键字，拼写均为小写。
+
+声明与存储使用 `use`、`const`、`fn`、`enum`、`struct`、`bundle`、`interface`、`view`、`map`、`cell`、`extern`、`signal` 和 `reg`。
+
+绑定、控制流与实例化使用 `let`、`var`、`this`、`return`、`for`、`while`、`if`、`else`、`match`、`select`、`priority`、`unique`、`place`、`inplace` 和 `next`。
+
+端口方向为 `in`、`out` 和 `inout`。用单词表示的运算符包括 `and`、`or`、`not`、`xor` 和 `eq`。
+
+`true` 和 `false` 会被识别为布尔字面量。语法分析器允许 `bundle` 和 `struct` 这两个关键字出现在 `use` 路径中，例如 `use std.bundle.ReadyValid`。`package` 是普通标识符，写成 `package` 声明会解析失败。
+
+`Bit`、`Domain`、`Clock`、`Reset`、`nat`、`int` 和 `bool` 都是标识符，编译器根据上下文解析其含义。内置类型名的大小写必须准确。在没有另行定义的情况下，`Nat` 和 `Bool` 都会被判为未知类型。语法分析器还会识别存储器声明中的 `mem` 和寄存器声明后的 `reset`。在表达式位置，`compile_error` 会被解析为 `compile_error(message)` 形式的调用。
+
+## 字面量与运算符
+
+整数词法单元容纳的无符号数值范围是 0 到 `2^128 - 1`。负整数 `-0x80` 由负号和数值 `0x80` 两个词法单元组成。二进制、八进制和十六进制前缀的字母都可以大写或小写，例如 `0B1010`、`0O12` 和 `0x0A` 都等于十进制的 `10`。
+
+两个有效数字之间可以用一个下划线分隔，例如 `1_000_000`。`0x` 缺少数字，`1__0` 有连续的分隔符，`1_` 以分隔符结尾，`0o89` 含有非法的八进制数字，都会触发 `E_SYNTAX_INTEGER_LITERAL`。带类型后缀的 `42u8`、科学计数法 `1e3` 以及超过 128 位上限的数值也会触发该诊断。Syl 不支持浮点字面量和 Verilog 风格的带位宽字面量。
+
+即使能正确分词，整数仍可能超出目标类型的表示范围。无符号类型 `UInt<8>` 可以表示 `0` 到 `255`。用 `256` 驱动它会触发 `E_MIDDLE_LITERAL_OUT_OF_RANGE`。编译期的 `nat` 类型最多容纳 64 位数值。
+
+双引号字符串中的 `\n`、`\t`、`\"` 和 `\\` 分别表示换行、制表符、双引号和反斜线。字符串内部也可以直接换行。不支持的转义序列会触发 `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE`，缺少闭合引号会触发 `E_SYNTAX_UNTERMINATED_STRING`。若后续几行也出现解析错误，先修复字符串再检查。
+
+算术运算符有 `+`、`-`、`*`、`/` 和 `%`。比较运算符有 `==`、`!=`、`<`、`<=`、`>` 和 `>=`。硬件相等比较还可写成 `eq`。按位运算使用 `and`、`or`、`xor` 和 `not`。在注释与字符串之外，单独出现的 `&`、`|`、`^`、`~` 和 `#` 会导致词法错误。
+
+布尔表达式可以使用 `!`、`&&` 和 `||`，例如 `true && !false`。把这些运算符用于硬件值时会触发 `E_MIDDLE_SOFTWARE_OP_IN_HARDWARE`。`bool` 表示逻辑命题。要驱动高电平的 `Bit`，请写 `1`。
+
+扫描器直接识别左移运算符 `<<`。`crates/syl_syntax/src/parser/expr.rs` 中的表达式解析器会把紧邻的 `>` 合并为右移运算符 `>>` 或 `>>>`。用空格分开的 `> >` 不能表示右移。在 `Stream<UInt<8>>` 中，两个右尖括号分别结束内外两层泛型实参列表。
+
+## 分隔符速查
+
+同一个分隔符在不同位置可能有不同含义。例如，方括号写在类型前面表示数组长度，写在值后面表示索引或切片。
+
+| 符号 | 用途 | 示例 |
+| --- | --- | --- |
+| `()` 和 `{}` | 圆括号用于参数、实参和表达式分组，花括号用于代码块和聚合字段 | `choose(which, parts)` |
+| `[]` 和 `<>` | 数组长度、索引、切片和泛型实参 | `[4] UInt<8>`、`x[7:4]` |
+| `.` 和 `..` | 路径或字段访问，以及不含上界的区间 | `src.data`、`0..LANES` |
+| `:` 和 `,` | 类型标注、具名实参和列表分隔 | `x: in Bit`、`x: words[i]` |
+| `=` 和 `:=` | 局部绑定与硬件驱动 | `let v = x`、`y := v` |
+| `->` 和 `=>` | 结果绑定与选择分支 | `-> y: Bit`、`default => saved` |
+| `;` 和 `@` | 语句终止符与属性标记 | `return;`、`@layout(packed)` |
+
+## 相关参考
+
+运算符优先级见[语法](/zh/docs/reference/grammar)。[语法与抽象语法树](/zh/docs/explanation/syntax-ast)介绍了 `crates/syl_syntax/src/lexer/lossless.rs` 怎样保留空白与注释。[基本类型](/zh/docs/reference/basic-types)和[硬件语义](/zh/docs/reference/hardware-semantics)介绍了数值范围及硬件运算符。
+
+查阅[诊断索引](/zh/docs/reference/diagnostics)时，运行 `sylc capabilities --json` 可从 `diagnostics.explainable_codes` 找到编译器提供内置解释的诊断代码。例如，`sylc explain E_MIDDLE_LITERAL_OUT_OF_RANGE` 会给出目标位宽不足的示例。
