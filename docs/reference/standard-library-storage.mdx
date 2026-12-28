@@ -14,16 +14,16 @@ Synchronous FWFT FIFOs, dual-clock asynchronous FIFOs, `Stream<T>` wrappers, and
 ### Declarations
 
 - **`fn clog2(x: nat) -> nat`**: Compile-time bit-width helper computing the width needed for `x - 1` (lowers to SystemVerilog `$clog2` for symbolic parameters).
-- **`cell CheckSyncFifo<DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4>() -> last_addr: UInt<ADDR_W>`**: Generates no hardware. Checks `DEPTH >= 1`, `ADDR_W >= 1 && ADDR_W >= clog2(DEPTH)`, and `CNT_W >= 1 && CNT_W >= clog2(DEPTH + 1)`, returning `DEPTH - 1`.
-- **`cell CheckAsyncFifo<DEPTH: nat = 8, ADDR_W: nat = 3>()`**: Generates no hardware. Checks `ADDR_W >= 1` and `DEPTH == 2^ADDR_W`.
-- **`cell SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, push: in Bit, pop: in Bit, wdata: in T, rdata: out T, full: out Bit, empty: out Bit, count: out UInt<CNT_W>)`**: Synchronous first-word fall-through (FWFT) FIFO.
-- **`cell StreamSyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`**: `Stream<T>` wrapper around `SyncFifo` (`up.ready := not full and not rst`, `down.valid := not empty and not rst`).
-- **`cell AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, push: in Bit, wdata: in T, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>, pop: in Bit, full: out Bit, empty: out Bit, rdata: out T)`**: Dual-clock asynchronous FIFO using Gray-coded pointers and `DualClockSdpRam`.
-- **`cell StreamAsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, up: in Stream<T>.sink, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>) -> down: Stream<T>.source`**: `Stream<T>` wrapper around `AsyncFifo` (`up.ready := not full and not wrst`, `down.valid := not empty and not rrst`).
+- **`cell CheckSyncFifo<DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1>() -> last_addr: UInt<ADDR_W>`**: Generates no hardware. Checks `DEPTH >= 1`, `ADDR_W >= 1 && ADDR_W >= clog2(DEPTH)`, and `CNT_W >= 1 && CNT_W >= clog2(DEPTH + 1)`, returning `DEPTH - 1`.
+- **`cell CheckAsyncFifo<DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH))>()`**: Generates no hardware. Checks `ADDR_W >= 1` and `DEPTH == 2^ADDR_W`.
+- **`cell SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, push: in Bit, pop: in Bit, wdata: in T, rdata: out T, full: out Bit, empty: out Bit, count: out UInt<CNT_W>)`**: Synchronous first-word fall-through (FWFT) FIFO.
+- **`cell StreamSyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`**: `Stream<T>` wrapper around `SyncFifo` (`up.ready := not full and not rst`, `down.valid := not empty and not rst`).
+- **`cell AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, push: in Bit, wdata: in T, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>, pop: in Bit, full: out Bit, empty: out Bit, rdata: out T)`**: Dual-clock asynchronous FIFO using Gray-coded pointers and `DualClockSdpRam`.
+- **`cell StreamAsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, up: in Stream<T>.sink, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>) -> down: Stream<T>.source`**: `Stream<T>` wrapper around `AsyncFifo` (`up.ready := not full and not wrst`, `down.valid := not empty and not rrst`).
 
 ### Contract & Limits
 
-- **Parameter checks.** `SyncFifo` and `AsyncFifo` call `CheckSyncFifo` and `CheckAsyncFifo` internally. Both `sylc check` and `sylc emit` validate concrete dimensions automatically, including through `StreamSyncFifo` and `StreamAsyncFifo`. Invalid dimensions trigger `E_MIDDLE_COMPILE_ERROR`.
+- **Parameter checks.** `SyncFifo` and `AsyncFifo` call `CheckSyncFifo` and `CheckAsyncFifo` internally. Both `sylc check` and `sylc emit` validate concrete dimensions automatically, including through `StreamSyncFifo` and `StreamAsyncFifo`. Invalid dimensions trigger `E_MIDDLE_COMPILE_ERROR`. At revision `4efc96d`, the address default never drops below one bit. The count formula `clog2(DEPTH / 2 + 1) + 1` represents the inclusive range from zero through a positive `DEPTH` without forming `DEPTH + 1`.
 - **`SyncFifo` rules**:
   - Supports single-entry (`DEPTH = 1`) and non-power-of-two depths. `ADDR_W` must fit `DEPTH - 1` and `CNT_W` must fit `DEPTH` (both positive). For six entries, use `<T, 6, 3, 3, D>`.
   - **FWFT and pre-edge occupancy**: Presents the oldest word on `rdata` before the clock edge (or `zero<T>()` when `empty`). Acceptance uses the pre-edge count: `full` blocks `push` even when `pop` is asserted simultaneously, and `empty` blocks `pop` even when `push` is asserted simultaneously. At intermediate occupancy (`0 < count < DEPTH`), simultaneous `push` and `pop` both succeed.
@@ -69,18 +69,18 @@ Synthesizable single-clock, dual-clock, distributed, and byte-masked RAM wrapper
 
 ### Declarations
 
-- **`cell SinglePortRam<T, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(clk: in Clock<D>, en: in Bit, we: in Bit, addr: in UInt<ADDR_W>, wdata: in T) -> rdata: T`**: Single-port synchronous RAM. `en = 0` holds both `rdata` and storage; writes (`en = 1, we = 1`) also hold `rdata`.
-- **`cell SimpleDualPortRam<T, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`**: Independent synchronous write and synchronous read ports in domain `D`.
-- **`cell DistributedRam<T, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, raddr: in UInt<ADDR_W>) -> rdata: T`**: Synchronous write with combinational read (`rdata := storage[raddr]`).
-- **`@cdc_sync(wdata, rdata, rclk) cell DualClockSdpRam<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, rclk: in Clock<R_DOM>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`**: Dual-clock simple dual-port RAM with synchronous write on `wclk` and synchronous read on `rclk`.
-- **`cell ByteMaskedRam<LANES: nat = 4, DEPTH: nat = 16, ADDR_W: nat = 4, D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in [LANES] UInt<8>, wmask: in UInt<LANES>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: [LANES] UInt<8>`**: Simple dual-port RAM with per-byte write enables.
+- **`cell SinglePortRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, en: in Bit, we: in Bit, addr: in UInt<ADDR_W>, wdata: in T) -> rdata: T`**: Single-port synchronous RAM. `en = 0` holds both `rdata` and storage; writes (`en = 1, we = 1`) also hold `rdata`.
+- **`cell SimpleDualPortRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`**: Independent synchronous write and synchronous read ports in domain `D`.
+- **`cell DistributedRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, raddr: in UInt<ADDR_W>) -> rdata: T`**: Synchronous write with combinational read (`rdata := storage[raddr]`).
+- **`@cdc_sync(wdata, rdata, rclk) cell DualClockSdpRam<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, rclk: in Clock<R_DOM>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`**: Dual-clock simple dual-port RAM with synchronous write on `wclk` and synchronous read on `rclk`.
+- **`cell ByteMaskedRam<LANES: nat = 4, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in [LANES] UInt<8>, wmask: in UInt<LANES>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: [LANES] UInt<8>`**: Simple dual-port RAM with per-byte write enables.
 - **Helper cells**:
   - `cell MergeBytes<LANES: nat>(wmask: in UInt<LANES>, wdata: in [LANES] UInt<8>, prev: in [LANES] UInt<8>) -> merged: [LANES] UInt<8>`
   - `cell ByteLane(en: in Bit, data: in UInt<8>, old: in UInt<8>, y: out UInt<8>)`
 
 ### Contract & Memory Inference Limits
 
-- **Initialization & addressing**: RAM contents and synchronous read outputs are **uninitialized**. Read only addresses previously written, and keep all addresses in range (`DEPTH` must fit within the `ADDR_W`-bit address space; `std.mem` does not add compile-time guards for `DEPTH` vs `ADDR_W`).
+- RAM contents and synchronous read outputs start uninitialized. Read only addresses written earlier. `CheckRamGeometry` checks positive depth and an address width of at least `max(1, clog2(DEPTH))` for these wrappers. The caller must still keep each address below `DEPTH`, particularly for depths that are not powers of two.
 - **Collisions**:
   - In `SimpleDualPortRam`, a same-address read and write returns the old word in simulation (read-before-write); physical collision behavior depends on the target technology.
   - In `DualClockSdpRam`, the caller must prevent concurrent access to the same word across unrelated clocks. Only the synchronous read port transfers data into `R_DOM`.
@@ -149,12 +149,12 @@ Edge detectors and a retriggerable pulse stretcher.
 - **`cell RisingEdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, rising: out Bit)`**: Asserts `rising` for one cycle on a `0 -> 1` transition (`level and not previous`).
 - **`cell FallingEdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, falling: out Bit)`**: Asserts `falling` for one cycle on a `1 -> 0` transition (`previous and not level`).
 - **`cell EdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, rising: out Bit, falling: out Bit, any_edge: out Bit)`**: Drives `rising`, `falling`, and `any_edge` (`level xor previous`).
-- **`cell PulseStretcher<CYCLES: nat = 4, CNT_W: nat = 3, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, trigger: in Bit) -> pulse: Bit`**: Loads a `CNT_W`-bit down-counter with `CYCLES` whenever `trigger` is high and drives `pulse := not (remaining eq 0)`.
+- **`cell PulseStretcher<CYCLES: nat = 4, CNT_W: nat = clog2(CYCLES / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, trigger: in Bit) -> pulse: Bit`**: Loads a `CNT_W`-bit down-counter with `CYCLES` whenever `trigger` is high and drives `pulse := not (remaining eq 0)`.
 
 ### Contract & Limits
 
 - In the edge detectors, `previous` resets to `0` on `rst`; if `level` is already `1` on the first cycle after reset, `rising` asserts for that cycle.
-- In `PulseStretcher`, `CYCLES` must be positive and representable in `CNT_W` bits (not checked with `compile_error` inside the cell). Because `remaining` is registered, `pulse` goes high on the cycle following a high `trigger` and retriggers whenever `trigger` is asserted again.
+- `PulseStretcher` checks `CYCLES >= 1` and rejects a counter too narrow to represent `CYCLES`. A trigger reloads the counter on the active edge. The registered output stays high for the selected number of cycles and another trigger reloads the full interval.
 
 ---
 

@@ -5,7 +5,7 @@ description: 查阅 Syl 标准库的泛型数据流、流水线、仲裁器和�
 
 # 标准库
 
-Syl 标准库（`std.*`）包含 14 个纯源码模块，共提供 51 个公开 `cell`（含 `std.fifo` 中的 2 个编译期检查 `cell` 以及 `std.vendor` 中的 2 个 `extern cell`）、4 个 `interface`、2 个 `bundle`、10 个 `map` 以及 1 个编译期函数 `fn`。所有声明均通过与用户自定义 Syl 代码完全相同的编译器规则进行检查和展开。
+`4efc96d` 版本的 `std.*` 库使用和用户电路相同的 Syl 语言。[声明索引](/zh/docs/how-to/standard-library) 列出了全部 24 个模块。本页介绍流、流水级、仲裁器和总线。
 
 ## 导入方式、查找规则与泛型负载
 
@@ -35,10 +35,14 @@ use std.skid.SkidBuffer
 | `std.logic` | 组合位运算与字运算辅助 `map` |
 | `std.assert` | 纯源码流观测与厂商断言边界辅助单元 |
 | `std.vendor` | 面向可信不透明摘要的外部黑盒 `extern cell` 声明 |
+| `std.axi` | 单 ID AXI4 接口与 AXI4-Lite 控制桥 |
+| `std.contract` 及其四个子模块 | 流、仲裁、FIFO、AXI4-Lite 和流水线监测 |
+| `std.fixed` | 有符号与无符号定点类型、运算和缩放 |
+| `std.uart`、`std.spi`、`std.i2c` | UART 发送器、SPI 和 I²C 控制器 |
 
 ---
 
-关于缓冲、存储、跨时钟域和辅助模块，请参阅[标准库的下半部分](/zh/docs/reference/standard-library-storage)。
+关于缓冲、存储、跨时钟域和辅助模块，请参阅[标准库的下半部分](/zh/docs/reference/standard-library-storage)。 其他模块请参阅[协议与数据通路](/zh/docs/reference/standard-library-protocols)。
 
 ## 1. `std.stream`
 
@@ -136,10 +140,12 @@ cell ByteSkid<D: Domain>(
 ### 契约与限制
 
 - **`stage_link` 参数顺序**：严格为 `<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>`。
-  - `COLLAPSE_BUBBLE = true`（默认）：`accept_up := down.ready or not valid_reg`，允许气泡折叠；设为 `false` 时 `accept_up := down.ready`。
+  - 默认的 `COLLAPSE_BUBBLE = true` 对应 `accept_up := not valid_reg or (down.ready and not down.cancel)`。设为 `false` 时使用 `down.ready and not (down.cancel and valid_reg)`。
   - `HOLD_PAYLOAD = true`：仅在 `up.valid and accept_up` 时更新 `payload_reg`，气泡期间保持上次有效负载；设为 `false`（默认）时只要 `accept_up` 为高即更新 `payload_reg`。
-  - `down.cancel` 优先于 `accept_up`，会将 `valid_reg` 清零。
-- **组合路径**：`stage_link` 寄存了 `down.valid` 与 `down.payload`，但 `up.ready`（即 `accept_up`）仍组合依赖于 `down.ready`，`up.cancel`（`down.cancel and not valid_reg`）仍组合依赖于 `down.cancel`。`std.pipeline` 中的其余 `cell` 均为纯组合逻辑。
+  - 下游取消会清除当前数据。若槽位已有数据，即使 `down.ready` 有效，该边沿也不会接收替换项。若槽位为空，取消信号会通过 `up.cancel` 传给上游。
+- `stage_link` 的前向路径经过寄存，`up.ready` 与 `up.cancel` 仍可能通过组合逻辑响应下游控制。`direct_link`、`map_stage`、`halt_link` 和 `drop_link` 均为组合单元。
+- `DelayStage` 实现一拍寄存。`Delay<T, LATENCY, D>` 将这些单元串联，按实际推进的边沿数计时。即使处于停顿，清空也会使待传输数据失效。仅在未清空且流水线推进的边沿采样。
+- `ElasticDelay<T, LATENCY, D>` 通过两端的 `Stage<T>` 接收和送出数据。第 `n` 个边沿接收的数据最早在第 `n + LATENCY` 个边沿传出。停顿会冻结入口和内部推进，已在出口等待的数据仍可被接收或取消。两种延迟单元都要求 `LATENCY >= 1`，默认值为一。
 
 ### 示例
 

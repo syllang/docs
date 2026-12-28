@@ -102,7 +102,9 @@ tour('how-to/sylc', [
   const starter = read(file);
   assert.match(starter, /next value := value \+ 1/);
   assert.match(read(join(cwd, 'syl.toml')), /name = "counter"[\s\S]+workspace_roots = \["src"\]/);
-  assert.deepEqual(read(join(cwd, '.gitignore')).trim().split('\n'), ['/build/', '/.syl/deps/', '*.vcd']);
+  assert.deepEqual(read(join(cwd, '.gitignore')).trim().split('\n'), [
+    '/build/', '/.syl/deps/', '**/target/syl-formal/', '*.vcd',
+  ]);
   sylc(root, create, 'E_INIT');
   sylc(cwd, check);
   sylc(cwd, format);

@@ -3,7 +3,7 @@ title: Synthesizable RAM & FIFO
 description: Model synchronous and distributed memories, SyncFifo, and AsyncFifo in Syl using mem primitives, std.mem, and std.fifo with compile-time width checks.
 ---
 
-Declaring large buffers as register arrays forces every storage bit into flip-flops. Syl provides dedicated memory primitives (`mem`, `mem_write`, and `mem_read_sync`) together with standard library wrappers in `std.mem` and `std.fifo`. At `syllang/syl` revision `55f2fef`, `sylc` bundles `std.*` implicitly, so you can import these cells directly and validate depth and width constraints during `sylc check`.
+Declaring large buffers as register arrays forces every storage bit into flip-flops. Syl provides dedicated memory primitives (`mem`, `mem_write`, and `mem_read_sync`) together with standard library wrappers in `std.mem` and `std.fifo`. At `syllang/syl` revision `4efc96d`, `sylc` bundles `std.*` implicitly, so you can import these cells directly and validate depth and width constraints during `sylc check`.
 
 ## Memory Primitives and `std.mem` Topologies
 
@@ -13,13 +13,13 @@ The `std.mem` module provides five standard topologies. Each cell declares expli
 
 | Cell | Generic Signature | Read Timing | Key Target Assumption |
 | --- | --- | --- | --- |
-| `SinglePortRam` | `<T, DEPTH = 16, ADDR_W = 4, D: Domain>` | Synchronous | `en = 0` or `we = 1` holds `rdata` unchanged |
-| `SimpleDualPortRam` | `<T, DEPTH = 16, ADDR_W = 4, D: Domain>` | Synchronous | Same-address read/write returns old word in simulation while physical collision depends on target |
-| `DistributedRam` | `<T, DEPTH = 16, ADDR_W = 4, D: Domain>` | Combinational | Targets distributed RAM and first-word fall-through consumers |
-| `DualClockSdpRam` | `<T, DEPTH = 8, ADDR_W = 3, W_DOM: Domain, R_DOM: Domain>` | Synchronous | Caller must prevent concurrent same-word access across clocks |
-| `ByteMaskedRam` | `<LANES = 4, DEPTH = 16, ADDR_W = 4, D: Domain>` | Synchronous | Disabled lanes feed back previous bytes and Yosys folds muxes into byte write enables after flattening |
+| `SinglePortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | `en = 0` or `we = 1` holds `rdata` unchanged |
+| `SimpleDualPortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | Same-address read/write returns old word in simulation while physical collision depends on target |
+| `DistributedRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Combinational | Targets distributed RAM and first-word fall-through consumers |
+| `DualClockSdpRam` | `<T, DEPTH = 8, ADDR_W = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` | Synchronous | Caller must prevent concurrent same-word access across clocks |
+| `ByteMaskedRam` | `<LANES = 4, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | Disabled lanes feed back previous bytes and Yosys folds muxes into byte write enables after flattening |
 
-Two hardware rules apply to every raw `mem` array and `std.mem` wrapper. First, **uninitialized fields** remain undefined after reset because `mem` storage and synchronous read registers do not support bulk reset. Always write an address before reading it. Second, **address validity** requires `DEPTH` to fit within the `ADDR_W` address space, and callers must keep read and write indices below `DEPTH` whenever `DEPTH` is smaller than `2^ADDR_W`.
+Two hardware rules apply to every raw `mem` array and `std.mem` wrapper. First, **uninitialized fields** remain undefined after reset because `mem` storage and synchronous read registers do not support bulk reset. Always write an address before reading it. Second, **address validity** requires `DEPTH` to fit within the `ADDR_W` address space, and callers must keep read and write indices below `DEPTH` whenever `DEPTH` is smaller than `2^ADDR_W`. Each RAM wrapper checks the chosen depth and width with `CheckRamGeometry`. With depth six, the default three-bit port can still represent the out-of-range addresses six and seven.
 
 Save this minimal raw dual-port memory cell as `raw_sdp_ram.syl` to inspect the primitives directly.
 
@@ -131,7 +131,7 @@ Inside `std.mem.ByteMaskedRam`, disabled byte lanes feed back their previous val
 
 ## Synchronous FIFO with `std.fifo.SyncFifo`
 
-`std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>` provides a first-word fall-through (FWFT) single-clock queue. Its first generic argument `T` is a Syl type such as `UInt<16>`, and its depth supports single-entry and non-power-of-two sizes.
+`std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>` provides a first-word fall-through (FWFT) single-clock queue. Its first generic argument `T` is a Syl type such as `UInt<16>`, and its depth supports single-entry and non-power-of-two sizes.
 
 The `SyncFifo` inside `PacketQueue` calls `CheckSyncFifo` automatically. During elaboration, `sylc check` validates all three dimensions supplied to the instance.
 
@@ -195,7 +195,7 @@ Notice two details from the trace. On cycle 1, FWFT presents `0x1111` on `rdata`
 
 ## Asynchronous FIFO with `std.fifo.AsyncFifo`
 
-To pass words across unrelated clock domains `W_DOM` and `R_DOM`, use `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>` or its stream wrapper `std.fifo.StreamAsyncFifo`.
+To pass words across unrelated clock domains `W_DOM` and `R_DOM`, use `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` or its stream wrapper `std.fifo.StreamAsyncFifo`.
 
 An asynchronous FIFO needs `ADDR_W` of at least `1` and a depth of exactly `2^ADDR_W`. `AsyncFifo` checks these conditions automatically through `CheckAsyncFifo`. Save the following eight-entry queue as `async_fifo_top.syl`.
 

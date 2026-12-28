@@ -5,7 +5,7 @@ description: Look up generic streams, pipelines, arbiters and bus components in 
 
 # Standard Library
 
-The Syl standard library (`std.*`) consists of 14 source-only modules containing 51 public `cell`s (including 2 compile-time check cells in `std.fifo` and 2 `extern cell`s in `std.vendor`), 4 `interface`s, 2 `bundle`s, 10 `map`s, and 1 compile-time `fn`. All declarations are checked and elaborated through the same compiler rules as user-written Syl.
+The `std.*` library at revision `4efc96d` uses the same source language as the rest of your circuit. The [declaration index](/docs/how-to/standard-library) lists all 24 modules. Start here for streams, stages, arbiters, and buses.
 
 ## Imports, Discovery, and Generic Payloads
 
@@ -35,10 +35,14 @@ use std.skid.SkidBuffer
 | `std.logic` | Combinational bit and word helper maps |
 | `std.assert` | Source-only observation and vendor assertion wrappers |
 | `std.vendor` | `extern cell` black-box declarations for trusted opaque summaries |
+| `std.axi` | Single-ID AXI4 interface and AXI4-Lite control bridge |
+| `std.contract` and its four submodules | Stream, arbitration, FIFO, AXI4-Lite and pipeline monitors |
+| `std.fixed` | Signed and unsigned fixed-point types, arithmetic and rescaling |
+| `std.uart`, `std.spi`, `std.i2c` | UART transmitter, SPI and I²C controllers |
 
 ---
 
-For storage, clock crossings and utility modules, see [FIFOs, Storage and Clock Domains](/docs/reference/standard-library-storage).
+For storage, clock crossings and utility modules, see [FIFOs, Storage and Clock Domains](/docs/reference/standard-library-storage). For the remaining modules, see [Protocols and datapaths](/docs/reference/standard-library-protocols).
 
 ## 1. `std.stream`
 
@@ -136,10 +140,12 @@ Combinational and registered links connecting `Stage<T>` endpoints.
 ### Contract & Limits
 
 - **`stage_link` parameters**: Exact order is `<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>`.
-  - `COLLAPSE_BUBBLE = true` (default): `accept_up := down.ready or not valid_reg`, allowing bubbles to collapse. With `false`, `accept_up := down.ready`.
+  - With `COLLAPSE_BUBBLE = true`, the default, the stage uses `accept_up := not valid_reg or (down.ready and not down.cancel)`. With `false` it uses `down.ready and not (down.cancel and valid_reg)`.
   - `HOLD_PAYLOAD = true`: updates `payload_reg` only on `up.valid and accept_up`, preserving the last valid payload across bubbles. With `false` (default), updates `payload_reg` whenever `accept_up` is high.
-  - `down.cancel` has priority over `accept_up` and clears `valid_reg` to `0`.
-- **Combinational paths**: `stage_link` registers `down.valid` and `down.payload`, but `up.ready` (`accept_up`) still depends combinationally on `down.ready`, and `up.cancel` (`down.cancel and not valid_reg`) depends combinationally on `down.cancel`. All other cells in `std.pipeline` are purely combinational.
+  - A downstream cancellation clears the resident item. An occupied stage declines a replacement on that edge, even with `down.ready` high. An empty stage propagates `up.cancel` instead.
+- The forward path through `stage_link` is registered. Its `up.ready` and `up.cancel` can still respond combinationally to downstream control. `direct_link`, `map_stage`, `halt_link` and `drop_link` are combinational.
+- `DelayStage` is one registered step. `Delay<T, LATENCY, D>` composes these steps and counts advancing edges. A flush invalidates pending data even during a stall. Only sample on an advancing edge without a flush.
+- `ElasticDelay<T, LATENCY, D>` accepts and retires words through two `Stage<T>` endpoints. A word accepted at edge `n` can transfer at `n + LATENCY` or later. A stall freezes admission and internal motion. A pending output can still be accepted or cancelled. Both delay variants require `LATENCY >= 1` and default to one.
 
 ### Example
 

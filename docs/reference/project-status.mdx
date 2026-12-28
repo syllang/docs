@@ -1,108 +1,72 @@
 ---
 title: Project Status
-description: What Syl can do today, what is experimental, and what is not yet supported.
+description: What Syl can build, which repository checks exercise each workflow, and how to interpret their results.
 ---
 
 # Project Status
 
-## Verified Capabilities
+Use this page to assess a design against the Syl public preview at `syllang/syl` commit `4efc96d`. Start with the behavior you need to verify. For example, a scoreboard can check the order of two transfers, a protocol assertion can check stability during a stall, and a cover search can find a stall followed by a transfer. Each answers a different question.
 
-CI runs the architectural contract tests on every change.
+See the [Roadmap](/docs/reference/roadmap) to try all three on an 8-bit stream and the [CLI Reference](/docs/reference/cli) for command options.
 
-**End-to-end compilation pipeline.** From frontend to backend to Verilator smoke tests. The compiler handles module definitions, interface declarations, combinational logic, and sequential logic, emitting SystemVerilog that Verilator can parse.
+## Workflow, Evidence, and Boundary Matrix
 
-**Parameterized module instantiation and elaboration.** Modules can carry type and value parameters bound at instantiation. The compiler elaborates parameterized modules into concrete hardware instances.
+| Workflow | What you can check | Repository examples and tests |
+| --- | --- | --- |
+| Typed RTL | `sylc check` elaborates parameterized cells, checks types and drivers, and evaluates design guards such as `compile_error`. The logic suites exercise controllers, fixed-point arithmetic and pipelines. | `scripts/quality_gate.sh`, `checked_fsm_test`, `fixed_point_test`, `elastic_pipeline_test`, `fixed_pipeline_test` |
+| Local and AI-assisted development | `sylc fmt --check` checks formatting without rewriting files. `sylc capabilities --json` lists command contracts and explainable codes. Capture `--diagnostics-format json` on stderr and request guidance with `sylc explain CODE --json`. Source locations, when present, use zero-based UTF-8 byte offsets. | `examples/agent/diagnose.py`, `cli_test` |
+| Native simulation | A single `sylc sim` trace supports four-state values, `--stimulus`, `--vcd` and `--mem-init`. Use `--extern-model` to supply behavior and `--reference-model` to compare settled top outputs. Both run trusted host programs over JSON Lines v1. | `sim_workloads_test`, `model_examples_test`, `scripts/model_examples_test.py` |
+| Test plans | `sylc test` discovers `Test*` and `test_*` cells. Alternatively, `--plan` runs a version 1 JSON schedule with clocks, resets, seeded inputs, handshake waits, monitors, scoreboards and coverage thresholds. | `bench_test`, `plan_test`, `examples/verification/skid_test.json` |
+| Protocols | `StreamStable` checks that valid and payload hold through backpressure. `CheckedAxi4Lite` checks channel rules. `AxiLiteTarget` bridges AXI4-Lite to SimpleBus. The harnesses check specific interfaces and properties. | `protocol_test`, `tests/formal/stream_test.py`, `tests/formal/axi_lite_test.py`, `tests/formal/axi_dma_test.py` |
+| Formal verification | `sylc prove` checks assertions by k-induction or bounded model checking. `sylc cover` searches for a post-reset output or stream event. `sylc replay` checks eligible assertion counterexamples in native simulation. | `formal_test`, `examples/formal/checked_skid.syl` |
+| RTL and external IP | `sylc emit` generates SystemVerilog. `sylc import-sv` uses Verilator to specialize supported standalone modules from ordered `.v` or `.sv` inputs. `sylc build` and `sylc synth` accept the generated `--binding` metadata. Trusted summaries inform static analysis. Simulate the `extern cell` with a separate model. | `import_sv_test`, `build_test`, `build_image_test`, `synth_test` |
+| Hardware debugging | `sylc inspect` shows hierarchy, drivers, consumers, structural latency and clock crossings. Check `truncated` on bounded queries. `sylc trace` reads or compares VCDs, and the VS Code extension supports hardware navigation. | `examples/agent/diagnose.py`, `syl_lsp` tests, `editors/vscode` |
+| Registers and systems | `sylc csr` generates a SimpleBus cell, C, Rust and Markdown from a TOML register map. The DMA example separates AXI4-Lite control from AXI4 data. RV32IM tests exercise firmware, memory and peripherals. | `csr_test`, `examples/dma/axi_dma.syl`, `tests/rv32/rv32_differential_test.py`, `tests/rv32/soc_test.py` |
+| FPGA implementation | `sylc build` and `sylc synth` accept a supported `--board` configuration and emit `board.pcf` and `board.sdc`. `sylc synth --place-route` with an iCE40 board uses `nextpnr-ice40`. `sylc report` reads saved results. | `board_test`, `verilator_sim_test`, `scripts/check_icebreaker.sh` |
+| Dependencies and packaging | `sylc deps check --offline` checks the manifest, lock and local dependencies. `sylc deps fetch` retrieves missing locked Git snapshots. Review `syl.lock` changes after `sylc deps update`. | `scripts/package_toolchain.py`, `tests/toolchain_install_test.py` |
 
-**Name resolution and type checking.** The compiler resolves cross-file `use` imports, checks expression type consistency, and enforces port direction rules.
+## What Existing Repository Checks Establish
 
-**Constant evaluation.** Compile-time `fn` functions execute with conditionals and loops, and their results drive generic parameters and array sizes.
+The workflows under `.github/workflows` exercise different parts of the toolchain.
 
-**Driver analysis.** The compiler detects multiple-driver conflicts and missing drivers.
+- `ci.yml` checks the minimum supported Rust version across workspace targets and features, runs `scripts/quality_gate.sh` and checks commit formatting.
+- `hardware.yml` verifies downloaded CAD and LLVM archives on `ubuntu-24.04`, then runs `python3 scripts/hardware_gate.py --pinned`. The gate checks specified tool versions and rejects missing tools, failed commands, empty output and recognized skip reports.
+- `toolchain.yml` compares a normal package build with a second `--offline` build on each of `ubuntu-22.04`, `macos-15` and `windows-2022`. It compares archives, VSIX packages, manifests and checksums, then exercises an isolated installation and the packaged stdio language server.
 
-**Opaque summaries.** External modules can declare signatures via `extern cell`. Pre-compiled third-party components can describe internal behavior via injected summaries.
+To check local tool availability for one group, run `python3 scripts/hardware_gate.py --group formal --preflight`. Remove `--preflight` to run its tests. Omit `--group` to select all seven groups.
 
-**Layered diagnostics.** Diagnostics are grouped by phase (syntax, semantic, elaboration), and editors can consume structured diagnostics over LSP.
+| Group | What a passing run covers |
+| --- | --- |
+| `logic` | Native fixed-point, controller and pipeline tests |
+| `rtl` | External bindings, register generation, model comparisons, RTL builds and synthesis |
+| `protocol` | The `protocol_test` suite for protocol components and monitors |
+| `formal` | SymbiYosys checks with Yices and a separate Z3 stream harness with RTL cross-checks |
+| `dma` | AXI simulation workloads and selected safety properties checked with Yosys and ABC |
+| `board` | iCEBreaker tests, iCE40 routing and an image packed with `icepack` |
+| `rv32` | CPU and firmware tests, native and RTL simulation, and a separate ECP5 routing experiment with `nextpnr-ecp5` |
 
-**Incremental caching.** The compiler caches per-package semantic analysis results so incremental edits only recompile affected packages.
+The FPGA jobs exercise device models. Board bring-up still needs measurements on programmed hardware. The RV32IM firmware tests cover the included programs. ISA compliance requires a separate test suite.
 
-## Verified with Limitations
+## Explicit Boundaries for Design Sizing
 
-**Array types `[N] T`.** Supports indexing and compile-time `for` unrolling. Array sizes must be compile-time constants.
+- **Unknown values.** `--fail-on-x` checks top outputs after each step and assertion resets and enabled conditions at sampling edges. Other internal signals can still contain X or Z. `--strict-unique` catches multiple true guards in a unique selection. Keep direct stimuli, waveforms and host models separate from batch options. The optional `cpu-simd`, `cpu-jit` and `gpu-cuda` paths support two-state workloads on eligible designs and hosts.
+- **Replay.** `sylc test --plan` with `--replay FILE` writes concrete steps for `sylc sim --stimulus FILE`. When `replay.kind` is `plan_only`, rerun the plan with its seed to recover the verdict.
+- **Proof scope.** The formal flow requires one direct top-level input clock and allows at most one synchronous top-level reset. External cells, bidirectional ports, high impedance and `@mem_init_file` fall outside this flow. A `proved` result applies to the stated assertions under the model and assumptions. A `bounded` result covers only the chosen depth, including reset edges. A `covered` result shows reachability of one goal. A timeout or unknown result leaves the question open.
+- **Counterexamples.** Formal tools can choose concrete values for uninitialized storage that remains unknown in four-state simulation. Check `native_replay.status`. Only use `sylc replay --witness` when the run provides a replayable `counterexample.json`.
+- **Trace provenance.** A `verified` VCD digest matches the Syl source set, top and evaluated parameters. It says nothing about the stimulus or waveform contents. `sylc trace --source-map` validates a map against RTL regenerated in memory. Before following byte ranges, compare the actual generated file's SHA-256 digest with the reported digest.
 
-**Enumerations.** Supports `enum` declarations and `match` expressions. Enum variants do not carry associated data.
+### Diagnosing Different Results on the Same Design
 
-**Combinational maps.** `map` defines pure combinational functions supporting `select`, `match`, and arithmetic.
+**Check how the simulator received its inputs.** A plain `sylc sim` run with `--cycles 7` uses automatic inputs and counts the initial reset cycle among the seven. Native `sylc test` cells count `--cycles` after reset. Plans have their own clock and reset schedules. Compare the first active edge and the phase of each observation before attributing an apparent one-cycle shift to the RTL.
 
-**Register resets.** `reg` supports synchronous and asynchronous resets with configurable polarity via `reset(rst, value)`.
+With no direct trace or model, specifying `--backend cpu-ref` alone selects a deterministic batch of one. Look for `batch=1`, `seed` and `digest` in the output. To repeat a failing batch, save the complete command, selected backend and seed. `--replay-vcd` records a reference waveform for the first batch assertion failure. For a given hand-written input sequence, keep `--stimulus` and `--vcd` together and omit batch flags such as `--seed` and `--threads`. When using a model, `--model-timeout-ms` limits each request, including shutdown.
 
-## Currently Supported
+**Keep proof evidence for each configuration.** By default, `prove` and `cover` create fresh directories under `target/syl-formal`. Read `out_dir` from the JSON printed to stdout, or give `--out-dir` a new directory name for each run. Keep `design.sv`, `harness.sv`, `formal.sby` and `result.json` together. Compare the parameters, reset policy, stream assumptions and assertions before comparing verdicts. For a failed assertion, `native_replay.status` of `reproduced` identifies a checked native failure. If it reads `unavailable`, consult its message and the solver logs. A solver witness for a successful cover search serves a different purpose from an assertion counterexample.
 
-**Combinational logic.** Declare pure combinational functions with `map`, and conditional selection with `select` and `match`.
+## Versioned Labs and Reference Guides
 
-**Sequential logic.** Declare registers with `reg` and next-state transitions with `next`.
-
-**Module instantiation and wiring.** Instantiate modules with `place` and connect ports using named arguments.
-
-**Generic parameters.** Modules and functions support type parameters (such as `UInt<W>`) and value parameters (such as `W: Nat`).
-
-**Interfaces and views.** Group ports with `interface` and define directional perspectives with `view`.
-
-**Streaming interfaces.** The standard library provides `Stream` for valid-ready handshakes.
-
-**Pipeline stages.** The standard library provides `Stage` constructs for multi-stage pipelines.
-
-**SystemVerilog emission.** The compiler emits synthesizable SystemVerilog verified by Verilator smoke tests in CI.
-
-**Clocked messages.** `log` and formatted `assert` sample pre-commit values on a rising edge in both native simulation and emitted SystemVerilog. [Built-in statements](/docs/reference/builtins)
-
-**Native simulation.** `sylc sim` runs four-state reference traces and deterministic two-state workloads. Cranelift `cpu-jit` compiles single trajectories to host machine code. CPU SIMD can run across trajectories or independent homogeneous instances within one trajectory. CUDA supports batch and family mapping. The reference backend replays the earliest failure with logs, its formatted assertion and an optional hierarchical VCD. [Run native simulations](/docs/how-to/native-simulation)
-
-## Experimental
-
-**Enumerations.** `enum` declarations define named state sets for state machines and instruction decoding.
-
-**Array types.** `[N] T` declares an `N`-element array with indexing and `for` unrolling.
-
-**Compile-time evaluation.** `fn` executes at compile time to compute constants with conditionals and loops.
-
-## Not Yet Supported
-
-**Black-box IP workflows.** `extern cell` declares external module signatures, though full vendor IP import workflows are still evolving.
-
-**Formal verification interfaces.** Clocked assertions support simulation. A complete formal property and coverage workflow remains open.
-
-**High-level synthesis (HLS).** Syl is an RTL hardware description language, not a C-to-RTL synthesis tool.
-
-## Standard Library Status
-
-The standard library currently includes 13 `std.*` modules:
-
-| Package | Contents |
-|---------|----------|
-| `std.stream` | `Stream` interface and valid-ready handshake helpers |
-| `std.stage` | Pipeline stages: `stage_from_stream`, `stage_to_stream`, `stage_link`, `halt_link`, `drop_link` |
-| `std.pipeline` | Multi-stage pipeline composition |
-| `std.bundle` | Bundle utilities |
-| `std.logic` | General combinational logic helpers |
-| `std.assert` | Assertion observation helpers |
-| `std.vendor` | External vendor black-box signatures |
-
-These packages are written in Syl and compiled alongside user code.
-
-## Toolchain Status
-
-**`sylc` (CLI compiler).** Accepts `.syl` source files and `syl.toml` manifests, emitting SystemVerilog (`--out`, `--out-dir`, `--filelist`).
-
-**`syl-lsp` (LSP server).** Supports incremental sync, semantic tokens, hover, go-to-definition, completion, and background DRC.
-
-**Fuzzing.** The parser is fuzz-tested to handle arbitrary inputs without crashing.
-
-## Roadmap
-
-The project prioritizes three areas:
-
-1. Stabilizing the core language: completing the type system and improving diagnostics
-2. Expanding the standard library: adding common bus interfaces and components
-3. Toolchain integration: enhancing LSP and editor experience
-
-[Roadmap](/docs/reference/roadmap)
+- Get started with [CLI Basics with sylc](/docs/how-to/sylc) and the [Examples Overview](/docs/how-to/examples).
+- Investigate a failure with [Hardware Debugging](/docs/how-to/hardware-debugging), [AI Prompt and Diagnostics Workflow](/docs/how-to/ai-prompt) and [Formal Verification](/docs/how-to/formal-verification).
+- Build a datapath and control interface with [Fixed-Point Arithmetic](/docs/how-to/fixed-point) and [Register Maps](/docs/how-to/register-maps).
+- Reuse components with [Extern Cells and IP](/docs/how-to/extern-and-ip) and [Packages and IP Locks](/docs/how-to/packages-and-ip).
+- Follow [AXI DMA](/docs/how-to/axi-dma), [FPGA Peripherals](/docs/how-to/fpga-peripherals) and [RV32IM SoC](/docs/how-to/rv32im-soc) for system examples.

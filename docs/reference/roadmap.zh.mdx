@@ -1,76 +1,103 @@
 ---
 title: 路线图
-description: Syl 项目的中长期规划和优先级。
+description: 用 8 位数据流试用 Syl，验证停顿时的行为，跟踪数据进入 RTL，再按需要选择后续集成步骤。
 ---
 
 # 路线图
 
-## 当前阶段
+建议从一个小问题开始试用 Syl。接收端暂停后，还能按顺序收到两个字节吗？前三个阶段使用 `syllang/syl` 公开预览版提交 `4efc96d` 中的示例。后续阶段介绍如何将实验扩展到自己的硬件设计。
 
-Syl 处于早期开发阶段。编译器核心功能已经可用：前端解析、语义分析、展开和后端生成。编译器可以处理小型到中型的数字设计。
+各项结果的适用范围见[项目状态](/zh/docs/reference/project-status)，命令详情见[命令行参考](/zh/docs/reference/cli)。
 
-T1–T4 原生仿真器支持四态轨迹、CPU SIMD 和 CUDA 批处理及可定位源码的 VCD 回放。已交付的时序 `log` 和格式化 `assert` 可在直接跟踪和故障回放时显示采样值。[时序语句](/zh/docs/reference/builtins)
+## 沿单一数据流分阶段采用
 
-单轨迹加速已交付单时钟周期融合、同构兄弟实例间的 SIMD 和 Cranelift `cpu-jit` 后端。12 个设计的基准对比了三条 CPU 加速路径、`CpuRef` 和 Verilator 5.052。[架构与实测数据](/zh/docs/explanation/simulation-and-gpu)
+### 阶段一 本地构建与仿真
 
-## 近期目标
+将匹配版本的 `sylc` 加入搜索路径，在编译器仓库根目录运行以下示例。确保 `skid.json` 和 `skid.vcd` 是尚未使用的输出文件名。搭建自己的项目时，可在已有目录中运行 `sylc init`，或用 `sylc new PATH` 新建项目，再运行 `sylc check` 和 `sylc fmt --check`。
 
-### 稳定核心语言
+```sh
+sylc test examples/std/skid.syl --plan examples/verification/skid_test.json --replay skid.json --json
+sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --stimulus skid.json --vcd skid.vcd --fail-on-x --strict-unique
+```
 
-**完整类型系统。** 完善泛型参数的支持，增加类型推断。当前的类型系统已经覆盖常见场景，但还有一些边界情况需要处理。
+第一条命令运行测试计划并写出具体步骤，第二条命令在四态仿真器中回放。使用种子 `42` 时，报告显示共运行七个周期，`scoreboards.received.matched` 为 2，`stall` 和 `transfer` 各命中两次。接收端先收到了 `17`，然后收到了 `34`。计划报告中的 `assertions` 为零，因为本例用记分板检查传输顺序。
 
-**更好的诊断信息。** 改进编译器错误信息的可读性。错误信息应该指出问题位置、问题类型和修复建议。
+参阅 [sylc 命令行入门](/zh/docs/how-to/sylc)与[示例总览](/zh/docs/how-to/examples)。
 
-**多文件编译。** 完善包管理和导入系统。当前的 `use` 导入已经可用，但文件发现机制还需要改进。
+### 阶段二 计划、协议、RTL 与形式化验证
 
-### 标准库扩展
+复制一份计划，将第二个预期字节从 `34` 改为 `35`。重新测试，检查第 5 周期是否出现 `E_TEST_SCOREBOARD`。用 `--failure-vcd FILE` 可以保留失败时的波形。遇到 `replay.kind` 为 `plan_only` 的失败时，请用同一种子重新运行失败的计划。导出的步骤没有包含计划中的观察逻辑。
 
-**总线接口。** 增加 AXI、Wishbone 等常见总线接口的定义。
+要观察一项必须用计划复现的失败，请再复制一份原始计划，将 `coverage.stall.min_hits` 从 `2` 提高到 `3`。保留种子 `42`，用新的 `--replay` 文件名导出步骤。两个字节仍然匹配，但数据流只停顿了两次，因此测试以 `E_TEST_COVERAGE` 退出。用 `sylc sim` 回放这些步骤时仍会成功。步骤中保留了具体的输出预期，覆盖阈值则由计划检查。
 
-**FIFO 组件。** 增加同步和异步 FIFO 的标准实现。
+接着试用 `CheckedSkid`。它为 8 位缓冲器加上了 `StreamStable` 断言。安装 SymbiYosys、Yosys、SMTBMC 和 Yices 后，运行以下两项检查。
 
-**时钟域交叉。** 增加跨时钟域同步的基础组件。
+```sh
+sylc prove examples/formal/checked_skid.syl --top CheckedSkid --assume-stream up --depth 8 --json
+sylc cover examples/formal/checked_skid.syl --top CheckedSkid --assume-stream up --depth 8 --cover-stream down --json
+```
 
-### 工具链
+`--assume-stream up` 要求上游发送端在停顿后保持有效信号和载荷。检查输出稳定性断言的结果是否为 `proved`，以及输出停顿后紧接着在下一个时钟沿传输的目标是否为 `covered`。接收端仍可能永久停顿。给 `prove` 加上 `--bmc` 时，只检查指定深度，其中包含复位沿。若断言失败并生成可回放的 `counterexample.json`，可用 `sylc replay` 配合 `--top` 和 `--witness` 核对首个失败的断言及其周期。
 
-**LSP 完善。** 改进语言服务器的悬停提示、跳转定义和自动补全。当前 LSP 支持基本功能，但响应速度和覆盖率还有改进空间。
+如需单独对比 RTL，运行 `sylc emit examples/std/skid.syl --top SkidBuffer --out skid.sv`。生成的模块默认载荷宽度为 1 位。在 Icarus Verilog 或 Verilator 测试平台中设置 `T_WIDTH=8`，驱动相同的事务并比较采样输出。使用 `--out-dir` 可导出带文件清单的 RTL 包。参阅[形式化验证](/zh/docs/how-to/formal-verification)。
 
-**波形调试。** 研究是否可以通过编译器导出调试信息，辅助波形调试。
+### 阶段三 硬件索引、VCD 与编辑器调试
 
-## 中期目标
+回到最初的缓冲器。两项查询都使用逻辑路径 `SkidBuffer.down.payload`。
 
-### 编译器优化
+```sh
+sylc inspect examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --signal SkidBuffer.down.payload --json
+sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --vcd skid.vcd --signal SkidBuffer.down.payload --changes --json
+```
 
-**编译速度。** 针对大型设计优化编译器速度。当前编译器的增量缓存已经减少了重复编译，但第一次编译对于大型设计可能较慢。
+驱动源为 `SkidBuffer.head`。复位后，查找 `00010001` 和 `00100010`。要比较两段波形，另行调用命令并使用 `--compare`。指定 `--clock` 后，时钟沿按出现顺序配对。即使比较范围不完整，报告仍可能列出此前发现的差异。
 
-**输出质量。** 改善生成的 SystemVerilog 代码风格。当前输出的 SV 代码功能正确，但风格可以直接。
+检查 `vcd.provenance.status`，确认源码、顶层和参数是否一致。若提供 `emit --source-map` 生成的文件，`trace` 会对照内存中重新生成的 RTL 校验映射。跳转到编辑器中的对应区间前，请先核对实际 RTL 文件的 SHA-256 摘要。参阅[硬件调试](/zh/docs/how-to/hardware-debugging)和 [AI 提示与诊断工作流](/zh/docs/how-to/ai-prompt)。
 
-### 验证支持
+**在同一设计上尝试两组不同的输入。** 将 `skid.json` 复制为 `changed.json`。在副本中把两处 `00100010` 都替换为 `00100011`，使第二个输入字节和对应的预期输出一起改变。保留原波形，另写一份新波形。
 
-**结构化诊断。** 将编译器诊断信息导出为标准格式，便于 CI 系统和编辑器集成。
+```sh
+sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --stimulus changed.json --vcd changed.vcd --fail-on-x --strict-unique
+sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --vcd skid.vcd --signal SkidBuffer.down.payload --compare changed.vcd --clock SkidBuffer.clk --json
+```
 
-**形式化验证接口。** 研究在 Syl 编译器中生成形式化验证所需的断言。
+比较命令应以状态码 1 退出并报告 `E_TRACE_MISMATCH`。所选路径的首次差异发生在第 5 个上升沿，两段波形中均为第 15 个时间刻度。两份源码摘要仍为 `verified`。自动检查时，请同时检查 `comparison.coverage.complete` 和 `comparison.equal`。时钟沿数量不一致时，比较无法通过。
 
-## 长期目标
+**换一个实例试试。** 对原波形只把查询参数改为 `T_WIDTH=16`，就会得到 `E_TRACE_STALE`。可恢复原参数，或重新记录波形。切换到 `CheckedSkid` 时，由于封装后的单元具有相同的输入和输出，可以复用原先导出的步骤。封装中已经指定了位宽。
 
-### 语言特性
+```sh
+sylc sim examples/formal/checked_skid.syl --top CheckedSkid --stimulus skid.json --vcd checked.vcd --fail-on-x --strict-unique
+sylc trace examples/formal/checked_skid.syl --top CheckedSkid --vcd checked.vcd --signal CheckedSkid.down.payload --changes --json
+```
 
-**有符号整数。** 增加 `SInt<W>` 类型，支持有符号整数运算。
+检查是否出现相同的两个载荷值。对新顶层运行 `sylc inspect`，沿 `CheckedSkid.buffered.payload` 追溯驱动源。若局部寄存器与返回信号同名，请保留完整路径。这里 `CheckedSkid.buffered.valid` 指返回信号，`CheckedSkid.buffered.$local.valid` 指寄存器。在 POSIX shell 中，请用单引号包住含美元符号的路径。
 
-**浮点数。** 研究硬件浮点运算的支持方式。
+### 阶段四 外部互操作与综合交接
 
-**高级综合优化。** 研究在编译器级别进行面积和时序优化的可能性。
+用 `extern cell` 替换其中一级。要绑定已有模块，请按编译顺序将独立的 Verilog 或 SystemVerilog 文件传给 `sylc import-sv`，按需指定整数参数、时钟角色与复位极性。可在 `sylc sim` 中用可信的 `--extern-model` 运行相同向量，或用可信的 `--reference-model` 比较顶层输出。
 
-### 生态系统
+通过 `--binding` 将生成的绑定传给 `sylc build` 和 `sylc synth`。用 `sylc report --compare` 比较相同顶层和目标下映射后的资源用量。对于受支持的 iCE40 板卡，可提供 `--board`，检查生成的引脚和时序约束，再运行带 `--place-route` 的综合命令。参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)和 [FPGA 外设](/zh/docs/how-to/fpga-peripherals)。
 
-**包管理器。** 研究 Syl 包的发布和依赖管理方案。
+### 阶段五 控制器、流水线数据通路、定点算术与 CSR
 
-**第三方 IP 集成。** 完善 `extern cell` 和预编译组件的集成流程。
+增加一级处理逻辑。对 `ElasticDelay`，先测最早能交付数据的时刻，再加入反压复测。对 `Delay`，统计推进流水线的时钟沿，检查冲刷会丢弃哪些数据。尝试用 `SFixedAdd` 或 `SFixedMul` 保留完整结果位宽，再给 `SFixedRescale` 设置 `ROUND_EVEN` 和 `SATURATE`，测试舍入边界附近的值。
 
-**外部仿真器集成。** 探索与第三方仿真器更紧密的集成。
+使用 `sylc csr` 生成软件可见的控制寄存器。可参考 `AxiDma` 控制器如何用 AXI4-Lite 访问寄存器、用 AXI4 传输数据。参阅[定点算术](/zh/docs/how-to/fixed-point)、[寄存器表](/zh/docs/how-to/register-maps)和 [AXI DMA](/zh/docs/how-to/axi-dma)。
 
-## 优先级原则
+### 阶段六 离线依赖锁、系统集成与可重复 CI
 
-1. **正确性优先。** 编译器的输出必须功能正确。在优化之前先确保正确。
-2. **诊断优先。** 好的错误信息比好的优化更重要。用户需要理解为什么编译失败。
-3. **简单优先。** 语言特性应该简单明确。在添加新特性之前，先确认已有特性是否满足需求。
+将可复用的单元移到含有 `syl.toml` 的包中。审查 `syl.lock`，用 `sylc deps fetch` 补齐缺失的锁定快照，再运行 `sylc deps check --offline`。通过 `Rv32Soc` 和 `Rv32Pins` 尝试固件驱动的测试。将相关测试组加入 CI，可先运行 `python3 scripts/hardware_gate.py --group logic --group protocol`。参阅[包管理与 IP 锁](/zh/docs/how-to/packages-and-ip)和 [RV32IM SoC](/zh/docs/how-to/rv32im-soc)。
+
+## 开放工程问题与所需证据
+
+- **哪些硬件检查能在其他操作系统上运行？** 记录操作系统、工具、版本、路径和各组完整结果。固定工具版本的硬件任务运行于 Ubuntu。跨平台打包测试覆盖另一套流程。
+- **实体板卡上表现如何？** 除布线报告外，保留板卡修订号、约束、烧录日志、实测频率以及 UART 或 GPIO 采集记录。
+- **哪些外部接口需要更多支持？** 将导入失败的案例精简为按序排列的源码、参数、预期端口映射和诊断，并附上可正常工作的对照案例。
+- **什么情况下批量后端有优势？** 选择受支持的二态负载，使用相同输入，与 `cpu-ref` 逐项核对输出。记录提交、CPU 或 GPU、种子、批大小、状态模式和重复运行的耗时分布。
+
+## 小型可复现提案贡献检查清单
+
+1. 提供能复现问题的最小源码、清单、依赖与输入。
+2. 附上命令、预期退出状态、实测结果和相关 JSON 字段。针对诊断问题，用 `--diagnostics-format json` 捕获标准错误流，并通过 `sylc capabilities --json` 和 `sylc explain CODE --json` 查阅受支持的诊断码。
+3. 控制提案的改动范围以便审查。增加一项修改前失败、修改后通过的回归测试。
+4. 记录验证过的性质、种子、工具版本与目标。附上 `sylc fmt --check` 和适用的离线依赖检查结果。

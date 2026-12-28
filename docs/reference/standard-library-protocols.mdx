@@ -1,0 +1,129 @@
+---
+title: Standard Library Protocols and Datapaths
+description: Choose a Syl protocol monitor, trace a stalled pipeline, and check AXI4, fixed-point, UART, SPI, and I2C interface requirements.
+---
+
+This reference covers ten modules in `syllang/syl` revision `4efc96d`. Use the five `std.contract` modules to check transfers, `std.axi` to connect buses, `std.fixed` to choose arithmetic formats, and `std.uart`, `std.spi` and `std.i2c` to connect serial peripherals.
+
+For the underlying interfaces, see [Standard Library](/docs/reference/standard-library) and [Standard Library Storage](/docs/reference/standard-library-storage). For runnable setups, see [Standard Library How-To](/docs/how-to/standard-library) and [Examples](/docs/how-to/examples).
+
+## Shared Monitor Rules and Caller Obligations
+
+Assert synchronous reset `rst` for at least one rising edge before traffic. Each monitor checks a single clock domain, samples signals before the rising-edge state update, and masks assertions during reset. Drive known control bits and known payloads whenever `valid` is high, including during stalls. In four-state simulation an `X` or `Z` can hide a violation.
+
+These cells use `assert` to check safety properties. State any environmental assumptions separately in the formal harness. Disabling a role removes its checks without assuming that the peer behaves correctly. The monitors do not prove eventual service, a particular scheduling policy, analog reset timing or the absence of combinational paths. In emitted SystemVerilog, `FORMAL` selects clocked assertions. With `SYNTHESIS` defined and `FORMAL` unset, the simulation checks are omitted.
+
+Use a read-only `.tap` view where available, or connect the monitor's individual inputs to readable signals. Multiple checks can share a tap. The inline `CheckedStream` and `CheckedAxi4Lite` wrappers forward both directions combinationally. They add no cycles and impose no backpressure of their own. A tracker reports excess occupancy by assertion. It cannot block a transfer or clamp a counter.
+
+## Protocol Contract Modules
+
+| Module | Cells and helpers | What to check |
+| --- | --- | --- |
+| `std.contract` | `StreamStable`, `StreamContract`, `CheckedStream` | Use individual pins, a `Stream<T>.tap` or an inline link. After an edge with `valid` high and `ready` low, the source must keep `valid` high and the payload unchanged through the edge when `ready` returns. The receiver may stall indefinitely. |
+| `std.contract.arbiter` | `ArbiterRequests`, `ArbiterContract`, `StreamArbiterContract`, `AcceptedLane`, `one_hot_or_zero` | Check persistent requests separately from grants. A work-conserving arbiter such as `std.arbiter.RoundRobinArbiter` must grant exactly one active lane whenever requests exist and none otherwise. `grant_valid` must agree with `grant`, and a stalled grant must remain stable. |
+| `std.contract.axi` | `Axi4LitePins`, `Axi4LiteContract`, `CheckedAxi4Lite`, `Axi4LiteMasterRules`, `Axi4LiteSlaveRules`, `outstanding` | Check AXI4-Lite on individual pins, a tap or a link. The master owns offers on `AW`, `W` and `AR`. The slave owns `B` and `R` and controls request acceptance. See the response rules below. |
+| `std.contract.fifo` | `QueueOrder`, `QueueToken`, `SyncFifoContract`, `StreamSyncFifoContract` | Check occupancy and compare every offered word, including stalled data, with the oldest accepted word. Each `QueueToken` tracks how many older words must leave first, independently of the implementation's RAM and pointers. |
+| `std.contract.pipeline` | `StageStable`, `StageLinkContract`, `DropLinkContract`, `ElasticDelayContract` | Check stalled offers, cancellation, dropping and the order and timing of elastic output. Pick the contract that matches the link's replacement and flush policy. |
+
+### Arbitration
+
+An unaccepted request must persist even if another lane wins. Use `ArbiterRequests` to test requesters. The two standard stream arbiters assert a lane's `ready` only on transfer. `StreamArbiterContract` checks the visible handshakes, forwarded payload and downstream stability. Check each source separately. If two lanes carry identical data, use `ArbiterContract` on the internal grant to catch a change of winner during a stall.
+
+### Queues
+
+For `QueueOrder`, `push` and `pop` mean accepted transfers. Choose `DEPTH >= 1` and `CNT_W >= clog2(DEPTH + 1)`. A full queue may replace its head on a simultaneous pop and push. An empty queue cannot bypass, and `clear` takes priority. Bubbles and variable latency are allowed. For `std.fifo.SyncFifo` and `std.fifo.StreamSyncFifo`, match the actual depth and use the corresponding wrapper. The pre-edge state decides acceptance. Full rejects a push even with a pop, and empty rejects a pop even with a push. The stream wrapper checks the FIFO's outputs. Check upstream stability separately.
+
+### Stages
+
+A `Stage<T>` transfers on `valid and ready and not cancel`. A cancellation discards the current offer even without `ready`. After a stall, `StageStable` requires a stable offer through cancellation unless `flush` is asserted, in which case `valid` must be low. On an occupied `std.pipeline.stage_link`, cancellation blocks replacement on that edge. An empty link propagates cancellation upstream. Match `COLLAPSE_BUBBLE` in `StageLinkContract`. It ignores invalid payloads under either `HOLD_PAYLOAD` setting. On `std.pipeline.drop_link`, `drop` suppresses the output and asserts upstream `ready` and `cancel` together.
+
+`std.pipeline.ElasticDelay` has `LATENCY >= 1` slots. A word accepted at edge `n` can transfer at `n + LATENCY` or later. `stall` stops admission and internal motion, but a pending output can still transfer or be cancelled. Without `stall`, either event can make room for a replacement. Reset or `flush` masks input readiness and output validity and clears every slot. The link never cancels an input.
+
+For lockstep operation, `Delay` chains `DelayStage` cells for exactly `LATENCY` advancing edges. Flush overrides stall. Sample `delayed` only on an advancing edge with `valid` high and `flush` low. The combinational links are `direct_link`, `map_stage`, `halt_link` and `drop_link`. See [Pipeline How-To](/docs/how-to/pipeline).
+
+## Worked Example for a Two-Beat Stream
+
+Reuse the two 8-bit values `17` and `34` from `examples/verification/skid_test.json`. That plan tests `SkidBuffer`. For this trace, connect `CheckedStream` to `std.stage.stage_from_stream`, then `ElasticDelay` with `LATENCY = 2`, then `std.stage.stage_to_stream`. The adapters translate between `Stream<T>` and `Stage<T>`. The output adapter holds `down.cancel` low.
+
+For `ElasticDelayContract`, connect the input stage's fields to `up_valid`, `up_ready`, `up_cancel` and `up_payload`. Connect the output stage's fields to `down_valid`, `down_ready`, `down_cancel` and `down_payload`. A local observer with two `Stage<UInt<8>>.tap` inputs can read all eight fields. Give the delay and monitor the same clock, reset, `stall` and `flush`. Keep `stall` and `flush` low throughout.
+
+The table numbers rising edges from zero. Input and output values are sampled **before** each update. The last column shows **after-edge** monitor state in decimal. A dash means `valid = 0`.
+
+| Edge | Input word | `up.ready` | Output word | `down.ready` | `used`, `arrivals`, `due` |
+| --- | --- | --- | --- | --- | --- |
+| 0, reset | — | 0 | — | 0 | 0, 0, 0 |
+| 1 | 17 | 1 | — | 0 | 1, 2, 0 |
+| 2 | 34 | 1 | — | 0 | 2, 3, 0 |
+| 3 | — | 0 | 17 | 0 | 2, 1, 1 |
+| 4 | — | 1 | 17 | 1 | 1, 0, 1 |
+| 5 | — | 1 | 34 | 1 | 0, 0, 0 |
+| 6 | — | 1 | — | 1 | 0, 0, 0 |
+
+Reset clears both `full` bits and the `waiting` bit in `StreamStable`. At edge 1 the first `QueueToken` records `17` with no predecessors. At edge 2, `17` advances and `34` enters with `distance = 1`. The low bit of `arrivals` marks `17` as due at edge 3. The output stalls, so `due` records one waiting word. At edge 4, `17` leaves and `34` becomes due, keeping `due` at one. The `distance` for `34` drops to zero. At edge 5, `34` leaves. Since the source offers no third word, the input never has a valid beat waiting for acceptance.
+
+## AXI4 Datapaths and Fixed-Point Arithmetic
+
+### AXI4 and AXI4-Lite
+
+`std.axi.Axi4<ADDR_W, DATA_W>` provides `master`, `slave` and `tap` views. All five channels transfer on `VALID` and `READY`. The `AxLEN` fields (`awlen` and `arlen`) encode the beat count minus one. The `AxSIZE` fields (`awsize` and `arsize`) encode `log2(bytes per beat)`. `wlast` and `rlast` mark the final beats. `wstrb[0]` qualifies the low byte. This interface has one implicit ID and omits `AWID`, `BID`, `ARID` and `RID`, so it cannot express ID-based reordering or interleaving. Tie off omitted optional sidebands at the fabric boundary.
+
+The `std.contract.axi` checks cover `std.bus.Axi4Lite`. For `Axi4LitePins` and its tap and inline wrappers, use `ADDR_W >= 1`, `DATA_W` of `32` or `64` and `COUNT_W >= 1`. Both checks default to enabled. Keep at least one enabled.
+
+- `CHECK_MASTER` checks stalled request validity and all offered fields, including `awprot`, `arprot` and `wstrb`.
+- `CHECK_SLAVE` checks stalled responses, forbids `EXOKAY` (`1`) and tracks accepted requests. Even with response `READY` low, `BVALID` requires prior `AW` and `W` handshakes in either order, and `RVALID` requires a prior `AR` handshake. A new request on the response edge cannot supply a missing prerequisite.
+- The slave checker keeps separate counts for `AW`, `W` and `AR`. A `B` handshake retires one write address and one write-data beat. An `R` handshake retires one read. Each counter holds up to `2^COUNT_W - 1` outstanding requests. At capacity, a matching retirement and acceptance can share an edge.
+
+`std.axi.AxiLiteTarget` bridges 32- or 64-bit AXI4-Lite to `std.bus.SimpleBus`, optionally through `std.bus.SimpleBusDecoder`. It has one write slot and one read slot. It captures `AW` and `W` independently, forwards byte addresses unchanged, ignores `awprot` and `arprot`, and serializes complete requests. A complete write wins a tie. The bridge locks its choice before issue and holds `bus.rsp_ready` high while active outside reset, allowing a SimpleBus response on the request acceptance edge.
+
+The bridge holds `B` and `R` independently. A pending `B` blocks another write while a queued read can proceed. `bus.err` maps to `SLVERR` (`2`) and read errors set `rdata` to zero. Reset the bridge and target together to discard pending work. [AXI DMA How-To](/docs/how-to/axi-dma) shows `AxiDma` using `CheckedAxi4Lite` with `COUNT_W = 1` and `AxiLiteTarget` on its control path and `Axi4` on its memory path.
+
+### Fixed-point formats
+
+The six arithmetic cells in `std.fixed` are combinational and use integer operations without floating-point hardware. A value represents `raw / 2^F`, with the binary point part of the type. Choose `W >= 1`. `SFixed<W, F>` stores `SInt<W>` with `F < W`. `UFixed<W, F>` stores `UInt<W>` with `F <= W`, so all bits can be fractional.
+
+| Cells | Output format |
+| --- | --- |
+| `SFixedAdd`, `UFixedAdd` | Align the binary points and keep a carry bit. `OUT_F = max(AF, BF)` and `OUT_W = max(AW - AF, BW - BF) + OUT_F + 1`. |
+| `SFixedMul`, `UFixedMul` | Keep every product bit. `OUT_W = AW + BW` and `OUT_F = AF + BF`. |
+| `SFixedRescale`, `UFixedRescale` | Convert to a chosen valid output format. Round discarded fractional bits before limiting the integer range. |
+
+Add and multiply require the exact output format. Use a rescale cell for precision loss. The static parameter `ROUND_EVEN` selects `ROUND_NEAREST_EVEN` (`true`, default) or `ROUND_TOWARD_ZERO` (`false`). `SATURATE` selects `SATURATE_OVERFLOW` (`true`, default) or `WRAP_OVERFLOW` (`false`, modulo `2^OUT_W`).
+
+For example, `SFixed<5, 1>` with `raw = 15` represents `7.5`. Rescaling to `SFixed<4, 0>` rounds the tie to `8`, then saturates to `7` or wraps to `-8`. Rounding toward zero gives `7` directly. See [Fixed-Point How-To](/docs/how-to/fixed-point).
+
+## Serial Peripheral Controllers
+
+| Module | Types and cells | Parameter ranges and defaults |
+| --- | --- | --- |
+| `std.uart` | `UartTx` | `1 <= CLOCKS_PER_BIT <= 65536`, default `1`. |
+| `std.spi` | `SpiPhase`, `SpiController` | `1 <= HALF_PERIOD <= 65536`, default `6`. `MODE` ranges from `0` to `3`, default `0`. |
+| `std.i2c` | `I2cOperation`, `I2cStatus`, `I2cPhase`, `I2cRegisterPhase`, `I2cController`, `I2cRegisterController`, `I2cPads` | For both controllers, `2 <= HALF_PERIOD <= 65536` and `HALF_PERIOD + 4 <= WAIT_LIMIT <= 16777216`. Defaults are `60` and `120000`. |
+
+Timing parameters count rising edges of `clk`.
+
+### UART
+
+`UartTx` samples `data` when `start` and `ready` are high on the same edge. It sends one start bit, eight data bits least significant bit first, no parity and one stop bit (8N1). All state, including `tx`, is registered on `clk`. There is no derived baud clock. Busy edges ignore `start`. The full stop bit ends before `ready` rises, leaving at least one idle clock between frames. A held `start` launches another byte at the next ready edge. This cell only transmits.
+
+### SPI
+
+`SpiController` exchanges eight bits per request, full-duplex and most significant bit first. `MODE = 2 * CPOL + CPHA`. `sck` idles at `CPOL` and toggles every `HALF_PERIOD` clocks during transfer. With `CPHA = 0` it samples `miso` on leading edges. With `CPHA = 1` it changes `mosi` on leading edges and samples on trailing edges. Budget the round-trip delay for `miso` to meet `clk` setup at the sampling edge.
+
+Hold `req_valid`, `tx_data` and `last` through acceptance with `req_ready` high. The controller samples `last` at acceptance. After the final trailing edge, it waits one half-period in `Hold`, then asserts `rsp_valid` and holds `rx_data` until the response handshake. If `last = 0`, `cs_n` stays low across stalls between bytes. If `last = 1`, `cs_n` rises at the end of `Hold` and stays high through a half-period `Gap`. A new request requires `Idle` and no pending response. Synchronous reset aborts the transaction and discards any response.
+
+### I2C
+
+Wire `scl_low` and `sda_low` to open-drain enables. `I2cPads` drives zero for `1` and releases the pin to `Z` for `0`. Supply external pull-ups and feed the resolved levels back to `scl_in` and `sda_in`. The controller synchronizes both inputs with `std.cdc.TwoStageBitSync`. Timing uses consecutive qualified samples, including after clock stretching. `WAIT_LIMIT` bounds each active phase, even across repeated short pulses. It does not time out the caller between commands.
+
+- Both controllers accept commands on `req_valid` and `req_ready` and hold responses until `rsp_valid` and `rsp_ready` coincide. Keep request fields stable through acceptance. Reset aborts the command, releases both lines and drops ownership.
+- On `I2cController`, `Start` acquires the bus or generates a repeated START when already owned. While owned, SCL stays low between commands. `Write` includes the target's ninth-bit acknowledgment. After `Nack`, issue `Stop` or another `Start`. Chain reads with `ReadAck`, end with `ReadNack`, then issue `Stop` to release the bus. A deliberate `ReadNack` can complete with `Success`. A continuation without ownership returns `Invalid`.
+- `I2cRegisterController` accesses one 8-bit register at a 7-bit target address. Both paths send the write address and 8-bit index first. A write sends one data byte. A read uses a repeated START, the read address and one `ReadNack` byte. Both paths end with STOP. A target `Nack` also triggers STOP, and a failed STOP supersedes the `Nack` status. Only successful reads return data.
+- `Timeout` and `Conflict` release both lines on the detection edge without guaranteeing a completed STOP. The controller checks for conflicting SDA levels on bits it owns, including when it releases SDA to send a one. It provides neither multi-controller arbitration nor bus-clear recovery. See [FPGA Peripherals How-To](/docs/how-to/fpga-peripherals) for wiring.
+
+## Debugging Strategy and Practice Exercises
+
+To isolate a failure, enable one AXI4-Lite role at a time or pair `StageStable` with `StageLinkContract`. If a check stays silent, verify the initial reset edge and look for `X` or `Z` on controls and valid payloads. Compare `COUNT_W` with actual concurrency before diagnosing a tracker overflow. For I2C, sample `status` with `rsp_valid` high and compare the resolved pins with their synchronized levels and the controller's drive enables.
+
+1. **Stall a third word.** In the two-beat setup, keep `down.ready` low through edge 4 and high from edge 5. Offer `51` from edge 3. Changing it to `52` just before edge 5 triggers `StreamStable` on that edge. Holding `51` transfers `17`, `34` and `51` on edges 5, 6 and 7.
+2. **Backpressure a write.** Connect `CheckedAxi4Lite` with `COUNT_W = 1` to `AxiLiteTarget`. Complete the first `AW` and `W` handshakes and let the target respond. Hold `bready` low and present a second `AW`. Keep it stable. `awready` stays low through the first `B` handshake and rises afterward. The tracker counts the second address only when it is accepted.
+3. **Try a command without ownership.** After reset, issue `I2cOperation.Write` before `I2cOperation.Start`. The acceptance edge registers an `I2cStatus.Invalid` response. Observe `rsp_valid` in the following cycle with `scl_low` and `sda_low` both zero.

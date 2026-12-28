@@ -3,7 +3,7 @@ title: 可综合 RAM 与 FIFO
 description: 使用 mem 原语、std.mem 与 std.fifo 在 Syl 中建模同步与分布式存储器、SyncFifo 与 AsyncFifo，并在编译期检查位宽与深度约束。
 ---
 
-将大型缓冲区声明为寄存器数组会迫使每个存储比特都映射到触发器。Syl 提供了专用的存储器原语（`mem`、`mem_write` 和 `mem_read_sync`）以及位于 `std.mem` 和 `std.fifo` 中的标准库封装。在 `syllang/syl` 提交 `55f2fef` 中，`sylc` 内置了 `std.*`，可以直接导入这些单元，并在运行 `sylc check` 时校验深度与位宽约束。
+将大型缓冲区声明为寄存器数组会迫使每个存储比特都映射到触发器。Syl 提供了专用的存储器原语（`mem`、`mem_write` 和 `mem_read_sync`）以及位于 `std.mem` 和 `std.fifo` 中的标准库封装。在 `syllang/syl` 提交 `4efc96d` 中，`sylc` 内置了 `std.*`，可以直接导入这些单元，并在运行 `sylc check` 时校验深度与位宽约束。
 
 ## 存储器原语与 `std.mem` 拓扑
 
@@ -13,13 +13,13 @@ description: 使用 mem 原语、std.mem 与 std.fifo 在 Syl 中建模同步与
 
 | 单元 | 泛型签名 | 读时序 | 目标相关假设 |
 | --- | --- | --- | --- |
-| `SinglePortRam` | `<T, DEPTH = 16, ADDR_W = 4, D: Domain>` | 同步读 | `en = 0` 或 `we = 1` 时保持 `rdata` 不变 |
-| `SimpleDualPortRam` | `<T, DEPTH = 16, ADDR_W = 4, D: Domain>` | 同步读 | 同地址同时读写在仿真中返回旧值，物理 RAM 冲突行为取决于综合目标 |
-| `DistributedRam` | `<T, DEPTH = 16, ADDR_W = 4, D: Domain>` | 组合读 | 面向分布式 RAM 与首字直出场景 |
-| `DualClockSdpRam` | `<T, DEPTH = 8, ADDR_W = 3, W_DOM: Domain, R_DOM: Domain>` | 同步读 | 调用方必须避免跨时钟同时访问同一存储字 |
-| `ByteMaskedRam` | `<LANES = 4, DEPTH = 16, ADDR_W = 4, D: Domain>` | 同步读 | 未使能字节回写旧值，在 Yosys 展平后多路选择器折叠为字节写使能 |
+| `SinglePortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | `en = 0` 或 `we = 1` 时保持 `rdata` 不变 |
+| `SimpleDualPortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | 同地址同时读写在仿真中返回旧值，物理 RAM 冲突行为取决于综合目标 |
+| `DistributedRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 组合读 | 面向分布式 RAM 与首字直出场景 |
+| `DualClockSdpRam` | `<T, DEPTH = 8, ADDR_W = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` | 同步读 | 调用方必须避免跨时钟同时访问同一存储字 |
+| `ByteMaskedRam` | `<LANES = 4, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | 未使能字节回写旧值，在 Yosys 展平后多路选择器折叠为字节写使能 |
 
-所有原始 `mem` 阵列与 `std.mem` 封装都遵循两条硬件规则。第一，**未初始化字段**在复位后保持未定义状态，因为 `mem` 存储体和同步读寄存器不支持整块清零，读取任何地址前都应先写入有效数据。第二，**地址合法性**要求 `DEPTH` 不超过 `ADDR_W` 位地址空间，当 `DEPTH` 小于 `2^ADDR_W` 时，调用方必须保证读写索引始终小于 `DEPTH`。
+所有原始 `mem` 阵列与 `std.mem` 封装都遵循两条硬件规则。第一，**未初始化字段**在复位后保持未定义状态，因为 `mem` 存储体和同步读寄存器不支持整块清零，读取任何地址前都应先写入有效数据。第二，**地址合法性**要求 `DEPTH` 不超过 `ADDR_W` 位地址空间，当 `DEPTH` 小于 `2^ADDR_W` 时，调用方必须保证读写索引始终小于 `DEPTH`。 RAM 封装通过 `CheckRamGeometry` 检查深度与位宽。例如深度为六时，默认的三位端口仍能表示六和七这两个越界地址。
 
 将下面这个最小化的原始简单双端口 RAM 单元保存为 `raw_sdp_ram.syl`，直接观察原语用法。
 
@@ -131,7 +131,7 @@ sylc emit byte_table_ram.syl --out ConfigTableRam.sv
 
 ## 使用 `std.fifo.SyncFifo` 构建同步 FIFO
 
-`std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, CNT_W: nat = 4, D: Domain>` 实现单时钟域首字直出（FWFT）队列。第一个泛型参数 `T` 是 Syl 类型（例如 `UInt<16>`），深度支持单槽位以及非 2 的幂次大小。
+`std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>` 实现单时钟域首字直出（FWFT）队列。第一个泛型参数 `T` 是 Syl 类型（例如 `UInt<16>`），深度支持单槽位以及非 2 的幂次大小。
 
 `PacketQueue` 中的 `SyncFifo` 会自动调用 `CheckSyncFifo`。执行 `sylc check` 时，编译器会在展开阶段校验实例的三个参数。
 
@@ -195,7 +195,7 @@ sylc emit sync_fifo_queue.syl --out PacketQueue.sv
 
 ## 使用 `std.fifo.AsyncFifo` 构建异步 FIFO
 
-要在独立的写时钟域 `W_DOM` 与读时钟域 `R_DOM` 之间传输数据，使用 `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = 3, W_DOM: Domain, R_DOM: Domain>` 或其流接口封装 `std.fifo.StreamAsyncFifo`。
+要在独立的写时钟域 `W_DOM` 与读时钟域 `R_DOM` 之间传输数据，使用 `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` 或其流接口封装 `std.fifo.StreamAsyncFifo`。
 
 异步 FIFO 要求 `ADDR_W` 至少为 `1`，且深度必须等于 `2^ADDR_W`。`AsyncFifo` 会自动调用 `CheckAsyncFifo` 校验这两个条件。将下面的 8 槽队列保存为 `async_fifo_top.syl`。
 
