@@ -1,53 +1,80 @@
 ---
 title: 发布策略
-description: Syl 的发布流程和节奏。
+description: 了解 Syl 如何准备发布信息、打包各平台的工具链，以及如何在分发前验证候选版本。
 ---
 
 # 发布策略
 
-本文说明 Syl 编译器的发布流程、节奏和渠道。
+在预览版提交 `4efc96d` 中，`Cargo.toml` 将工作区版本声明为 `0.1.0`。这是工具报告的版本号。要确认某个构建是否可供下载，还需查看正式发布记录或对应提交和平台的构建产物。仓库中的工作流文件描述了启用后的执行方式。实际能下载到哪些文件，取决于托管平台的设置和工作流运行结果。
 
----
+[项目状态](/zh/docs/reference/project-status)介绍了当前预览版的功能范围。[版本与兼容性](/zh/docs/reference/versioning-and-compatibility)说明了如何评估升级风险。
 
-## 发布节奏
+## 何时准备候选版本
 
-Syl 采用不定期发布策略。发布取决于功能完成度和质量门状态。
+仓库没有规定固定的发布周期。团队可以根据开发里程碑确定候选版本的范围，在分发前集中修复回归问题。现有规范没有设定强制冻结期、候选版本的标签顺序或交付日期。
 
-**主要发布。** 包含新功能或破坏性变更。发布前会经过完整的测试流程：架构合约测试、一致性测试、Verilator 烟雾测试。主要发布有 Changelog 记录变更内容。
+如果候选版本只修复一个缺陷，建议说明哪个用例失败了、应恢复什么行为，并用回归测试区分修复前后的结果。如果要加入新功能，建议列出行为变化和受影响的接口。例如，标准库中一个单元的改动可能影响下游设计依赖的参数和端口位宽。提前记录迁移步骤，选出最需要复测的现有设计。
 
-**补丁发布。** 包含 bug 修复。补丁发布不引入新功能或破坏性变更。补丁发布可以更快地进行，不需要完整的功能测试。
+以上是准备候选版本时的建议。无论计划更新哪一位版本号，贡献指南对发布工作的要求都适用。补丁版本也没有测试豁免。列出受影响的设计，有助于审阅者在常规质量检查之外选择有针对性的测试。
 
-## 发布流程
+## 发布信息与包注册表
 
-1. **功能冻结。** 确定发布范围，停止新功能开发。
-2. **测试阶段。** 运行完整的测试套件，包括架构合约和一致性测试。
-3. **修复阶段。** 修复测试中发现的问题。
-4. **发布候选。** 创建发布候选版本，进行集成测试。
-5. **发布。** 标记版本、更新 Changelog、发布 GitHub Release。
+两个 GitHub Actions 工作流都会调用 `release-plz`。一次推送到 `main` 的操作可能启动多个工作流，理解各自的触发条件有助于判断哪些检查已经完成。
 
-## 发布渠道
+按照 `.github/workflows/release-plz.yml` 的配置，`main` 分支上的 `ci` 工作流结束后会触发一次运行。负责创建发布拉取请求的任务还要检查 `ci` 是否成功，满足条件后才会调用 `release-pr`。这条命令可以创建或更新拉取请求，让维护者一起审阅版本号、依赖和更新日志的改动。
 
-**GitHub Releases。** 主要的发布渠道。每个版本包含预编译的二进制文件（如果需要）和源码归档。
+`.github/workflows/release.yml` 在推送到 `main` 时独立运行，调用 `release` 处理 GitHub 发布信息。该工作流没有声明对 `ci`、`hardware` 或 `toolchain` 运行结果的依赖。分发前应分别查看同一提交在这些工作流中的检查结果。
 
-**crates.io。** 基础 crate（如 `syl_span`）可能会发布到 crates.io。编译器的核心 crate（`syl_syntax`、`syl_sema` 等）在稳定之前可能不发布。
+`release-plz.toml` 将 `release_always` 设为 `false`。推送代码并不保证会产生一个新版本。另一项设置 `publish = false` 关闭了通过这套自动化流程向包注册表发布的功能。单个 crate 能否发布还要看自己的 Cargo 清单。例如，`crates/syl_fuzz/Cargo.toml` 明确禁止发布模糊测试工具。仓库没有指定哪些编译器 crate 将发布到 `crates.io`。
 
-## 质量门
+当前配置启用了依赖和更新日志的自动更新，显式列出的包都指向 `CHANGELOG.md`。在这个预览版里，该文件只有标题和用途说明。[更新日志](/zh/docs/reference/changelog)介绍了预览版中的工程变化。评估具体升级时，还应查阅新旧提交之间的源码差异。
 
-每次发布前必须通过以下检查：
+## 各平台的工具链产物
 
-1. 所有测试通过
-2. 架构合约测试通过
-3. 文档中的 mermaid 图语法正确
-4. 文档阅读时间检查通过（6-20 分钟）
-5. Verilator 烟雾测试通过（如果 Verilator 可用）
-6. Clippy lint 检查通过
+`toolchain` 工作流在 Ubuntu、macOS 和 Windows 上分别打包。它会在推送到 `main`、手动触发或拉取请求修改指定路径时运行。指定路径包括工作区清单、编辑器文件、标准库源码、打包脚本和安装测试。只修改编译器内部某个实现文件的拉取请求可能不会触发打包。
 
-## 版本历史
+在每个平台上，`scripts/package_toolchain.py` 都会读取工作区版本，使用 Cargo 锁文件中指定的依赖构建 `sylc` 和 `syl_lsp`，再核对两个程序的 `--version` 输出。脚本将 VS Code 扩展临时副本的版本设为相同的值，并按 npm 锁文件安装运行依赖。用户拿到 VSIX 后可以离线安装。
 
-完整的版本历史在 Changelog 中。每个版本记录：
+原生 ZIP 包含两个程序、VSIX、示例文件 `examples/increment.syl`、许可证、`INSTALL.txt` 和 `manifest.json`。ZIP 旁边还提供相同的 VSIX、安装说明和清单。清单记录了目标平台、Rust 编译器信息、包内文件的哈希值和内嵌标准库各源文件的哈希值。请先按目标平台选择文件，再用可信来源提供的 `SHA256SUMS` 核对下载内容，确认无误后再解压或安装。
 
-- 新增功能
-- 破坏性变更
-- Bug 修复
-- 文档变更
-- 已知问题
+工作流会把分发目录上传为 GitHub Actions 构建产物。若要把文件附加到 GitHub Releases 或将扩展发布到市场，还需另外操作。安装 VSIX 后，应确认编辑器实际启动了哪一个语言服务器。扩展默认在 `PATH` 中查找 `syl_lsp`，也可以通过 `syl.lsp.path` 指定配套程序的路径。
+
+## 质量检查
+
+`CONTRIBUTING.md` 要求贡献者在开展发布工作或大范围修改 API 前运行 `scripts/quality_gate.sh`。`ci` 工作流使用稳定版 Rust 运行这套检查，并另外使用 `Cargo.toml` 中声明的最低 Rust 版本检查整个工作区。最低版本任务覆盖所有 Cargo 目标和功能。原生打包工作流会另外指定构建工具链版本。
+
+常规质量检查包含 Python 测试、格式检查、将警告视为错误的 Clippy 检查，以及覆盖架构和一致性用例的工作区测试。脚本还会运行解析器模糊测试的基本用例、编译示例、检查公共 API 快照、构建 Rust 文档，并排查意外提交的临时文件和空白字符问题。详见[测试与贡献](/zh/docs/explanation/testing-and-contributing)。
+
+其中两项检查尤其值得注意。`scripts/check_examples.sh` 需要 Verilator，找不到可执行文件时会失败。工具配置可参阅 [Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。`scripts/check_docs_syl.py` 会把 Syl 示例文件和 Markdown 文档中的 Syl 代码块交给解析器。成功解析的代码仍有可能无法通过类型检查或仿真。要验证文档中描述的行为，还应运行编译器和相应测试。
+
+独立的 `hardware` 工作流使用指定版本的工具进行仿真、形式化证明、综合、布局布线和固件检查。推送到 `main`、手动触发，以及在拉取请求中修改硬件工作流、检查脚本或其测试时，都会触发这套检查。布局布线报告给出的是目标器件上的时序估计。实板数据需要在硬件上测量。
+
+## 在本地验证候选版本
+
+分享候选版本前，可以在本地复现打包检查。请从干净的仓库根目录开始，使用两个尚不存在的输出目录。环境中需要 Rust、Python 3.11 或更高版本、Node.js 22 或更高版本、npm 和质量检查所需的工具。以下命令用 `python` 表示 Python 3 解释器。
+
+1. 运行 `scripts/quality_gate.sh`。检查失败时，保留第一条失败的命令和诊断信息。修复后先复测相关用例，再重跑整套检查。
+2. 运行 `python scripts/package_toolchain.py`，将文件写入 `target/dist`。如果目标目录已存在，打包器会拒绝写入。需要比较旧结果时，可以提前把旧文件移到单独的目录。
+3. 待 Cargo 和 npm 的依赖缓存齐备后，运行 `python scripts/package_toolchain.py --offline --output target/offline-dist`。离线选项限制的是依赖获取过程。首次打包可以为这次运行准备缓存。
+4. 用 `git diff --exit-code --no-index -- target/dist target/offline-dist` 比较两个目录。退出码为零表示当前环境下两次输出一致。如果存在差异，先比较清单，定位发生变化的程序、扩展或标准库输入，再检查归档过程。
+5. 运行 `python tests/toolchain_install_test.py`，在源码树外验证默认分发目录中的工具链。测试会核对归档、启动安装后的程序，并用 Node.js 通过标准输入输出与语言服务器通信。如需额外启动 Linux 版 VS Code，需提供可选参数 `--code`。
+
+排查安装错误时，先找出失败的阶段。缺少解压工具可能导致归档无法打开，运行依赖缺失可能导致扩展无法加载。如果语言服务器能够启动，却无法响应导航请求，应进一步检查协议交互。通过[支持](/zh/docs/reference/support)页面所述渠道反馈时，请附上命令、目标平台、失败步骤和相关诊断。
+
+## 配置与产物速查
+
+| 文件 | 可查阅的内容 |
+| --- | --- |
+| `Cargo.toml` | 工作区版本与最低 Rust 版本 |
+| `.github/workflows/release-plz.yml` | 允许创建发布拉取请求的 CI 条件 |
+| `.github/workflows/release.yml` | 处理 GitHub 发布信息的触发条件 |
+| `release-plz.toml` | 包发布与自动更新设置 |
+| `CHANGELOG.md` | 仓库中已经记录的变更 |
+| `.github/workflows/toolchain.yml` | 打包平台和产物上传位置 |
+| `scripts/package_toolchain.py` | ZIP、VSIX、清单与校验文件的内容 |
+| `tests/toolchain_install_test.py` | 隔离安装测试的覆盖范围 |
+| `CONTRIBUTING.md` | 贡献者开展发布工作前要运行的检查 |
+| `.github/workflows/ci.yml` | 稳定版与最低版本 Rust 的检查方式 |
+| `scripts/check_examples.sh` | 使用外部工具验证的示例 |
+| `scripts/check_docs_syl.py` | 交给解析器检查的文件和代码片段 |
+| `.github/workflows/hardware.yml` | 硬件验证使用的工具和检查项目 |

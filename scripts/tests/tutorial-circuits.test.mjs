@@ -365,3 +365,22 @@ circuitGuide('explanation/users', [
   [at('E_MIDDLE_UNDRIVEN_OUT', 'y: out UInt<8>')],
   ok,
 ]);
+
+circuitGuide('reference/release-policy', [
+]);
+
+circuitGuide('reference/versioning-and-compatibility', [
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'y := x')],
+  ok,
+]);
+
+circuitGuide('reference/faq', [
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('reference/support', [
+  [at('E_MIDDLE_TYPE_MISMATCH', 'data')],
+  ok,
+]);
