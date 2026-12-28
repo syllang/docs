@@ -7,12 +7,13 @@ interface MermaidProps {
 
 export function Mermaid({ chart }: MermaidProps) {
   try {
+    // The renderer always imports Google Fonts. Keep its local font stack for offline diagrams.
     const svg = renderMermaidSVG(chart, {
       bg: 'var(--color-fd-background)',
       fg: 'var(--color-fd-foreground)',
       interactive: true,
       transparent: true,
-    });
+    }).replace(/^[ \t]*@import url\(['"]https:\/\/fonts\.googleapis\.com\/[^'"]+['"]\);\n/gm, '');
 
     return (
       <div
