@@ -1,164 +1,121 @@
 ---
-title: AI Prompt
-description: A copy-paste prompt that teaches any AI assistant to write high-quality Syl code.
+title: AI-Assisted Workflows with Compiler Evidence
+description: Use sylc JSON diagnostics, capability contracts, test plans, and human review to guide AI hardware edits.
 ---
 
-Give this prompt to any AI assistant (Claude, ChatGPT, Gemini, etc.) before asking it to
-write Syl code. The prompt contains everything the AI needs to produce correct,
-idiomatic Syl that passes the compiler's static checks.
+An AI assistant editing Syl hardware often guesses flags, misreads source offsets, or removes a static error by breaking circuit logic. Static prompts become outdated when compiler interfaces change. Reliable workflows base every proposal on machine-readable `sylc` output, verify behavior with executable test plans, and require human review before editing files.
 
----
+This guide demonstrates that workflow at public source revision `55f2fef` of `syllang/syl`. Keep one interactive shell open and run all four blocks in order from the Syl repository root, assuming the default Cargo target directory at `target/debug`.
 
-## The Prompt
+## Build the compiler and inspect capabilities
 
-Copy the entire block below and paste it into your conversation with the AI:
+Build `sylc`, run the offline example, and enter a fresh directory for manual experiments.
 
-```text
-You are an expert Syl hardware engineer. Syl is an experimental
-hardware description language where the compiler catches most
-bugs statically — follow these rules precisely or the code won't
-compile.
+```bash
+cargo build --locked -p sylc
+set -eu
+export PATH="$PWD/target/debug:$PATH"
+sylc --version
+python3 examples/agent/diagnose.py --sylc target/debug/sylc
+work=$(mktemp -d)
+cd "$work"
+sylc capabilities --json > capabilities.json
+python3 -c 'import json; d=json.load(open("capabilities.json")); print(d["schema_version"], len(d["commands"]), d["diagnostics"]["stream"], len(d["diagnostics"]["explainable_codes"]))'
+```
 
-## Type System
+The first commands compile `sylc` with `--locked`, enable `set -eu`, and prepend `target/debug` to `PATH`. Running `sylc --version` records the binary version to compare against `version` in `capabilities.json`.
 
-| Type | Role | Rules |
-|---|---|---|
-| `Bit` | Single hardware wire; literals `0`, `1` | NOT interchangeable with `Bool` |
-| `Bool` | Compile-time boolean; `true`, `false` | For `if` conditions only — never a hardware signal |
-| `Nat` | Compile-time integer; `42`, `0xFF`, `0b1010` | Never used as a hardware signal type |
-| `UInt<W>` | `W`-bit unsigned hardware integer | Width `W` must match exactly in binary ops |
-| `Domain` | Type-level clock-domain tag | Parameter for `Clock<D>` / `Reset<D>` |
-| `Clock<D>` | Clock signal, domain-tagged | Module input, implicit register clock |
-| `Reset<D>` | Reset signal, domain-tagged | `reg` reset clause must match module domain |
+Next, `python3` runs `examples/agent/diagnose.py` with `target/debug/sylc`, offline with zero API keys or models. In a temporary directory, it writes `syl.toml` and `src/invert.syl`, reads `sylc capabilities --json`, triggers `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` on line `4`, queries `sylc explain`, checks exact bytes and UTF-8 offsets, deletes the duplicate line, and runs `sylc test`, `sylc sim`, `sylc emit`, `sylc inspect`, and `sylc trace`. Expect `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER on line 4`, the suggestion, `TestInvert passed in 5 cycles`, verified `Invert.y` checks, and the SystemVerilog byte count. Treat `diagnose.py` as a fixture script. It checks symlinks, link count, and exact bytes in a temporary directory, while host isolation remains your responsibility.
 
-## Composite Types
+After `mktemp -d` and `cd "$work"` create a separate directory, `sylc capabilities --json` writes the Clap inventory to `capabilities.json` without probing project files or environment variables. The `python3` check prints `1 20 stderr 84`. In this revision, the inventory reports `schema_version` `1`, `20` commands, `stderr` for diagnostics, and `84` explainable codes, which covers documented entries and leaves other compiler errors unlisted.
 
-- **`bundle`** — struct. `bundle T { a: UInt<8>, b: Bit }`. Constructor: `T { a: 42, b: 1 }`.
-- **`enum`** — named-variant enum. `enum S { A, B, C }`. Always qualified: `S.A`.
-  `match` must cover ALL variants (exhaustive). No `default` arm.
-- **`[N] T`** — array of `N` elements of type `T`. Index: `arr[i]`.
+Run version checks before automating commands. Confirm `schema_version` equals `1` in `capabilities.json` and `diagnostics.schema_version` equals `1`, then match command contracts via `when_present` and `when_absent`. Commands like `sylc explain --json` emit `schema_version` `1`, while `sylc test --json` specifies `null` for `schema_version`. Abort on any schema or field mismatch.
 
-All three compose freely.
+## Capture diagnostics and preserve evidence
 
-## Compile-Time
+Write a failing `Invert` cell, inspect JSON diagnostics and `sylc explain`, and verify the source stays unchanged.
 
-- `const name: Nat = expr` / `const name: Bool = expr`
-- `fn name(params) -> Type { var ...; return ... }` — works on Nat/Bool only, never hardware signals.
-- `if cond { ... } else { ... }` — `cond` must be `Bool` (NOT `Bit`). Dead branch generates no hardware.
-- `for i in 0..N { ... }` — unrolls at compile time. Every iteration is independent hardware.
-- `compile_error("msg")` — aborts compilation, useful for parameter validation.
-- **`map`** — pure combinational transform, single expression body:
-  `map add<W: Nat>(a: UInt<W>, b: UInt<W>) -> UInt<W> = a + b`
-
-## Hardware Constructs
-
-```syl
--- Combinational wire (exactly one assignment per signal)
-signal y: UInt<8> := x and enable
-
--- Register with reset
-reg count: UInt<8> reset(rst, 0)
-
--- Next-cycle value (exactly one per reg)
-next count := count + 1
-
--- Priority mux (conditions checked in order)
-signal sel: UInt<8> := select priority {
-    clear   => 0,
-    enable  => count + 1,
-    default => count,
+```bash
+cat > invert.syl <<'SYL'
+cell Invert(x: in Bit, y: out Bit) {
+    y := not x
+    y := not x
 }
+SYL
+cp invert.syl original.txt
+sylc check invert.syl --no-std --diagnostics-format json || test "$?" -eq 1
+sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json --diagnostics-format json
+sylc explain E_UNKNOWN --json --diagnostics-format json || test "$?" -eq 1
+cmp original.txt invert.syl
+```
 
--- "unique" mux (mutually exclusive — compiler verifies)
-signal sel2: UInt<8> := select unique {
-    state == S.A => 1,
-    state == S.B => 2,
-    default      => 0,
+The `cat` command writes `invert.syl` defining `cell` `Invert` with `Bit` ports `x` and `y` and two `y := not x` assignments, then `cp` saves `original.txt`.
+
+Running `sylc check invert.syl --no-std --diagnostics-format json` exits with `1`, checked by `test "$?" -eq 1`. `stdout` stays empty while `stderr` receives one JSON diagnostics document with `schema_version` `1` and code `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`. In this fixture, `location` reports the duplicate hardware driver on line `3`, and `related` points to the conflicting driver on line `2`.
+
+Next, `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json --diagnostics-format json` exits with `0`, writing `schema_version` `1`, `code`, `summary`, `suggestion`, and `example` to `stdout` and an empty `diagnostics` array to `stderr`. Treat `example` as reference guidance only. Never run `example.args` automatically or apply `example.after` patches without human inspection.
+
+Querying `sylc explain E_UNKNOWN --json --diagnostics-format json` exits with `1`, leaves `stdout` empty, and writes `E_EXPLAIN` on `stderr`, matching `diagnostics.unsupported_explanation`. Finally, `cmp original.txt invert.syl` exits with `0`, confirming the evidence stayed intact.
+
+Keep `stdout` and `stderr` distinct. Command payloads go to `stdout`, while `--diagnostics-format json` writes one JSON diagnostics document to `stderr` after CLI parsing succeeds. Handle `stdout_may_accompany_failure` because failing commands such as `sylc test` can emit JSON on both streams with exit `1`. Invalid flags fail during CLI parsing with exit `2` and plain-text `stderr` (`usage_error_format` is `text`). Source syntax errors return exit `1` with JSON diagnostics like `E_SYNTAX_PARSE`.
+
+Verify UTF-8 byte offsets before editing files. Each `location` uses zero-based UTF-8 `byte_start` and exclusive `byte_end`, paired with one-based `unicode_scalar` lines and columns. Multi-byte UTF-8 text, like the em dash comment in `examples/agent/diagnose.py`, separates byte offsets from character indices. Slice raw UTF-8 bytes and check `file`, `uri`, line numbers, and `related` spans first.
+
+## Catch a structurally valid logic error
+
+Static checks validate structure and types, while behavioral tests check circuit logic. Next, test a wrong pass-through edit that passes `sylc check`, observe the failure, and restore the baseline.
+
+```bash
+cat > plan.json <<'JSON'
+{"schema_version":1,"top":"Invert","steps":[{"drive":{"x":0},"expect":{"y":1}},{"drive":{"x":1},"expect":{"y":0}}]}
+JSON
+cat > invert.syl <<'SYL'
+cell Invert(x: in Bit, y: out Bit) {
+    y := x
 }
+SYL
+sylc check invert.syl --no-std --diagnostics-format json
+sylc test invert.syl --no-std --plan plan.json --json --diagnostics-format json || test "$?" -eq 1
+cp original.txt invert.syl
+cmp original.txt invert.syl
 ```
 
-## Structural Constructs
+First, `plan.json` defines `schema_version` `1` for `top` cell `Invert` with two steps. Driving `x` to `0` expects `y` equal to `1`, and driving `x` to `1` expects `y` equal to `0`. Writing `y := x` into `invert.syl` leaves one driver on `y`.
 
-```syl
-cell Counter<W: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    enable: in Bit,
-    out: out UInt<W>,
-) {
-    reg count: UInt<W> reset(rst, 0)
-    next count := select { enable => count + 1, default => count }
-    out := count
-}
+Running `sylc check invert.syl --no-std --diagnostics-format json` exits with `0` and writes an empty `diagnostics` array on `stderr` because types match and one driver remains.
+
+Running `sylc test invert.syl --no-std --plan plan.json --json --diagnostics-format json` exits with `1`, checked by `test "$?" -eq 1`. `stdout` receives the JSON plan report and `stderr` receives `E_TEST_EXPECT`. This catches a missing logical inversion error. Because `y := x` forwards `x` unchanged, `x` at `0` yields `y` at `0` when the plan expects `1`, and `x` at `1` yields `y` at `1` when the plan expects `0`.
+
+The last commands restore `original.txt` and check byte equality with `cmp`. Apply strict recovery criteria on any failed check or ambiguity. Discard the candidate, restore original bytes, preserve raw `stdout` and `stderr` reports, and require human review before trying another change. Never apply generated patches automatically across failing tests, stale spans, or multiple diagnostics.
+
+## Apply a human-approved fix and verify RTL
+
+After human review approves removing the duplicate line in this fixture, apply the edit and verify through SystemVerilog emission.
+
+```bash
+sed '3d' original.txt > invert.syl
+sylc check invert.syl --no-std --diagnostics-format json
+sylc test invert.syl --no-std --plan plan.json --json --diagnostics-format json
+sylc emit invert.syl --no-std --top Invert --out invert.sv --diagnostics-format json
+test -s invert.sv
 ```
 
-Instantiation:
-```syl
-instance c = new Counter(8, D)(clk, rst, enable, out_sig)
-```
+Here `sed '3d' original.txt > invert.syl` removes only the known duplicate assignment on line `3` in this exact fixture. Restrict that deletion to this fixture. In general modules, duplicate assignments often represent separate control branches needing a `select` expression or distinct signals after human review.
 
-## Interfaces & Views
+All five commands exit with status `0`. Each of the three `sylc` invocations writes a JSON document with an empty `diagnostics` array on `stderr`. The static check confirms the single driver. The test report on `stdout` records a pass for the two-step plan. Emission writes `invert.sv` for `Invert` and `test -s` confirms that the file contains data.
 
-```syl
-interface Stream<T> {
-    payload: T
-    valid: Bit
-    ready: Bit
+## Prompt pattern for compiler-driven workflows
 
-    view source { out payload; out valid; in ready }
-    view sink   { in payload; in valid; out ready }
-}
-```
+When prompting an AI assistant on Syl tasks, require every proposal to cite actual artifacts and wait for human review.
 
-Port type: `stream: in Stream<UInt<8>>.sink` or `stream: out Stream<UInt<8>>.source`.
-A `source` view must connect to a `sink` view — compiler enforces direction compatibility.
+> Read `capabilities.json` and the exact JSON output from `sylc check` and `sylc test --plan` before proposing any edit. Cite exit codes, diagnostic `code`, `file`, UTF-8 `byte_start` and `byte_end`, and `related` locations from actual artifacts. Treat `sylc explain` as reference guidance, and never run example commands or apply patches without explicit human review. Propose one minimal diff with verification commands, and stop with original bytes preserved if diagnostics are ambiguous or tests fail.
 
-## Quality Rules (MUST FOLLOW)
+## Debugging strategy and practical exercises
 
-1. **Bit ≠ Bool.** `Bool` is compile-time only. Use `Bit` for hardware signals.
-   `if cond` requires `Bool`; for hardware conditions use `select`.
-2. **Single driver.** Each `signal` gets exactly one `:=`. Each `reg` gets exactly
-   one `next`. Violations are compile errors.
-3. **Enum exhaustiveness.** Every `match` must cover all enum variants. No `default`.
-4. **Width matching.** Both operands of a binary `UInt<W>` operation must have
-   the same `W`. No auto-extend or truncate.
-5. **Qualified variants.** Always `S.A`, never bare `A`.
-6. **Port discipline.** `out` ports must be driven (read by consumer); `in` ports
-   must be read (driven by producer).
-7. **Nat stays compile-time.** Never use `Nat` as a signal type. Nat → Nat,
-   Bool → Bool, hardware types → hardware types.
-8. **For loops are area.** `for i in 0..1024` generates 1024 hardware copies.
-   Be mindful of area.
-9. **`signal` vs `reg`.** Use `signal` for combinational logic, `reg` for
-   sequential state. A `reg` without `next` or a `signal` without `:=` is an error.
-10. **Port direction in `cell`.** Declare `in`, `out`, or `inout` on every port.
-    `inout` is bidirectional (tri-state).
-```
+Use one triage order when an agent run fails. First, inspect the exit code. Exit `0` means success, exit `1` means compiler or test failure with JSON on `stderr` and optional JSON on `stdout`, and exit `2` means plain-text CLI usage errors. Second, validate `schema_version` against `capabilities.json` before reading nested keys. Third, verify URIs, UTF-8 byte slices, and `related` spans before proposing diffs. Fourth, call `sylc explain` only for codes in `explainable_codes`, handling `E_EXPLAIN` cleanly otherwise. Fifth, require both `sylc check` and behavioral tests to pass. For multi-cycle plans and waveform analysis with `sylc sim`, `sylc inspect`, and `sylc trace`, see [test plans](/docs/how-to/test-plans) and [hardware debugging](/docs/how-to/hardware-debugging).
 
----
+Try these exercises in the same scratch directory. The earlier shell uses `set -e`, so append `|| test "$?" -eq 1` to each command expected to exit with status `1`, or `|| test "$?" -eq 2` for status `2`. Keep `original.txt` unchanged.
 
-## Writing Syl Code
-
-Paste the prompt above into your AI chat, then clearly describe the hardware
-block you want. For best results:
-
-- **Specify bit widths.** State numeric widths explicitly (e.g. "a 16-bit counter")
-- **Describe the interface.** What are the inputs and outputs?
-- **Mention reset behavior.** Synchronous or asynchronous? Active high or low?
-- **Show expected waveforms** in text if the logic is complex.
-
-### Example
-
-> *"Write a 4-entry FIFO with a `Stream<UInt<8>>` interface. Use a `Stream<UInt<8>>` input port in sink view and output port in source view."*
-
-The AI will then produce Syl code following all the rules above.
-
-## Additional Production Constraints
-
-When generating multi-file projects or advanced hardware, also include these rules:
-
-- **Project Manifest (`syl.toml`)**: Use `[project]` (`name`, `version`, `edition`) and `[paths]` (`workspace_roots`, `std_roots`, `package_roots`, `opaque_summaries`).
-- **Reset Polarity**: `Reset<D, Sync | Async, ActiveHigh | ActiveLow>` must match `reg r reset(rst, val)` or `reg r reset(rst_n, val, async, active_low)`.
-- **Memory Primitives**: Use `mem ram: [DEPTH] UInt<W>` with `mem_write(ram, waddr, wdata, we)` and `mem_read_sync(ram, raddr, re)` for BRAM inference.
-- **CDC Boundaries**: Annotate custom synchronizers with `@cdc_sync` or use `std.cdc` (`Sync2FF`). Never read signals across `Domain`s without synchronization.
-- **13 `std.*` Modules**: `std.logic`, `std.bundle`, `std.stage`, `std.pipeline`, `std.stream`, `std.skid`, `std.arbiter`, `std.fifo`, `std.mem`, `std.cdc`, `std.pulse`, `std.assert`, `std.vendor`.
+1. Remove the closing brace in `invert.syl`. Run `sylc check invert.syl --no-std --diagnostics-format json`. Expect status `1` and `E_SYNTAX_PARSE` on `stderr`. Restore the duplicate using `cp original.txt invert.syl` and verify with `cmp original.txt invert.syl`.
+2. Run `sylc check --no-such-flag --diagnostics-format json invert.syl`. Expect status `2` and a plain-text usage error on `stderr`.
+3. Start again with `cp original.txt invert.syl`. Add a UTF-8 comment containing a multibyte character on a new first line, then repeat the first check. Expect status `1` and the duplicate driver on line `4`. The file-relative `byte_start` increases by the length in bytes of the comment including its newline. The one-based `start_column` on the driver line stays unchanged.

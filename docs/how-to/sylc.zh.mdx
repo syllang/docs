@@ -1,78 +1,91 @@
 ---
 title: 使用 sylc 编译器
-description: 如何使用 sylc check 与 sylc emit、配置清单与包路径，以及查看 human/json 诊断信息与 SourceMap 渲染。
+description: 从空目录出发，完成一次可复现的 sylc 工作流，涵盖检查、格式化、测试、信号检查、四值仿真、波形溯源校验与 SystemVerilog 生成。
 ---
 
-`sylc` 是 Syl 编译器的命令行入口。它负责执行解析、语义分析、展开（Elaboration）与设计规则检查（DRC），并将合法的硬件设计编译为可综合的 SystemVerilog。
+硬件团队常常把代码检查、格式化、仿真、波形审查与 RTL 生成分散在多个独立工具中，每个工具各自维护文件列表与搜索路径。当工具之间的输入不一致时，仿真波形或生成的模块可能来自早于当前检查结果的旧文件集合。
 
-## 子命令概览
+请将 `syllang/syl` 版本 `55f2fef` 对应的 `sylc` 放入 `PATH`。从空目录开始，所有步骤都在同一个 shell 中执行。每次调用都会重新解析项目输入，同一次调用中的语义操作共享分析快照。
 
-`sylc` 提供两个核心子命令：
+## 创建并检查项目
 
-- `sylc check`：仅执行类型检查与展开期 DRC，不生成 SystemVerilog。
-- `sylc emit`：完成检查后将 SystemVerilog 输出到标准输出、单文件（`--out`）或目录（`--out-dir`）。
-
-### 检查设计（`sylc check`）
+`sylc new` 与 `sylc init` 调用同一套项目初始化逻辑。在写入任何文件之前，初始化器会检查目标位置是否已经存在 `syl.toml`、`.gitignore` 或 `src/top.syl`，并确认它们均不为符号链接，若任意路径已存在，则报出 `E_INIT` 并保持原有文件不变。两者的区别在于路径参数处理方式。`sylc init` 接受可选路径参数且默认为 `.`，不传参数时会直接在当前目录初始化。`sylc new` 要求显式提供目录路径，并创建目标目录及其 `src` 子目录。
 
 ```bash
-# 检查单个文件（自动向上发现 syl.toml）
-sylc check src/top.syl
-
-# 显式指定 syl.toml 与标准库路径
-sylc check --manifest syl.toml --std-root vendor/std src/top.syl src/counter.syl
-
-# 输出机器可读的 JSON 诊断（适用于 CI）
-sylc check --diagnostics-format json src/top.syl
+sylc new demo
+cd demo
+sylc check
+sylc fmt --check
 ```
 
-### 发射 SystemVerilog（`sylc emit`）
+在本次实测运行中，`sylc new demo` 会在 `demo` 下生成三个文件。清单文件 `demo/syl.toml` 将 `[project]` 中的 `name` 设为 `"counter"`，并将 `[paths]` 中的 `workspace_roots` 设为 `["src"]`，无论目录名是否为 `demo`，项目名都保持为 `counter`，且不包含任何包或 IP 依赖。`demo/.gitignore` 会忽略 `/build/`、`/.syl/deps/` 与 `*.vcd`。
+
+初始源文件 `demo/src/top.syl` 定义了两个模块单元。`Counter` 接收 `Clock` 类型输入端口 `clk` 与 `Reset` 类型输入端口 `rst`，并输出 `UInt<8>` 类型的 `count`。在 `Counter` 内部，一个 `UInt<8>` 类型的 `reg` 寄存器 `value` 使用 `reset(rst, 0)` 进行复位，将 `next value` 更新为 `value + 1`，并把 `value` 驱动到 `count`。`TestCounter` 同样接收 `Clock` 类型的 `clk` 与 `Reset` 类型的 `rst`，通过 `place` 实例化 `Counter`，声明一个同样使用 `reset(rst, 0)` 并将 `next expected` 更新为 `expected + 1` 的 `UInt<8>` 类型 `reg` 寄存器 `expected`，再通过 `assert` 校验 `count eq expected` 并附带格式化失败信息。
+
+进入 `demo` 目录后，`sylc check` 与 `sylc fmt --check` 会自动向上发现 `syl.toml` 并加载 `workspace_roots`（即 `src`），无需手动传入文件路径。`sylc check` 会执行解析、语义分析、展开与设计规则检查，且不会写出 SystemVerilog 文件。所有依赖 Syl 语义的命令都会先经过同一套加载与语义分析阶段。若解析或语义分析报出错误，`sylc` 会在执行命令主体前停止，按 `--diagnostics-format`（默认为 `human`，也可设为 `json`）向 `stderr` 输出带源码位置的诊断信息，并以非零状态码退出。
+
+`sylc fmt --check` 会递归扫描已解析输入下的 `.syl` 文件，跳过符号链接、`.syl/deps` 以及清单中的依赖根目录。若有文件需要重新格式化，`sylc fmt --check` 会以 `E_FMT` 退出并报告文件路径，同时保持源文件不变。去掉 `--check` 后，`sylc fmt` 会就地重写未格式化的源文件，且只有 `sylc fmt` 在没有清单文件时默认扫描当前目录。关于清单字段与搜索根目录，请参阅[配置 `syl.toml`](/zh/docs/how-to/configure-syl-toml)。
+
+## 运行测试并检查信号
+
+接下来执行原生测试运行器，并以机器可读的 JSON 格式查询展开后的信号层次。
 
 ```bash
-# 输出到标准输出
-sylc emit src/top.syl
-
-# 输出到单个 SystemVerilog 文件
-sylc emit --out build/top.sv src/top.syl
-
-# 按模块拆分为多个文件，并生成按依赖排序的 filelist.f
-sylc emit --out-dir build/sv --source-comments src/top.syl
+sylc test --json > test.json
+sylc inspect --top Counter --signal Counter.count --json > inspect.json
 ```
 
-## 编译流程
+`sylc test` 会在展开后的硬件图中发现原生 `Test*` 与 `test_*` 单元，同时跳过 `extern` 单元以及位于依赖根目录中的私有测试。默认配置通过 `--cycles` 运行 `16` 个复位后时钟周期，并通过 `--reset-cycles` 加上 `1` 个初始复位周期，总计仿真 `17` 个周期。你可以使用 `--filter` 按名称子串筛选测试单元，并使用 `--json` 向 `stdout` 输出结构化报告。在本次实测运行中，`TestCounter` 在包含 `1` 个复位周期的全部 `17` 个周期内全部通过。写入 `test.json` 的无版本号 JSON 报告显示 `passed` 为 `1`、`failed` 为 `0`，而 `elapsed_us` 记录微秒级真实耗时，会在每次运行间有所波动。
 
-`sylc` 按顺序执行以下四个阶段：
+`sylc inspect` 会基于新建的快照查询层级、驱动源、使用方、结构延迟和时钟域跨越。`inspect.json` 中只选中了一个信号 `Counter.count`。仿真前先核对这条层级路径。
 
-1. **解析（Parsing）**：读取 `.syl` 源文件并构建 AST。
-2. **语义分析（Semantic Analysis）**：执行名字解析、类型检查、时钟域/能力检查与 `OpaqueSummary` 校验。
-3. **展开与 DRC（Elaboration & DRC）**：求值编译期 `const`/`fn`/`for`/`if` 构造，展开 `cell` 层次结构，并运行设计规则检查（单一驱动、枚举穷尽、CDC 跨时钟域、复位极性等）。
-4. **后端发射（Backend Emission）**：将 HWIR 降级为 SystemVerilog AST，校验结构完整性，并输出 `.sv` 文件与可选的 `SourceMap` 源码注释。
+## 运行四值仿真并校验波形节拍
 
-如果任何阶段检测到错误，编译器会将诊断信息输出到 `stderr` 并以非零状态码退出。
+使用波形记录选项运行四值仿真，再将生成的 VCD 文件与已检查源码关联校验。
 
-## 诊断信息与 `SourceMap` 渲染
+```bash
+sylc sim src/top.syl --top Counter --cycles 4 --vcd counter.vcd --fail-on-x
+sylc trace --top Counter --vcd counter.vcd --signal Counter.count --changes
+```
 
-### 人类可读格式（`--diagnostics-format human`）
+`sylc sim` 要求在 `--top` 之外显式传入位置参数形式的源文件或目录（`src/top.syl`）。这里的 `--cycles 4` 统计包含复位周期在内的自动时钟总周期数，对应 `sylc test` 中 `--cycles` 与 `--reset-cycles` 之和。传入 `--vcd counter.vcd` 会写出已被 `.gitignore` 忽略的四值波形文件，传入 `--fail-on-x` 会在每一步后拒绝顶层输出上的 `X` 或 `Z`，并在采样边沿拒绝断言条件或复位信号上的 `X` 或 `Z`。对于更复杂的测试激励，`sylc sim` 还支持用 `--param` 设置顶层自然数或布尔参数，用 `--mem-init` 叠加 `readmemh` 存储器初始化文件，用 `--stimulus` 传入 JSON 步进激励，以及用 `--strict-unique` 在唯一选择条件同时为真时报错。
 
-默认模式下，`sylc` 通过 `SourceMap` 渲染精确到文件名、行号与列号的诊断信息：
+仿真器分两行打印 `Counter cycles=4` 和 `count=00000011`。第一拍复位，将 `value` 清零。后三拍依次得到 `00000001`、`00000010` 和 `00000011`。
 
-- **严重级别**：`error` 或 `warning`
-- **错误代码**：如 `E_MIDDLE_TYPE_MISMATCH`
-- **描述信息**：说明问题与修复方向
-- **源码位置**：文件路径、行号、列号及高亮源码片段
+向 `sylc trace` 传入 `--top Counter` 会基于当前分析快照执行源码关联检查，省略 `--top` 则直接检查原始 VCD 内容而不加载项目分析。加上 `--changes` 后，输出仅保留 `Counter.count` 发生数值变化的时刻。在本次实测运行中，`sylc trace` 确认源码校验通过，在节拍 `0..=11` 内未映射信号数为 `0`。记录到的跳变依次为 `#0` 处的初始 `xxxxxxxx`、`#1` 处的 `00000000`、`#4` 处的 `00000001`、`#7` 处的 `00000010` 以及 `#10` 处的 `00000011`。追踪命令将已保存的源码摘要与这次加载的文件进行比较。
 
-### JSON 格式（`--diagnostics-format json`）
+阅读波形时应明确区分节拍与周期。周期指由 `--cycles` 控制的完整时钟周期，这里共执行 `4` 个周期（`1` 个复位周期加 `3` 个有效周期）。VCD 节拍（`#0` 到 `#11`）则是 `counter.vcd` 中记录的子周期仿真时间戳。在本例中，`#0` 记录复位前的 `xxxxxxxx`，`#1` 记录复位后的 `00000000`，此后每次递增均相隔 `3` 个节拍出现在 `#4`、`#7` 与 `#10`，`#11` 结束这段四周期记录窗口。更深入的波形排查流程请参阅[硬件调试](/zh/docs/how-to/hardware-debugging)。
 
-面向 CI 流水线与第三方工具集成，`--diagnostics-format json` 输出结构化的诊断记录，包含错误码、级别、消息及主/次源码位置。
+## 生成 SystemVerilog 与源码映射
 
-## 选项参考
+在检查、测试、信号查询与波形校验全部通过后，为 `Counter` 生成可综合 SystemVerilog 与源码映射文件。
 
-| 选项 | 适用子命令 | 说明 |
-| :--- | :--- | :--- |
-| `--manifest <PATH>` | `check`, `emit` | 指定 `syl.toml` 路径（覆盖自动向上发现）。 |
-| `--std-root <PATH>` | `check`, `emit` | 指定 `std.*` 标准库根目录。 |
-| `--package-root <PATH>` | `check`, `emit` | 追加外部 Syl 包搜索根目录。 |
-| `--diagnostics-format <FMT>` | `check`, `emit` | 诊断输出格式：`human`（默认）或 `json`。 |
-| `--out <OUTPUT>` | `emit` | 输出为单个 SystemVerilog 文件。 |
-| `--out-dir <DIR>` | `emit` | 按模块输出多个 `.sv` 文件并生成依赖排序的 filelist。 |
-| `--filelist <PATH>` | `emit` | 自定义 filelist 输出路径（默认为 `<out-dir>/filelist.f`）。 |
-| `--source-comments` | `emit` | 在生成的 SystemVerilog 中附带 Syl 源码位置注释。 |
+```bash
+sylc emit --top Counter --out counter.sv --source-map counter.map.json
+```
+
+指定 `--top Counter` 会将代码生成范围限定为 `Counter` 及其可达依赖，因此 `counter.sv` 仅包含 `Counter`，`TestCounter` 不会出现在生成的 RTL 中。`--out` 用于输出单个 `.sv` 文件，`--out-dir` 用于按模块拆分输出多个 `.sv` 文件并生成按依赖排序的 `filelist.f`（可用 `--filelist` 覆写路径），这两个标志互斥。传入 `--source-map` 会写出带版本号的 JSON 映射文件，把生成的 SystemVerilog 标识符关联回 Syl 源码位置，你也可以配合 `--source-comments` 在 `.sv` 输出中直接嵌入源码位置注释。在写出产物时，`sylc` 会保护已加载源文件、`syl.toml`、依赖输入、不透明摘要以及已存在的存储器初始化文件，避免被输出覆盖。
+
+## 在演示项目中完成实践练习
+
+在临时的 `demo` 目录中完成下面两项练习，观察 `sylc` 如何处理信号查找失败与源码修改导致的波形失效。
+
+### 练习一，定位缺失信号
+
+尝试 `sylc inspect --top Counter --signal Counter.missing --json`。退出码为 `1`，标准输出为空，标准错误中出现 `E_INSPECT_SIGNAL`。去掉 `--signal Counter.missing`，列出 `Counter` 下的全部信号，找到 `Counter.count`。
+
+### 练习二，通过源码修改使已保存波形失效
+
+保留原始 `counter.vcd`。在 `src/top.syl` 中只修改 `Counter` 的 `next value`，把 `value + 1` 改成 `value + 2`。逐条执行命令。类型仍然正确，因此 `sylc check` 通过。`sylc test --json` 的退出码为 `1`，报告 `E_TEST` 并记录 `failure_cycle` 为 `3`。对原始 VCD 重跑关联源码的追踪命令，预期出现 `E_TRACE_STALE`。恢复原始源码字节后，重跑检查、测试和追踪。如果在步长为二时覆盖了 VCD，恢复源码后需要重新仿真。
+
+## 调试策略与后续阅读
+
+当构建或验证环节出现失败时，按流水线顺序逐步排查，并直接修复每一条诊断信息。
+
+通过 `sylc check --diagnostics-format json` 从标准错误收集诊断。调用 `sylc explain` 前，先核对 `sylc capabilities --json` 中的 `diagnostics.explainable_codes`。例如，`sylc explain E_FMT` 提供经过验证的修正示例。不支持的代码会返回 `E_EXPLAIN`。
+
+接着核对清单解析。当显式传入的多个文件路径跨越不同的 `syl.toml` 清单时，`sylc` 会以 `E_CLI` 退出，直到通过 `--manifest` 显式指定其中一个清单。若要测试备用库根目录，可使用 `--std-root`、`--package-root` 或 `--no-std` 覆盖搜索路径。
+
+静态检查通过后，使用 `sylc test --json` 搭配 `--filter`、`--cycles` 与 `--reset-cycles` 缩小行为异常范围。先用 `sylc inspect --top` 确认精确信号路径，再用 `sylc sim --vcd --fail-on-x` 捕获四值波形，随后用 `sylc trace --top --changes` 检查跳变并始终区分 VCD 节拍与时钟周期。验证通过后再用 `--source-map` 生成 RTL，使下游工具中的标识符能够直接回溯到 `.syl` 源码行。
+
+关于 `build`、`synth`、`prove`、`cover`、`replay`、`csr`、`deps`、`import-sv` 与 `report` 等全部子命令和标志，请参阅 [CLI 参考](/zh/docs/reference/cli)。若要查阅多文件设计，或将 `sylc` 的 JSON 输出接入自动化流程，请参阅[示例集](/zh/docs/how-to/examples)与 [AI 提示工作流](/zh/docs/how-to/ai-prompt)。

@@ -1,121 +1,218 @@
 ---
-title: LSP
-description: Syl 语言服务器协议支持。
+title: LSP（syl_lsp）
+description: syl_lsp 语言服务器技术参考，涵盖 stdio 启动、生命周期、LSP 能力、取消机制、快照一致性、syl/inspect 硬件扩展传输与 Rust 嵌入方式。
 ---
 
 # LSP 参考
 
-Syl 实现 Language Server Protocol（LSP）以提供编辑器集成。语言服务器是一个独立进程，通过标准输入输出与编辑器通信。
+将 Syl 接入编辑器、自定义 LSP 客户端或 Rust 宿主工具时，集成方需要明确可执行文件名称、协商能力、取消语义、快照一致性以及硬件检视请求的协议契约。过时文档有时会写出带连字符的可执行文件名，或声称重命名与签名帮助尚未支持，导致启动失败或客户端禁用已有能力。
 
----
+本参考依据 `syllang/syl` 公开源码修订版 `55f2fef` 中的 `syl_lsp` crate 编写。如需分步编辑器配置指南，请参阅[LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。
 
-## 启动
+## 构建与启动 `syl_lsp`
 
-语言服务器在 `syl_lsp` crate 中实现。启动方式：
+编译产出的可执行文件名为带下划线的 `syl_lsp`。在对应源码仓库根目录下执行以下命令即可构建服务器并打印命令行帮助信息。
 
+```bash
+cargo build --locked -p syl_lsp
+target/debug/syl_lsp --help
 ```
-syl-lsp
+
+第二条命令会输出如下精确用法说明并立即退出。
+
+```text
+Syl language server
+
+Usage: syl_lsp [--stdio] [--no-std]
+
+Options:
+      --stdio    Read LSP messages from stdin and write responses to stdout (default)
+      --no-std   Disable implicit standard library discovery
+  -h, --help     Print help
+  -V, --version  Print version
 ```
 
-启动后，服务器等待编辑器的 LSP 请求。
+| 选项 | 行为 |
+| --- | --- |
+| `--stdio` | 从标准输入读取 LSP 消息并向标准输出写入响应。省略该选项时默认仍使用 stdio 传输。 |
+| `--no-std` | 在 `AnalysisHost` 与 `WorkspaceState` 中禁用隐式标准库发现。 |
+| `-h`、`--help` | 打印帮助信息并直接退出，不启动服务器。 |
+| `-V`、`--version` | 打印 `syl_lsp` 及其 crate 版本号后立即退出。 |
 
-## 支持的功能
+命令行入口按顺序扫描 `std::env::args_os` 中的参数，遇到帮助或版本选项立即返回，记录 `--no-std` 标记，随后通过 `SylLspServerRunner` 在 stdio 上启动服务。未识别的参数会被忽略。关于工作区标准库发现机制，请参阅[包与 IP](/zh/docs/how-to/packages-and-ip)。
 
-`syl_lsp` 在 `ServerCapabilities` 中声明并支持以下能力：
+## 会话生命周期、文档同步与文件监视
 
-- **增量文档同步（`TextDocumentSyncKind::INCREMENTAL`）**：高效同步编辑器中的增量修改。
-- **语义高亮（`textDocument/semanticTokens/full`）**：基于编译器语法与语义信息提供精确的 Token 着色。
-- **后台 DRC 通道**：在独立后台任务中运行展开期设计规则检查（包括单驱动、CDC 与存储器 DRC），不阻塞主编辑响应。
+在 `initialize` 阶段，`SylLanguageServer` 根据 `InitializeParams` 创建 `WorkspaceState`，写入服务器的 `no_std` 开关并配置 `AnalysisHost`。即使工作区配置出错，`initialize` 仍会正常返回并将错误保留在 `WorkspaceState` 中，等待 `initialized` 之后客户端能够接收通知并监视修复时再发布。响应中的 `serverInfo` 将 `name` 设为 `syl_lsp`，将 `version` 设为当前 crate 版本。
 
-### 悬停提示
+在 `initialized` 阶段，服务器递增诊断代际计数器。只有客户端声明支持 `workspace.didChangeWatchedFiles.dynamicRegistration` 时，服务器才向它注册文件监视器。若存在保留的工作区配置错误且能获取回退 URI，服务器立即通过 `textDocument/publishDiagnostics` 发布该工程错误并跳过后台调度。否则立即以零延迟调度初始分析发布。
+
+文档同步采用增量编辑（`TextDocumentSyncKind::INCREMENTAL`）。`didOpen` 和 `didChange` 的负文档版本号会归零。`syl/inspect` 显式提供的版本号必须与已打开的文档完全匹配。
+
+- `textDocument/didOpen` 将文档覆盖层写入 `AnalysisHost`，递增诊断代际，标记调度器输入变更，并以零延迟调度发布。
+- `textDocument/didChange` 将 LSP `contentChanges` 转换为 UTF-16 文本编辑并按声明版本号应用。遇到 `ProjectError::StaleDocumentVersion` 时直接返回，保持当前诊断任务不受干扰。其余编辑错误立即发布。编辑成功时递增代际，标记输入变更，并按调度器防抖延迟安排发布。
+- `textDocument/didClose` 从 `AnalysisHost` 移除文档覆盖层，递增代际，标记输入变更，并以零延迟调度发布。
+- `workspace/didChangeWatchedFiles` 交由 `handle_watched_files` 处理，使服务器能够响应磁盘文件变更并在修复后清除配置错误。
+
+在 `shutdown` 阶段，服务器递增诊断代际以取消活动请求槽并使未完成的诊断发布失效，随后返回空成功结果。
+
+## 服务器能力与 LSP 方法
+
+早期文档曾称重命名与签名帮助尚未实现。当前 `textDocument/prepareRename`、`textDocument/rename` 与 `textDocument/signatureHelp` 均已实现并在 `ServerCapabilities` 中声明。
+
+| 能力字段 | 声明内容 | 对应 LSP 方法 |
+| --- | --- | --- |
+| `textDocumentSync` | `TextDocumentSyncKind::INCREMENTAL` | `textDocument/didOpen`、`textDocument/didChange`、`textDocument/didClose` |
+| `hoverProvider` | `true` | `textDocument/hover` |
+| `definitionProvider` | `true` | `textDocument/definition` |
+| `documentSymbolProvider` | `true` | `textDocument/documentSymbol` |
+| `documentFormattingProvider` | `true` | `textDocument/formatting` |
+| `completionProvider` | `triggerCharacters` 为 `.` 与 `:` | `textDocument/completion` |
+| `referencesProvider` | `true` | `textDocument/references` |
+| `renameProvider` | `prepareProvider` 设为 `true` | `textDocument/prepareRename`、`textDocument/rename` |
+| `workspaceSymbolProvider` | `true` | `workspace/symbol` |
+| `inlayHintProvider` | `true` | `textDocument/inlayHint` |
+| `semanticTokensProvider` | `full` 设为 `true`，省略 `range`，附带编译器图例 | `textDocument/semanticTokens/full` |
+| `signatureHelpProvider` | `triggerCharacters` 为 `(`、`,`、`:`，`retriggerCharacters` 为 `,` 与空格 | `textDocument/signatureHelp` |
+| `experimental` | 通过 `service` 构建时声明 `sylInspect` 描述符 | `syl/inspect` |
+
+`ServerCapabilities` 的其余字段均保持默认值且不会出现在握手中。`textDocument/references` 支持 `context.includeDeclaration`。
+
+## LSP 诊断与独立诊断模式的区别
+
+在 LSP 传输层中，`syl_lsp` 仅通过标准 `textDocument/publishDiagnostics` 通知上报诊断，负载包含文档 URI、可选版本号以及由 `LspMapper` 转换后的 UTF-16 范围。这一协议格式与 Syl 独立 CLI 诊断输出及面向批处理与波形查看器的 JSON 报告模式相互独立。
+
+内部有两条路径驱动 `textDocument/publishDiagnostics`。其一，`publish_project_error` 经由 `LspDiagnosticState` 发布工作区配置错误与非过期编辑失败。其二，`BackgroundDrcScheduler` 运行后台分析与 DRC 检查并按代际推送最新诊断。发布工程错误前，服务器会在诊断锁内确认当前代际仍然有效，从而丢弃过期运行结果。
+
+## 快照、并发与取消机制
+
+`AnalysisHost` 由 `tokio::sync::Mutex` 保护。只读查询通过 `BackgroundDrcScheduler` 结合 `CancellationToken` 获取不可变的 `AnalysisSnapshot`，并借助 `tokio::task::spawn_blocking` 在 Tokio 阻塞线程池上执行，保证异步 JSON-RPC 事件循环持续响应。
+
+`CancellationRegistry` 为每类请求维护一个活动取消槽，覆盖 `Hover`、`Definition`、`Completion`、`Formatting`、`References`、`Rename`（由准备重命名与执行重命名共享）、`WorkspaceSymbols`、`InlayHints`、`SemanticTokens`、`SignatureHelp` 与 `Hardware`。同一槽位调用 `replace` 时会协作取消该类别下前一个在途请求。相对地，`textDocument/documentSymbol` 在槽位注册表之外创建独立的 `CancellationToken`。
+
+经由 `editor_request` 派发的请求会将令牌包裹在 `RequestGuard` 中，客户端取消或连接断开导致 Future 被丢弃时，析构函数会自动取消令牌。阻塞工作线程返回后，`editor_request` 会再次检查 `token.is_cancelled()` 并映射为 LSP `RequestCancelled`。文档变更、`initialized` 或 `shutdown` 递增诊断代际时，同样会向所有已注册槽位发出取消信号。
+
+## 硬件检视扩展传输（`syl/inspect`）
+
+通过 `SylLanguageServer::service` 启动时，`initialize` 会在 `capabilities.experimental` 中声明自定义硬件检视请求。
 
 ```json
-// 编辑器发送 hover 请求
-// 服务器返回类型信息
 {
-    "contents": {
-        "kind": "markdown",
-        "value": "**Type**: `UInt<8>`"
-    }
+  "sylInspect": {
+    "method": "syl/inspect",
+    "version": 1
+  }
 }
 ```
 
-悬停提示显示表达式的类型。默认显示类型名称。
+客户端应在发送 `syl/inspect` 请求前确认该能力已声明。关于面向用户的硬件调试流程，请参阅[硬件调试](/zh/docs/how-to/hardware-debugging)。
 
-### 跳转定义
+### 请求参数
 
-```json
-// 编辑器发送 definition 请求
-// 服务器返回定义位置
-```
+`InspectParams` 使用小驼峰（`camelCase`）JSON 键名。`deny_unknown_fields` 会拒绝请求参数对象的未知顶层字段。嵌套的 `textDocument` 与 `position` 对象接受额外字段。
 
-跳转定义将光标下的名字定位到它的声明位置。支持跨文件跳转。
+| 字段 | 是否必填 | 规则 |
+| --- | --- | --- |
+| `textDocument` | 必填 | `OptionalVersionedTextDocumentIdentifier`。URI 必须属于当前 Syl 工程。提供 `version` 时，文档必须处于已打开覆盖层状态且版本号完全一致。 若覆盖层的版本号为 `0`，显式传入 `-1` 会被判为不匹配。 |
+| `position` | 可选 | UTF-16 编码的 LSP `Position`。与 `signal` 互斥。必须落在该文档版本的有效 UTF-16 字符边界上。 |
+| `signal` | 可选 | 显式信号名字符串。与 `position` 互斥。 |
+| `top` | 可选 | 显式顶层模块名或点分隔限定路径。 |
+| `parameters` | 可选 | 将参数名映射到 JSON 布尔值或可解析为 `u64` 的无符号十进制字符串。默认为空对象。 |
+| `maxDepth` | 可选 | 覆盖默认依赖路径深度上限的无符号整数。 |
+| `maxPaths` | 可选 | 覆盖默认路径数量上限的无符号整数。 |
 
-### 自动补全
-
-```json
-// 编辑器发送 completion 请求
-// 服务器返回候选项列表
-```
-
-自动补全在光标位置提供可用的符号名。包括模块端口、信号名、局部变量和关键字。
-
-### 诊断信息
-
-服务器在文件变化时发布诊断信息。诊断信息包含错误代码、描述和位置。
+自然数参数必须使用无符号十进制字符串传递，避免采用 64 位浮点数的 JSON 客户端在超过 53 位精度时丢失数值。 使用下方示例时，请换成已打开文档的 URI、当前版本、有效光标位置、实际顶层和声明过的参数。
 
 ```json
 {
-    "diagnostics": [{
-        "range": {
-            "start": {"line": 1, "character": 4},
-            "end": {"line": 1, "character": 5}
-        },
-        "severity": 1,
-        "message": "type mismatch: expected `UInt<8>`, found `Bit`"
-    }]
+  "textDocument": {
+    "uri": "file:///workspace/src/top.syl",
+    "version": 3
+  },
+  "position": {
+    "line": 12,
+    "character": 8
+  },
+  "top": "Top",
+  "parameters": {
+    "WIDTH": "8",
+    "ENABLE_DEBUG": false
+  },
+  "maxDepth": 32,
+  "maxPaths": 64
 }
 ```
 
-## 编辑器集成
+当 `textDocument` 指向导入的子单元且 `top` 定义在父包中时，`syl_lsp` 会搜索工作区内的 `Module` 符号。若匹配唯一，则将展开锚定到该父文档并保留原 `textDocument` 的光标定位。若存在多个匹配，则返回 `chooseTop`。
 
-### VS Code
+### 响应变体与快照一致性
 
-在 VS Code 中使用 Syl LSP：
+执行检视前，`syl/inspect` 会注册 `CancellationSlot::Hardware`，检查是否存在保留的工作区配置错误，并查出当前 `AnalysisSnapshot` 对应的已发布 `EditorSnapshot`。检视结束后会再次确认该快照仍处于已发布状态，确保并发宿主修改令快照失效时返回 `RequestCancelled`。
 
-1. 编译 `syl-lsp` 并确保它在 PATH 中
-2. 安装支持自定义 LSP 的扩展
-3. 配置 LSP 命令为 `syl-lsp`
+响应是以小驼峰 `kind` 字段标记的 JSON 对象。
 
-### Neovim
+| `kind` 取值 | 负载字段 | 含义 |
+| --- | --- | --- |
+| `chooseTop` | `candidates` | 存在多个候选顶层模块。客户端需提示选择或显式传入 `top`。 |
+| `chooseSignal` | `candidates` | 光标位置对应多个展开信号。客户端需显式传入 `signal`。 |
+| `noSignal` | 无 | 光标处未匹配到任何展开信号。服务器不会回退到整个设计。 |
+| `inspection` | `inspection` | 来自 `syl_session::hardware` 的包作用域 `Inspection` 结果。 |
 
-在 Neovim 中使用 `vim.lsp.start` 配置：
+### 错误码
 
-```lua
-vim.lsp.start({
-    name = "syl",
-    cmd = { "syl-lsp" },
-})
+| JSON-RPC 错误码 | 名称 | 触发条件 |
+| --- | --- | --- |
+| `-32602` | `InvalidParams` | 顶层字段未知、同时传入 `position` 和 `signal`、文档不属于当前工程、UTF-16 光标位置无效、以 JSON 数字传递自然数参数、顶层或信号未知、限制值无效。 |
+| `-32801` | `ContentModified` | `textDocument.version` 与当前已打开覆盖层的版本号不一致。 |
+| `-32800` | `RequestCancelled` | 在 `CancellationSlot::Hardware` 被新请求抢占、请求被丢弃、查询被取消或已发布快照失效。 |
+| `-32803` | `RequestFailed` | 保留的配置错误、工程加载或展开失败，包括参数未声明或向自然数参数传入布尔值。 |
+| `-32603` | `InternalError` | 源码映射中缺少文件条目，或阻塞工作线程连接失败。 |
+
+## 客户端配置与 Rust 嵌入
+
+`editors/vscode` 中的官方 VS Code 扩展通过 stdio 连接 `syl_lsp`，并提供五项客户端侧配置用于控制服务器启动与 `syl/inspect` 请求参数。
+
+| 配置项 | 作用域 | 默认值 | 用途 |
+| --- | --- | --- | --- |
+| `syl.lsp.path` | `machine` | `"syl_lsp"` | `syl_lsp` 可执行文件路径。修改后需重新加载窗口。 |
+| `syl.hardware.top` | `resource` | `""` | 传入 `syl/inspect` 的显式顶层单元名。 |
+| `syl.hardware.parameters` | `resource` | 空对象 | 顶层参数映射，值为布尔值或无符号十进制字符串。 |
+| `syl.hardware.maxDepth` | `resource` | `32` | 硬件依赖路径最大深度，范围 `1` 到 `256`。 |
+| `syl.hardware.maxPaths` | `resource` | `64` | 信号检视返回的最大路径数，范围 `1` 到 `1024`。 |
+
+Rust 宿主有两种嵌入方式。调用 `SylLspServerRunner::new().with_no_std(no_std).serve().await` 可直接运行完整 stdio 服务。需要自定义传输层时，应调用 `SylLanguageServer::service` 注册 `syl/inspect` 并启用 `experimental.sylInspect`，再将返回的 `LspService` 与 `tower_lsp::ClientSocket` 传入 `tower_lsp::Server::new`。
+
+```rust
+use syl_lsp::SylLanguageServer;
+use tower_lsp::Server;
+
+pub async fn serve_stdio(no_std: bool) {
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+    let (service, socket) = SylLanguageServer::service(no_std);
+    Server::new(stdin, stdout, socket).serve(service).await;
+}
 ```
 
-### Helix
+调用 `SylLanguageServer::new(client)` 仅构造标准 `LanguageServer` 后端，默认将 `no_std` 设为 `false` 且关闭硬件请求，不会注册 `syl/inspect`。完整宿主集成方式请参阅[Rust 嵌入](/zh/docs/how-to/rust-embedding)。
 
-在 Helix 的 `languages.toml` 中配置：
+## 验证练习与调试策略
 
-```toml
-[language-server.syl]
-command = "syl-lsp"
+1. 使用上文命令构建 `syl_lsp` 并运行 `target/debug/syl_lsp --version`。确认输出的程序名为 `syl_lsp`，并核对它与 `initialize` 返回的 `serverInfo.name` 一致。
+2. 在连接 `SylLanguageServer::service(false)` 的 LSP 客户端日志或测试桩中，检查 `InitializeResult` 是否声明 `renameProvider.prepareProvider` 为 `true`、`signatureHelpProvider` 及其触发字符以及 `experimental.sylInspect.version` 为 `1`。
+3. 打开一个顶层声明了自然数参数 `WIDTH` 的设计，传入 JSON 数字 `8`，预期得到 `-32602`。字符串 `"8"` 可以通过。布尔值 `false` 可以解码，但特化时会得到 `-32803`。
 
-[[language]]
-name = "syl"
-language-servers = ["syl"]
-```
+排查客户端集成问题时可按以下顺序定位。
 
-## 限制
+- 确认实际启动的可执行文件为 `syl_lsp`，在 VS Code 中核查 `syl.lsp.path`。
+- 若 `syl/inspect` 返回方法未找到，检查 `InitializeResult.capabilities.experimental`，使用 `SylLanguageServer::new` 而未调用 `SylLanguageServer::service` 会导致该现象。
+- 在排查单条查询前，先检查 `initialized` 之后立即收到的 `textDocument/publishDiagnostics`，确认是否存在保留的工作区配置错误。
+- 根据 `syl/inspect` 错误码缩小范围，`-32602` 对应参数或 UTF-16 校验错误，`-32801` 对应文档版本过期，`-32800` 对应槽位抢占或并发编辑，`-32803` 对应配置或展开失败。
 
-当前 LSP 支持以下限制：
+## 当前限制
 
-- 大型文件的补全响应可能较慢
-- 不支持重命名（rename）操作
-- 不支持代码动作（code actions）
-- 不支持签名帮助（signature help）
+- `SylLspServerRunner` 仅支持 stdio 传输。自定义传输需要通过 `SylLanguageServer::service` 配合 `tower_lsp::Server::new` 嵌入。
+- 语义着色仅支持整文档请求，因为 `range` 设为 `None`。
+- `ServerCapabilities` 中未声明的可选 LSP 能力均未实现，包括代码动作、范围格式化、拉取式诊断以及 `workspace/didChangeConfiguration`。
+- 通过 `SylLanguageServer::new` 构造后端时会关闭 `syl/inspect` 注册与能力声明。
+- 客户端在 `didOpen` 中传入负版本号后，请在 `syl/inspect` 中传入版本号 `0` 或省略版本号。stdio 服务启动时会忽略无法识别的命令行标志。

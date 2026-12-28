@@ -1,78 +1,91 @@
 ---
 title: Using sylc
-description: How to run sylc check and sylc emit, configure manifests and package roots, and inspect human or JSON diagnostics.
+description: Work through a reproducible sylc workflow from an empty directory through checking, formatting, testing, signal inspection, four-state simulation, trace verification, and SystemVerilog emission.
 ---
 
-`sylc` is the command-line driver for the Syl compiler. It validates Syl designs through parsing, semantic analysis, elaboration, and DRC, and emits synthesizable SystemVerilog.
+Hardware teams often split linting, formatting, simulation, waveform review, and RTL emission across separate tools with separate file lists and search roots. When those inputs differ across tools, a waveform or generated module can come from an older file set than the one checked.
 
-## Subcommands
+Use a matching `sylc` from revision `55f2fef` of `syllang/syl` on `PATH`. Start in an empty directory and keep one shell open. Each invocation resolves project inputs again. Semantic operations within an invocation share its analysis snapshot.
 
-`sylc` provides two primary subcommands:
+## Create and Check a Project
 
-- `sylc check`: Type-check and run elaboration DRC without emitting SystemVerilog.
-- `sylc emit`: Check and emit SystemVerilog to stdout, a single file (`--out`), or a directory (`--out-dir`).
-
-### Checking a Design
+Both `sylc new` and `sylc init` invoke the same project initializer. Before writing, the initializer checks that `syl.toml`, `.gitignore`, and `src/top.syl` are absent and free of symlinks at the destination, stopping with `E_INIT` if any target path already exists. Calling `sylc init` accepts an optional path that defaults to `.`, initializing the current directory when run without arguments. Calling `sylc new` requires an explicit directory path and creates the target directory together with its `src` subdirectory.
 
 ```bash
-# Check a single file (auto-discovers syl.toml)
-sylc check src/top.syl
-
-# Check multiple files with explicit standard library and manifest
-sylc check --manifest syl.toml --std-root vendor/std src/top.syl src/counter.syl
-
-# Emit machine-readable JSON diagnostics for CI
-sylc check --diagnostics-format json src/top.syl
+sylc new demo
+cd demo
+sylc check
+sylc fmt --check
 ```
 
-### Emitting SystemVerilog
+In this verified run, `sylc new demo` writes three files under `demo`. The manifest `demo/syl.toml` sets `[project]` `name = "counter"` and `[paths]` `workspace_roots = ["src"]`, keeping the project name `counter` regardless of the `demo` directory name and declaring no package or IP dependencies. The file `demo/.gitignore` ignores `/build/`, `/.syl/deps/`, and `*.vcd`.
+
+The starter source `demo/src/top.syl` defines two cells. Cell `Counter` accepts input ports `clk` of type `Clock` and `rst` of type `Reset` and returns output `count` of type `UInt<8>`. Inside `Counter`, a `reg` named `value` of type `UInt<8>` uses `reset(rst, 0)`, updates `next value` to `value + 1`, and drives `count` from `value`. Cell `TestCounter` accepts `clk` of type `Clock` and `rst` of type `Reset`, instantiates `Counter` with `place`, declares a matching `reg` named `expected` of type `UInt<8>` with `reset(rst, 0)` and `next expected` equal to `expected + 1`, and checks `assert` on `count eq expected` with a formatted mismatch message.
+
+Entering `demo` lets `sylc check` and `sylc fmt --check` discover `syl.toml` upward and load `workspace_roots` (`src`) automatically. Calling `sylc check` runs parsing, semantic analysis, elaboration, and design rule checks without writing SystemVerilog. All commands that require Syl semantics share this loading and semantic analysis stage before executing their main step. If parsing or semantic analysis reports an error, `sylc` stops before running the command body, prints diagnostics with source locations to `stderr` using `--diagnostics-format` (`human` by default, or `json`), and exits with a non-zero status.
+
+Calling `sylc fmt --check` scans `.syl` files recursively while skipping symlinks, `.syl/deps`, and manifest dependency roots. When any file needs reformatting, `sylc fmt --check` exits with `E_FMT` and reports the file paths without modifying any source. Omitting `--check` reformats files in place, and `sylc fmt` alone defaults to the current directory when run outside a manifest. See [configuring `syl.toml`](/docs/how-to/configure-syl-toml) for manifest fields and search roots.
+
+## Run Tests and Inspect Signals
+
+Next, execute the native test runner and query the elaborated signal hierarchy in machine-readable JSON.
 
 ```bash
-# Print SystemVerilog to stdout
-sylc emit src/top.syl
-
-# Write a single SystemVerilog file
-sylc emit --out build/top.sv src/top.syl
-
-# Write one file per module plus a dependency-ordered filelist.f
-sylc emit --out-dir build/sv --source-comments src/top.syl
+sylc test --json > test.json
+sylc inspect --top Counter --signal Counter.count --json > inspect.json
 ```
 
-## Compilation Pipeline
+The `sylc test` command discovers native `Test*` and `test_*` cells in the elaborated hardware graph while skipping `extern` cells and private tests inside dependency roots. By default it executes `16` post-reset clock cycles via `--cycles` plus `1` initial reset cycle via `--reset-cycles`, totaling `17` simulated cycles. You can narrow targets with `--filter` and emit a structured report to `stdout` with `--json`. In this verified run, `TestCounter` passes all `17` cycles with `1` reset cycle. The unversioned JSON output in `test.json` reports `passed` equal to `1` and `failed` equal to `0`, while `elapsed_us` varies across runs because it records wall-clock microseconds.
 
-`sylc` executes four deterministic stages:
+The `sylc inspect` command builds a fresh snapshot to query hierarchy, drivers, consumers, structural latency and clock crossings. In `inspect.json`, the selection contains one signal, `Counter.count`. This confirms its hierarchical path before simulation.
 
-1. **Parsing**: Reads `.syl` source files and builds the AST.
-2. **Semantic Analysis**: Performs name resolution, type checking, clock-domain/capability checks, and `OpaqueSummary` validation.
-3. **Elaboration & DRC**: Evaluates compile-time `const`/`fn`/`for`/`if` constructs, expands `cell` hierarchies, and runs Design Rule Checks (single-driver, exhaustiveness, CDC crossings, reset polarity).
-4. **Backend Emission**: Lowers HWIR to SystemVerilog AST, validates structural integrity, and renders `.sv` files with optional `SourceMap` comments.
+## Simulate and Verify Trace Ticks
 
-If any stage reports an error, `sylc` prints diagnostics to `stderr` and exits with a non-zero status code.
+Run a four-state simulation with waveform output, then link the recording back to the checked source.
 
-## Diagnostics & `SourceMap` Rendering
+```bash
+sylc sim src/top.syl --top Counter --cycles 4 --vcd counter.vcd --fail-on-x
+sylc trace --top Counter --vcd counter.vcd --signal Counter.count --changes
+```
 
-### Human Format (`--diagnostics-format human`)
+The `sylc sim` command requires a positional source file or directory (`src/top.syl`) alongside `--top`. Here `--cycles 4` counts total automatic clock cycles including the reset cycle, matching the combined total of `--cycles` and `--reset-cycles` in `sylc test`. Passing `--vcd counter.vcd` writes a four-state waveform already ignored by `.gitignore`, and `--fail-on-x` rejects `X` or `Z` values on top outputs after each step and on assertion conditions or resets at sampling edges. For more complex testbenches, `sylc sim` also accepts `--param` for natural number or boolean top parameters, `--mem-init` to overlay `readmemh` memory files, `--stimulus` for a JSON step sequence, and `--strict-unique` to fail on overlapping true guards in a unique selection.
 
-By default, `sylc` renders diagnostics with `SourceMap` spans pointing to the exact file, line, and column:
+The simulator prints `Counter cycles=4` and `count=00000011` on separate lines. Cycle one resets `value` to zero. The next three cycles advance the count through `00000001`, `00000010` and `00000011`.
 
-- **Severity**: `error` or `warning`
-- **Diagnostic code**: e.g. `E_MIDDLE_TYPE_MISMATCH`
-- **Message**: Actionable description of the violation
-- **Source span**: File path, line, column, and highlighted source line
+Passing `--top Counter` to `sylc trace` runs source-linked inspection against the current analysis snapshot, while omitting `--top` inspects raw VCD contents without project analysis. Adding `--changes` limits output to value transitions on `Counter.count`. In this verified run, `sylc trace` verifies source linkage with `0` unmapped signals across ticks `0..=11`. Reported transitions are initial `xxxxxxxx` at `#0`, `00000000` at `#1`, `00000001` at `#4`, `00000010` at `#7`, and `00000011` at `#10`. The trace command compares the saved source digest with the files it loads now.
 
-### JSON Format (`--diagnostics-format json`)
+Keep ticks and cycles distinct when reading waveforms. A cycle is one full clock period counted by `--cycles`, giving `4` cycles here (`1` reset cycle followed by `3` active cycles). A VCD tick (`#0` through `#11`) is a sub-cycle simulation timestamp recorded inside `counter.vcd`. Here `#0` captures the pre-reset `xxxxxxxx` value, `#1` captures reset output `00000000`, each post-reset increment lands three ticks later at `#4`, `#7`, and `#10`, and `#11` closes the four-cycle recording window. See [hardware debugging](/docs/how-to/hardware-debugging) for deeper waveform workflows.
 
-For CI pipelines and editor integrations, `--diagnostics-format json` outputs structured diagnostic records containing the code, severity, message, and primary/secondary spans.
+## Emit SystemVerilog and Source Maps
 
-## Options Reference
+Once checking, testing, inspection, and trace verification pass, emit synthesizable SystemVerilog and a source map for `Counter`.
 
-| Option | Subcommands | Description |
-| :--- | :--- | :--- |
-| `--manifest <PATH>` | `check`, `emit` | Path to `syl.toml` (overrides automatic upward discovery). |
-| `--std-root <PATH>` | `check`, `emit` | Path to the `std.*` standard library root. |
-| `--package-root <PATH>` | `check`, `emit` | Additional package root for external Syl libraries. |
-| `--diagnostics-format <FMT>` | `check`, `emit` | Output format: `human` (default) or `json`. |
-| `--out <OUTPUT>` | `emit` | Write a single SystemVerilog file. |
-| `--out-dir <DIR>` | `emit` | Write one SystemVerilog file per module and a dependency-ordered filelist. |
-| `--filelist <PATH>` | `emit` | Custom path for the generated filelist (defaults to `<out-dir>/filelist.f`). |
-| `--source-comments` | `emit` | Include Syl source file and line comments in generated SystemVerilog. |
+```bash
+sylc emit --top Counter --out counter.sv --source-map counter.map.json
+```
+
+Passing `--top Counter` scopes emission to `Counter` and its reachable dependencies, so `counter.sv` contains only `Counter` while `TestCounter` stays excluded from the emitted RTL. Use `--out` for a single `.sv` file, or `--out-dir` for one `.sv` file per module plus a dependency-ordered `filelist.f` whose path can be overridden with `--filelist`. Those two flags are mutually exclusive. Passing `--source-map` writes a versioned JSON map linking generated SystemVerilog identifiers to Syl source locations, and `--source-comments` can also embed source locations inside emitted `.sv` files. During output writes, `sylc` protects loaded sources, `syl.toml`, dependency inputs, opaque summaries, and existing memory initialization files against overwrites.
+
+## Practical Exercises in the Demo Project
+
+Run both exercises inside the scratch `demo` directory to observe how `sylc` handles signal lookup errors and stale traces.
+
+### Exercise 1, Locate a Missing Signal
+
+Try `sylc inspect --top Counter --signal Counter.missing --json`. It exits with status `1`, leaves stdout empty and reports `E_INSPECT_SIGNAL` on stderr. Remove `--signal Counter.missing` to list all signals under `Counter` and locate `Counter.count`.
+
+### Exercise 2, Invalidate a Trace with a Source Change
+
+Preserve the original `counter.vcd`. In `src/top.syl`, change only `next value` in `Counter` from `value + 1` to `value + 2`. Run the commands separately. `sylc check` passes the well-typed edit. `sylc test --json` exits with status `1`, reports `E_TEST` and records `failure_cycle` as `3`. Repeat the linked trace command on the original VCD and expect `E_TRACE_STALE`. Restore the original source bytes and repeat the check, test and trace. If you overwrote the VCD while testing the increment by two, run the simulation again after restoring the source.
+
+## Debugging Strategy and Next Steps
+
+When any build or verification step fails, work through the pipeline in order and resolve every diagnostic directly.
+
+Use `sylc check --diagnostics-format json` to collect diagnostics on stderr. Check `diagnostics.explainable_codes` in `sylc capabilities --json` before calling `sylc explain`. For example, `sylc explain E_FMT` shows a checked correction. An unsupported code produces `E_EXPLAIN`.
+
+Verify manifest resolution next. When explicit file paths span multiple `syl.toml` manifests, `sylc` exits with `E_CLI` until `--manifest` selects one explicitly. Override library search paths with `--std-root`, `--package-root`, or `--no-std` when testing alternate roots.
+
+Once static checks pass, isolate behavioral failures with `sylc test --json`, adjusting `--filter`, `--cycles`, and `--reset-cycles`. Confirm exact hierarchical signal paths with `sylc inspect --top`, capture four-state waveforms with `sylc sim --vcd --fail-on-x`, and inspect transitions with `sylc trace --top --changes` while keeping VCD ticks distinct from clock cycles. Emit RTL with `--source-map` after verification succeeds so downstream identifiers trace directly back to `.syl` lines.
+
+For the full command and flag reference across `build`, `synth`, `prove`, `cover`, `replay`, `csr`, `deps`, `import-sv`, and `report`, see the [CLI reference](/docs/reference/cli). To explore multi-file designs or integrate `sylc` JSON outputs into automated loops, see [examples](/docs/how-to/examples) and [AI prompt workflows](/docs/how-to/ai-prompt).
