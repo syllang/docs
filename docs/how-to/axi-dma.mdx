@@ -1,0 +1,69 @@
+---
+title: AXI DMA with Channel Stalls
+description: Inspect, emit, and verify a dual-plane AXI DMA engine with burst splitting, pixel scaling, and backpressure handling in Syl.
+---
+
+Real memory fabrics stall read and write channels independently. A DMA engine assuming immediate handshakes can deadlock when `AWREADY` waits for `WVALID`, cross a 4 KiB page boundary illegally, or overwrite adjacent bytes on a partial final word. Software also needs responsive control registers, clear fault reporting, and protection against an accidental restart when a completion coincides with a new command.
+
+This guide works through `AxiDma` in `syllang/syl` at revision `02b1b21`. You will trace its control and transfer planes, walk a concrete multi-burst descriptor and signed-bias pixel transform, run lightweight compiler checks without external hardware tools, and optionally run the Linux hardware gate. Run every command from the repository root with the matching `sylc` binary on `PATH`. Outputs go into a new `target/syl-lab` directory, so keep any existing outputs elsewhere.
+
+## Separate Control and Transfer Planes
+
+The control port `ctrl` uses `Axi4Lite<8, 32>.slave` with 8-bit byte addresses and 32-bit data. In simulation, `CheckedAxi4Lite` monitors both roles and asserts on overflow of its one-entry channel trackers. `AxiLiteTarget` enforces capacity through its READY signals. It has independent read and write slots, accepts `AW` and `W` in either order, and prioritizes a ready write over a queued read. A held `B` response prevents another write from overtaking the read. The target forwards byte addresses and `wstrb` unchanged to `DmaCsr` over `SimpleBus<8, 32>.master`, ignores `AxPROT`, maps `bus.err` to `SLVERR`, and holds responses until accepted.
+
+The transfer plane exposes `bus` as 32-bit single-ID `Axi4<32, 32>.master` driven by `DmaEngine`. Every transfer issues aligned 4-byte (`arsize` and `awsize` equal to `2`), incrementing (`arburst` and `awburst` equal to `1`), unprivileged non-secure data (`arprot` and `awprot` equal to `2`) bursts, leaving optional sidebands to the surrounding fabric. `DmaEngine` fills a full read burst of up to 16 words into `BurstStore` before asserting `AWVALID` or `WVALID`. Holding the complete burst locally removes any dependency from `AWREADY` to `WVALID` or from `WREADY` to `AWVALID`, and `DmaEngine` tracks `aw_sent` and `w_sent` separately so either channel can finish first.
+
+## Control Registers, Driver Flow, and Recovery
+
+`examples/dma/registers.toml` defines `DmaCsr` and generates the Rust constants imported by `examples/dma/driver.rs`. Eight 32-bit registers sit at 4-byte offsets from `0x00` through `0x1c`. They cover `command` (`start` pulse), `status` (read-only `busy` and 3-bit `code` plus sticky `w1c` bits `done`, `error`, and `rejected`), `source`, `destination`, `length`, `transform` (`gain`, `bias`, and `irq_enable`), `completed`, and `fault`.
+
+The Rust driver assumes one software owner performing ordered MMIO through `RegisterIo`, where `read32` and `write32` wait for each `AXI4-Lite` response. Software synchronizes DMA buffers with the device before launch and with the CPU after completion. `submit` checks `status.busy`, returns `false` untouched when busy, calls `acknowledge` to write `SYL_DMACSR_STATUS_W1C_BITS` and clear all three sticky flags, writes the descriptor registers, and pulses `command.start`. The `status` function reads the flags without clearing them. It reads `completed` for `Done` and `Failed` and reads `fault` only for `Failed`.
+
+On the `SimpleBus` request handshake, `AxiDma` samples `occupied` (`start or busy or done or error`) into `was_busy`. The response and CSR pulse become visible the next cycle. The launch condition `command and not was_busy` rejects a second command even if the engine finishes on that edge. `status.busy` stays high until the completion reaches the sticky bits. An overlap sets `status.rejected`. With `irq_enable` set, any sticky flag asserts `irq`. On the transfer port, `DmaEngine` clears inactive `bus.wdata` lanes to avoid exposing adjacent source bytes. The destination must honor `bus.wstrb` to preserve its neighboring bytes.
+
+`completed` adds bytes only after a burst receives `BRESP` equal to `0`, though a failing write burst (`DmaCode.Write`, code `7`) can still have modified memory. On read errors (`DmaCode.Read`, code `5`) or `RLAST` mismatches (`DmaCode.Last`, code `6`), `DmaEngine` latches the first failing word address, stops writing `BurstStore`, drains remaining beats through `RLAST`, and returns to `DmaPhase.Idle`. If a slave withholds `RLAST` or `BVALID` permanently, recovery requires a coordinated synchronous `rst` across `AxiDma`, host, and memory, discarding unretired work without reverting accepted writes.
+
+## Legal Descriptor Walkthrough and Pixel Math
+
+Before asserting `ARVALID`, `ValidateTransfer` inspects 33-bit exclusive end addresses so ending at `0x1_0000_0000` remains valid. Zero length reports `DmaCode.Empty` (`1`), misaligned `source` or `destination` reports `DmaCode.Alignment` (`2`), an exclusive end above `0x1_0000_0000` reports `DmaCode.Wrap` (`3`), and partial overlap where `source` differs from `destination` reports `DmaCode.Overlap` (`4`). Exact in-place transfers (`source` equal to `destination`) pass validation because `DmaEngine` reads an entire burst locally before writing back. Software must keep the entire final 32-bit source word readable.
+
+Trace a legal descriptor with `source` at `0x0000_0FD0`, `destination` at `0x0000_2000`, and `length` equal to `114` bytes. Both bases are word-aligned, the exclusive ends `0x0000_1042` and `0x0000_2072` fit within 32-bit space, and the ranges are disjoint. `PlanBurst` limits each burst to the minimum of the distance to the next 4 KiB boundary on either address, the 64-byte `BurstStore` depth, and remaining bytes. Burst one splits at `0x0000_1000` (`4096 - 4048 = 48` bytes, 12 beats, `arlen` and `awlen` equal to `11`, `tail` equal to `15`). Burst two begins at `0x0000_1000` and `0x0000_2030` with `66` bytes left and hits the 16-word store cap (`64` bytes, 16 beats, `arlen` and `awlen` equal to `15`, `tail` equal to `15`). Burst three transfers the final `2` bytes from `0x0000_1040` to `0x0000_2070` (`arlen` and `awlen` equal to `0`, `tail` equal to `3` or `0b0011`), reading the full word at `0x0000_1040`, asserting only the low two `bus.wstrb` bits, and zeroing the upper two `bus.wdata` lanes.
+
+Between `BurstStore` and the write channel, `AdjustPixels` runs a two-stage elastic pipeline accepting four `UInt<8>` pixels per cycle when unstalled while holding `keep` and `last` under backpressure. Stage one multiplies each pixel by unsigned Q1.7 `gain` (`128` selects unity) into `UInt<16>`. Stage two (`AdjustPixel`) adds `64` for nearest rounding with ties up, extracts `rounded[15:7]` into `SInt<11>`, adds sign-extended `SInt<8>` `bias`, and saturates to `0` and `255`. With `gain` equal to `192` (`1.5`) and `bias` equal to `-40` (`0xD8`), pixel `101` yields product `19392`, rounded `19456`, scaled `152` (rounding `151.5` up), and output `112`. Pixel `20` scales to `30`, adjusts to `-10`, and saturates to `0`. Pixel `200` scales to `300`, adjusts to `260`, and saturates to `255`.
+
+## Run the Lightweight Compiler Checks
+
+Start with this lightweight sequence from the repository root using only `sylc` on `PATH`. Keep any prior outputs outside `target/syl-lab`.
+
+```bash
+mkdir -p target/syl-lab
+sylc check examples/dma/axi_dma.syl
+sylc inspect examples/dma/axi_dma.syl --top AxiDma --json > target/syl-lab/dma.json
+sylc emit examples/dma/axi_dma.syl --top AxiDma --out target/syl-lab/dma.sv
+sylc csr examples/dma/registers.toml --check
+sylc sim --top AxiDma examples/dma/axi_dma.syl --cycles 4 --fail-on-x
+```
+
+`sylc check` validates types, widths, views, and resets statically across `examples/dma/axi_dma.syl`. Next, `sylc inspect` produces `target/syl-lab/dma.json`. At this repository revision, the JSON file contains `schema_version` `1`, `top` `AxiDma`, `selected` `null`, and `truncated` `false`, with `hierarchy` length `16`, `signals` length `492`, and `cdc_edges` length `0`. File paths and URIs inside the JSON depend on your machine. The three arrays describe distinct structures (`hierarchy` lists instances, `signals` lists elaborated signals, and `cdc_edges` lists detected domain crossings), and zero reported crossings is no guarantee of clock-domain safety by itself.
+
+`sylc emit` writes `target/syl-lab/dma.sv` containing `13` SystemVerilog `module` declarations. They cover control checking and CSRs (`CheckedAxi4Lite`, `AxiLiteTarget`, and `DmaCsr`), transfer planning and buffering (`ValidateTransfer`, `PlanBurst`, and `BurstStore`), pixel math (`AdjustPixels` and `AdjustPixel`), and top-level coordination (`DmaEngine` and `AxiDma`). `sylc csr --check` validates the TOML description. The hardware test `dma_register_artifacts_match_generator` compares regenerated Syl and Rust artifacts with the checked-in files. The four-cycle `sylc sim` smoke test includes one reset cycle and checks for unknown outputs without issuing a descriptor.
+
+## Optional Full Hardware Validation on Linux
+
+Full simulation, synthesis, and formal proofs run on Linux with the tools specified by `.github/workflows/hardware.yml` and probed by `scripts/hardware_gate.py`. The `dma` group requires `cargo`, `rustc`, `python3`, `bash`, `verilator`, `iverilog`, `vvp`, `yosys`, `make`, `g++`, and `abc` (`yosys-abc`, `berkeley-abc`, or `abc`).
+
+```bash
+python3 scripts/hardware_gate.py --group dma
+```
+
+The runner creates a temporary workspace under `target/hardware-*`, probes every tool, builds `sylc` via Cargo, rejects skipped checks or empty output, and runs `sim_workloads_test` (`axi::`) followed by `tests/formal/axi_lite_test.py` and `tests/formal/axi_dma_test.py`. The formal scripts emit SystemVerilog, prove Yosys SAT reachability witnesses (simultaneous `AxiLiteTarget` retirement, stalled tails with `W` before `AW` and delayed `B`, and `R` error drainage), lower to AIGER miters with one bad state and zero constraints, and require `Property proved.` from ABC PDR.
+
+These checks verify the workload and channel safety under the explicit assumptions of the testbenches and miters. They make no unqualified liveness claim against unresponsive slaves, no throughput or latency performance claim, and no full `AXI4` specification compliance claim.
+
+## Debug Stalls and Faults
+
+Descriptor errors leave `completed` at zero. Code `1` means zero length and reports address zero. Alignment (`2`) and wrap (`3`) report the offending base, while partial overlap (`4`) reports the destination. For a failed transfer, `fault` identifies the failing word for read response (`5`) and `RLAST` (`6`) errors or the destination burst base for a write response error (`7`).
+
+Check `status.rejected` if a command was ignored, verifying that `acknowledge` cleared sticky bits and no `start` overlapped `was_busy`. If `status.busy` remains high with `status.code` at `0`, inspect `DmaEngine` `phase`, `aw_sent`, `w_sent`, `BurstStore` state, and AXI `VALID` and `READY` signals to separate backpressure from a missing `RLAST` or `BVALID`.
+
+Fix any schema errors reported by `sylc csr --check` before regenerating files. If the hardware gate fails preflight, confirm every required tool is on `PATH` and set `ABC` when using a custom binary name. For waveform inspection and toolchain setup, see [Hardware Debugging](/docs/how-to/hardware-debugging) and [Verilator and Yosys](/docs/how-to/verilator-and-yosys).

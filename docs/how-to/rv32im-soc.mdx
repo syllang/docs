@@ -1,0 +1,97 @@
+---
+title: Boot C firmware on a five-stage RV32IM SoC
+description: Check, inspect, emit, and validate the five-stage RV32IM SoC in Syl from ROM boot through MMIO, UART output, and host exit.
+---
+
+Bringing up freestanding C firmware on a five-stage pipelined processor requires static RTL checks, linker layout, peripheral access widths, and pipeline hazard logic to align. A mismatch in any single layer breaks execution even when the individual parts look sound on their own.
+
+Run this guide from the `syllang/syl` repository root at revision `02b1b21` with the matching `sylc` binary on `PATH`. Place all outputs from the first exercise in a new `target/syl-lab` directory and keep any existing build artifacts elsewhere so checks remain isolated and reproducible.
+
+## Check, inspect, and emit the SoC RTL
+
+Start with a lightweight check that uses no external hardware tools.
+
+```bash
+mkdir -p target/syl-lab
+sylc check examples/rv32/soc.syl
+sylc inspect examples/rv32/soc.syl --top Rv32Soc --json > target/syl-lab/rv32.json
+sylc emit examples/rv32/soc.syl --top Rv32Soc --out target/syl-lab/rv32.sv
+sylc check examples/rv32/core.syl
+```
+
+Every command exits with status `0` and leaves `rv32.json` and `rv32.sv` inside `target/syl-lab`.
+
+Open `target/syl-lab/rv32.json`. Expect `schema_version` equal to `1`, `top` set to `Rv32Soc`, `selected` equal to `null`, and `truncated` equal to `false`. Check three arrays in this report. There are `12` entries in `hierarchy`, `329` entries in `signals` and `0` entries in `cdc_edges`.
+
+Read those counts within their exact scope. They hold for this single source revision, while file paths and URIs recorded inside the JSON depend on your local machine and checkout directory. Each array captures a different view of elaboration. `hierarchy` lists instantiated cells under `Rv32Soc`, `signals` lists elaborated ports and internal signals, and `cdc_edges` lists detected clock-domain crossings. Zero entries in `cdc_edges` reflects that `Rv32Soc` elaborates inside a single clock domain `D` with no detected crossing edges, and it provides no guarantee of timing closure, external reset synchronization, or runtime firmware behavior.
+
+The emitted `target/syl-lab/rv32.sv` file contains exactly `12` SystemVerilog module declarations. `Rv32Soc` connects `Rv32Core` and `Rv32Bus`, while `Rv32Bus` integrates ROM, SRAM, and `Rv32Mmio`, which instantiates `UartTx`. Inside `Rv32Core`, `Rv32Fetch` and `Rv32Registers` supply instructions and register operands, `Rv32Decode` and `Rv32Execute` handle control and ALU operations, `Rv32MulDiv` executes multi-cycle M-extension arithmetic, and `Rv32Load` and `Rv32Store` align sub-word memory transfers.
+
+The Syl declaration in `Rv32Bus` uses `@mem_init_file("firmware.hex")`. In `target/syl-lab/rv32.sv` this becomes a SystemVerilog `$readmemh("firmware.hex", rom)` call. The emitted design contains a reference to the file. Build the ROM image separately before running the system, as the full hardware check does below.
+
+## Memory map, access widths, and firmware paths
+
+`Rv32Bus` in `examples/rv32/soc_bus.syl` and `Rv32Mmio` in `examples/rv32/soc_mmio.syl` decode 32-bit byte addresses (`UInt<32>`) together with 4-bit write strobes (`UInt<4>`). A `d_wstrb` of `0` reads an aligned word, `1` writes the low byte, and `15` writes all four bytes.
+
+| Address range | Target | Valid `d_wstrb` | Behavior and fault rule |
+| --- | --- | --- | --- |
+| `0x0000_0000` to `0x0000_0fff` | Boot ROM (`1024` words) | Fetch and read (`0`) | 1-cycle synchronous read initialized from `firmware.hex`. Writes fault. |
+| `0x0000_1000` to `0x0000_1fff` | SRAM (`1024` words) | Read (`0`) and masked writes | Non-executable and uninitialized. Retains contents across `rst`. |
+| `0x1000_0000` | `UART_TX` | Write (`1` or `15`) | Sends `wdata[7:0]` through `UartTx`, stalling `d_ready` while busy. |
+| `0x1000_0004` | `UART_READY` | Read (`0`) | Returns `1` when `UartTx` is idle and `0` while transmitting. |
+| `0x1000_0008` | `GPIO` | Read (`0`), write (`1` or `15`) | Updates 8-bit `gpio` (`UInt<8>`) and reads zero-extended `pins`. |
+| `0x1000_000c` | `CYCLES` | Read (`0`) | Returns the 32-bit `ticks` counter incremented every cycle. |
+| `0x1000_0010` | `HOST_EXIT` | Single write (`15`) | Latches `exit_code` and sets `exit_valid`. Any second write faults. |
+
+Instruction fetches outside ROM or on misaligned byte addresses assert `i_fault`. Unmapped MMIO addresses, unsupported write strobes, reads of write-only registers, and writes to read-only registers assert `d_fault`.
+
+The `firmware.hex` path convention directly determines which instructions boot. Because `Rv32Bus` uses a bare relative filename in `@mem_init_file("firmware.hex")`, both emitted RTL simulators and `sylc sim` load `firmware.hex` from the current working directory of the running process. Launching a simulator inside a directory holding an older `firmware.hex` silently boots the stale image, leading to wrong UART text, unexpected `gpio` bits, or a mismatched retirement count. Keep each built `firmware.hex` in its own directory and run simulation or synthesis from that directory.
+
+## Trace one boot from assembly to UART and exit
+
+Reset initializes `Rv32Core` at byte address `0x0000_0000` with all architectural registers set to `0`. The linker script `examples/rv32/firmware/memory.ld` places `_start` from `examples/rv32/firmware/start.S` at `0x0000_0000` inside the 4 KiB ROM, maps `.data` and `.bss` into the 4 KiB SRAM at `0x0000_1000`, sets `__stack_top` to `0x0000_2000`, and rejects any image that overflows ROM or reserves fewer than `1024` bytes for the stack.
+
+Because `rst` leaves SRAM contents intact, `_start` runs two loops before calling `main`. The first copies `.data` words from `__data_image` in ROM into SRAM, and the second zeros `.bss`. On a second boot after asserting `rst`, these loops restore `seed` (`37`), `modulus` (`65521`), `samples`, and `lanes` even though SRAM kept prior values.
+
+In `examples/rv32/firmware/demo.c`, `main` reads `CYCLES`, verifies the restored `.data` and `.bss` state, and exercises byte and halfword accesses through the `lanes` union. It then generates `16` values modulo `65521` into `samples`, computes the weighted checksum `0x00587354`, and writes its low byte `0x54` to `GPIO`. `print_result` writes `Syl RV32IM 00587354` followed by a newline to `UART_TX`, relying on `Rv32Mmio` backpressure between bytes and polling `UART_READY` until the final frame finishes. After checking signed division (`-88`), reading back `GPIO`, and confirming at least `16` elapsed cycles, `main` returns `0`.
+
+Control returns to `_start`, which stores `a0` (`0`) to `HOST_EXIT` at `0x1000_0010` and executes `ebreak`. The pinned demo with the default UART divisor of `16` retired `597` instructions in one measured run. The polling loop makes the count sensitive to that divisor. Check that the system transmits `Syl RV32IM 00587354` on `tx`, drives `gpio` to `0x54`, asserts `exit_valid` with `exit_code` `0`, and raises `halted`. The pin-level wrapper `Rv32Pins` in `examples/rv32/soc_pins.syl` latches `passed` only when `ebreak` (cause `3`) retires while `exit_valid` is high and `exit_code` is `0`.
+
+Premature or malformed exits fail in clear ways. Returning a non-zero value from `main` writes a non-zero `exit_code`, leaving `Rv32Pins` with `finished` high and `passed` low. Hitting a bus fault or `ebreak` before writing `HOST_EXIT` halts the core with `exit_valid` low or with a synchronous access fault (`retire_cause` `5` for load fault, `7` for store fault). A second write to `HOST_EXIT` violates the single-write guard in `Rv32Mmio`, triggers store fault cause `7`, and leaves `passed` low. If the CPU halts early, the UART can still complete an accepted frame while its clock runs. Reset, stopping the clock or ending a simulation too soon can truncate the last byte.
+
+## Hazards, retirement, and precise traps
+
+`Rv32Core` in `examples/rv32/core.syl` implements an in-order five-stage pipeline (`IF`, `ID`, `EX`, `MEM`, `WB`) typed with `Clock<D>`, `Reset<D>`, `Domain`, `Bit`, `UInt<32>`, `UInt<5>`, `UInt<4>`, and `UInt<3>`, passing `Rv32Control`, `Rv32Memory`, and `Rv32Writeback` bundles between stages.
+
+Data hazards resolve across three paths. `Rv32Registers` bypasses same-cycle writeback data into `ID` reads. In `EX`, operand selection picks a valid non-trapping, non-load `MEM` result first, then `WB`, and finally the latched `ID` operand. Because load data arrives in `MEM`, `load_use` inserts a single bubble whenever an `EX` load targets a non-zero register read in `ID`. The load is captured in `MEM` and forwarded from `WB`. Memory stalls can extend the wait beyond that bubble.
+
+`hold` stalls the front end during `mem_wait` bus backpressure or multi-cycle `Rv32MulDiv` execution (`md_valid and not md_ready`). While `hold` stays asserted, `x_a` and `x_b` retain the bypassed `lhs` and `rhs` operands so older writebacks can drain cleanly from `WB` while preserving `EX` inputs.
+
+Retirement stays precise on traps. Every completed instruction pulses `retire_valid` along with `retire_pc`, `retire_insn`, `retire_rd`, `retire_data`, `retire_trap`, and `retire_cause`. An `EX` trap or `MEM` bus fault asserts `stop`, flushing younger stages before they can redirect fetch, start `Rv32MulDiv`, access the data bus, or write a register. The trapping instruction retires once with `retire_rd` equal to `0` and latches `halted` until reset. Inline `assert` checks continuously verify PC alignment, decoded memory access consistency, empty younger stages behind traps, and an empty halted pipeline.
+
+## Optional full hardware validation on Linux
+
+Full simulation, formal checks, and synthesis run on Linux when the tools pinned in `.github/workflows/hardware.yml` are on `PATH` (`cargo`, `rustc`, `python3`, `bash`, `verilator`, `iverilog`, `vvp`, `yosys`, `make`, `g++`, `sby`, `yosys-smtbmc`, `yices-smt2`, `clang`, `ld.lld`, `llvm-objcopy`, and `nextpnr-ecp5`).
+
+```bash
+python3 scripts/hardware_gate.py --group rv32
+```
+
+`scripts/hardware_gate.py` creates a fresh temporary workspace under `target/hardware-*`, probes every required tool, builds a preflight boot image with `examples/rv32/firmware/build.py`, builds `sylc`, and executes seven verification scripts.
+
+`tests/rv32/muldiv_test.sh`, `tests/rv32/pipeline_test.py`, and `tests/rv32/protocol_test.sh` validate M-extension arithmetic, hazard behavior, and bus handshakes. `tests/rv32/programs_test.py` and `tests/rv32/rv32_differential_test.py` cross-check every retired writeback and data transfer of `Rv32Core` and `Rv32Soc` against an independent sequential RV32IM interpreter across directed tests, random programs under eager and random stalls, and compiled firmware. `tests/rv32/decode_test.py` checks `655360` raw instruction encodings against expected decode behavior.
+
+`tests/rv32/soc_test.py --native --route` checks reproducible `firmware.hex` and `firmware.elf` outputs and linker overflow rejections, runs `verilator` on `Rv32Bus` and `Rv32Soc`, and simulates `Rv32Pins` in `iverilog` and `vvp` on `demo` plus three negative programs (`fault`, `exit`, and `duplicate_exit`). It then lowers `Rv32Pins` in `yosys` with `CLKS_PER_BIT` (`nat`) set to `104`, checks zero latches, replays the lowered netlist in `iverilog`, maps to ECP5 with at least `2` `DP16KD` block RAMs, routes `LFE5U-25F-6CABGA381` with `nextpnr-ecp5` at `12` MHz on `tests/rv32/ecp5_test.lpf`, and boots `Rv32Soc` in `sylc sim` with `--fail-on-x`.
+
+## Debugging strategy and scope limits
+
+First compare the serial text `Syl RV32IM 00587354`, `gpio` value `0x54` and `passed` on `Rv32Pins`. Use the observed count of `597` retirements only as a clue when reproducing the same build and UART settings.
+
+1. Re-run `sylc check` and inspect `target/syl-lab/rv32.json` to rule out static type, width, or hierarchy regressions.
+2. Confirm the process working directory contains a fresh `firmware.hex` from `examples/rv32/firmware/build.py` and verify `CLKS_PER_BIT` stays between `1` and `65536`.
+3. Inspect the passive `Rv32Soc` probes (`retire_pc`, `retire_insn`, `retire_trap`, `retire_cause`, `d_addr`, `d_wstrb`, and `d_fault`) to separate a stale ROM image or firmware error from a bus fault or pipeline defect.
+4. In `tests/rv32/rv32_differential_test.py`, select the core workload with `--case`, `--seed` and `--schedule`. Request native replay with `--native` and waveforms with `--waves`. A Verilator mismatch against the sequential interpreter stops the run before native replay, so only the first trace may be available. The firmware case always uses seed `0` and the eager schedule.
+
+See [Hardware debugging](/docs/how-to/hardware-debugging) and [Verilator and Yosys](/docs/how-to/verilator-and-yosys) for waveform inspection and simulator workflows.
+
+Keep verification limits explicit when interpreting passing runs. `Rv32Core` implements no privilege levels, no asynchronous interrupts, no CSR instructions, and no trap handler. These checks make no RISC-V compliance claim and no processor performance claim. The `nextpnr-ecp5` route gives a package-only internal clock estimate on the example constraints in `tests/rv32/ecp5_test.lpf`, with no board pinout, no external delay constraints, no flashing instructions, and no physical hardware tests.

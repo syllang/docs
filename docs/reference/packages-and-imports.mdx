@@ -1,269 +1,109 @@
 ---
 title: Packages and Imports
-description: File organization in Syl—package, use, syl.toml root discovery, and cross-file references.
+description: Configure syl.toml module roots, write explicit use imports, and verify dependency exports and frozen snapshots in Syl.
 ---
 
 # Packages and Imports
 
-Syl organizes code into packages. Each source file belongs to a package, and packages import declarations from one another using `use`.
+Multi-file hardware designs require deterministic module resolution across workspace files, the standard library, and pinned dependencies. When search roots or cross-file boundaries are left implicit, builds break whenever files move, command-line ordering shifts, or internal modules from transitive dependencies become reachable from top-level RTL.
 
----
+This reference specifies package roots, imports, and lock verification in Syl at public source revision `02b1b21` (`syllang/syl`). Every rule reflects the manifest loader and import resolver in that revision.
 
-## Package Concept
+## Reproducible Multi-File Walkthrough
 
-Every `.syl` file belongs to a package. The package name is inferred from its file path relative to the package root:
+Create an empty working directory and an `rtl` subdirectory inside it. Save the first file as `syl.toml` in the working directory, the second as `rtl/gates.syl`, and the third as `rtl/top.syl`.
 
-```
-project/
-├── src/
-│   ├── top.syl        # package: project.src.top
-│   └── counter.syl    # package: project.src.counter
-└── lib/
-    └── utils.syl      # package: project.lib.utils
-```
+```toml
+schema_version = 1
 
-Package names are used in `use` statements to reference declarations in other files.
+[project]
+name = "link"
+version = "0.1.0"
 
-## use Imports
-
-`use` imports declarations from other packages.
-
-### Basic Syntax
-
-```syl
-use project.src.counter.Counter
-```
-
-This imports the `Counter` declaration from `project.src.counter`, making `Counter` available directly by name.
-
-### Importing Multiple Declarations
-
-```syl
-use project.src.counter.Counter
-use project.src.counter.Config
-```
-
-### Wildcard Import
-
-```syl
-use project.src.counter.*
-```
-
-This imports all public declarations from `project.src.counter`.
-
-### Importing from the Standard Library
-
-```syl
-use std.stream.Stream
-use std.stage.Stage
-use std.stage.stage_from_stream
-```
-
-Standard library packages begin with `std.`.
-
-## Package Organization
-
-### Organizing by Feature
-
-```
-project/
-├── alu.syl            # ALU types and cells
-├── counter.syl        # Counter cells
-├── stream.syl         # Stream interface definitions
-└── top.syl            # Top-level cell
-```
-
-Each file contains declarations for a single functional area, and other files import them with `use`.
-
-### Separating Types and Implementations
-
-Place shared type definitions in one file and the modules that implement them in another:
-
-```syl
-# types.syl
-enum State { Idle, Running, Done }
-bundle Control { state: State, data: UInt<8> }
-
-# fsm.syl
-use types.State
-use types.Control
-
-cell FSM(ctrl: out Control) { ... }
-```
-
-### Avoiding Cyclic Imports
-
-If package A imports package B, package B cannot import package A. The Syl compiler detects and reports cyclic imports.
-
-## Cross-File References
-
-### Example
-
-```syl
-# counter.syl
-cell Counter<W: Nat>(enable: in Bit, count: out UInt<W>) {
-    reg value: UInt<W>
-    next value := value + 1
-    count := value
-}
+[paths]
+workspace_roots = ["rtl"]
 ```
 
 ```syl
-# top.syl
-use counter.Counter
-
-cell Top(enable: in Bit, result: out UInt<8>) {
-    let cnt = place Counter<8>(enable: enable, count: result)
-}
-```
-
-Compile both files together:
-
-```
-sylc counter.syl top.syl
-```
-
-The compiler resolves `use counter.Counter` and locates `Counter` in `counter.syl`.
-
-### Subdirectory Imports
-
-```syl
-# src/sub/counter.syl
-cell Counter(enable: in Bit, count: out UInt<8>) { ... }
-```
-
-```syl
-# src/top.syl
-use sub.counter.Counter
-```
-
-Import paths are relative to the package root.
-
-## Standard Library Packages
-
-Syl's standard library provides the following packages:
-
-```syl
-use std.stream.Stream              // Streaming handshake interface
-use std.stage.Stage                // Pipeline stage interface
-use std.stage.stage_from_stream    // Adapt Stream to Stage
-use std.stage.stage_to_stream      // Adapt Stage to Stream
-use std.stage.stage_link           // Connect two pipeline stages
-use std.stage.halt_link            // Pipeline link with halt
-use std.stage.drop_link            // Pipeline link with drop
-use std.pipeline.*                 // Multi-stage pipeline helpers
-use std.bundle.*                   // Bundle utilities
-use std.logic.*                    // Combinational logic helpers
-use std.assert.*                   // Assertion helpers
-```
-
-The standard library source lives under `examples/std/` and serves as a reference for idiomatic Syl code.
-
-## Standard Library Package Walkthrough
-
-```syl
-use std.stream.Stream
-```
-
-`std.stream.Stream` defines a valid-ready handshake interface—the most common interface type in Syl:
-
-```syl
-interface Stream<T> {
-    payload: T
-    valid: Bit
-    ready: Bit
-
-    view source {
-        out payload
-        out valid
-        in ready
-    }
-
-    view sink {
-        in payload
-        in valid
-        out ready
+cell Gate<W: nat>(word: in UInt<W>, en: in Bit) -> y: UInt<W> {
+    y := select priority {
+        en => word,
+        default => 0,
     }
 }
 ```
 
-Usage example:
-
 ```syl
-use std.stream.Stream
+use gates.Gate
 
-cell PipelineStage<T, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    upstream: in Stream<T>.sink,
-    downstream: out Stream<T>.source,
-)
+cell Top(x: in UInt<8>, en: in Bit) -> y: UInt<8> {
+    let result = place Gate<8>(word: x, en: en)
+    y := result
+}
 ```
 
-## Package Design Guidelines
+Run the check and emission commands from the working directory.
 
-### Keep File Sizes Moderate
-
-A file size of 100 to 500 lines of Syl code works well. Overly large files are hard to navigate, while tiny files increase import overhead.
-
-### Place Public Interfaces at the Top
-
-Put public types (`bundle`, `interface`, `enum`) at the top of the file and cell implementations below so readers can quickly see what the file exports.
-
-### Compile in Dependency Order
-
-Syl does not require a specific file order on the command line, though listing dependencies first can be convenient.
-
-## Compilation Order
-
-During parsing, the compiler collects top-level declarations from all input files, then runs name resolution to bind `use` imports to their target declarations.
-
-If the compiler cannot locate the file for a `use` path, it reports an error. Common causes include omitting the file from the command line, a misspelled path, or a mismatched filename.
-
-## Common Errors
-
-### Wrong Import Path
-
-```syl
-# use counter.Counter    // Wrong if the file is under src/
+```bash
+sylc check rtl/top.syl
+sylc emit --top Top --out top.sv
 ```
 
-Import paths must use the full package path relative to the package root.
+When `sylc check rtl/top.syl` runs, `sylc` walks upward from `rtl/top.syl` and discovers `syl.toml`. It validates `schema_version = 1`, confirms that every key is recognized, and resolves `workspace_roots = ["rtl"]` relative to the manifest directory.
 
-### Name Collisions
+In `rtl/gates.syl`, `Gate` declares `W: nat` using lowercase `nat`, takes `word` of type `UInt<W>` and `en` of type `Bit`, and drives `y` of type `UInt<W>` with `select priority`. In `rtl/top.syl`, `use gates.Gate` strips the trailing item name `Gate` and resolves module `gates` to `rtl/gates.syl` under the workspace root. `Top` instantiates `Gate<8>` via `place Gate<8>(word: x, en: en)` and drives `y` with the `UInt<8>` result.
 
-```syl
-# file1.syl
-cell Counter { ... }
+The check resolves `rtl/gates.syl` from the manifest and exits successfully. No filename order or extra input is required. Only the second command, `sylc emit --top Top --out top.sv`, writes `top.sv` with the declarations for `Gate` and `Top`.
 
-# file2.syl
-use file1.Counter
-# cell Counter { ... }    // Error: Counter name collision
-```
+## Qualified Item Imports and Unqualified Local Lookup
 
-Imported declarations cannot share a name with local declarations in the same file. Rename the local declaration to resolve the conflict.
+Every `use` statement names a dot-separated module path followed by one explicit item identifier. In `use gates.Gate`, `gates` identifies the module and `Gate` names the imported cell. In `use std.stream.Stream`, `std.stream` identifies the module and `Stream` names the imported interface.
 
-### Cyclic Imports
+Wildcard imports are unsupported. Writing `use gates.*` fails parsing with `E_SYNTAX_PARSE`. Syl has no glob expansion and no `mod` declaration. Module paths derive directly from file paths relative to configured roots. A file at `rtl/arith/adder.syl` under `workspace_roots = ["rtl"]` defines module `arith.adder`, and a cell `Adder` inside it is imported with `use arith.adder.Adder`.
 
-```
-Package A imports Package B
-Package B imports Package A
-# Error: cyclic import
-```
+Inside a single `.syl` file, declarations resolve by unqualified local lookup with no `use` statement. Once `use gates.Gate` imports `Gate`, that identifier enters the importing file's local scope so `place Gate<8>(word: x, en: en)` references `Gate` unqualified. Referencing another file's declaration without `use` fails resolution, and declaring a local item with the same name as an imported item causes a collision.
 
-The compiler detects cyclic imports and reports an error. Extract shared types into a third package to break the cycle.
+## Manifest Discovery, Workspace Roots, and Package Roots
 
-### Using Without Importing
+`sylc` discovers `syl.toml` by walking ancestor directories from the input path. Every entry under `[paths]` resolves relative to the manifest directory. Existing paths are canonicalized, missing paths are lexically normalized, blank path strings are rejected, and duplicate entries are removed in declaration order. Unknown keys in `[project]`, `[paths]`, `[dependencies]`, and `[ip]` fail parsing. Declaring `dependencies`, `project.exports`, or `ip.files` requires `schema_version = 1`, and `project.name` must be non-blank when present.
 
-```syl
-// Error: Stream used without importing
-cell Top(stream: in Stream<UInt<8>>.sink) { ... }
-```
+`[paths]` `workspace_roots` defines the root project's source roots and defaults to `["."]` when omitted. For root-project files, the resolver checks locked dependency packages first, then searches each workspace root by joining the module segments with `/` and appending `.syl`.
 
-Cross-file references require `use`. References within the same file do not require importing.
+After `workspace_roots` and `std` roots, the resolver searches `[paths]` `package_roots` for root-project files. Only the root manifest may set `package_roots`, `std_roots`, or `opaque_summaries`. Any dependency manifest declaring those keys fails validation. When a candidate under `workspace_roots` or `package_roots` lands inside a locked dependency directory, the resolver rejects it so legacy search roots cannot bypass export boundaries or checksum verification. See [Configure syl.toml](/docs/how-to/configure-syl-toml) and [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) for full schema details.
 
-### `syl.toml` Root Discovery, Unused `use` Checks, and `E_DUPLICATE_MODULE_FILE`
+## Standard Library Resolution
 
-- **`syl.toml` root discovery:** When `--package-root` is not explicitly passed, `sylc` searches upward from the input path for the nearest `syl.toml` to determine the project root and resolve package paths.
-- **Unused `use` validation:** The compiler checks whether imported declarations are actually referenced in the current file and emits diagnostics for unused `use` statements.
-- **Duplicate module files (`E_DUPLICATE_MODULE_FILE`):** When multiple source files map to the same module path or a module file is loaded twice, the compiler reports `E_DUPLICATE_MODULE_FILE`.
+Imports starting with `std` strip the leading `std` prefix and search the active standard library roots. In the bundled standard library, `examples/std/stream.syl` defines `Stream<T>` with `payload`, `valid`, and `ready` fields and `source`, `sink`, and `tap` views alongside `stream_fire`, `stream_connect`, and `FallThroughBuffer`. In `examples/std/skid.syl`, `SkidBuffer` begins with `use std.stream.Stream` and uses `Clock<D>`, `Reset<D>`, `Stream<T>.sink`, and `Stream<T>.source`, following the same explicit item import rule.
+
+Standard library selection runs in four ordered stages. First, `[paths]` `std_roots` in the root `syl.toml` override automatic discovery. Second, when `std_roots` is empty and `no_std` is inactive, a non-empty `SYL_STD_ROOT` environment variable selects the root. Third, the resolver walks ancestors of each `workspace_roots` entry and the compiler executable path for `share/syl/std` or `examples/std`. Fourth, when no installed directory exists, the compiler unpacks its embedded snapshot into a temporary directory prefixed with `syl-std-` for the session and verifies embedded files by SHA-256 digest under `syl-std:///` URIs. The identifier `std` is reserved and is rejected as a dependency alias or package name.
+
+## Aliases, Exports Boundaries, and Direct Transitive Visibility
+
+Entries under `[dependencies]` bind a local alias key to a target package. An optional `package` field names the target package when the alias differs from the dependency's `project.name`. Both alias and package name must be valid Syl identifiers other than `std`. Every dependency manifest must declare a matching `project.name` and an exact semantic `project.version`, matching any `version` pin requested by the caller.
+
+A package controls external access through `[project]` `exports`, listing the module paths dependents may import. Cross-package imports require at least three segments beginning with the local alias, such as `alias.module.Item`. Importing an unexported module fails with `"module is not exported by this dependency"`, and naming a package without its direct alias fails with `"use the alias of a direct dependency"`.
+
+Visibility is strictly direct across the dependency graph. Every file in a package sees only its own modules, `std`, and the exported modules of its direct dependencies. Transitive dependencies are checked for cycles, root or version conflicts, and a maximum depth of 128 levels, while remaining invisible to upstream callers until declared directly. Inside a dependency package, resolution is package-local and never searches the root project's `workspace_roots` or `package_roots`. Workspace module paths whose first segment collides with a dependency name or alias trigger a collision. See [Packages and IP](/docs/how-to/packages-and-ip) for full dependency workflows.
+
+## Frozen Snapshots and Offline Verification
+
+Ordinary commands such as `sylc check` and `sylc emit` load `syl.toml` and `syl.lock` completely offline and never write `syl.lock`. Updating `syl.lock` or fetching missing Git revisions are explicit separate operations.
+
+During dependency loading, the catalog checks SHA-256 digests for every locked manifest and source file. Modifying a locked source file after resolution fails with `"source changed after dependency resolution, reload the manifest"`, and adding an untracked file inside a locked dependency root fails with `"file is outside the locked source set"`.
+
+Git dependencies require both `git` and `rev`. Path dependencies inside a Git snapshot cannot escape their snapshot directory, Git packages cannot request `file:` repositories, and root path dependencies cannot point into the Git cache. Locked dependency directories are excluded from workspace scans, and duplicate module paths across sources are rejected.
+
+## Practical Exercises
+
+1. Replace `use gates.Gate` in `rtl/top.syl` with `use gates.*` and run `sylc check rtl/top.syl`. Expected output is a parse diagnostic with `E_SYNTAX_PARSE`. Restore `use gates.Gate`.
+2. Create `rtl/arith`, move `rtl/gates.syl` to `rtl/arith/gates.syl`, and run `sylc check rtl/top.syl`. Expected output is an unresolved import error because `rtl/gates.syl` is absent. Update `rtl/top.syl` to `use arith.gates.Gate`, then run `sylc check rtl/top.syl` and `sylc emit --top Top --out top.sv`. Both commands exit cleanly and write `top.sv`. Restore the file location and import.
+3. Remove `schema_version = 1` from `syl.toml`, add `exports = ["gates"]` under `[project]`, and run `sylc check rtl/top.syl`. Expected output is a manifest error stating `"set schema_version = 1 to declare dependencies, exports or IP"`. Restore `syl.toml`.
+4. Point `SYL_STD_ROOT` at a directory holding a copy of `examples/std/stream.syl` and check a cell importing `use std.stream.Stream` with a `Stream<UInt<8>>.tap` port. Unset `SYL_STD_ROOT` and rerun `sylc check` to confirm fallback to the installed or embedded `std` root.
+
+## Debugging Strategy
+
+1. Verify which `syl.toml` the compiler discovered from ancestor directories, check `schema_version = 1`, and remove any unknown keys or blank paths.
+2. Confirm that every `use` statement names a module path plus one explicit item without `*`, and verify lowercase `nat` on generic width parameters.
+3. Join module segments with `/` and `.syl` under each `workspace_roots` entry, verifying that exactly one file supplies each module path.
+4. For `std` imports, inspect `[paths]` `std_roots` and `SYL_STD_ROOT` to confirm which standard library root is active.
+5. For package imports, confirm that the leading segment is a direct alias in `[dependencies]`, that the module is listed in `[project]` `exports`, and that locked files match `syl.lock`.

@@ -1,258 +1,93 @@
 ---
-title: 示例
-description: 完整的 Syl 参考设计分析。
+title: 示例与实验路线选择
+description: 在 Syl 仓库中复现计数器生成、确定性滑窗缓冲验证、波形源码追踪与后续实验选择。
 ---
 
-# 示例
+## 建立可验证的本地基线
 
-本文分析 Syl 仓库中的参考设计。每个示例展示了 Syl 的特定语言特性或设计模式。阅读这些示例是学习 Syl 的有效方式。建议在阅读每个示例时，尝试修改其中的参数或逻辑，观察编译器输出的变化。这些示例覆盖了 Syl 的主要语言特性：模块声明、端口连接、泛型参数、接口视图、组合映射、时序逻辑和编译期构造。从简单到复杂逐步阅读这些示例，可以系统性地掌握 Syl 语言。每个示例都强调了语言的不同侧面，组合起来构成 Syl 的完整使用图景。建议在阅读时对照编译器的输出来验证理解。每个示例都可以单独编译运行。建议在阅读每个示例时，尝试修改其中的参数或逻辑，观察编译器输出的变化。
+在 Syl 仓库中修改外设、总线控制器或处理器数据通路之前，工程师需要一套可复现的流程，在仓库内已有设计上端到端验证整条编译器链路。从空输出目录开始运行一组真实示例，可以确认静态检查、测试计划执行、波形导出、基于源码的信号追踪以及 SystemVerilog 生成都在同一份源码树上保持一致。
 
----
+本指南中的所有命令都应在修订版 `02b1b21`（`syllang/syl`）对应的公开 Syl 仓库根目录执行，并确保 `sylc` 已加入 `PATH` 且默认 `target` 目录可写。所有生成文件都会写入 `target/tour`，正常执行过程不会修改受版本控制的仓库文件。下文先逐步演练 `examples/mvp/counter.syl` 与 `examples/std/skid.syl`，再说明如何选择下一个可执行硬件实验。
 
-## 1. 计数器（mvp/counter.syl）
+## 检查并生成 `CounterPair`
 
-```syl
-cell Counter<W: nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    enable: in Bit,
-    clear: in Bit,
-) -> value: UInt<W> {
-    reg count: UInt<W> reset(rst, 0)
+首先检查 `examples/mvp/counter.syl` 中的时序状态、时钟域泛型与模块层级，再为顶层单元 `CounterPair` 生成 SystemVerilog。
 
-    signal count_next: UInt<W> :=
-        select priority {
-            clear => 0,
-            enable => count + 1,
-            default => count,
-        }
-
-    next count := count_next
-    value := count
-}
+```bash
+mkdir -p target/tour
+sylc check examples/mvp/counter.syl
+sylc emit examples/mvp/counter.syl --top CounterPair --out target/tour/counter.sv
 ```
 
-这个示例展示：
+在 `examples/mvp/counter.syl` 中，`Counter` 接收 `nat` 类型的位宽泛型 `W` 与 `Domain` 类型的时钟域泛型 `D`。它的输入端口包括 `Clock<D>` 类型的 `clk`、`Reset<D>` 类型的 `rst`、`Bit` 类型的 `enable` 与 `clear`，输出端口为 `UInt<W>` 类型的 `value`。寄存器 `count` 类型为 `UInt<W>`，在 `rst` 有效时复位为 `0`。组合信号 `count_next` 类型为 `UInt<W>`，通过 `select priority` 让 `clear` 优先于 `enable` 的 `count + 1` 分支将次态清零，而 `default` 分支保持 `count` 不变。次态赋值 `next count := count_next` 驱动寄存器更新，`value := count` 将寄存器值输出到端口。
 
-- 泛型参数 `W: nat` 和 `D: Domain`
-- 模块返回值语法 `-> value: UInt<W>`
-- `reg` 寄存器声明和 `reset`
-- `select priority` 多条件选择
-- `next` 寄存器赋值
+文件中的第二个单元 `CounterPair` 将 `W` 默认设为 `16`，并接收 `Domain` 类型的时钟域 `D`。它通过 `place` 实例化两个 `Counter<W, D>` 子单元，分别将 `left` 连接到 `enable_left`，将 `right` 连接到 `enable_right`，同时共享 `clk`、`rst` 与 `clear`。`UInt<W>` 类型的输出端口 `sum` 计算 `left + right`。
 
-计数器在 `enable` 为 1 时加 1，`clear` 为 1 时归零。两者同时为 1 时 `clear` 优先（`priority` 模式）。
+运行 `mkdir -p` 会创建或复用 `target/tour` 输出目录。运行 `sylc check` 会对两个单元执行时钟域泛型检查、复位绑定检查、`select priority` 条件检查与寄存器驱动检查。运行带 `--top CounterPair` 和 `--out target/tour/counter.sv` 的 `sylc emit` 会生成 `CounterPair` 的 SystemVerilog 文件。请确认两条 `sylc` 命令均无诊断报错退出，并且磁盘上已生成非空的 `target/tour/counter.sv`。
 
-## 2. 组合 ALU（mvp/com_alu.syl）
+## 运行确定性滑窗缓冲验证
 
-```syl
-enum AluOp { Add, Xor }
+时序计数器验证了基础静态检查与 RTL 生成，而实际数据流设计依赖 valid-ready 握手与背压控制。下一步检查 `examples/std/skid.syl` 中的 `SkidBuffer`，依据测试计划 `examples/verification/skid_test.json` 运行验证，并导出具体回放激励文件。
 
-map select_result<W: nat>(
-    op: AluOp,
-    base: UInt<W>,
-    xor_value: UInt<W>,
-) -> UInt<W> =
-    match op {
-        .Add => base + 1,
-        .Xor => xor_value,
-    }
+```bash
+sylc check examples/std/skid.syl
+sylc test examples/std/skid.syl --plan examples/verification/skid_test.json --replay target/tour/skid.json
 ```
 
-这个示例展示：
+在 `examples/std/skid.syl` 中，`SkidBuffer` 导入 `std.stream.Stream`，并声明泛型载荷类型 `T` 与 `Domain` 类型的时钟域 `D`。它接收 `Clock<D>` 类型的 `clk`、`Reset<D>` 类型的 `rst` 以及 `Stream<T>.sink` 类型的上游接口 `up`，输出 `Stream<T>.source` 类型的下游接口 `down`。四个寄存器均由 `rst` 复位，其中 `T` 类型的 `head` 与 `tail` 使用 `zero<T>()` 初始化，`Bit` 类型的 `valid` 与 `full` 初始化为 `0`。组合逻辑将 `up.ready := not full`、`down.valid := valid` 和 `down.payload := head` 连接到端口。内部 `Bit` 信号 `push`（`up.valid and not full`）和 `pop`（`valid and down.ready`）协同控制寄存器更新，当 `head` 已保存一拍数据且下游暂停接收时，第二拍输入会写入 `tail` 并拉高 `full`，进而拉低 `up.ready`，直到 `pop` 排出 `head` 并将 `tail` 推进到 `head`。
 
-- `enum` 枚举类型声明
-- `map` 组合映射定义
-- `match` 枚举匹配
+测试计划 `examples/verification/skid_test.json` 将 `schema_version` 设为 `1`，`top` 设为 `SkidBuffer`，`params` 中的 `T_WIDTH` 设为 `8`，`clk` 周期设为 `1`，`rst` 持续 `1` 拍。将 `seed` 设为 `42` 固定了两次 `repeat` 握手步骤中 `down_ready` 在 `0` 与 `1` 之间的随机取值，确保每次运行结果完全一致。步骤序列先将输入清零，再拉高 `up_valid` 并驱动 `up_payload` 为 `17`，接着在 `down_ready` 保持 `0` 时驱动 `up_payload` 为 `34`，随后拉低 `up_valid` 为 `0` 并断言 `up_ready` 等于 `0`，再在超时阈值 `16` 内完成两次随机化下游握手，最后保持 `down_ready` 为 `1` 直到 `down_valid` 降为 `0`。
 
-`map` 是纯组合逻辑，不产生寄存器。`match` 根据枚举变体选择结果。
+三项被动检查与激励步骤并行生效。监视器 `full_head` 在 `clk` 边沿检查每当 `rst`、`up_ready` 和 `down_ready` 均为 `0` 时，`down_valid` 等于 `1` 且 `down_payload` 等于 `17`。计分板 `received` 在每个 `down_valid` 与 `down_ready` 同时为 `1` 的 `clk` 边沿采样 `down_payload`，并与期望序列 `[17, 34]` 比对。覆盖率项 `stall` 和 `transfer` 各自要求 `min_hits` 为 `2`。
 
-## 3. 流缓冲（mvp/stream_buffer.syl）
+运行带 `--plan examples/verification/skid_test.json` 与 `--replay target/tour/skid.json` 的 `sylc test` 会给出确定性通过结果，使用种子 `42`，共执行 `7` 个时钟边沿与 `10` 项检查。计分板 `received` 报告 `matched 2`，对应载荷 `17` 与 `34`。覆盖率记录 `2` 次 stall 命中与 `2` 次 transfer 命中，均满足 `min_hits` 要求。参数 `--replay target/tour/skid.json` 会将复位拍、随机化 `down_ready` 取值与等待周期全部展开，向 `target/tour/skid.json` 写入 `10` 条具体回放步骤。
 
-```syl
-cell skid_buffer<T, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    in_stream: in Stream<T>.sink,
-) -> out_stream: Stream<T>.source {
-    reg data: T reset(rst, zero<T>())
-    reg full: Bit reset(rst, 0)
+## 导出波形、追踪载荷并生成 RTL
 
-    signal push: Bit := in_stream.valid and (not full or out_stream.ready)
-    signal pop: Bit := (full or in_stream.valid) and out_stream.ready
+在 `sylc test` 通过后，回放 `target/tour/skid.json` 导出 VCD 波形，将 `SkidBuffer.down.payload` 的数值变化关联回 `examples/std/skid.syl`，并同时生成 SystemVerilog 与源码映射文件。
 
-    in_stream.ready := not full or out_stream.ready
-    out_stream.valid := full or in_stream.valid
-    out_stream.payload :=
-        select priority {
-            full => data,
-            default => in_stream.payload,
-        }
-
-    next data :=
-        select priority {
-            push and (not pop or full) => in_stream.payload,
-            default => data,
-        }
-
-    next full :=
-        select unique {
-            push and not pop => 1,
-            not push and pop => 0,
-            default => full,
-        }
-}
+```bash
+sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --stimulus target/tour/skid.json --vcd target/tour/skid.vcd
+sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --vcd target/tour/skid.vcd --signal SkidBuffer.down.payload --changes
+sylc emit examples/std/skid.syl --top SkidBuffer --out target/tour/skid.sv --source-map target/tour/skid.map.json
 ```
 
-这个示例展示：
+使用 `--top SkidBuffer`、`--param T_WIDTH=8` 和 `--stimulus target/tour/skid.json` 运行 `sylc sim`，会回放这 `10` 条具体步骤并将波形写入 `target/tour/skid.vcd`。该 VCD 文件的最后一个时间戳为 `#23`。
 
-- `cell` 内联展开的硬件单元
-- 接口和视图（Stream 的 source/sink）
-- 复杂的 `select` 条件赋值
-- `next` 多寄存器状态更新
+使用 `--signal SkidBuffer.down.payload` 与 `--changes` 运行 `sylc trace`，会读取 `target/tour/skid.vcd`，列出下游载荷的每一次数值跳变，并将其映射回 `examples/std/skid.syl`。在 VCD 时间戳 `#4` 处，`SkidBuffer.down.payload` 变为 `00010001`，即十进制 `17` 的 8 位二进制编码。在 VCD 时间戳 `#15` 处，`SkidBuffer.down.payload` 变为 `00100010`，即十进制 `34` 的 8 位二进制编码，同时 `sylc trace` 确认源码摘要已与 `examples/std/skid.syl` 校验通过。
 
-skid_buffer 是一个基本的流水线缓冲。它在上下游之间提供一级缓冲，处理 valid-ready 握手中的背压。
+数值变化本身并不代表发生了传输。`SkidBuffer.down.payload` 上的跳变只反映 `head` 寄存器何时更新。`Stream` 传输仅在 `down.valid` 与 `down.ready` 同时为 `1` 的 `clk` 边沿发生。在 `#4` 时刻，`down.payload` 出现 `00010001` 时 `down.ready` 仍为 `0`，下游正处于背压停顿状态。第二拍完成握手后，由于 `next head` 的 `default` 分支在下一次装载前保持 `head` 原值，`00100010` 会一直持续输出到 `#23`。核对握手时，务必结合 `down.valid` 和 `down.ready` 一起查看 `down.payload`。
 
-## 4. 流水线 ALU（pipeline_user.syl）
+第三条命令调用 `sylc emit` 生成 `target/tour/skid.sv` 与 `target/tour/skid.map.json`。由于该命令未传入 `--param T_WIDTH=8`，`target/tour/skid.sv` 中生成的 `SkidBuffer` 模块保持参数化形态，默认参数为 `T_WIDTH=1`。在 SystemVerilog 测试平台或上层 RTL 中实例化该 `SkidBuffer` 以匹配 8 位仿真配置时，请覆写参数并以 `T_WIDTH=8` 进行实例化。
 
-这个示例在[流水线](/zh/docs/how-to/pipeline)文章中已有完整分析。它展示了：
+VCD 波形文件与源码映射文件在调试中承担不同职责。`target/tour/skid.vcd` 记录仿真运行期间截至 `#23` 的按时间排列的信号值历史。`target/tour/skid.map.json` 记录静态编译元数据，将 `target/tour/skid.sv` 中生成的 SystemVerilog 结构关联回 Syl 源码位置与源码摘要。运行 `sylc trace` 时，工具会针对 `examples/std/skid.syl` 校验源码摘要，确保波形信号归属与产生仿真的精确源码版本保持同步。
 
-- 标准库的 `stage_from_stream`、`stage_link`、`stage_to_stream`
-- 多级流水线的组合
-- `halt_link` 暂停控制
+## 调试练习
 
-## 5. 通道阵列（mvp/lane_array.syl）
+通过下面两项针对性练习，熟悉如何区分测试计划配置错误与 RTL 缺陷，以及如何发现陈旧的仿真产物。完成每项练习后，请还原对仓库文件的临时修改。
 
-```syl
-bundle Packet<W: nat> {
-    data: UInt<W>,
-    last: Bit,
-}
+### 练习 1 传输覆盖率阈值不匹配
 
-const LANES: nat = 2
+请在一份临时仓库副本中完成这两个练习。将 `examples/verification/skid_test.json` 中的 `coverage.transfer.min_hits` 从 `2` 提高到 `3`，保持激励与计分板期望序列 `[17, 34]` 不变。重跑第二个代码块的 `sylc test` 命令，这次预期退出码为非零。
 
-cell Lane<W: nat = 8, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    in_stream: in Stream<Packet<W>>.sink,
-    out_stream: out Stream<Packet<W>>.source,
-) {
-    out_stream.valid := in_stream.valid
-    out_stream.payload := in_stream.payload
-    in_stream.ready := out_stream.ready
-}
+预期首行为 `FAIL SkidBuffer seed=42 ticks=7 cycles=7 checks=9 assertions=0`。计分板 `received` 仍匹配两个载荷，`stall` 命中两次。`transfer` 需要三次命中，实际只有两次，因此出现 `E_TEST_COVERAGE`。`plan_only` 表示要使用原测试计划才能复现这项覆盖率检查。
 
-cell MiniTop<
-    W: nat = DATA_W,
-    N: nat = LANES,
-    D: Domain,
->(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    in_streams: in [N] Stream<Packet<W>>.sink,
-    out_streams: out [N] Stream<Packet<W>>.source,
-) {
-    if N == 0 {
-        compile_error("MiniTop requires at least one lane")
-    }
+排查覆盖率失败时，应将覆盖率命中次数与计分板计数及输入拍数交叉比对。此处 `received` 报告 `matched 2`，且测试步骤在 `up_valid` 为 `1` 时仅驱动了两拍数据（`17` 与 `34`）。在只输入两拍数据的激励下，不可能出现第三次下游传输。这一证据将问题定位在 `examples/verification/skid_test.json` 中不可达的覆盖率阈值，同时确认 `examples/std/skid.syl` 的背压逻辑正常。将 `min_hits` 改回 `2` 并重新运行 `sylc test`，确认恢复通过。
 
-    let lanes = for lane in 0..N {
-        place Lane<W, D>(
-            clk: clk,
-            rst: rst,
-            in_stream: in_streams[lane],
-            out_stream: out_streams[lane],
-        )
-    }
-}
-```
+### 练习 2 陈旧源码的摘要校验
 
-这个示例展示：
+保留第三个代码块生成的 VCD。在临时副本的 `examples/std/skid.syl` 末尾添加一个空行，仅重跑 `sylc trace` 命令。
 
-- 数组端口 `[N] Stream<T>`
-- `for` 循环展开创建多个实例
-- 多个并行通道的组合
+命令以状态码 `1` 退出，标准输出为空，标准错误中出现 `E_TRACE_STALE`。源码摘要变化使整个映射失效，工具会在列出任何信号变化之前停止。
 
-## 6. 带标准库的流水线示例
+遇到摘要不匹配时，应将波形文件视为陈旧产物。可以撤销临时修改以恢复原摘要，或者按顺序重新运行 `sylc check`、`sylc test`、`sylc sim` 与 `sylc emit`，使 `target/tour/skid.json`、`target/tour/skid.vcd`、`target/tour/skid.sv` 与 `target/tour/skid.map.json` 全部由当前 `examples/std/skid.syl` 重新生成。完成后再次运行 `sylc trace`，确认源码摘要重新校验通过。
 
-`examples/pipeline_user.syl` 结合了标准库组件和用户逻辑：
+## 选择下一个可执行实验
 
-```syl
-use std.stream.Stream
-use std.stage.Stage
-use std.stage.stage_from_stream
-use std.stage.stage_link
-use std.stage.stage_to_stream
-use std.stage.halt_link
-use std.stage.drop_link
+仓库级脚本 `scripts/check_examples.sh` 与 `scripts/hardware_gate.py` 按硬件领域组织更大规模的示例，并调用 Verilator、Yosys 与形式化求解器等外部工具。在本地顺利跑通计数器与滑窗缓冲流程后，请按目标子系统选择下一个实验。
 
-const DATA_W: nat = 32
+选择 [FPGA 外设](/zh/docs/how-to/fpga-peripherals)，将类似 `CounterPair` 的时序单元扩展到外设模块与 iCEBreaker 流程，对应 `board` 硬件门禁。
 
-enum AluOp { Add, Xor }
+选择 [AXI DMA](/zh/docs/how-to/axi-dma)，将 `SkidBuffer` 的 valid-ready 背压与缓冲模式扩展到 AXI-Lite 控制寄存器与 AXI DMA 传输引擎，对应 `dma` 硬件门禁。
 
-bundle AluCmd<W: nat> {
-    op: AluOp,
-    a: UInt<W>,
-    b: UInt<W>,
-    last: Bit,
-}
-
-bundle AluRsp<W: nat> {
-    data: UInt<W>,
-    last: Bit,
-}
-
-cell PipelinedAlu<W: nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    stall_decode: in Bit,
-    flush_response: in Bit,
-    cmd_in: in Stream<AluCmd<W>>.sink,
-    rsp_out: out Stream<AluRsp<W>>.source,
-) {
-    let in_stage = place stage_from_stream<AluCmd<W>>(stream: cmd_in)
-    let decode_ctrl = place halt_link<AluCmd<W>>(up: in_stage, halt: stall_decode)
-    let execute_stage = place stage_link<AluCmd<W>, D>(clk: clk, rst: rst, up: decode_ctrl)
-    let filtered_response = place drop_link<AluCmd<W>>(up: execute_stage, drop: flush_response)
-    let out_stream = place stage_to_stream<AluCmd<W>>(stage: filtered_response)
-
-    rsp_out.valid := out_stream.valid
-    rsp_out.payload := AluRsp<W> { data: out_stream.payload.a + out_stream.payload.b, last: out_stream.payload.last }
-    out_stream.ready := rsp_out.ready
-}
-```
-
-这个示例展示标准库组件和用户自定义逻辑的组合方式。流水线级之间的控制流由标准库管理，数据处理逻辑由用户编写。
-
-## 7. 最小功能展示（minimal_features.syl）
-
-仓库中的 `examples/minimal_features.syl` 是一个综合示例，展示了 Syl 的大部分语言特性。
-
-它包含：
-
-- `const` 常量定义
-- `fn` 编译期函数（`clog2`）
-- `enum` 枚举类型
-- `bundle` 结构体
-- `interface` 和 `view` 接口
-- `map` 组合映射
-- `extern cell` 外部模块声明
-- `cell` 内联硬件单元
-- `module` 硬件模块
-- `for` 循环展开
-- 数组端口
-
-这个文件可以作为 Syl 语言特性的快速参考。编译它可以看到 Syl 编译器如何处理各种语法。
-
-## 示例的编译方法
-
-所有示例可以单独编译：
-
-```
-# 编译计数器
-sylc examples/mvp/counter.syl
-
-# 编译流水线 ALU（需要标准库路径）
-sylc --std examples/std examples/pipeline_user.syl
-```
-
-编译器输出 SystemVerilog 代码到标准输出。
+选择 [RV32IM SoC](/zh/docs/how-to/rv32im-soc)，将流水线数据通路、协议接口、存储集成与固件执行整合为完整的 RISC-V 系统，对应 `rv32` 硬件门禁。

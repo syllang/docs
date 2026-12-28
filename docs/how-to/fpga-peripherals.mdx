@@ -1,0 +1,73 @@
+---
+title: Verify iCEBreaker SerialLogger, SPI, and I2C Peripherals
+description: Check, inspect, emit, and simulate the iCEBreaker SerialLogger board design alongside standalone SPI and I2C controllers in Syl.
+---
+
+Board-level FPGA designs combine reset synchronization, arbitration, FIFO buffering, UART framing, and pin constraints in one top-level cell. A defect in any stage can corrupt serial bytes, stall backpressure paths, or leave flip-flops uninitialized in four-state simulation. Standalone SPI and I2C controllers add edge cases around clock polarity, sample edges, open-drain wiring, clock stretching, and target acknowledgments.
+
+This guide verifies the `IcebreakerLogger` board example alongside the standalone `SpiController` and `I2cController` examples in `syllang/syl` at revision `02b1b21`. Start from the public repository root with the matching `sylc` executable on `PATH`. Keep any existing build outputs or prior lab files elsewhere, and write all new files from the first exercise into `target/syl-lab`.
+
+## Check, inspect, and emit RTL
+
+Begin with a lightweight verification pass that uses only `sylc` and requires no external hardware tools. Run these commands to check `IcebreakerLogger`, export its JSON inspection report, emit SystemVerilog, and check the standalone SPI and I2C modules.
+
+```bash
+mkdir -p target/syl-lab
+sylc check examples/boards/icebreaker/logger.syl
+sylc inspect examples/boards/icebreaker/logger.syl --top IcebreakerLogger --json > target/syl-lab/board.json
+sylc emit examples/boards/icebreaker/logger.syl --top IcebreakerLogger --out target/syl-lab/board.sv
+sylc check examples/std/spi.syl
+sylc check examples/std/i2c.syl
+```
+
+Every command should exit with status zero. Inspect `target/syl-lab/board.json` to confirm the elaborated summary. At this single source revision, the JSON file reports `schema_version` equal to `1`, `top` equal to `IcebreakerLogger`, `selected` equal to `null`, and `truncated` equal to `false`. The `hierarchy` array has length `26`, `signals` has length `225`, and `cdc_edges` has length `2`.
+
+These exact counts apply only to this revision, and paths including file URIs inside `board.json` depend on your local checkout directory. Each array carries a distinct meaning. `hierarchy` enumerates elaborated cell instances, `signals` lists elaborated signals across those cells, and `cdc_edges` reports compiler-detected clock-domain crossings. Observing zero reported crossings in another design provides no guarantee that asynchronous boundaries are absent or safe. Here the two reported crossings reflect the button reset synchronization path inside `IcebreakerReset`.
+
+The emitted `target/syl-lab/board.sv` file contains exactly `20` SystemVerilog `module` declarations. `IcebreakerLogger` wraps the board ports, while `IcebreakerReset` and `Sync2FFAsyncLow` synchronize the asynchronous reset button and hold reset until bounce settles. `LoggerSources` feeds `StreamRoundRobinArbiter` and `StreamSyncFifo` into `SerialLogger`, where `UartTx` serializes bytes and `ByteMaskedRam` records the transmit log. `LoggerReadback` verifies stored entries over `SimpleBus<4, 16>` and drives the board LEDs.
+
+## Reset, payloads, UART timing, and constraints
+
+Every cell in `IcebreakerLogger` runs on one `12000000` Hz `Clock<D>` named `clk`. The button input `button_n` has type `Reset<D, Async, ActiveLow>` and drives the asynchronous active-low clear of `Sync2FFAsyncLow` inside the `@cdc_sync` cell `IcebreakerReset`. On iCE40 hardware the two flip-flops initialize low. In four-state RTL simulation, assert `button_n` low at startup to clear them deterministically. After `released` rises, the `UInt<18>` counter `stable` counts `131072` consecutive clocks (about 11 ms at 12 MHz) before `stable[17]` releases synchronous `rst` (`Reset<D>`), restarting at zero if button bounce occurs.
+
+Once `rst` deasserts, `LoggerSources` continuously offers two `Stream<Packet>.source` lanes. Each `Packet` packs an 8-bit `tag` and an 8-bit `data` byte (`UInt<8>`). Lane `0` uses `left` (`UInt<9>`) to alternate byte `83` (`S`) with `seq` (`left[8:1]`), tagging both with `seq`. Lane `1` uses `right` to alternate byte `89` (`Y`) with `inv` (`right[8:1] xor 255`), tagging both with `inv`. Each lane holds its packet until `dma.ready` accepts it during `StreamSyncFifo` backpressure.
+
+`StreamRoundRobinArbiter` alternates fairly between both always-valid lanes, producing four-byte records on `tx`. For `seq` equal to `0`, the transmitted payload is `0x53` (`S`), `0x59` (`Y`), `0x00`, and `0xFF`, followed for `seq` equal to `1` by `0x53`, `0x59`, `0x01`, and `0xFE`. On each UART launch edge, `SerialLogger` retires one `Packet` from the six-entry FIFO, increments `log_index` (`UInt<4>`), and writes `data` into `[7:0]` and `tag` into `[15:8]` of the 16-entry `ByteMaskedRam`.
+
+Two checks catch dropped or corrupted data. Inside the FPGA, `LoggerReadback` compares `checked[3:0]` against `log_index`, issues one `SimpleBus<4, 16>` read whenever `log_index` advances ahead, independently reconstructs expected `tag` and `data` from `checked` (`UInt<13>`), and latches sticky `fault` on `bus.err` or mismatch. Outside the FPGA, `examples/boards/icebreaker/check_serial.py` verifies `115200` 8N1 streams or binary captures for `SY` headers, wrapping `0..255` sequence bytes, and exact complements. Live mode aligns once within five bytes, then reports record mismatches or a timeout. A gap of exactly 256 complete records, or a multiple thereof, can escape the wrapping sequence check. Capture mode also rejects a partial record or trailing bytes.
+
+`IcebreakerLogger` computes `DIVISOR` as `(CLOCK_HZ + BAUD / 2) / BAUD`. It passes `104` through `SerialLogger` to the `CLOCKS_PER_BIT` parameter of `UartTx`. This is about `0.16%` above the nominal baud rate. All state and the serial output register use `clk`. Each 8N1 frame takes ten bit periods, with the data bits sent least significant first. The full stop bit expires before `ready` rises, leaving at least one idle clock before the next launch.
+
+Both status LEDs on iCEBreaker are active-low. `led_n` outputs `not checked[12]`, toggling the green LED as readback progresses. `error_n` outputs `not fault`, holding the red LED lit after any mismatch or bus error until `button_n` resets the board. `examples/boards/icebreaker/board.toml` configures `target = "ice40"`, `device = "up5k"`, `package = "sg48"`, `clock = "clk"`, and `frequency_mhz = 12.0`. `examples/boards/icebreaker/icebreaker.pcf` binds `clk` to pin `35`, `button_n` to pin `10`, `tx` to pin `9`, `led_n` to pin `37`, and `error_n` to pin `11` for iCEBreaker v1.0b with factory jumpers.
+
+## Standalone SPI and I2C controllers
+
+The `examples/std/spi.syl` and `examples/std/i2c.syl` files are separate designs from `IcebreakerLogger`. Neither controller is included in the routed iCEBreaker bitstream.
+
+`SpiController` performs full-duplex, MSB-first, 8-bit transfers over `req_valid`, `req_ready`, `tx_data`, `last`, `rsp_valid`, `rsp_ready`, and `rx_data` ports. Compile-time checks restrict `MODE` to `0..3` (`MODE = 2 * CPOL + CPHA`) and `HALF_PERIOD` to `1..65536`. `CPOL` sets idle `sck` low for modes `0` and `1` and high for modes `2` and `3`. When `CPHA` is `0` (modes `0` and `2`), `mosi` presents `tx_shift[7]` before the leading edge and `miso` samples on the leading edge. When `CPHA` is `1` (modes `1` and `3`), `mosi` updates through `delayed` on the leading edge and `miso` samples on the trailing edge.
+
+The controller samples `last` when accepting a byte request. It keeps `cs_n` low across a multi-byte transaction and stalls. After shifting the final byte it observes the hold interval before raising `cs_n`. The `Hold` and `Gap` phases provide hold and deselect time. A synchronous reset aborts the transfer and discards pending responses. Budget the external round-trip delay so `miso` meets setup at the sampling edge.
+
+`I2cController` implements a single-controller, byte-oriented engine using `I2cOperation` (`Start`, `Write`, `ReadAck`, `ReadNack`, `Stop`) and `I2cStatus` (`Success`, `Nack`, `Timeout`, `Conflict`, `Invalid`). The active-high enables `scl_low` and `sda_low` request a low drive at the pads. Releasing a pad leaves it at high impedance and external pull-ups bring the line high. `I2cPads` optionally connects `inout Bit` pins using `zero<Bit>()` and `z<Bit>()`. `TwoStageBitSync` synchronizes both inputs, and `HALF_PERIOD` (default `60` for at most 100 kHz at 12 MHz) counts qualified synchronized clocks.
+
+During clock stretching, a target holds `scl` low after `scl_low` releases, pausing `I2cPhase.High` while `sda` remains steady. The `WAIT_LIMIT` budget (default `120000` system clocks) covers the entire phase, including synchronization and the qualified high interval. Exhausting it triggers `I2cStatus.Timeout` and immediately releases both wires. During `I2cOperation.Write`, reading `sda` high on the ninth bit reports `I2cStatus.Nack`, requiring `I2cOperation.Stop` or `I2cOperation.Start` next. `I2cRegisterController` wraps `I2cController` for single 8-bit register accesses on 7-bit targets and automatically issues a STOP on `I2cStatus.Nack`, letting a failed STOP supersede the NACK status. Chain `ReadAck` requests at the byte interface and end a multi-byte read with `ReadNack`. The register wrapper supports one data byte. Both omit multi-controller arbitration, bus-clear recovery and 10-bit addressing. `I2cStatus.Conflict` only checks controller-owned bits, and `Timeout` or `Conflict` releases both wires without guaranteeing a completed STOP.
+
+Outside these checked example cells and repository tests, Syl deliberately makes no broader protocol guarantees. External pull-up sizing, peripheral electrical timing, and bus interoperability remain outside what these examples prove.
+
+## Optional full hardware validation on Linux
+
+On Linux with the tools listed in `.github/workflows/hardware.yml` on `PATH`, run the board hardware gate with no extra arguments.
+
+```bash
+python3 scripts/hardware_gate.py --group board
+```
+
+The board group probes Cargo, Rust, Python 3, Bash, Make, a C++ compiler, Verilator, Icarus, `vvp`, Yosys, `yosys-config`, `nextpnr-ice40` and `icepack`. It builds `sylc`, runs the board and peripheral tests and calls `scripts/check_icebreaker.sh`. That script runs the readback simulation, feeds a Verilator capture of `2048` records to `check_serial.py`, and runs separate checks in `tests/sim/serial_test.py`. It synthesizes the design for iCE40, simulates the mapped result, runs placement and routing, then unpacks and repacks the image and compares the two bitstreams byte for byte.
+
+The runner removes its temporary workspace on exit. It generates and verifies the bitstream file in that temporary directory and never flashes a physical device.
+
+## Debugging strategy and limits
+
+Start with the `hierarchy` and `cdc_edges` counts in `target/syl-lab/board.json`. If `error_n` goes low, check the startup reset and compare the first unexpected byte against the sequence above. Isolate readback with `tests/sim/logger_readback_test.json`. For a failed hardware run, retain the terminal output. The temporary synthesis and route logs disappear on exit. Trace `CPOL` and `CPHA` for SPI, or synchronized `scl`, `sda`, `I2cStatus` and `WAIT_LIMIT` for I²C.
+
+Passing the board gate validates RTL simulation, mapped simulation, place-and-route, and bitstream packing under repository testbenches. It performs no physical board tests and proves no actual silicon clock margin. Continue to [Hardware Debugging](/docs/how-to/hardware-debugging) and [Verilator and Yosys](/docs/how-to/verilator-and-yosys) for waveform inspection and toolchain diagnostics.

@@ -1,0 +1,124 @@
+---
+title: 锁定依赖包与被动 IP
+description: 使用显式离线命令在 syl.lock 中固定本地依赖包、导出边界和被动 RTL IP 文件。
+---
+
+硬件团队经常在多个设计之间复用基础单元库和第三方 SystemVerilog IP。缺少密码学固定和显式可见性边界时，本地 vendored 依赖包或 RTL 文件中未经审查的修改会改变编译和综合输入，而顶层源码表面上保持不变，同时传递依赖也可能把内部模块暴露给下游使用者。
+
+`syllang/syl` 修订版 `02b1b21` 在工程根目录检查一份 `syl.lock`。它记录依赖关系，以及依赖包清单、依赖包源码与显式列出的 IP 文件的 SHA-256 摘要。工程自身的源码（例如 `src/top.syl`）不在这份清单内。
+
+本指南带你从一个新的空目录出发，使用 `PATH` 上匹配的 `sylc` 编译器创建一个小型可复用门电路库，锁定源码与被动 IP，离线验证依赖图，演练内容漂移检测，并了解显式 Git 固定机制。
+
+## 创建工作区与门电路库
+
+从一个全新的空目录开始，并确认匹配的 `sylc` 可执行文件位于 `PATH` 中。首先创建 `src` 和 `vendor/gates/rtl` 目录。随后手动创建下方全部五个文件，统一使用 LF 换行符并在文件末尾保留一个换行符，因为 `sylc` 生成 `syl.lock` 时会直接对文件原始字节计算 SHA-256 摘要。
+
+在 `syl.toml` 创建根项目清单。它将 `schema_version` 设为 `1`，在 `[paths]` 下通过 `workspace_roots` 指定扫描 `src`，并在 `[dependencies]` 下将本地别名 `logic` 映射到 `vendor/gates` 路径包，同时校验规范 `package` 名称 `gates` 和精确 `version` `1.0.0`。关于清单路径的完整配置，请参阅[配置 syl.toml](/zh/docs/how-to/configure-syl-toml)。
+
+```toml
+schema_version = 1
+
+[paths]
+workspace_roots = ["src"]
+
+[dependencies]
+logic = { path = "vendor/gates", package = "gates", version = "1.0.0" }
+```
+
+在 `src/top.syl` 创建顶层源码。`use` 语句通过本地别名 `logic` 与导出模块 `core` 导入 `Invert`。在 `cell` `Top` 中，`place` 例化 `Invert`，将 `Bit` 类型输入 `a` 驱动到 `Bit` 类型输出 `y`。
+
+```syl
+use logic.core.Invert
+
+cell Top(a: in Bit) -> y: Bit {
+    let result = place Invert(a: a)
+    y := result
+}
+```
+
+在 `vendor/gates/syl.toml` 创建依赖包清单。`[project]` 节声明规范 `name` 为 `gates`、`version` 为 `1.0.0`，并将 `exports` 设为 `core`。`[ip]` 节中的 `files` 列出相对于包目录的被动 IP 文件 `rtl/Vendor.sv`。
+
+```toml
+schema_version = 1
+
+[project]
+name = "gates"
+version = "1.0.0"
+exports = ["core"]
+
+[ip]
+files = ["rtl/Vendor.sv"]
+```
+
+在 `vendor/gates/core.syl` 创建导出的库模块。该文件定义了 `cell` `Invert`，接收 `Bit` 类型输入 `a`，并通过 `not` `a` 驱动 `Bit` 类型输出 `y`。
+
+```syl
+cell Invert(a: in Bit) -> y: Bit {
+    y := not a
+}
+```
+
+在 `vendor/gates/rtl/Vendor.sv` 创建被动 SystemVerilog 文件。将其写入 `[ip]` 会把原始字节摘要固定进 `syl.lock`，而编译器保持该 Verilog 源码原样不动。
+
+```verilog
+module Vendor(input logic a, output logic y);
+    assign y = ~a;
+endmodule
+```
+
+## 锁定并验证依赖图
+
+在工作区根目录执行以下五条命令，以生成 `syl.lock`，将依赖图与诊断 JSON 报告分别保存到 `results/update.json`、`results/update.diagnostics.json`、`results/check.json`、`results/check.diagnostics.json` 和 `results/compiler.json`，并完成工作区检查。
+
+```bash
+mkdir -p results
+sylc deps update --offline --json --diagnostics-format json >results/update.json 2>results/update.diagnostics.json
+sylc deps check --offline --json --diagnostics-format json >results/check.json 2>results/check.diagnostics.json
+cmp results/update.json results/check.json
+sylc check --diagnostics-format json 2>results/compiler.json
+```
+
+第一条命令创建 `results`。更新命令解析路径依赖、写入 `syl.lock`，然后把版本 1 的依赖图输出到标准输出。离线检查会重新计算依赖图。如果两份结果逐字节一致，`cmp` 无输出并返回 `0`。最后一条命令校验锁文件并检查 `src/top.syl`。每个重定向的标准错误流中都有一份版本 1 诊断报告，成功时 `diagnostics` 是空数组。两条依赖命令都不启动 Git。
+
+查看 `results/update.json` 可以验证实际观测到的依赖图结构。根对象将 `schema_version` 记录为 `1`，在 `dependencies` 中把直接别名 `logic` 映射到规范包名 `gates`，由于仅依赖包声明了 IP，根目录 `ip_files` 为空对象。`packages` 数组按规范包名排序，包含一条 `gates` 记录，其 `version` 为 `1.0.0`，相对锁文件的 `path` 为 `vendor/gates`，`exports` 包含 `core`，`dependencies` 为空对象。在该包记录内部，`files` 将 `core.syl` 和 `syl.toml` 分别映射到 64 位小写十六进制 SHA-256 摘要，`ip_files` 将 `rtl/Vendor.sv` 映射到对应的 64 位小写十六进制 SHA-256 摘要。
+
+`results/update.json` 和 `syl.lock` 都不包含主机绝对路径或文件修改时间戳，因此锁文件可以在不同目录和机器之间直接迁移。省略 `--json` 运行 `sylc deps check` 时，终端会输出简洁的文本摘要，列出直接别名映射、每个包的名称版本与相对路径，以及末尾统计 `1 packages, 1 IP files`。
+
+## 被动 IP、导出列表与作用域别名
+
+在所有依赖操作与编译过程中，`vendor/gates/rtl/Vendor.sv` 始终保持完全被动。没有任何 `sylc deps` 子命令会编译、仿真或执行 IP。将文件列入 `[ip]` 只会把原始字节的 SHA-256 摘要写入 `syl.lock` 并将其登记为受保护的项目输入。该声明不会生成 `extern cell` 签名，不会挂载外部仿真模型，也不会执行自动 SystemVerilog 模块绑定。有关外部接口声明和仿真模型配置，请参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)。
+
+所有生成输出文件的命令，包括 `sylc emit`、`sylc build`、`sylc test`、`sylc sim`、`sylc synth`、`sylc csr` 和 `sylc fmt`，都会在写出产物前预检全部锁定输入。这些命令会拒绝覆盖 `syl.lock`、依赖包清单、包内源码和被动 IP 文件，即使目标路径指向硬链接也是如此。
+
+三条可见性规则共同维护依赖包边界。第一，每个依赖包在 `[project]` 中声明规范 `name`，调用方在 `[dependencies]` 中自由选择本地导入别名。根工作区源码通过 `logic` 导入，而 `syl.lock` 记录 `logic` 到 `gates` 的映射并按规范包名排列 `packages`。第二，`[project].exports` 限制直接依赖方可导入的模块范围。省略 `exports` 会导出包内全部模块。在 `exports` 中列出不存在或重复的模块会导致解析失败。第三，传递依赖边仅在声明它的包内可见。如果 `gates` 依赖了另一个包，`src/top.syl` 只有在根 `syl.toml` 中添加自己的直接依赖项后才能导入该包。此外，`sylc test` 发现测试时会自动跳过传递加载的依赖包中的测试单元。
+
+## 版本控制、漂移检测与动手练习
+
+请将 `syl.toml`、`syl.lock`、`src/top.syl` 以及仓库内的本地路径包 `vendor/gates` 提交到版本控制。请排除 `results` 等生成报告目录以及本地 Git 缓存目录 `.syl/deps`。
+
+即使只改动 `vendor/gates/rtl/Vendor.sv` 中的一行注释，没有改变硬件逻辑，字节变化也会让已记录的摘要失效。`sylc deps check`、`sylc check` 和 `sylc emit` 都会核验依赖输入，且不会自动刷新锁文件。新建一个未列入清单的 `rtl/Other.sv` 则不会影响这项检查。
+
+现在直接在工作区中演练漂移检测。在保留 LF 换行符的前提下，向 `vendor/gates/rtl/Vendor.sv` 追加一行注释，然后运行 `sylc deps check --offline --diagnostics-format json` 与 `sylc check --diagnostics-format json`。两条命令都会以非零状态失败并报告 `E_DEPENDENCY_LOCK`，指出包 `gates` 的 `rtl/Vendor.sv` 内容发生变化，并提示审查修改后运行 `sylc deps update`。检查磁盘可以确认 `syl.lock` 保持原样未被改动。
+
+接着演练两种处理方式。第一种用于撤销意外修改，将 `vendor/gates/rtl/Vendor.sv` 中的新增注释还原后，再次运行 `sylc deps check --offline` 和 `sylc check`，确认诊断数量为零。第二种用于接受有意修改，重新加上经过审查的注释并运行 `sylc deps update --offline`，检查 `syl.lock` 的变更差异以确认只有 `rtl/Vendor.sv` 的摘要发生更新，最后运行 `sylc check` 确认构建通过。
+
+## 显式固定 Git 获取与旧版包根目录
+
+`[dependencies]` 中的 Git 依赖需要同时指定 `git` 与 `rev`。使用不含凭据的 HTTPS 地址或相对工程的 `file:` 路径，提交 ID 必须是完整的 40 或 64 位十六进制串。分支名、标签和短提交 ID 都不能作为固定版本。无论使用路径还是 Git，依赖包自身都必须声明 `[project].version`。引用方可以省略依赖条目中的 `version`，如果写出就必须准确匹配。
+
+拉取后的 Git 快照存放在 `.syl/deps` 下，子目录名由规范化仓库 URL 与小写提交 `rev` 计算出的 SHA-256 摘要决定。缓存目录中禁止包含符号链接。编译器命令和 `sylc deps check` 永远不会启动 Git。
+
+运行 `sylc deps fetch` 仅会为 `syl.lock` 中已经锁定的精确提交补全缺失的 `.syl/deps` 快照。附加 `--offline` 会禁止启动 Git，仅校验所需快照是否已在本地就绪。如果 `syl.toml` 声明了 `syl.lock` 中尚未记录的 Git 提交，`sylc deps fetch` 会以 `E_DEPENDENCY_LOCK` 失败，并提示审查清单后运行 `sylc deps update`。不带 `--offline` 运行 `sylc deps update` 会获取新固定的提交，通过 Git 核验此前未锁定缓存目录中的内容，拒绝在相同锁定提交下被本地修改过的 Git 缓存包，并更新 `syl.lock`。Syl 不执行中心注册表解析，不在编译阶段触发拉取，也不执行隐式后台缓存清理。
+
+`[dependencies]` 中的路径包具备清单、精确版本、导出边界、被动 IP 摘要和 `syl.lock` 记录。通过 `[paths].package_roots` 或 `--package-root` 配置的旧版包根目录仅作为无版本的散落 `.syl` 模块搜索目录，保留本地工作区文件优先规则，不会生成锁文件条目或导出检查。详情请参阅[配置 syl.toml](/zh/docs/how-to/configure-syl-toml)。
+
+## 依赖与锁错误排查策略
+
+排查依赖失败时请附加 `--diagnostics-format json`，以便每条错误都给出稳定的诊断码与文件路径。
+
+- 锁文件缺失、依赖关系变化或受保护的文件内容变化，都可能导致 `E_DEPENDENCY_LOCK`。更新前先检查差异。`sylc deps update` 写入时还会检查生成的文件头，以免覆盖其他文件。只读校验可以接受内容有效但被移除文件头的锁文件。
+- 诊断 `E_IMPORT_VISIBILITY` 表示导入了未导出模块或未在当前 `[dependencies]` 中声明的传递依赖包。请检查目标包的 `[project].exports` 或补全直接依赖声明。
+- 诊断 `E_DEPENDENCY_CONFLICT` 表示 `[dependencies]` 中的版本要求与目标 `[project].version` 不一致，或同一规范包存在冲突修订。请在相关清单中统一声明版本。
+- 诊断 `E_DEPENDENCY_CYCLE` 表示存在循环依赖链。请将共享定义提取到叶子依赖包以打破环路。
+- 诊断 `E_CLI` 或 `E_SIM` 提示禁止覆盖输入文件时，说明输出路径或其硬链接与锁定文件冲突。请将输出重定向到独立的构建目录。
+- 缓存 Git 包报错表示 `.syl/deps` 中某目录在同一提交下被本地修改。请将该缓存目录移走，然后运行 `sylc deps fetch` 重新获取。

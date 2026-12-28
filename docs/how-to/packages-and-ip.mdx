@@ -1,0 +1,124 @@
+---
+title: Locking Packages and Passive IP
+description: Pin local packages, export boundaries, and passive RTL IP files in syl.lock using explicit offline commands.
+---
+
+Hardware teams routinely share reusable cell libraries and third-party SystemVerilog IP across designs. Without cryptographic pinning and visibility boundaries, an unreviewed edit inside a vendored package or RTL file can change compilation and synthesis inputs while top-level sources look unchanged, and transitive dependencies can expose internal modules to downstream consumers.
+
+The compiler at `syllang/syl` revision `02b1b21` checks one `syl.lock` at the project root. The lock records dependency edges and SHA-256 digests for dependency manifests, dependency sources and explicitly listed IP files. Your own source files, such as `src/top.syl`, remain outside this inventory.
+
+In this guide, you build a small reusable gate library in a new empty directory with the matching `sylc` on `PATH`, lock its sources and passive IP, verify the graph offline, test drift detection, and review pinned Git acquisition.
+
+## Create the workspace and gate library
+
+Start in a new empty directory with the matching `sylc` binary on `PATH`. Create the `src` and `vendor/gates/rtl` directories first. Write all five files below by hand with LF line endings and one trailing newline, because `sylc` hashes raw file bytes when generating `syl.lock`.
+
+Create the root manifest at `syl.toml`. It sets `schema_version` to `1`, configures `workspace_roots` under `[paths]` to scan `src`, and maps local alias `logic` under `[dependencies]` to `vendor/gates` with canonical `package` name `gates` and exact `version` `1.0.0`. See [Configure syl.toml](/docs/how-to/configure-syl-toml) for manifest path options.
+
+```toml
+schema_version = 1
+
+[paths]
+workspace_roots = ["src"]
+
+[dependencies]
+logic = { path = "vendor/gates", package = "gates", version = "1.0.0" }
+```
+
+Create the top-level source at `src/top.syl`. The `use` statement imports `Invert` through alias `logic` and exported module `core`. Inside `cell` `Top`, `place` instantiates `Invert` and drives output `y` of type `Bit` from input `a` of type `Bit`.
+
+```syl
+use logic.core.Invert
+
+cell Top(a: in Bit) -> y: Bit {
+    let result = place Invert(a: a)
+    y := result
+}
+```
+
+Create the package manifest at `vendor/gates/syl.toml`. Under `[project]`, it declares canonical `name` `gates`, `version` `1.0.0`, and `exports` containing `core`. Under `[ip]`, `files` lists `rtl/Vendor.sv` relative to the package directory.
+
+```toml
+schema_version = 1
+
+[project]
+name = "gates"
+version = "1.0.0"
+exports = ["core"]
+
+[ip]
+files = ["rtl/Vendor.sv"]
+```
+
+Create the exported module at `vendor/gates/core.syl`. It defines `cell` `Invert` taking `Bit` input `a` and driving `Bit` output `y` with `not` `a`.
+
+```syl
+cell Invert(a: in Bit) -> y: Bit {
+    y := not a
+}
+```
+
+Create the passive SystemVerilog file at `vendor/gates/rtl/Vendor.sv`. Listing it under `[ip]` pins its raw bytes in `syl.lock` while leaving the Verilog source untouched by the compiler.
+
+```verilog
+module Vendor(input logic a, output logic y);
+    assign y = ~a;
+endmodule
+```
+
+## Lock and verify the dependency graph
+
+From the workspace root directory, run these five commands to write `syl.lock`, capture reports in `results/update.json`, `results/update.diagnostics.json`, `results/check.json`, `results/check.diagnostics.json`, and `results/compiler.json`, and check the workspace.
+
+```bash
+mkdir -p results
+sylc deps update --offline --json --diagnostics-format json >results/update.json 2>results/update.diagnostics.json
+sylc deps check --offline --json --diagnostics-format json >results/check.json 2>results/check.diagnostics.json
+cmp results/update.json results/check.json
+sylc check --diagnostics-format json 2>results/compiler.json
+```
+
+The first command creates `results`. The update resolves the path dependency, writes `syl.lock` and records the version 1 graph on stdout. The offline check independently recomputes the graph. A successful `cmp` prints nothing and exits with status `0`. The last command verifies the lock and checks `src/top.syl`. Each redirected stderr stream contains a version 1 report with an empty `diagnostics` array on success. Neither dependency command starts Git.
+
+The observed JSON in `results/update.json` records `schema_version` as `1`, maps direct alias `logic` to canonical name `gates` inside `dependencies`, and keeps root `ip_files` empty because only the dependency declared IP. Its `packages` array holds one entry sorted by canonical name `gates` with `version` `1.0.0`, lockfile-relative `path` `vendor/gates`, `exports` containing `core`, and an empty `dependencies` object. Inside that entry, `files` maps `core.syl` and `syl.toml` to 64-character lowercase hexadecimal SHA-256 digests, and `ip_files` maps `rtl/Vendor.sv` to its 64-character lowercase hexadecimal SHA-256 digest.
+
+Both `results/update.json` and `syl.lock` omit host paths and file timestamps, keeping the lockfile relocatable across directories and machines. Running `sylc deps check` without `--json` prints a compact text summary showing direct aliases, each package with version and relative path, and `1 packages, 1 IP files`.
+
+## Passive IP, exports, and scoped aliases
+
+The file `vendor/gates/rtl/Vendor.sv` stays completely passive during dependency operations and compilation. No `sylc deps` command compiles, simulates, or executes IP. Listing a file under `[ip]` records its SHA-256 digest in `syl.lock` and registers it as a protected project input. It creates no `extern cell` declaration, attaches no external simulation model, and performs no automatic SystemVerilog module binding. See [Extern Cells and IP](/docs/how-to/extern-and-ip) for external interface declarations and simulation models.
+
+Output-writing commands including `sylc emit`, `sylc build`, `sylc test`, `sylc sim`, `sylc synth`, `sylc csr`, and `sylc fmt` check locked inputs before writing artifacts. They refuse to overwrite `syl.lock`, dependency manifests, package sources, or passive IP files, even through hard links.
+
+Three visibility rules keep package boundaries explicit. First, every package declares a canonical `name` under `[project]`, while each consumer chooses a local alias in `[dependencies]`. Root sources import through `logic`, while `syl.lock` maps `logic` to `gates` and orders `packages` by canonical name. Second, `[project].exports` restricts which modules direct dependents may import. Omitting `exports` exposes all modules in the package. Listing an unknown or duplicate module fails resolution. Third, transitive edges stay scoped to the package that declared them. If `gates` depended on another package, `src/top.syl` could import that package only by adding a direct entry in the root `syl.toml`. In addition, `sylc test` discovery skips tests inside transitively loaded packages.
+
+## Source control, drift, and hands-on exercise
+
+Commit `syl.toml`, `syl.lock`, `src/top.syl`, and repository-local path packages under `vendor/gates`. Exclude generated reports in `results` and the local `.syl/deps` Git cache from version control.
+
+Try changing only a comment in `vendor/gates/rtl/Vendor.sv`. That byte change invalidates the recorded digest even though the logic is unchanged. The commands `sylc deps check`, `sylc check` and `sylc emit` all validate dependency inputs without refreshing the lock. A file outside this inventory, such as a new unlisted `rtl/Other.sv`, has no such effect.
+
+Test drift detection directly in your workspace. Append one comment line to `vendor/gates/rtl/Vendor.sv` while keeping LF line endings, then run `sylc deps check --offline --diagnostics-format json` and `sylc check --diagnostics-format json`. Both commands fail with `E_DEPENDENCY_LOCK`, reporting content changed in package `gates` at `rtl/Vendor.sv` and advising you to review the changes and run `sylc deps update`. Confirm that `syl.lock` remains unchanged on disk.
+
+Practice both resolutions next. First, revert the added comment in `vendor/gates/rtl/Vendor.sv` and re-run `sylc deps check --offline` and `sylc check` to confirm zero diagnostics. Second, restore a reviewed comment, run `sylc deps update --offline`, inspect the `syl.lock` diff to verify that only the `rtl/Vendor.sv` digest changed, and run `sylc check` to confirm a clean build.
+
+## Explicit pinned Git acquisition and legacy roots
+
+A Git entry in `[dependencies]` pairs `git` with `rev`. Use a credential-free HTTPS URL or a project-relative `file:` path and a full hexadecimal commit ID of 40 or 64 characters. Branch names, tags and short IDs do not identify a valid pin. For either source kind the dependency must declare its own `[project].version`. The consuming manifest may omit `version` on the dependency edge. When supplied, it must match exactly.
+
+Materialized Git snapshots live under `.syl/deps` in a subdirectory keyed by the SHA-256 digest of the normalized repository URL and lowercase commit `rev`. Cache directories must contain no symlinks. Compiler commands and `sylc deps check` never invoke Git.
+
+Run `sylc deps fetch` to populate missing `.syl/deps` snapshots only for revisions already recorded in `syl.lock`. Passing `--offline` forbids starting Git and verifies that required snapshots exist locally. If `syl.toml` declares a Git revision absent from `syl.lock`, `sylc deps fetch` fails with `E_DEPENDENCY_LOCK` and instructs you to review the manifest and run `sylc deps update`. Running `sylc deps update` without `--offline` acquires newly pinned commits, verifies previously unlocked cache directories against the commit, rejects cached Git packages modified locally at an already locked revision, and updates `syl.lock`. Syl performs no registry resolution, no fetch on compile, and no hidden cache cleanup.
+
+Path packages in `[dependencies]` carry manifests, exact versions, export boundaries, passive IP digests, and `syl.lock` entries. Legacy package roots configured via `[paths].package_roots` or `--package-root` act as unversioned search directories for loose `.syl` modules with local workspace precedence and produce no lockfile entries or export checks. See [Configure syl.toml](/docs/how-to/configure-syl-toml).
+
+## Debugging dependency and lock diagnostics
+
+Pass `--diagnostics-format json` when troubleshooting dependency errors so each failure reports a stable code and file path.
+
+- A missing lock, changed dependency edge or changed file can produce `E_DEPENDENCY_LOCK`. Review the diff before updating. The generated header also protects an existing file against replacement by `sylc deps update`. A read-only check can accept an otherwise valid lock with the header removed.
+- Diagnostic `E_IMPORT_VISIBILITY` indicates an import targeting an unexported module or a transitive package absent from `[dependencies]`. Check `[project].exports` in the target package or declare a direct dependency edge.
+- Diagnostic `E_DEPENDENCY_CONFLICT` indicates a mismatch between `[dependencies]` and the target `[project].version`, or conflicting revisions for one canonical package. Align the declared version across manifests.
+- Diagnostic `E_DEPENDENCY_CYCLE` indicates a circular dependency chain. Break the cycle by moving shared definitions into a leaf package.
+- Diagnostic `E_CLI` or `E_SIM` reporting an input overwrite means an output path or hard link collides with a locked file. Redirect the output to a separate build directory.
+- A cached Git package error means a `.syl/deps` directory changed at the same revision. Move the modified cache aside and run `sylc deps fetch`.

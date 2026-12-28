@@ -1,105 +1,93 @@
 ---
-title: Examples & Simulation
-description: End-to-end Syl hardware examples and Verilator/Yosys simulation entry points.
+title: Examples and Lab Selection
+description: Reproduce counter emission, deterministic skid-buffer verification, waveform source tracing, and lab selection in a Syl checkout.
 ---
 
-The Syl repository includes runnable examples under `examples/` covering combinational logic, counters, `Stream` pipelines, FIFOs, and CDC synchronizers.
+## Establishing a Verified Baseline
 
-## Running an Example with `sylc`
+Before modifying peripherals, bus controllers, or processor datapaths in Syl, an engineer needs a reproducible workflow that exercises the compiler pipeline end to end on checked-in designs. Starting from an empty output directory verifies that static checking, test-plan execution, waveform export, source-linked signal tracing, and SystemVerilog emission agree on the same repository checkout.
 
-```bash
-# Type-check and run DRC on an example
-sylc check --std-root examples/std examples/counter.syl
+Run every command in this guide from the root directory of a matched public Syl checkout at revision `02b1b21` (`syllang/syl`), with `sylc` available on `PATH` and the default `target` directory writable. All generated artifacts are written inside `target/tour`, leaving tracked repository files unchanged during normal execution. This walkthrough works through `examples/mvp/counter.syl` and `examples/std/skid.syl`, then helps you choose the next executable hardware lab.
 
-# Emit SystemVerilog
-sylc emit --std-root examples/std --out build/counter.sv examples/counter.syl
-```
+## Checking and Emitting `CounterPair`
 
-## Standard Library Simulation (`scripts/check_std_sim.sh`)
-
-To verify that emitted SystemVerilog simulates identically to hardware expectations, run the Verilator + Yosys suite:
+Start by checking clocked state, clock-domain generics, and module hierarchy in `examples/mvp/counter.syl`, then emit SystemVerilog for the top cell `CounterPair`.
 
 ```bash
-./scripts/check_std_sim.sh
+mkdir -p target/tour
+sylc check examples/mvp/counter.syl
+sylc emit examples/mvp/counter.syl --top CounterPair --out target/tour/counter.sv
 ```
 
-This script:
-1. Emits SystemVerilog for `std.*` modules using `sylc emit`.
-2. Compiles C++17 Verilator testbenches and runs cycle-accurate simulations.
-3. Runs Yosys (`proc; memory; check -assert; stat`) to verify synthesizability and memory inference.
+In `examples/mvp/counter.syl`, `Counter` takes generic width `W` of type `nat` and clock domain `D` of type `Domain`. Its input ports are `clk` of type `Clock<D>`, `rst` of type `Reset<D>`, `enable` of type `Bit`, and `clear` of type `Bit`, and its output port is `value` of type `UInt<W>`. Register `count` of type `UInt<W>` resets to `0` on `rst`. Signal `count_next` of type `UInt<W>` uses `select priority` so `clear` resets the next state to `0` ahead of `enable` computing `count + 1`, while `default` holds `count`. Next-state assignment `next count := count_next` updates the register, and `value := count` drives the cell result.
 
-## End-to-End Examples
+The second cell in the file, `CounterPair`, defaults `W` to `16` and accepts domain `D` of type `Domain`. It instantiates two `Counter<W, D>` children through `place`, binding `left` to `enable_left` and `right` to `enable_right` while sharing `clk`, `rst`, and `clear`. The output port `sum` of type `UInt<W>` computes `left + right`.
 
-### 1. Parameterized Blinky / Counter
+The `mkdir -p` command creates or reuses `target/tour` for generated files. Running `sylc check` validates domain generics, reset bindings, `select priority` guards, and register drivers across both cells. Running `sylc emit` with `--top CounterPair` and `--out target/tour/counter.sv` emits SystemVerilog for `CounterPair`. Confirm that both `sylc` commands exit cleanly with zero diagnostics and produce a non-empty `target/tour/counter.sv`.
 
-```syl
-cell Counter<W: nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    en: in Bit,
-    count: out UInt<W>,
-) {
-    reg q: UInt<W> reset(rst, 0)
-    next q := select {
-        en => q + 1,
-        default => q,
-    }
-    count := q
-}
+## Running Deterministic Skid Buffer Verification
+
+Clocked counters confirm basic checking and RTL emission, while dataflow blocks depend on valid-ready handshakes and backpressure. The next step checks `SkidBuffer` in `examples/std/skid.syl`, executes the verification plan `examples/verification/skid_test.json`, and saves a concrete replay stimulus file.
+
+```bash
+sylc check examples/std/skid.syl
+sylc test examples/std/skid.syl --plan examples/verification/skid_test.json --replay target/tour/skid.json
 ```
 
-### 2. Stream Filter
+In `examples/std/skid.syl`, `SkidBuffer` imports `std.stream.Stream` and declares generic payload type `T` with clock domain `D` of type `Domain`. It accepts `clk` of type `Clock<D>`, `rst` of type `Reset<D>`, and `up` of type `Stream<T>.sink`, returning `down` of type `Stream<T>.source`. Four registers reset on `rst`, with `head` and `tail` of type `T` initialized using `zero<T>()`, plus `valid` and `full` of type `Bit` initialized to `0`. Combinational bindings drive `up.ready := not full`, `down.valid := valid`, and `down.payload := head`. Internal `Bit` signals `push` (`up.valid and not full`) and `pop` (`valid and down.ready`) update the registers so that when the downstream consumer stalls while `head` holds a beat, a second incoming beat loads into `tail` and raises `full`, lowering `up.ready` until `pop` drains `head` and shifts `tail` into `head`.
 
-Accepts `Stream<UInt<8>>.sink` and forwards only non-zero payloads to `Stream<UInt<8>>.source`:
+The verification plan `examples/verification/skid_test.json` sets `schema_version` to `1`, `top` to `SkidBuffer`, `T_WIDTH` inside `params` to `8`, `clk` period to `1`, and `rst` duration to `1` tick. Setting `seed` to `42` fixes the random choices for `down_ready` (`0` or `1`) during the two-iteration `repeat` handshake step, making every run reproducible. The step list clears inputs to `0`, drives `up_valid` high with `up_payload` equal to `17`, drives `up_payload` equal to `34` while `down_ready` remains `0`, lowers `up_valid` to `0` while expecting `up_ready` to equal `0`, repeats two randomized downstream handshakes with timeout `16`, and holds `down_ready` high until `down_valid` falls to `0`.
 
-```syl
-use std.stream.Stream
+Three passive verification checks run alongside those steps. Monitor `full_head` checks on `clk` that whenever `rst`, `up_ready`, and `down_ready` are `0`, `down_valid` equals `1` and `down_payload` equals `17`. Scoreboard `received` captures `down_payload` on every `clk` edge where `down_valid` and `down_ready` are both `1`, comparing the captured beats against `[17, 34]`. Coverage entries `stall` and `transfer` each require `min_hits` of `2`.
 
-cell NonZeroFilter(
-    in_s: in Stream<UInt<8>>.sink,
-    out_s: out Stream<UInt<8>>.source,
-) {
-    signal keep: Bit := not (in_s.payload eq 0)
-    out_s.payload := in_s.payload
-    out_s.valid := in_s.valid and keep
-    in_s.ready := select {
-        keep => out_s.ready,
-        default => 1,
-    }
-}
+Running `sylc test` with `--plan examples/verification/skid_test.json` and `--replay target/tour/skid.json` reports a deterministic pass using seed `42` across `7` clock edges and `10` checks. The `received` scoreboard reports `matched 2` for payloads `17` and `34`. Coverage records `2` stall hits and `2` transfer hits, meeting both `min_hits` requirements. Writing `--replay target/tour/skid.json` records `10` concrete replay steps with every randomized `down_ready` choice and wait cycle expanded into explicit stimulus.
+
+## Exporting Waveforms, Tracing Payloads, and Emitting RTL
+
+After `sylc test` passes, replay `target/tour/skid.json` to export a VCD waveform, link payload transitions on `SkidBuffer.down.payload` back to `examples/std/skid.syl`, and emit SystemVerilog together with a source map.
+
+```bash
+sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --stimulus target/tour/skid.json --vcd target/tour/skid.vcd
+sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --vcd target/tour/skid.vcd --signal SkidBuffer.down.payload --changes
+sylc emit examples/std/skid.syl --top SkidBuffer --out target/tour/skid.sv --source-map target/tour/skid.map.json
 ```
 
-### 3. Finite State Machine (Traffic Light)
+Running `sylc sim` with `--top SkidBuffer`, `--param T_WIDTH=8`, and `--stimulus target/tour/skid.json` replays the `10` concrete steps and writes `target/tour/skid.vcd`. The recorded waveform finishes at `#23`, which is the last timestamp in the VCD file.
 
-```syl
-enum LightState { Red, Green, Yellow }
+Running `sylc trace` with `--signal SkidBuffer.down.payload` and `--changes` reads `target/tour/skid.vcd` and lists value changes on the downstream payload while mapping the signal back to `examples/std/skid.syl`. At VCD `#4`, `SkidBuffer.down.payload` changes to `00010001`, the 8-bit binary encoding of `17`. At VCD `#15`, `SkidBuffer.down.payload` changes to `00100010`, the 8-bit binary encoding of `34`, and `sylc trace` confirms that the source digest is verified against `examples/std/skid.syl`.
 
-cell TrafficLight<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    tick: in Bit,
-    is_green: out Bit,
-) {
-    reg state: LightState reset(rst, LightState.Red)
-    next state := select {
-        tick => match state {
-            .Red => LightState.Green,
-            .Green => LightState.Yellow,
-            .Yellow => LightState.Red,
-        },
-        default => state,
-    }
-    is_green := match state {
-        .Green => 1,
-        _ => 0,
-    }
-}
-```
+Value changes do not indicate transfer by themselves. A transition on `SkidBuffer.down.payload` records only when the `head` register updates. A `Stream` transfer occurs only on a `clk` edge where both `down.valid` and `down.ready` equal `1`. At `#4`, `00010001` appears on `down.payload` while `down.ready` is `0` under downstream backpressure. After the second beat transfers, `00100010` stays driven on `down.payload` through `#23` because the `default` branch of `next head` retains `head` until another load occurs. Always read `down.valid` and `down.ready` alongside `down.payload` when checking handshakes.
 
-## Simulation & Synthesis Workflow
+Next, `sylc emit` writes `target/tour/skid.sv` and `target/tour/skid.map.json`. Because this invocation omits `--param T_WIDTH=8`, the emitted `SkidBuffer` module in `target/tour/skid.sv` remains parameterized with default `T_WIDTH=1`. When instantiating the emitted `SkidBuffer` in a SystemVerilog testbench or parent RTL module to match the 8-bit simulation configuration, override the parameter and instantiate it with `T_WIDTH=8`.
 
-| Step | Command | Purpose |
-| :--- | :--- | :--- |
-| 1. Static Check | `sylc check --std-root examples/std examples/counter.syl` | Type-check & DRC |
-| 2. Emit RTL | `sylc emit --std-root examples/std --out-dir build/sv examples/counter.syl` | Generate `.sv` + `filelist.f` |
-| 3. Sim & Synth | `./scripts/check_std_sim.sh` | Run Verilator C++17 & Yosys |
+The VCD file and the source map serve distinct roles during debugging. The VCD file `target/tour/skid.vcd` records runtime signal values across simulation timestamps up to `#23`. The source map `target/tour/skid.map.json` records static compiler metadata linking emitted SystemVerilog items in `target/tour/skid.sv` back to Syl source spans and digests. When `sylc trace` runs, it checks the source digest against `examples/std/skid.syl` so waveform attribution stays synchronized with the exact source file that produced the simulation.
+
+## Debugging Exercises
+
+Use these two targeted exercises to practice separating test-plan errors from RTL faults and catching stale simulation artifacts. Restore any temporary file edits after finishing each exercise.
+
+### Exercise 1 Transfer Coverage Threshold
+
+Use a disposable copy of the checkout for both exercises. In `examples/verification/skid_test.json`, raise `coverage.transfer.min_hits` from `2` to `3`. Leave the stimulus and expected scoreboard `[17, 34]` alone. Repeat the second block’s `sylc test` command and expect a non-zero exit.
+
+Expect `FAIL SkidBuffer seed=42 ticks=7 cycles=7 checks=9 assertions=0`. The `received` scoreboard still matches two payloads and the `stall` goal has two hits. The `transfer` goal has only two hits out of three required. The failure is `E_TEST_COVERAGE`. A `plan_only` replay requires the original plan to reproduce this coverage check.
+
+To debug a coverage failure systematically, compare the coverage hit count against both the scoreboard count and the driven input beats. Here, `received` reports `matched 2` and the plan drives only two payloads (`17` and `34`) while `up_valid` is `1`. Because only two beats enter `SkidBuffer`, a third transfer cannot occur under that stimulus. This evidence isolates an unreachable coverage threshold in `examples/verification/skid_test.json` while confirming that `examples/std/skid.syl` handles backpressure accurately. Restore `min_hits` to `2` and re-run `sylc test` to confirm a clean pass.
+
+### Exercise 2 Stale Source Digest
+
+Keep the VCD from the third block. In your scratch copy, append a blank line to `examples/std/skid.syl` and repeat only the `sylc trace` command.
+
+The command exits with status `1`, leaves standard output empty and reports `E_TRACE_STALE` on standard error. A source digest mismatch invalidates the entire mapping before the tool can report any transitions.
+
+Treat every digest mismatch as a stale artifact. Revert the temporary edit to restore the original digest, or re-run `sylc check`, `sylc test`, `sylc sim`, and `sylc emit` in order so `target/tour/skid.json`, `target/tour/skid.vcd`, `target/tour/skid.sv`, and `target/tour/skid.map.json` all match the current `examples/std/skid.syl` file. Re-run `sylc trace` afterward to confirm that the source digest is verified again.
+
+## Selecting the Next Executable Lab
+
+Repository scripts such as `scripts/check_examples.sh` and `scripts/hardware_gate.py` group larger examples by hardware domain and invoke external tools including Verilator, Yosys, and formal solvers. Once the counter and skid-buffer commands succeed locally, choose the next lab that matches the subsystem you plan to build.
+
+Select [FPGA Peripherals](/docs/how-to/fpga-peripherals) to extend clocked cells like `CounterPair` into peripheral blocks and iCEBreaker flows checked by the `board` hardware gate.
+
+Select [AXI DMA](/docs/how-to/axi-dma) to extend valid-ready backpressure and buffering from `SkidBuffer` into AXI-Lite control interfaces and AXI DMA transfer engines checked by the `dma` hardware gate.
+
+Select [RV32IM SoC](/docs/how-to/rv32im-soc) to combine pipelined datapaths, protocol interfaces, memory integration, and firmware execution in a complete RISC-V system checked by the `rv32` hardware gate.

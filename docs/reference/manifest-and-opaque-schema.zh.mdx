@@ -1,83 +1,135 @@
 ---
 title: 清单与 Opaque Schema
-description: syl.toml 工程清单字段与 JSON/TOML Opaque Summary（schema_version = 1）规范。
+description: syl.toml 工程清单、syl.lock 依赖锁定规则以及版本 1 JSON 与 TOML Opaque Summary 的完整参考规范。
 ---
 
 # 清单与 Opaque Schema
 
-本文规范 `syl.toml` 工程清单格式以及 `sylc` 用于 `extern cell` DRC 与 CDC 分析的 Opaque Summary（`schema_version = 1`）格式。
+硬件工程通常同时包含本地工作区模块、带版本约束的依赖包、被动第三方 IP 文件以及实现位于 Syl 编译器外部的 `extern cell` 边界。可复现的离线构建依赖严格的 Schema 划分，将工程布局、锁文件校验、显式 Git 获取与不透明接口元数据彼此隔离。
 
----
+本参考文档规范了 `syllang/syl` 修订版本 `02b1b21` 的 `syl.toml` 清单格式、`syl.lock` 依赖校验行为以及独立的 `schema_version = 1` Opaque Summary 格式。任务导向的操作流程请参阅 [配置 `syl.toml`](/zh/docs/how-to/configure-syl-toml)、[包与 IP 管理](/zh/docs/how-to/packages-and-ip) 和 [外部单元与 IP](/zh/docs/how-to/extern-and-ip)。
 
-## `syl.toml` 工程清单
+## 清单发现与 Schema 版本
 
-当未显式传入 `--package-root` 时，`sylc` 会从输入路径向上查找最近的 `syl.toml` 作为工程根目录，并据此解析包路径。
+当未显式传入 `--manifest` 时，`sylc` 会先对起始文件或目录执行路径规范化（若路径存在），检查其本身是否为 `syl.toml`，随后沿父目录逐级向上查找最近的 `syl.toml`。所有清单表均拒绝未知字段，遇到未知字段会返回 `ProjectError::ManifestParse`。
 
-### 完整示例
+旧式清单可以省略 `schema_version`。目前显式版本仅支持 `1`。当 `[dependencies]` 或 `[ip].files` 非空，或显式设置了 `project.exports` 时，需要指定版本 1。旧式清单允许空的依赖表或 IP 表。
+
+| 清单模式 | `schema_version` | 允许的表与字段 | 锁文件管理 |
+| --- | --- | --- | --- |
+| 旧式 | 省略 | 不含 `exports` 的 `[project]`、`[paths]`、空的依赖表与 IP 表 | 关闭 |
+| 版本 1 清单 | `1` | `[project]`、`[paths]`、`[dependencies]` 与 `[ip]` | 当 `[dependencies]` 或 `[ip].files` 非空，或 `syl.lock` 已存在时启用 |
+
+## 根清单与依赖清单字段
+
+根工程的 `syl.toml` 负责配置工作区搜索根目录、受信任的 Opaque Summary 以及整个依赖图唯一的 `syl.lock` 文件。依赖包清单仅贡献 Syl 源码模块、传递依赖边以及被动 IP 文件声明。`[paths]` 下的路径均相对于对应 `syl.toml` 所在目录解析，文件存在时做规范化，否则做词法归一化，并按声明顺序去重。空白路径条目与空白 `project.name` 都会触发 `ProjectError::ManifestInvalid`。
+
+| 字段 | 类型 | 根工程 | 依赖包 | 默认值与校验规则 |
+| --- | --- | --- | --- | --- |
+| `schema_version` | `u32` | 可选 | 可选 | 旧版清单省略，启用版本 1 特性时设为 `1` |
+| `project.name` | `string` | 可选 | 必填 | 若填写则不能为空白。依赖包名称必须与预期包名一致，且为除 `std` 外的有效 Syl 标识符 |
+| `project.version` | `string` | 可选 | 必填 | 依赖包必须提供精确语义化版本号 |
+| `project.edition` | `string` | 可选 | 可选 | 语言版本标识 |
+| `project.exports` | `string array` | 可选 | 可选 | 需要 `schema_version = 1`。依赖包省略时默认导出全部已发现的 Syl 模块。条目必须存在且不可重复 |
+| `paths.workspace_roots` | `string array` | 可选 | 可选 | 省略时默认为 `["."]` |
+| `paths.std_roots` | `string array` | 可选 | 禁止 | 默认为 `[]`。仅限根工程配置 |
+| `paths.package_roots` | `string array` | 可选 | 禁止 | 默认为 `[]`。仅限根工程配置 |
+| `paths.opaque_summaries` | `string array` | 可选 | 禁止 | 默认为 `[]`。仅限根工程配置，列出 `.json` 或 `.toml` 摘要文件 |
+| `dependencies` | `table map` | 可选 | 可选 | 需要 `schema_version = 1`。将依赖别名映射到依赖条目 |
+| `ip.files` | `string array` | 可选 | 可选 | 默认为 `[]`。非空时需要 `schema_version = 1`，声明被动第三方 IP 输入 |
+
+每个依赖包必须至少包含一个 Syl 源码模块或至少一个 `[ip].files` 条目。嵌套的依赖包目录会被排除在祖先包的源码扫描和工作区递归操作之外。依赖包目录不能包含根工程目录，依赖图嵌套深度上限为 128 层。
+
+`[dependencies]` 中的每个别名键都必须是除 `std` 外的有效 Syl 标识符。每个依赖条目必须单独指定 `path`，或成对指定 `git` 与 `rev`。
+
+| 字段 | 类型 | 要求 | 校验规则 |
+| --- | --- | --- | --- |
+| `path` | `string` | 条件必填 | 指向本地包目录的可移植相对路径。与 `git`、`rev` 互斥。不得指向 `.syl/deps`，也不得逃逸父级 Git 快照目录 |
+| `git` | `string` | 条件必填 | 必须与 `rev` 成对使用。要求为无凭据 `https://` URL（包含有效主机与非根路径，禁止凭据、查询参数、片段、`@`、反斜杠、空白与控制字符）或工程相对 `file:` 路径（传递 Git 依赖禁止使用 `file:`） |
+| `rev` | `string` | 条件必填 | 必须与 `git` 成对使用。要求为完整的 40 位或 64 位十六进制提交哈希，解析后统一转为小写 |
+| `package` | `string` | 可选 | 当目标包的 `project.name` 与别名不同时显式指定。默认等于别名，且必须为除 `std` 外的有效 Syl 标识符 |
+| `version` | `string` | 可选 | 精确语义化版本钉选，必须与依赖包的 `project.version` 完全一致 |
+
+### 最小根工程清单
+
+以下最小根工程 `syl.toml` 启用了版本 1 特性，保持 `paths.workspace_roots` 为默认值 `["."]`，注册了一个 Opaque Summary 文件，并钉选了一个本地依赖包。
 
 ```toml
+schema_version = 1
+
 [project]
-name = "my_soc"
-version = "0.1.0"
-edition = "2026"
+name = "soc_top"
 
 [paths]
-workspace_roots = ["."]
-std_roots = ["vendor/std"]
-package_roots = ["src", "lib"]
-opaque_summaries = ["summaries/vendor_ip.json", "summaries/cdc_ip.toml"]
+opaque_summaries = ["summaries/vendor_bus.json"]
+
+[dependencies]
+fifo = { path = "packages/fifo", version = "0.1.0" }
 ```
 
-### `[project]` 字段定义
+### 包含导出与 IP 的本地包清单
 
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `name` | `String` | 可选 | 工程名称；若存在则不能为空白（`E_MANIFEST_INVALID`） |
-| `version` | `String` | 可选 | 语义化版本号（如 `"0.1.0"`） |
-| `edition` | `String` | 可选 | 语言版本标识 |
+位于 `packages/fifo/syl.toml` 的配套依赖清单声明了必填的 `project.name` 和精确 `project.version`，通过 `project.exports` 将对外接口限定为 `sync_fifo`（由 `packages/fifo/sync_fifo.syl` 提供），并在 `[ip]` 中注册了一个被动 IP 文件。
 
-### `[paths]` 字段定义
+```toml
+schema_version = 1
 
-`[paths]` 中的所有路径均相对于 `syl.toml` 所在目录解析：
+[project]
+name = "fifo"
+version = "0.1.0"
+exports = ["sync_fifo"]
 
-| 字段 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `workspace_roots` | `Vec<String>` | `["."]` | 工作区根目录列表 |
-| `std_roots` | `Vec<String>` | `[]` | 自定义标准库根目录列表 |
-| `package_roots` | `Vec<String>` | `[]` | 额外包根目录列表 |
-| `opaque_summaries` | `Vec<String>` | `[]` | `.json` 或 `.toml` Opaque Summary 文件路径列表 |
+[ip]
+files = ["rtl/sync_fifo_cell.sv"]
+```
 
-配置的路径条目不能为空白（`E_MANIFEST_INVALID`）。
+## 锁文件行为与显式 Git 获取
 
----
+当锁文件管理启用时，根工程会在 `syl.toml` 同级目录维护 `schema_version = 1` 的 `syl.lock`。锁文件记录根工程依赖别名映射、根工程 `ip.files` 的 SHA-256 摘要，以及按确定顺序排列的包条目，每个包条目包含 `name`、`version`、可移植 `path`、可选的 `git` 与 `rev`、`exports`、包内 `dependencies`、覆盖 `syl.toml` 与全部 Syl 源码的 `files` SHA-256 摘要，以及 `ip_files` 摘要。
 
-## Opaque Summary Schema（`schema_version = 1`）
+常规工程加载（`ProjectManifest::load`）与 `sylc deps check` 严格离线执行，只对照 `syl.lock` 校验依赖图和摘要，从不启动 Git，也从不写入 `syl.lock`。物化的 Git 快照保存在 `.syl/deps` 下按修订隔离的目录中，不执行检出钩子，且缓存目录禁止符号链接。
 
-Opaque Summary 用于描述 `extern cell` 的内部驱动、消费与时钟域行为，使编译器在没有 SystemVerilog 实现源码的情况下也能执行完整的 DRC 与 CDC 检查。
+Git 获取只能通过显式 `sylc deps` 子命令触发。执行 `sylc deps fetch` 仅会为 `syl.lock` 中已记录的精确钉选拉取缺失的 Git 快照，未钉选的修订会在任何传输开始前触发 `ProjectError::DependencyLock`，附加 `--offline` 时则在不启动 Git 的前提下完成校验。执行 `sylc deps update` 会在未指定 `--offline` 时获取新增或缺失的 Git 钉选，拒绝同一修订下已在本地改动的缓存 Git 清单，确认 `syl.toml` 在更新期间未被修改，随后原子写入 `syl.lock`。传入 `--json` 可向标准输出打印可移植锁 JSON，传入 `--manifest` 可指定目标 `syl.toml`。所有 `sylc deps` 命令都不会编译 Syl 源码或执行 IP 文件。
 
-### 顶层文档字段
+## Opaque Summary Schema
 
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `schema_version` | `u32` | 是 | 必须为 `1`；其他值将触发 `E_OPAQUE_SUMMARY_INVALID` |
-| `summaries` | `Vec<Summary>` | 否 | 不透明项摘要列表（默认 `[]`） |
+Opaque Summary 使用独立于 `syl.toml` 的版本化 Schema，使 `sylc` 能够静态分析 `extern cell`、`source_cell` 和 `precompiled_cell` 边界。`paths.opaque_summaries` 中的每个文件必须具有 `.json` 或 `.toml` 扩展名，并将顶层 `schema_version` 设为 `1`。解析后的路径会先去重，再按声明顺序合并到 `OpaqueSummaryTable` 中，后续文件中同名 `callable` 的已填写字段会更新既有条目，同时保留先前未被覆盖的字段。未知键会触发 `ProjectError::OpaqueSummaryParse`。
 
-### `Summary` 条目字段
+### 文档与摘要条目字段
 
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `kind` | `String` | 是 | 不透明项类型（如 `"extern_cell"`） |
-| `callable` | `String` | 是 | `extern cell` 名称，不能为空白 |
-| `endpoints` | `Vec<Endpoint>` | 否 | 端点描述符列表 |
-| `driven_fields` | `Vec<String>` | 否 | 黑盒内部驱动的端口/字段路径 |
-| `consumed_fields` | `Vec<String>` | 否 | 黑盒内部读取的端口/字段路径 |
-| `domain_behavior` | `DomainBehavior` | 否 | 时钟域行为（如 `same_domain`、`cdc_crossings`） |
-| `latency_class` | `LatencyClass` | 否 | 延迟分类（如 `combinational`、`registered`） |
-| `protocol_preservation` | `Preservation` | 否 | 协议保持属性 |
-| `trust_boundary` | `TrustBoundary` | 否 | 信任边界分类 |
-| `backend_constraints` | `Vec<Constraint>` | 否 | 额外后端约束 |
+每个摘要文档都必须包含等于 `1` 的 `schema_version`，以及可选的 `summaries` 数组（默认 `[]`）。
 
-### JSON 示例（`vendor_ip.json`）
+| 字段 | 类型 | 必填 | 默认值与允许取值 |
+| --- | --- | --- | --- |
+| `kind` | `string` | 是 | `source_cell`、`extern_cell` 或 `precompiled_cell` |
+| `callable` | `string` | 是 | 非空白调用目标名称 |
+| `endpoints` | `endpoint array` | 否 | 默认 `[]` |
+| `driven_fields` | `string array` | 否 | 默认 `[]`。由点号分隔的非空白字段路径 |
+| `consumed_fields` | `string array` | 否 | 默认 `[]`。由点号分隔的非空白字段路径 |
+| `domain_behavior` | `string or object` | 否 | 默认 `unknown`。接受 `unknown`、`clockless`，或带 `clock_inputs` 与 `reset_inputs` 的 `kind = "explicit"` |
+| `latency_class` | `string` | 否 | 默认 `unknown`。接受 `unknown`、`transparent`、`sequential` |
+| `protocol_preservation` | `string` | 否 | 默认 `unknown`。接受 `unknown`、`preserved`、`opaque` |
+| `trust_boundary` | `string or object` | 否 | 默认 `source_derived`。接受 `source_derived`、`trusted_precompiled`、带 `vendor` 的 `kind = "vendor_black_box"`，或带 `rationale` 的 `kind = "unsafe_black_box"` |
+| `backend_constraints` | `array` | 否 | 默认 `[]`。接受简写 `forbids_retiming`，或 `kind` 为 `forbids_retiming`、`requires_backend`（`backend`）、`requires_black_box_artifact`（`artifact`）的对象 |
+
+### 端点、布局、能力与协议字段
+
+每个端点条目都要求提供非空白 `name`、`direction`（`in`、`out` 或 `inout`）、`layout` 和 `capability`，视图端点还可附加可选的 `protocol` 描述。
+
+| 组件 | 简写取值 | 带标签对象变体与字段 |
+| --- | --- | --- |
+| `layout` | `unknown`、`nat`、`bit`、`bool`、`domain`、`clock`、`reset`、`str` | `word`（`encoding` 取 `uint`、`sint` 或 `bits`，以及 `width`）、`array`（`len` 与嵌套 `elem`）、`aggregate`（`name`、`fields`）、`enum`（`name`、`variants`）、`view`（`protocol`、`view`、`fields`）、`opaque`（`label`） |
+| `capability` | `unknown`、`value`、`domain` | `clock`（`domain`）、`reset`（`domain`）、`view`（`view`、`readable_fields`、`writable_fields`） |
+| `domain` | `builtin`、`unknown` | 包含 `named` 字符串的命名域对象 |
+| `protocol` | 无 | 包含 `name`、`fields` 和 `views` 的对象，其中每个视图包含 `name` 以及由 `name` 与 `direction`（`in`、`out` 或 `inout`）构成的 `fields` 列表 |
+
+`word.width` 与 `array.len` 中的泛型维度接受非负整数、符号参数字符串（如 `N`）、字符串 `unknown` 或 JSON `null`。编写 TOML 摘要时应使用 `unknown` 以保持两种格式解码等价。未展开的泛型类型参数使用 `kind = "opaque"` 的 `layout` 并通过 `label` 标注。
+
+视图端点将结构字段（`layout.fields`）、读写能力（`readable_fields` 与 `writable_fields`）以及协议字段方向（`protocol.views`）分别表示。顶层 `driven_fields` 和 `consumed_fields` 通过点号路径（如 `bus.valid`）引用视图端点中的具体字段。
+
+### JSON Opaque Summary 示例
+
+位于 `summaries/vendor_bus.json` 的 JSON 摘要描述了一个 `extern_cell`，包含命名时钟、内建复位、参数化 `uint` 位宽数组、`Master` 协议视图、显式域输入与后端约束。
 
 ```json
 {
@@ -85,49 +137,156 @@ Opaque Summary 用于描述 `extern cell` 的内部驱动、消费与时钟域�
   "summaries": [
     {
       "kind": "extern_cell",
-      "callable": "VendorReadyValidSlice",
-      "endpoints": [],
-      "driven_fields": ["out_data", "out_valid"],
-      "consumed_fields": ["in_data", "in_valid"],
-      "domain_behavior": "clockless",
+      "callable": "VendorBusBridge",
+      "driven_fields": ["bus.valid"],
+      "consumed_fields": ["data", "bus.ready"],
+      "domain_behavior": {
+        "kind": "explicit",
+        "clock_inputs": ["clk"],
+        "reset_inputs": ["rst"]
+      },
       "latency_class": "sequential",
       "protocol_preservation": "preserved",
-      "trust_boundary": "trusted_precompiled",
-      "backend_constraints": []
+      "trust_boundary": {
+        "kind": "vendor_black_box",
+        "vendor": "acme"
+      },
+      "backend_constraints": [
+        { "kind": "requires_backend", "backend": "systemverilog" },
+        { "kind": "requires_black_box_artifact", "artifact": "VendorBusBridge.sv" },
+        { "kind": "forbids_retiming" }
+      ],
+      "endpoints": [
+        {
+          "name": "clk",
+          "direction": "in",
+          "layout": "clock",
+          "capability": { "kind": "clock", "domain": { "named": "CoreClk" } }
+        },
+        {
+          "name": "rst",
+          "direction": "in",
+          "layout": "reset",
+          "capability": { "kind": "reset", "domain": "builtin" }
+        },
+        {
+          "name": "data",
+          "direction": "in",
+          "layout": {
+            "kind": "array",
+            "len": "N",
+            "elem": { "kind": "word", "encoding": "uint", "width": 8 }
+          },
+          "capability": "value"
+        },
+        {
+          "name": "bus",
+          "direction": "inout",
+          "layout": {
+            "kind": "view",
+            "protocol": "Bus",
+            "view": "Master",
+            "fields": ["ready", "valid"]
+          },
+          "capability": {
+            "kind": "view",
+            "view": "Master",
+            "readable_fields": ["ready"],
+            "writable_fields": ["valid"]
+          },
+          "protocol": {
+            "name": "Bus",
+            "fields": ["ready", "valid"],
+            "views": [
+              {
+                "name": "Master",
+                "fields": [
+                  { "name": "ready", "direction": "in" },
+                  { "name": "valid", "direction": "out" }
+                ]
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
 }
 ```
 
-### TOML 示例（`cdc_ip.toml`）
+### 等价 TOML Opaque Summary 示例
+
+以下 TOML 摘要与上述 JSON 示例解码为完全相同的 `OpaqueSummaryTable` 条目。摘要顶层字段必须写在 `[[summaries.endpoints]]` 之前，以便 TOML 将它们归属到 `[[summaries]]`。
 
 ```toml
 schema_version = 1
 
 [[summaries]]
 kind = "extern_cell"
-callable = "VendorCdcBridge"
-driven_fields = ["dst_data", "dst_valid"]
-consumed_fields = ["src_data", "src_valid"]
-domain_behavior = "clockless"
+callable = "VendorBusBridge"
+driven_fields = ["bus.valid"]
+consumed_fields = ["data", "bus.ready"]
+domain_behavior = { kind = "explicit", clock_inputs = ["clk"], reset_inputs = ["rst"] }
 latency_class = "sequential"
+protocol_preservation = "preserved"
+trust_boundary = { kind = "vendor_black_box", vendor = "acme" }
+backend_constraints = [
+  { kind = "requires_backend", backend = "systemverilog" },
+  { kind = "requires_black_box_artifact", artifact = "VendorBusBridge.sv" },
+  { kind = "forbids_retiming" },
+]
+
+[[summaries.endpoints]]
+name = "clk"
+direction = "in"
+layout = "clock"
+capability = { kind = "clock", domain = { named = "CoreClk" } }
+
+[[summaries.endpoints]]
+name = "rst"
+direction = "in"
+layout = "reset"
+capability = { kind = "reset", domain = "builtin" }
+
+[[summaries.endpoints]]
+name = "data"
+direction = "in"
+layout = { kind = "array", len = "N", elem = { kind = "word", encoding = "uint", width = 8 } }
+capability = "value"
+
+[[summaries.endpoints]]
+name = "bus"
+direction = "inout"
+layout = { kind = "view", protocol = "Bus", view = "Master", fields = ["ready", "valid"] }
+capability = { kind = "view", view = "Master", readable_fields = ["ready"], writable_fields = ["valid"] }
+
+[summaries.endpoints.protocol]
+name = "Bus"
+fields = ["ready", "valid"]
+
+[[summaries.endpoints.protocol.views]]
+name = "Master"
+fields = [
+  { name = "ready", direction = "in" },
+  { name = "valid", direction = "out" },
+]
 ```
 
----
+## 校验与错误诊断
 
-## 命令行校验
+使用 `sylc deps check` 或 `sylc deps check --json` 可离线验证工程清单与锁文件，使用 `sylc check --manifest` 传入清单和顶层源码路径可在检查阶段一并校验 Opaque Summary。
 
-可使用 `sylc check --manifest` 实测校验工程清单与引用的 Opaque Summary：
-
-```bash
-sylc check --manifest path/to/syl.toml path/to/top.syl
-```
-
-## 常见 Schema 诊断对照
-
-| 错误码 | 触发条件 |
-|--------|----------|
-| `E_MANIFEST_PARSE` | `syl.toml` TOML 语法错误或存在未知字段 |
-| `E_MANIFEST_INVALID` | `project.name` 为空白或 `[paths]` 中存在空白路径 |
-| `E_OPAQUE_SUMMARY_PARSE` | 摘要文件 JSON/TOML 语法错误或存在未知字段 |
-| `E_OPAQUE_SUMMARY_INVALID` | `schema_version != 1`、非 `.json`/`.toml` 扩展名或 `callable` 为空白 |
+| 错误变体或错误码 | 触发条件 |
+| --- | --- |
+| `ProjectError::ManifestParse` | `syl.toml` 存在非法 TOML 语法或未知字段 |
+| `ProjectError::ManifestInvalid` | `schema_version` 不受支持、`project.name` 或路径条目为空白，或在省略 `schema_version` 时使用了版本 1 字段 |
+| `ProjectError::Dependency` | 标识符非法、`path` 或 `git`/`rev` 组合非法、依赖包配置了根工程专用 `[paths]`、缺少 `project.version`、空包、`exports` 无效、逃逸缓存边界或深度超过 128 |
+| `ProjectError::DependencyCycle` | 依赖包图中存在循环依赖 |
+| `ProjectError::DependencyConflict` | 同一包名解析到不同位置或精确 `version` 钉选冲突 |
+| `ProjectError::DependencyFetch` | 离线加载或执行 `sylc deps check` 时所需 Git 修订不可用 |
+| `ProjectError::DependencyLock` | 执行 `sylc deps fetch` 时缺少锁钉选、缓存 Git 清单在同一修订下被改动，或更新期间 `syl.toml` 发生变化 |
+| `ProjectError::OpaqueSummaryParse` | 摘要文件存在非法 JSON/TOML 语法或未知字段 |
+| `ProjectError::OpaqueSummaryInvalid` | 扩展名既不是 `.json` 也不是 `.toml`、`schema_version` 不等于 `1`、`callable` 或 `endpoint.name` 为空白，或点号路径非法 |
+| `ProjectError::Read` | 清单、依赖包文件或摘要文件缺失或无法读取 |
+| `E_CLI` | `sylc deps` 要求提供清单。独立运行 `sylc check file.syl` 时可以没有清单。 |
+| `E_PROJECT` | 执行 `sylc deps --json` 时锁文件 JSON 序列化失败 |
