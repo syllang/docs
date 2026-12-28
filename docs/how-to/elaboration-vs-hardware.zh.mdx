@@ -1,158 +1,132 @@
 ---
 title: 展开与硬件
-description: 理解 Syl 中展开期逻辑和硬件逻辑的区别。
+description: 判断何时用静态循环或条件分支生成电路，何时用组合逻辑选择数据，以及何时需要寄存器保存结果。
 ---
 
 # 展开与硬件
 
-Syl 中有两种不同的计算：展开期计算和硬件计算。理解它们的区别有助于理解 Syl 的编译模型。
+设计一条三通道数据通路时，要回答两个问题。电路里一共要有几条通道？当前周期要启用其中哪几条？第一个问题决定电路结构，第二个问题的答案可以随输入变化。在 Syl 中，要判断一个值能用在哪里，先看电路最迟在什么时候需要知道它。
 
----
+本文使用 Syl 预览版 `4efc96d`。请为每个示例准备一个空目录，把单个代码块保存为 `example.syl`，在该目录中运行 `sylc check example.syl`。示例 1、4、5 可以通过检查，示例 2、3 各有一处预期错误。两个名为 `Gate` 的单元是同一设计修改前后的版本，请分开使用。
 
-## 两种计算
+## 用静态参数生成并行通道
 
-Syl 程序中的代码在两种不同的阶段执行。
+展开阶段会计算常量、确定类型并选择硬件结构。第一个示例中的 `bytes_to_bits` 是编译期函数 `fn`。传入 2 后，常量 `WIDTH` 的值为 16。后面的 `map` 和数组端口都用这个值确定位宽。每个数组包含 `N` 个 `UInt<16>` 元素，默认配置下有三条通道，输入和输出各占 48 位。
 
-**展开期（elaboration time）。** 代码在编译时执行。展开期代码不生成硬件。展开期代码可以操作编译期类型（`Nat`、`Bool`）。
-
-**硬件期（hardware time）。** 代码生成实际的硬件电路。硬件期代码在运行时执行。硬件期代码可以操作硬件类型（`Bit`、`UInt<W>`）。
-
-## 展开期构造
-
-### const
+示例中的两处算术运算看起来很相似，作用却不同。`bytes_to_bits` 里的乘法为编译器算出向量位宽。`increment` 里的加法则要处理电路运行时送到各条通道上的数据。在生成的 SystemVerilog 里可以看出这种差别。
 
 ```syl
-const W: Nat = 8
-const ADDR_BITS: Nat = clog2(16)
-```
+fn bytes_to_bits(bytes: nat) -> nat {
+    return bytes * 8
+}
 
-`const` 的值在展开期确定。结果用于类型参数和硬件生成。
+const WIDTH: nat = bytes_to_bits(2)
 
-### fn
+map increment(x: UInt<WIDTH>) -> UInt<WIDTH> = x + 1
 
-```syl
-fn clog2(x: Nat) -> Nat {
-    var n: Nat = 0
-    var p: Nat = 1
-    while p < x {
-        p = p << 1
-        n = n + 1
+cell Lanes<N: nat = 3, INC: bool = true>(
+    x: in [N] UInt<WIDTH>, y: out [N] UInt<WIDTH>,
+) {
+    for i in 0..N {
+        if INC {
+            y[i] := increment(x[i])
+        } else {
+            y[i] := x[i]
+        }
     }
-    return n
 }
 ```
 
-`fn` 在展开期执行。它接受 `Nat` 或 `Bool` 参数，返回 `Nat` 或 `Bool` 结果。
+静态参数的内置类型 `nat` 和 `bool` 都用小写。循环变量 `i` 在半开区间 `0..N` 中取值，包含零，不包含 `N`。默认配置下，下标依次为 0、1 和 2。每次展开都读取不同的 `x[i]`，驱动相应的 `y[i]`。循环边界需要静态确定，循环体里的连接却能传递随时变化的硬件数据。
 
-### 展开期 if
+所有通道共用一个结构参数 `INC`。取值为 `true` 时，每条通道将输入加一。取值为 `false` 时，每条通道直接把输入接到输出。要改变这个参数，需要展开另一种配置。电路运行后，某一路输入的变化只影响对应的输出。这里没有计数器依次调度各条通道，循环本身也不增加时钟周期。各通道里的加法器仍有组合延迟，也可能占用芯片面积。
+
+编译期 `fn` 内也可以用循环计算常量，通过 `=` 更新局部 `var` 的值。这种赋值改变的是参与展开计算的变量。上面单元里的 `:=` 描述硬件连接，展开完成后，连接仍然持续生效。自己尝试这两种写法时，可以用 `//` 添加注释。
+
+运行 `sylc emit example.syl --top Lanes --out design.sv`，在输出文件里查找位宽 16、参数 `N` 和 `INC`，以及 `generate` 中的 `genvar` 循环与条件分支。`bytes_to_bits` 的调用已经算出了位宽，`increment` 中的加法则出现在连续赋值表达式里。每路结果占 16 位，因此一路输入为 65535 时，加一就会在该路内回绕到零。
+
+静态选择也可以在输出的 RTL 中保留为参数表达式。下游 SystemVerilog 工具在展开具体实例时，仍能根据参数值决定结构。可以另存一份示例，删掉 `Lanes` 后的泛型参数列表，把两个数组的长度都写成 `[3]`，把 `0..N` 改成 `0..3`，再把 `if INC` 改成 `if true`。重新生成 RTL，此时两项选择都已确定，文件里会出现三条连续赋值语句，不再有生成循环。最终的门电路数量还取决于综合优化。
+
+恢复原始示例，接下来试试双通道配置。在 `example.syl` 旁边新建 `steps.json`，写入 `[{"drive":{"x":65535},"expect":{"y":65536}}]`。运行 `sylc sim example.syl --top Lanes --param N=2 --stimulus steps.json --fail-on-x`。数组下标为零的元素占低 16 位，输入 65535，加一后回绕到零。高 16 位那一路输入为零，输出为一，打包后得到 65536。这一步只改变了输入，没有时钟脉冲，所以仿真器显示 `Lanes cycles=0`。
+
+如果把整个 32 位输入加一，第一次实验也会得到同样的结果。要分辨两种运算，可以把 `x` 改成 0，把预期的 `y` 改成 65537。此时两条 16 位通道各自输出 1，合起来是 `0x00010001`。一次 32 位加一运算只会得到 1。要测试直通配置，把输入和预期输出都改为 65535，并在命令里加上 `--param INC=false`。这些参数只影响本次仿真，已生成的 `design.sv` 保持原样。
+
+## 为可变的启用数量确定通道容量
+
+三位输入可以表示的数值范围很小。知道这个范围就能决定要布几根线，但在需要确定循环上界时，还无法得知端口上将会出现哪个值。
 
 ```syl
-if W > 8 {
-    signal wide: UInt<16>
+cell BadRange(limit: in UInt<3>, data: in Bit) {
+    for i in 0..limit {
+        signal copy: Bit := data
+    }
 }
 ```
 
-展开期 `if` 的条件必须是 `Bool`（编译期布尔值）。条件为 `false` 的分支中的硬件代码不会生成。
+`E_MIDDLE_REQUIRES_NAT` 指向第 2 行第 17 列的 `limit`。这里的循环上界需要自然数表达式。即使测试平台每一步都给端口输入同一个数，端口仍然是硬件类型。
 
-### 展开期 for
+如果通道总数在实例化时就能确定，可以把单元声明改成 `cell BadRange<COUNT: nat = 4>(data: in Bit)`，循环范围改为 `0..COUNT`。这样可以通过检查。这个小例子中的局部信号没有连接到后续逻辑，综合工具可能会将它们移除。
 
-```syl
-for i in 0..4 {
-    signal s: UInt<8>
-}
-```
+如果运行期间需要改变启用的通道数量，就在展开时确定总容量。对于每条通道，将它的下标与当前启用数量比较，再用比较结果选择输出值或控制寄存器更新。给数量信号确定位宽时，要把全部通道都启用的情况算进去。三位可以编码八条通道的下标 0 到 7。要表示 0 到 8 这九种启用数量，就需要四位。
 
-展开期 `for` 的循环次数必须是编译期常量。循环体中的硬件代码被复制多次。
+## 排查结构分支中的硬件输入
 
-## 硬件期构造
-
-### signal 和 reg
+在单元体中，试图根据输入引脚的值用 `if` 选择两种输出连接，也会遇到类似问题。下面的示例希望在使能时传递 `x`，其余时间输出零。
 
 ```syl
-signal s: UInt<8> := a + b
-reg r: UInt<8> reset(rst, 0)
-```
-
-`signal` 和 `reg` 声明在硬件期存在。`signal` 的赋值持续生效。`reg` 在时钟边沿更新。
-
-### := 和 next
-
-```syl
-y := x and enable   // 硬件期：连续赋值
-next r := r + 1     // 硬件期：寄存器赋值
-```
-
-`:=` 和 `next` 都生成硬件电路。`:=` 对应组合逻辑，`next` 对应时序逻辑。
-
-## map
-
-`map` 是一种边界情况。它定义纯组合逻辑，在硬件期执行，但它的调用在展开期被展开。
-
-```syl
-map add(a: UInt<8>, b: UInt<8>) -> UInt<8> = a + b
-```
-
-`add` 的调用在展开期被替换为组合逻辑表达式。`map` 本身不产生硬件开销（调用点展开为内联逻辑）。
-
-## 展开期和硬件的交互
-
-### 展开期影响硬件生成
-
-展开期的计算结果决定了生成哪些硬件：
-
-```syl
-const HAS_DEBUG: Bool = true
-
-cell Top(data: in UInt<8>, debug_data: out UInt<8>) {
-    if HAS_DEBUG {
-        debug_data := data
+cell Gate(enable: in Bit, x: in UInt<8>) -> y: UInt<8> {
+    if enable {
+        y := x
     } else {
-        debug_data := 0
+        y := 0
     }
 }
 ```
 
-`HAS_DEBUG` 是展开期常量。如果它为 `false`，`debug_data := data` 这行代码不生成硬件，减少面积。
+检查时报 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`，指向第 2 行第 8 列的 `enable`。结构分支 `if` 需要静态的 `bool`，而输入端口提供的是硬件 `Bit`。改成 `if enable == 1` 仍然会得到相同的诊断，因为比较硬件输入与常量 1 得到的结果依然是一个硬件位。
 
-### 硬件影响展开期（不直接）
+如果调用方需要在电路运行时改变使能状态，就应保留 `enable` 输入端口。改用类似 `INC` 的布尔参数，会让实例在展开时就固定采用某一种行为。要让同一电路支持两种行为，可以根据输入信号算出一个值，再用一条连续赋值语句驱动输出。
 
-硬件期的值和结构不能反过来影响展开期的计算。例如，不能在展开期循环中依赖硬件信号的值：
+## 用组合逻辑选择当前输出
 
-```syl
-# fn compute(x: Bit) -> Nat { ... }  // 错误：fn 不能接受硬件类型参数
-```
-
-## 为什么会混淆
-
-展开期和硬件期的混淆在硬件设计者中很常见。原因是在大多数硬件描述语言中，这两种计算混合在一起。
-
-Verilog 的 `generate` 构造就是展开期计算。但它和普通代码混在同一文件中，新手很难区分哪些代码在展开期执行、哪些生成硬件。
-
-Syl 通过类型系统区分两者：展开期代码操作 `Nat` 和 `Bool`，硬件期代码操作 `Bit` 和 `UInt<W>`。编译器根据操作数类型判断计算阶段。这种设计让阶段区分在代码中可见，不需要依赖注释或约定。对于新手来说，记住这个规则可以避免大多数阶段混用错误。编译器根据操作数类型判断计算阶段。
-
-## 常见混淆
-
-### fn 中操作硬件类型
+修正后的 `Gate` 使用 `select priority`。多个条件同时成立时，最先匹配的分支优先。这里只有一个条件，`enable` 为低电平时由默认分支提供零值。
 
 ```syl
-# fn add(x: UInt<8>) -> UInt<8> { x + 1 }  // 错误
+cell Gate(enable: in Bit, x: in UInt<8>) -> y: UInt<8> {
+    y := select priority {
+        enable => x,
+        default => 0,
+    }
+}
 ```
 
-`fn` 只能操作编译期类型。需要操作硬件的逻辑使用 `map`。
+生成的 RTL 中有一条带条件表达式的连续赋值语句。保持 `x` 为 11，将 `enable` 从 0 改为 1，再改回 0。每次等组合逻辑稳定后，依次看到的输出为 0、11、0。电路不会记住上次的值。使能期间，输出也会跟随 `x` 的变化。需要屏蔽总线数据时，可以采用这种写法。如果接收方需要保留上一次使能时采到的值，就要引入存储单元。
 
-### 硬件信号作为展开期条件
+运行时还可以用 `match` 根据枚举值选择不同操作的结果。`examples/mvp/comb_alu.syl` 展示了在组合逻辑 `map` 中使用这种写法的例子。
+
+## 保留上一次使能时采到的值
+
+在 `Hold` 中，选择表达式计算寄存器的下一个值，输出端口读取寄存器的当前值。`D: Domain` 将时钟和复位关联到同一个时钟域。示例中的 `Reset<D>` 默认是同步、高电平有效的复位。
 
 ```syl
-# if some_hardware_signal { }  // 错误
+cell Hold<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, enable: in Bit, x: in UInt<8>,
+) -> y: UInt<8> {
+    reg saved: UInt<8> reset(rst, 0)
+    next saved := select priority {
+        enable => x,
+        default => saved,
+    }
+    y := saved
+}
 ```
 
-展开期 `if` 的条件必须是编译期 `Bool`。硬件信号的值在运行时才知道。
+在 `clk` 的上升沿，复位优先。如果 `rst` 为高，`saved` 清零。复位无效时，`enable` 为高就载入 `x`，为低就通过 `default => saved` 把当前寄存器值反馈到输入，保持原值。时钟沿过后，连续连接 `y := saved` 会将更新后的值送到输出端口。
 
-### 展开期计算影响硬件
+可以用三个上升沿观察这条规则。开始时拉高复位和使能，令 `x=10`，第一个上升沿后输出为 0。接着撤销复位，保持使能为高，令 `x=11`，第二个上升沿后输出为 11。最后令 `enable=0`、`x=12`，第三个上升沿后 `y` 仍为 11。对照上一个示例，`Gate` 在使能撤销后输出零。选择哪一种写法，取决于接收方在使能撤销后应当看到什么数据。
 
-```syl
-const N: Nat = 4
-signal arr: [N] UInt<8>  // N 在展开期确定，生成 4 个元素
-```
+## 延伸阅读
 
-展开期计算正确则硬件生成正确。如果 `N` 在展开期计算错误（例如除零），硬件无法生成。
+[参数化设计](/zh/docs/how-to/parameterization)介绍如何从前面的参数推导默认值。[如何选择 bool 与 Bit](/zh/docs/how-to/bool-vs-bit)介绍控制信号的类型，[编译期构造](/zh/docs/reference/compile-time-constructs)介绍静态计算。`examples/std/mem.syl` 中的同步存储器示例展示了读使能和时钟沿如何影响读出的数据。
+
+[SystemVerilog 输出](/zh/docs/how-to/systemverilog-emission)和[原生仿真](/zh/docs/how-to/native-simulation)介绍了观察这些选择的两种方式。要了解编译器的实现，可以参阅[展开与 EIR](/zh/docs/explanation/elab-and-eir)。`crates/syl_sema/src/tir/check/body/elab.rs` 负责检查静态条件和范围，生成对应硬件的代码位于 `crates/syl_elab/src/eir/build/statements/for_emit.rs` 和 `crates/syl_elab/src/eir/build/statements/mod.rs`。

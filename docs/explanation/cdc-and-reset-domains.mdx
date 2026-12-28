@@ -1,123 +1,148 @@
 ---
 title: CDC and Reset Domains
-description: Deep dive into Syl's static CDC graph analysis, @cdc_sync invariants, why inplace is prohibited across CDC, OpaqueItemSummary::cdc_crossings, and reset polarity checks.
+description: Trace a signal across clocks, diagnose a short synchronizer path and see which reset and timing assumptions still need verification.
 ---
 
 # CDC and Reset Domains
 
-In traditional HDLs such as Verilog, Clock Domain Crossing (CDC) bugs rarely surface at compile time: an asynchronous signal sampled directly by a register in another clock domain often simulates cleanly as 0/1 transitions, only to fail with metastability after synthesis or tape-out. Traditional flows rely on expensive post-hoc lint tools disconnected from the language itself.
+A signal leaves a register on one clock, passes through an AND gate and enters a register on another clock. All three values can have type `Bit`. How does the compiler find the clock-domain crossing (CDC)? It tracks the clock that launched a value and compares it with the clock at each sampling point. A synchronizer changes what the destination samples. Its implementation determines whether the checker accepts the crossing.
 
-Syl promotes clock domains (`Clock<D>`) and reset domains (`Reset<D>`) to first-class type parameters. Combined with static dataflow graph analysis and `@cdc_sync` boundary invariants, the compiler rejects unsynchronized crossings and reset polarity mismatches before synthesis.
+The five examples use Syl preview revision `4efc96d`. Save each block separately as `example.syl` in its own empty directory and run `sylc check example.syl`. Only the third example passes. Each other example produces one diagnostic. Use `sylc --diagnostics-format json check example.syl` for one-based line and column numbers and related source locations. Try `sylc explain E_MIDDLE_CDC_VIOLATION` for the first two cases. The `diagnostics.explainable_codes` field in `sylc capabilities --json` lists the codes supported by `explain`.
 
----
+## Follow the launch through a gate
 
-## 1. Design Motivation: Why Put CDC in the Compiler?
-
-1. **Types alone only guard explicit clock ports; graph analysis catches implicit combinational propagation**: Even if clock ports are typed as `Clock<DomainA>` and `Clock<DomainB>`, ordinary data signals (`Bit`, `UInt<8>`) do not carry clock-domain type parameters. Without elaboration-time dataflow tracking, passing a signal through intermediate `signal` bindings, `select` muxes, or `map` functions would lose its launch domain.
-2. **Reset polarity and mode are equally critical hardware boundaries**: Synchronous vs. asynchronous and active-high vs. active-low resets synthesize to different flip-flop templates. Mixing polarities can lock a circuit in reset forever or prevent reset altogether.
-
----
-
-## 2. Static CDC Graph Analysis (`CdcChecker`)
-
-Syl's CDC checker (`CdcChecker` in `crates/syl_elab/src/driver/drc/cdc.rs`) runs during elaboration DRC and propagates domain tags across the signal dependency graph:
-
-1. **Launch domain tracking**: Every `reg` and synchronous memory read (`MemorySyncRead`) is bound to its sampling clock domain `D`. Combinational logic driven by that register inherits launch domain `D`.
-2. **Combinational propagation**: Even through intermediate `signal` bindings, `select`/`match` muxes, or `map` logic, the launch domain tag propagates until it hits a legal `@cdc_sync` boundary.
-3. **Capture domain validation**: When a signal reaches the `next` input of a register, a synchronous write port (`MemoryWrite`), or a sequential assertion in domain `D_target`, if `D != D_target` and the path does not cross a valid synchronizer boundary, `CdcChecker` emits `DriverError::CdcViolation` (`E_MIDDLE_CDC_VIOLATION`):
-   ```
-   CDC violation: <signal> launched in <source_domain> sampled by <target> in <target_domain>
-   ```
-
-```mermaid
-flowchart TB
-    RegA["reg src (Clock<DomainA>)"] --> Comb["Combinational Logic\n(inherits DomainA)"]
-    Comb -->|"Direct unsynchronized sample ❌"| RegB["reg dst (Clock<DomainB>)\nE_MIDDLE_CDC_VIOLATION"]
-    Comb -->|"Through @cdc_sync ✅"| Sync["Sync2FF\n@cdc_sync(din, dout, clk_in)"]
-    Sync -->|"Re-launched in DomainB"| RegC["reg dst_ok (Clock<DomainB>)"]
-```
-
-### Counterexample: Unsynchronized Cross-Domain Sampling
+In `UnsafeLevel`, the reset clauses identify which clock each register uses. The reset `rst_a` has type `Reset<A>` and matches `clk_a`. The reset `rst_b` has type `Reset<B>` and matches `clk_b`. Unlike those control ports, `level_a` and `enable_b` have no domain parameter.
 
 ```syl
-cell BadCdc<A: Domain, B: Domain>(
-    clk_a: in Clock<A>,
-    clk_b: in Clock<B>,
-    din: in Bit,
-    dout: out Bit,
-) {
-    reg r_a: Bit
-    reg r_b: Bit
-    next r_a := din
-    // Error: r_a is driven in clk_a and sampled directly in clk_b
-    next r_b := r_a
-    dout := r_b
+cell UnsafeLevel<A: Domain, B: Domain>(
+    clk_a: in Clock<A>, rst_a: in Reset<A>,
+    clk_b: in Clock<B>, rst_b: in Reset<B>,
+    level_a: in Bit, enable_b: in Bit,
+) -> level_b: Bit {
+    reg source: Bit reset(rst_a, 0)
+    reg capture: Bit reset(rst_b, 0)
+    next source := level_a
+    signal gated: Bit := source and enable_b
+    next capture := gated
+    level_b := capture
 }
 ```
 
----
+The checker reports `E_MIDDLE_CDC_VIOLATION` at line 10, column 5 on `next capture := gated`. A related location at line 8, column 5 points to `next source := level_a`. Read the two locations together. Register `source` launches a value on `clk_a`. The expression `source and enable_b` carries that dependency to `gated`, which `capture` samples on `clk_b`.
 
-## 3. `@cdc_sync` Invariants and Semantic Checks
+The checker follows the possible path through the gate. It needs no stimulus that makes `enable_b` high. If you change only the sampling expression to `next capture := enable_b`, the file passes. The combinational expression is still present, but `capture` no longer reads it. This change drops the source data and serves only to isolate the path.
 
-To mark legal synchronizer cells (such as `Sync2FF`, `Sync2FFAsyncLow`, `PulseSynchronizer`, or async FIFOs), Syl provides the `@cdc_sync` attribute.
+The spelling of `enable_b` records the designer's intent. At this top-level input the compiler has no register launch to trace. Check where that signal comes from in the surrounding system. If you remove both `reset` clauses, there is a different problem. With two clocks in scope, the compiler cannot pick a unique clock for each register and reports `E_MIDDLE_REGISTER_REQUIRES_CLOCK` before it can analyze the crossing.
 
-### Syntax and Argument Rules (`syl_sema`)
+## Check the shortest path
 
-In `crates/syl_sema/src/tir/check/cdc_attr.rs`, `TypePhaseChecker::check_cdc_attrs` validates `@cdc_sync` on `cell` and `extern cell` declarations:
-- The attribute must take exactly 3 identifier arguments: `@cdc_sync(input_port, output_port, input_clock)` (supporting flattened `interface` view ports named `{port.name}_{field.name}`).
-- Any other form emits `TirError::InvalidCdcSyncAttribute` (`E_MIDDLE_INVALID_CDC_ATTR`).
+The attribute `@cdc_sync` names a crossing to check. The three arguments must identify an input port, an output port or named result, and an input clock, in that order. A field of an interface view uses the flattened identifier `port_field`. In this example `dout` is a named result and `clk_dst` is the destination clock.
 
-### Boundary Cutting and Re-Launch (`syl_elab`)
+```syl
+@cdc_sync(din, dout, clk_dst)
+cell TooShort<D: Domain>(
+    clk_dst: in Clock<D>, rst_dst: in Reset<D>, din: in Bit,
+) -> dout: Bit {
+    reg first: Bit reset(rst_dst, 0)
+    next first := din
+    dout := first
+}
+```
 
-In `CdcChecker`, a valid `@cdc_sync` module populates `ModuleCdcSummary`:
-- `trusted_async_inputs`: marks `input_port` as a trusted asynchronous input, stopping launch-domain error propagation into the synchronizer.
-- `trusted_crossing_outputs`: treats `output_port` as a fresh launch in `dst_clock`, allowing downstream registers in `dst_clock` to sample it safely.
-- For structures using `MemorySyncRead` (such as async FIFOs), data paths combinationally reachable from `input_port` to `output_port` are likewise authorized.
+The attribute arguments are valid. The body of `TooShort` still fails with `E_MIDDLE_CDC_VIOLATION`. The diagnostic covers the annotated cell starting at line 1, column 1. The only path from `din` to `dout` passes through `first`, just one destination register. The ordinary level synchronizer check requires at least two. This check runs on the definition even without a caller.
 
----
+Changing the third attribute argument to `rst_dst` produces `E_MIDDLE_INVALID_CDC_ATTR` instead. The type checker in `crates/syl_sema/src/tir/check/cdc_attr.rs` checks the port roles before the elaborator examines the implementation.
 
-## 4. Why `inplace` Is Prohibited Across `@cdc_sync`
+## Synchronize first, then apply the enable
 
-Syl allows instantiating a `cell` with `inplace` to inline its body into the parent module. However, **using `inplace` on any module with `@cdc_sync` is strictly forbidden**:
+In `SampleLevel`, `source` feeds the input of `LevelSync<B>`. The two registers in the synchronizer both use `clk_b`. Only after synchronization does the design combine the level with `enable_b` and load the result into `capture`.
 
-- In `EirBuilder::emit_instance` (`crates/syl_elab/src/eir/build/connections/mod.rs`), if `request.inplace` is `true` and `!item.cdc_crossings.is_empty()`, the compiler returns `EirError::InplaceOnCdcSyncCell` (`E_MIDDLE_INPLACE_ON_CDC_SYNC`):
-  > `CDC synchronizer <name> requires place to preserve its boundary`
+```syl
+@cdc_sync(din, dout, clk_dst)
+cell LevelSync<D: Domain>(
+    clk_dst: in Clock<D>, rst_dst: in Reset<D>, din: in Bit,
+) -> dout: Bit {
+    reg first: Bit reset(rst_dst, 0)
+    reg second: Bit reset(rst_dst, 0)
+    next first := din
+    next second := first
+    dout := second
+}
 
-**Why:**
-1. **Dissolving the trust boundary**: `emit_cell_inline` flattens the child's registers and wires directly into the parent. Once flattened, the port-to-port `@cdc_sync` boundary disappears, making it impossible for CDC graph analysis to distinguish internal synchronizer flops from an illegal direct crossing.
-2. **Preserving synthesis hierarchy**: Downstream STA and synthesis flows rely on an intact module boundary to attach `set_false_path` or `ASYNC_REG` constraints. Requiring `place` guarantees a dedicated SystemVerilog `module` boundary.
+cell SampleLevel<A: Domain, B: Domain>(
+    clk_a: in Clock<A>, rst_a: in Reset<A>,
+    clk_b: in Clock<B>, rst_b: in Reset<B>,
+    level_a: in Bit, enable_b: in Bit,
+) -> level_b: Bit {
+    reg source: Bit reset(rst_a, 0)
+    reg capture: Bit reset(rst_b, 0)
+    next source := level_a
+    let synced = place LevelSync<B>(
+        clk_dst: clk_b, rst_dst: rst_b, din: source,
+    )
+    next capture := synced and enable_b
+    level_b := capture
+}
+```
 
-(Similarly, `inplace` on an `extern cell` is rejected with `E_MIDDLE_INPLACE_ON_EXTERN_CELL`.)
+Run `sylc emit example.syl` and follow `synced` from the child instance to the destination register. The child output has a known launch on `clk_b`. The application must supply an enable suitable for that clock. If the enable comes from another domain, it needs its own crossing strategy.
 
----
+The destination contains three registers on the data path. To trace them in digital simulation, first assert both synchronous resets across a rising edge of each clock. Release them and keep `enable_b` high. Clock a stable one into `source` on `clk_a` before the first post-reset rising edge of `clk_b`. Hold the level high throughout the trace.
 
-## 5. `OpaqueItemSummary::cdc_crossings`
+After the first destination edge, `first` is high. After the second, `second` is high, but `capture` sampled the previous low value. After the third, `capture` is high. The resulting sequence on `level_b` is `0`, `0`, `1`. Lowering `enable_b` clears `capture` at the next destination edge because the AND gate supplies zero. A low enable does not hold the previous output here.
 
-For external IP cores or `extern cell` declarations, the compiler cannot inspect the implementation body. `OpaqueItemSummary::cdc_crossings` (`crates/syl_sema/src/summary/opaque/cdc.rs` and `model.rs`) models legal internal crossings:
+Keep a level stable across at least two destination rising edges at the synchronizer input. The trace assumes the first edge samples the new level. In hardware the phase of an asynchronous transition affects which edge captures it. A pulse entirely between sampling edges can disappear.
 
-- `SummaryCdcKind` supports `TwoFlopSync`, `Handshake`, `AsyncFifo`, and `Custom`.
-- Crossings are collected automatically from `@cdc_sync` attributes on `cell` and `extern cell` items, or injected via `OpaqueItemSummaryBuilder::cdc_crossing`.
-- `CdcChecker::crossings()` prefers non-empty `OpaqueSummaryTable` entries over `module.cdc_crossings()`.
+## Preserve the instance boundary
 
----
+`LostBoundary` uses the standard two-stage level synchronizer from `examples/std/cdc.syl`. The mistake is in how the parent instantiates it.
 
-## 6. Reset Polarity and Reset Domain Checks
+```syl
+use std.cdc.TwoStageBitSync
 
-Syl also enforces mode, polarity, and domain consistency on `Reset` signals:
+cell LostBoundary<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, x: in Bit,
+) -> y: Bit {
+    let level = inplace TwoStageBitSync<D>(
+        dst_clk: clk, dst_rst: rst, async_in: x,
+    )
+    y := level
+}
+```
 
-### Syntax and Type System
+The checker reports `E_MIDDLE_INPLACE_ON_CDC_SYNC` at line 6, column 17. Replace `inplace` with `place` to pass. The elaborator needs the input, output and clock ports of `std.cdc.TwoStageBitSync` as a unit when it connects the child summary to its parent. Inlining would remove that boundary, so the elaborator rejects the request before expansion.
 
-- **Mode (`ResetMode`)**: `Sync` (default) or `Async`, defined in `syl_syntax/src/ast/reset.rs`.
-- **Polarity (`ResetPolarity`)**: `ActiveHigh` (default) or `ActiveLow`.
-- **Type parameters**: `Reset<...>` (`syl_sema/src/tir/type_system/reset.rs`) accepts up to 3 arguments: optional domain `D`, optional `Sync`/`Async`, and optional `ActiveHigh`/`ActiveLow`. Invalid qualifiers emit `E_MIDDLE_INVALID_RESET_QUALIFIER`.
+The resulting SystemVerilog contains an instance. Physical placement, timing constraints and any later hierarchy flattening remain decisions for synthesis and implementation tools. The name `place` describes a logical instantiation in Syl. Inlining an external cell produces a separate diagnostic, `E_MIDDLE_INPLACE_ON_EXTERN_CELL`, because its implementation is unavailable.
 
-### Elaboration Consistency Checks
+## Match an ordinary register to its reset
 
-In `crates/syl_elab/src/eir/build/statements/reset.rs`, every `reg ... reset(rst, val, ...)` is checked for:
-1. **Domain match**: `Reset<D>` must match the driving `Clock<C>` domain; mismatches emit `E_MIDDLE_RESET_DOMAIN_MISMATCH`.
-2. **Configuration conflict**: explicit `sync`/`async` or `active_high`/`active_low` qualifiers on `reg` must not conflict with `rst`'s `Reset<...>` type; conflicts emit `E_MIDDLE_RESET_CONFIG_CONFLICT`.
+`WrongReset` has a single clock in domain `B`. Its reset belongs to domain `A`. The register `q` directly uses that reset.
 
-### Assertions and SystemVerilog Emission
+```syl
+cell WrongReset<A: Domain, B: Domain>(
+    clk_b: in Clock<B>, rst_a: in Reset<A>,
+    x: in Bit,
+) -> y: Bit {
+    reg q: Bit reset(rst_a, 0)
+    next q := x
+    y := q
+}
+```
 
-- Assertions (`syl_elab/src/eir/build/statements/assertions.rs`) gate triggers using reset polarity (`reset` directly for `ActiveLow`, `!reset` for `ActiveHigh`).
-- `SvPrinter::item` (`crates/syl_emit/src/sv_ir/printer.rs`) emits `or negedge <rst>` (`ActiveLow`) or `or posedge <rst>` (`ActiveHigh`) in `always_ff` sensitivity lists for `Async` resets, and `if (!<rst>)` or `if (<rst>)` inside the block.
+`E_MIDDLE_RESET_DOMAIN_MISMATCH` points to line 5, column 5. Renaming `rst_a` alone leaves the mismatch. Supply a reset generated for the destination domain, declare it as `rst_b: in Reset<B>` and write `reset(rst_b, 0)`. The unused domain parameter `A` can then be removed.
+
+`Reset<B>` defaults to synchronous active-high. The type can specify a mode and a polarity. Declaring two modes, as in `Reset<B, Sync, Async>`, gives `E_MIDDLE_INVALID_RESET_QUALIFIER`. A register inherits omitted mode and polarity settings from the port. Explicit settings that conflict with the type give `E_MIDDLE_RESET_CONFIG_CONFLICT`. A clocked assertion with an associated reset is masked while that reset is active. See `crates/syl_elab/src/eir/build/statements/reset.rs` and `crates/syl_elab/src/eir/build/statements/assertions.rs`.
+
+An explicitly declared asynchronous reset bridge has a separate rule. The checker can accept asynchronous assertion from a different domain when it verifies a release chain clocked by the destination. It traces the reset output back through at least two stages, checking the preset levels and the shift toward the inactive value. The exception applies to the verified chain. It cannot justify using the raw reset on unrelated destination registers. See `crates/syl_elab/src/driver/drc/cdc/structure/reset.rs`.
+
+## What the elaborator can verify
+
+In `crates/syl_elab/src/driver/drc/cdc.rs`, the checker resolves clock aliases, propagates launches through combinational dependencies and composes child summaries until another pass adds no information. Registers and synchronous memory reads both sample inputs and launch outputs. Writes associate memory contents with a clock. Clocked assertions and logs sample the signals they inspect.
+
+For ordinary data crossings, `crates/syl_elab/src/driver/drc/cdc/structure.rs` measures paths by counting destination registers. Try changing the output of `LevelSync` to `dout := second or din`. The shortest path now crosses zero registers. With `dout := second or first` it crosses one. Both changes fail even though the longer path remains. Protection applies only to the verified entry points.
+
+A synchronous RAM crossing follows a different rule. The `DualClockSdpRam` cell in `examples/std/mem.syl` routes the declared crossing input to the write data port. Its output comes from a synchronous read in the destination domain. The caller must still prevent conflicting access to the same word across clocks.
+
+For an `extern cell`, the checker cannot inspect the implementation. It trusts the declared crossing and treats its output as a launch on the named destination clock. `OpaqueItemSummary::cdc_crossings` can come from source metadata or a host builder. A nonempty crossing list takes precedence over the module's own list in `crates/syl_elab/src/eir/module.rs`. The `SummaryCdcKind` labels in `crates/syl_sema/src/summary/opaque/cdc.rs` include `TwoFlopSync`, `Handshake`, `AsyncFifo` and `Custom`. Protocol correctness, coherent multi-bit transfers, pulse delivery and physical metastability margins all require separate verification.
+
+See [CDC and Async Reset](/docs/how-to/cdc-and-async-reset) for practical examples and [Extern Cells and IP Integration](/docs/how-to/extern-and-ip) for external blocks. The [Attributes Reference](/docs/reference/attributes) and [Diagnostics Reference](/docs/reference/diagnostics) cover syntax and error lookup.

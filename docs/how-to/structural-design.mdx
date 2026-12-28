@@ -1,91 +1,170 @@
 ---
 title: Structural Design
-description: Compose hierarchical hardware modules in Syl using cell, place, interface views, and for-loop generation.
+description: Place a child cell, generate parallel adders, diagnose a missing reverse connection, and test a buffered stream under backpressure.
 ---
 
-Syl encourages **structural, hierarchical design**: small, single-purpose `cell`s composed together with `place` and typed `interface` views.
+# Structural Design
 
-## Instantiating Submodules with `place`
+To follow a signal through a hierarchy, find the cell that drives it and the next register that samples it. Start with an adder feeding one register. Then replicate the adder and trace a connection that carries data forward and control back. The final example uses the same wiring pattern to connect two standard-library buffers.
+
+These examples use preview revision `4efc96d`. Save each block as `example.syl` in its own clean directory and run `sylc check example.syl`. The first `Link` deliberately leaves a wire undriven. The other four examples pass. Where an example gives a JSON array, save that array as `stimulus.json` beside its source. The `expect` fields check the settled outputs of each step.
+
+## Capture a combinational result
 
 ```syl
-cell Top<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    in_stream: in Stream<UInt<8>>.sink,
-    out_stream: out Stream<UInt<8>>.source,
+cell Add<W: nat>(a: in UInt<W>, b: in UInt<W>) -> sum: UInt<W> {
+    sum := a + b
+}
+
+cell CaptureSum<W: nat = 8, D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, load: in Bit,
+    x: in UInt<W>, y: in UInt<W>,
+) -> result: UInt<W> {
+    let total = place Add<W>(a: x, b: y)
+    reg saved: UInt<W> reset(rst, 0)
+    next saved := select priority {
+        load => total,
+        default => saved,
+    }
+    result := saved
+}
+```
+
+Read `let total = place Add<W>(a: x, b: y)` from the inside out. The `place` expression creates an instance of `Add`. In each named connection the left side names the child's port and the right side comes from the parent. Here `x` feeds `a` and `y` feeds `b`. The child declares a result named `sum`. The `let` binding gives that result the local name `total`.
+
+The lowercase `nat` parameter `W` sets the width of both operands and the result. `D: Domain` identifies the domain of the clock and reset in `CaptureSum`. The adder itself is combinational and needs neither port. The wrapper owns the state. It supplies `saved` with a clock and a synchronous, active-high reset. A register can also be declared without a reset clause. In that case, a reset port elsewhere in the cell has no automatic effect on it.
+
+Run `sylc inspect example.syl --top CaptureSum --json --signal result`. In `hierarchy`, look up `CaptureSum.total` and check that its module is `Add`. Trace the output `CaptureSum.result` back to `CaptureSum.saved`. The instance boundary adds no clock cycle. The register determines when the new sum appears.
+
+Test the default width of eight bits with this stimulus.
+
+`[{"drive":{"rst":1,"load":1,"x":250,"y":10},"clocks":["clk"],"expect":{"result":0}},{"drive":{"rst":0},"clocks":["clk"],"expect":{"result":4}},{"drive":{"load":0,"x":1,"y":2},"clocks":["clk"],"expect":{"result":4}}]`
+
+Run `sylc sim example.syl --top CaptureSum --stimulus stimulus.json`. The first rising edge loads `0` despite `load=1`. On the second edge, reset is low and the other inputs retain their previous values. The adder produces the low eight bits of `250 + 10`, so the register captures `4`. On the third edge, the new sum is `3` but `load=0` selects the old value. The final output is `result=00000100`. For details of this sampling order, see [Sequential Logic](/docs/reference/sequential-logic).
+
+## Generate independent lanes
+
+```syl
+cell AddLane<W: nat>(a: in UInt<W>, b: in UInt<W>, sum: out UInt<W>) {
+    sum := a + b
+}
+
+cell Bank<N: nat = 4, W: nat = 8>(
+    x: in [N] UInt<W>, y: in [N] UInt<W>, result: out [N] UInt<W>,
 ) {
-    let stage1 = place SkidBuffer<UInt<8>, D>(
-        clk: clk,
-        rst: rst,
-        input: in_stream,
-    )
-
-    let stage2 = place SyncFifo<UInt<8>, 16, D>(
-        clk: clk,
-        rst: rst,
-        input: stage1.output,
-        output: out_stream,
-    )
+    for i in 0..N {
+        place AddLane<W>(a: x[i], b: y[i], sum: result[i])
+    }
 }
 ```
 
-## Generating Arrays of Instances
+This time `AddLane` declares `sum: out UInt<W>`. Connect that output directly to a destination in the parent with a standalone `place` statement. The direction of `sum: result[i]` is from child to parent, even though it uses the same named argument syntax as the two inputs.
 
-Combine `for i in 0..N` with `place` to build multi-lane datapaths, crossbars, or systolic arrays:
+For a given `N`, the range `0..N` starts at zero and excludes `N`. Each iteration describes an adder that reads `x[i]` and `y[i]` and drives only `result[i]`. The lanes work in parallel. There is no clock and no state shared between iterations.
+
+Compare two views of this design. Run `sylc inspect example.syl --top Bank --json --param N=2`. The hierarchy contains `Bank` and two instances of `AddLane`. Then run `sylc emit example.syl --top Bank`. The SystemVerilog retains the parameter `N` with its default of `4` and a `generate` loop that uses one `AddLane` module definition. The inspection override applies to that invocation only.
+
+For a two-lane simulation, save this array in the directory for `Bank`.
+
+`[{"drive":{"x":513,"y":5130},"expect":{"result":5643}},{"drive":{"x":255,"y":1},"expect":{"result":0}}]`
+
+Run `sylc sim example.syl --top Bank --param N=2 --stimulus stimulus.json`. Each input is a packed pair of eight-bit values. The first step adds `0x0201` and `0x140a` lane by lane. Element `0` occupies the low byte and produces `0x01 + 0x0a = 0x0b`. Element `1` produces `0x02 + 0x14 = 0x16`. The packed result is `0x160b`, or `5643` in decimal.
+
+The second step tests the boundary between lanes. Adding `1` to `255` wraps the low byte to `0`. The upper byte stays `0` because the carry cannot cross from one instance to the next. This case catches an accidental single wide addition that the first step would miss. For more on sizing each lane, see [Parameterization](/docs/how-to/parameterization).
+
+## Sum several lanes without feedback
+
+Suppose the desired output is a single sum of four elements. Declaring `signal total: UInt<8> := 0` already drives `total`. Putting `total := total + x[i]` inside `for i in 0..4` adds four competing drives and makes the wire depend on itself. This construction gives `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` for each iteration and `E_MIDDLE_COMBINATIONAL_CYCLE` for the feedback path.
+
+For a four-way sum at the same width, compute `x[0] + x[1]` and `x[2] + x[3]` on separate wires. Add those two intermediate results in a final drive. Widen the operands before adding if you need to retain the carry. For accumulation over successive clock edges, use a register and a single `next` equation. See [Driver Overlap](/docs/explanation/driver-overlap).
+
+## Locate a missing reverse connection
 
 ```syl
-for i in 0..4 {
-    let core = place ProcessingElement<D>(
-        clk: clk,
-        rst: rst,
-        din: lanes_in[i],
-        dout: lanes_out[i],
-    )
+interface ReadBus {
+    data: UInt<8>
+    request: Bit
+    view source { out data in request }
+}
+
+cell ReadPort(d: in UInt<8>) -> tx: ReadBus.source {
+    tx.data := select priority { tx.request => d, default => 0, }
+}
+
+cell Link(d: in UInt<8>) -> y: UInt<8> {
+    let tx = place ReadPort(d: d)
+    y := tx.data
 }
 ```
 
-## Connecting `interface` Views Across `cell` Boundaries
+The `source` view describes the ports from the perspective of `ReadPort`. It drives `data` and reads `request`. An asserted request selects `d`. Otherwise the data output is `0`.
 
-When you `place` a child `cell`, `sylc` checks that every `source` view connects to a `sink` view (and every `out` port connects to an `in` port):
+In `Link`, the drive `y := tx.data` handles the forward path. Who drives `tx.request`? Run `sylc --diagnostics-format json check example.syl`. The diagnostic `E_MIDDLE_UNDRIVEN_READ` names `tx_request` and points to `place ReadPort` at line 12, column 14. That placement introduces the wire in the parent. The read that needs its value is inside the child.
+
+For a link that always requests data, insert `tx.request := 1` immediately after the placement in `Link`. Run the check again. With this connection, `d=42` produces `y=42`. For a link controlled by a consumer, use the next example in a fresh directory. See [Missing Drivers](/docs/explanation/missing-drivers).
+
+## Connect a consumer through a complementary view
+
+```syl
+interface ReadBus {
+    data: UInt<8>
+    request: Bit
+    view source { out data in request }
+    view sink { in data out request }
+}
+
+cell ReadPort(d: in UInt<8>) -> tx: ReadBus.source {
+    tx.data := select priority { tx.request => d, default => 0, }
+}
+
+cell Reader(rx: in ReadBus.sink, enable: in Bit) -> y: UInt<8> {
+    rx.request := enable
+    y := rx.data
+}
+
+cell Link(d: in UInt<8>, enable: in Bit) -> y: UInt<8> {
+    let tx = place ReadPort(d: d)
+    let reading = place Reader(rx: tx, enable: enable)
+    y := reading
+}
+```
+
+Follow `enable` into `Reader`. The port `rx: in ReadBus.sink` gives `Reader` permission to drive the field declared `out request`. The connection `rx: tx` carries that request to `ReadPort`, then carries the selected data back to `Reader`. The wrapper sends the returned value `reading` to `y`.
+
+Run `sylc emit example.syl --top Link`. Find `tx_request` in the parent module. The output `rx_request` of `Reader` and the input `tx_request` of `ReadPort` both connect to that wire. Keeping the earlier `tx.request := 1` alongside `Reader` would give `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`.
+
+Hold `d=42` and change `enable` from `0` to `1`. The settled output changes from `0` to `42` without a clock. Change `d` to `23` while the request remains high and `y` follows it. There is no stored transaction here. For a design that can stall a transfer, see [Interfaces and Bundles](/docs/how-to/interfaces).
+
+## Connect and stall a buffered stream
 
 ```syl
 use std.stream.Stream
+use std.skid.SkidBuffer
+use std.fifo.StreamSyncFifo
 
-cell Producer<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    out_s: out Stream<UInt<8>>.source,
-) {
-    reg cnt: UInt<8> reset(rst, 0)
-    next cnt := select {
-        out_s.ready => cnt + 1,
-        default => cnt,
-    }
-    out_s.payload := cnt
-    out_s.valid := 1
-}
-
-cell Consumer<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D, Sync, ActiveHigh>,
-    in_s: in Stream<UInt<8>>.sink,
-    last_val: out UInt<8>,
-) {
-    reg r: UInt<8> reset(rst, 0)
-    next r := select {
-        in_s.valid => in_s.payload,
-        default => r,
-    }
-    in_s.ready := 1
-    last_val := r
+cell BufferedQueue<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<8>>.source {
+    let stage = place SkidBuffer<UInt<8>, D>(clk: clk, rst: rst, up: up)
+    let queue = place StreamSyncFifo<UInt<8>, 4, 2, 3, D>(
+        clk: clk, rst: rst, up: stage,
+    )
+    down.payload := queue.payload
+    down.valid := queue.valid
+    queue.ready := down.ready
 }
 ```
 
-## Structural Design Principles
+The bundled standard library supplies all three imports. `SkidBuffer` returns a `source` named `stage`. Connecting it to the `up` sink of `StreamSyncFifo` carries `payload` and `valid` forward and `ready` back. The wrapper makes the same three connections explicitly at `down`. Run `sylc emit example.syl --top BufferedQueue` and trace `stage_ready` between the two instances.
 
-| Principle | How Syl Enforces It |
-| :--- | :--- |
-| **Explicit hierarchy** | Every submodule is instantiated with `place`. |
-| **No hidden global state** | Clocks, resets, and signals must be passed through typed ports. |
-| **Direction safety** | `view`s on `interface`s prevent accidental output-to-output shorts. |
-| **Deterministic naming** | Parameterized `cell`s emit unique, reproducible SystemVerilog module names. |
+In `StreamSyncFifo<UInt<8>, 4, 2, 3, D>`, four entries require two address bits for positions `0` through `3` and three count bits to represent occupancies through `4`. Use `up` for the stream input. Substituting `input` gives `E_MIDDLE_UNKNOWN_PARAMETER`. The underlying `SyncFifo` exposes `push`, `pop`, data and status ports. The adapter translates between those ports and the stream handshake.
+
+Save this array for `BufferedQueue` and run `sylc sim example.syl --top BufferedQueue --stimulus stimulus.json`.
+
+`[{"drive":{"rst":1,"up_valid":0,"up_payload":0,"down_ready":0},"clocks":["clk"],"expect":{"up_ready":1,"down_valid":0}},{"drive":{"rst":0,"up_valid":1,"up_payload":42},"clocks":["clk"],"expect":{"down_valid":0}},{"drive":{"up_valid":0,"up_payload":99},"clocks":["clk"],"expect":{"down_valid":1,"down_payload":42}},{"clocks":["clk"],"expect":{"down_valid":1,"down_payload":42}},{"drive":{"down_ready":1},"clocks":["clk"],"expect":{"down_valid":0}}]`
+
+After reset, a transfer occurs on a rising edge when both `valid` and `ready` are high at that boundary. Step 2 accepts `42` into the skid buffer. Step 3 changes the upstream payload to `99` with `up_valid=0`. The FIFO accepts the earlier byte, so its output now shows `42` with `down_valid=1`. Step 4 holds the byte through another stall. At the last edge the receiver takes `42`. The post-edge check sees `down_valid=0` because the queue is now empty.
+
+To test capacity, reset again and hold `down_ready=0` while offering bytes `1` through `6` on successive edges. The four FIFO entries and two slots in `SkidBuffer` fill up. After the sixth byte, `up_ready` falls. Hold the next offer stable until an edge accepts it. The storage and control logic are in `examples/std/skid.syl` and `examples/std/fifo.syl`. See [Stream Pipelines](/docs/how-to/stream) for more on backpressure.
+
+For placement syntax, see [Structural Constructs](/docs/reference/structural-constructs). To follow the generated connections or change the stimulus, see [SystemVerilog Emission](/docs/how-to/systemverilog-emission) and [Native Simulation](/docs/how-to/native-simulation).

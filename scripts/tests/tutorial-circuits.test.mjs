@@ -211,3 +211,51 @@ circuitGuide('reference/interfaces-and-views', [
   ok,
   ok,
 ]);
+
+circuitGuide('how-to/structural-design', [
+  ok,
+  ok,
+  [at('E_MIDDLE_UNDRIVEN_READ', 'place ReadPort(d: d)')],
+  ok,
+  ok,
+]);
+
+circuitGuide('how-to/interfaces', [
+  ok,
+  [at('E_MIDDLE_NOT_DRIVABLE', 'aw.valid')],
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('how-to/parameterization', [
+  ok,
+  ok,
+  [at('E_MIDDLE_TYPE_MISMATCH', '_')],
+  [at('E_MIDDLE_COMPILE_ERROR', 'compile_error("bank count must be a power of two")')],
+  ok,
+]);
+
+circuitGuide('how-to/elaboration-vs-hardware', [
+  ok,
+  [at('E_MIDDLE_REQUIRES_NAT', 'limit')],
+  [at('E_MIDDLE_ELAB_IF_REQUIRES_BOOL', 'enable')],
+  ok,
+  ok,
+]);
+
+circuitGuide('how-to/cdc-and-async-reset', [
+  ok,
+  [at('E_MIDDLE_RESET_CONFIG_CONFLICT', 'reset(rst_n, 0, async, active_high)')],
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('explanation/cdc-and-reset-domains', [
+  [at('E_MIDDLE_CDC_VIOLATION', 'next capture := gated')],
+  [at('E_MIDDLE_CDC_VIOLATION', '@cdc_sync(din, dout, clk_dst) cell TooShort<D: Domain>( clk_dst: in Clock<D>, rst_dst: in Reset<D>, din: in Bit, ) -> dout: Bit { reg first: Bit reset(rst_dst, 0) next first := din dout := first }')],
+  ok,
+  [at('E_MIDDLE_INPLACE_ON_CDC_SYNC', 'inplace TwoStageBitSync<D>( dst_clk: clk, dst_rst: rst, async_in: x, )')],
+  [at('E_MIDDLE_RESET_DOMAIN_MISMATCH', 'reg q: Bit reset(rst_a, 0)')],
+]);

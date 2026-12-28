@@ -1,239 +1,147 @@
 ---
 title: 参数化设计
-description: 使用泛型参数创建可复用的硬件模块。
+description: 根据深度推导地址位宽，选择寄存或直通路径，用泛型单元传递整个数据包，并排查参数配置错误。
 ---
 
 # 参数化设计
 
-参数化设计是创建可复用硬件模块的关键技术。通过泛型参数，一个模块可以适应不同的位宽、深度和配置。参数化是硬件设计中最常用的复用技术。一个参数化设计良好的模块可以在多个项目中直接使用。参数化设计的关键是选择合适的参数粒度和默认值，让模块在常见配置下不需要指定参数。参数太少限制复用性，参数太多增加使用复杂度。在设计中平衡参数的数量和使用便利性是一个重要的考虑。好的参数化设计可以显著提高模块的复用价值。参数化是 Syl 模块设计中不可或缺的技术。掌握参数化设计可以大幅提高模块的复用效率。参数化设计的关键是选择合适的参数粒度和默认值。一个参数化设计良好的模块可以在多个项目中直接使用，不需要修改源码。本文说明 Syl 泛型参数的使用模式和设计方法。
+假设两个模块都要访问一块有九个条目的存储器。一个模块需要把地址寄存一拍，另一个模块需要立即看到当前地址。可以让同一个单元根据深度推导地址位宽，再用独立的参数决定是否插入寄存器。改变深度可能影响整条通路的端口位宽。改变寄存器配置时，即使所有端口的类型仍然匹配，地址到达的时间也可能相差一拍。
 
----
+本文使用 Syl 预览版 `4efc96d`。请为每个示例准备一个空目录，将单个代码块保存为 `example.syl`，在该目录中运行 `sylc check example.syl`。示例 1、2、5 可以通过检查，示例 3、4 各有一处预期错误。多个示例都定义了 `Top`，请分开使用。
 
-## 泛型参数的种类
+## 推导地址位宽，选择通路延迟
 
-Syl 支持三种泛型参数：
-
-**值参数。** 类型为 `Nat`，编译期确定的自然数。用于指定位宽、数组大小、深度等。
-
-**域参数。** 类型为 `Domain`，用于关联时钟、复位和寄存器到同一个时钟域。
-
-**类型参数。** 直接使用类型作为参数，例如 `T` 在 `Stream<T>` 中表示的负载类型。
-
-## 值参数
-
-### 基本用法
+`AddressStage` 按声明顺序接收四个参数。`DEPTH` 和 `W` 是自然数，写作 `nat`。`PIPE` 是编译期布尔值，写作 `bool`。`D` 表示时钟域。`Clock<D>` 和 `Reset<D>` 使用同一个域参数，调用方还要通过具名端口连接实际的时钟和复位信号。这里的 `Top` 将两路实例接到同一组信号上。
 
 ```syl
-cell Counter<W: nat = 8, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    enable: in Bit,
-    count: out UInt<W>,
-) {
-    reg value: UInt<W> reset(rst, 0)
-    next value := value + 1
-    count := value
-}
-```
-
-实例化时指定 `W`：
-
-```syl
-let cnt8 = place Counter<8>(enable: en, count: cnt8_out)
-let cnt16 = place Counter<16>(enable: en, count: cnt16_out)
-```
-
-`W = 8` 和 `W = 16` 生成两个不同的硬件实例。
-
-### 默认值
-
-泛型参数可以有默认值：
-
-```syl
-cell Counter<W: nat = 8>(
-    enable: in Bit,
-    count: out UInt<W>,
-)
-
-let cnt = place Counter(enable: en, count: out)  // W = 8
-let cnt32 = place Counter<32>(enable: en, count: out)  // W = 32
-```
-
-有默认值的参数在实例化时可以省略。
-
-### 参数计算
-
-参数值可以是编译期表达式：
-
-```syl
-const DATA_W: nat = 32
-const ADDR_W: nat = clog2(16)
-
-cell Memory(
-    data: in UInt<DATA_W>,
-    addr: in UInt<ADDR_W>,
-)
-```
-
-## 域参数
-
-域参数 `D: Domain` 将时钟、复位和寄存器关联到同一个时钟域。
-
-```syl
-cell FlipFlop<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    d: in Bit,
-    q: out Bit,
-) {
-    reg stored: Bit reset(rst, 0)
-    next stored := d
-    q := stored
-}
-```
-
-不同域的时钟和复位不能混用：
-
-```syl
-cell Top(
-    clk_a: in Clock<A>,
-    rst_b: in Reset<B>,    // A 和 B 是不同域
-    d: in Bit,
-    q: out Bit,
-) {
-    // reg r: Bit reset(rst_b, 0)  // 错误：时钟是 A，复位是 B
-}
-```
-
-## 类型参数
-
-类型参数允许模块操作任意数据类型：
-
-```syl
-cell Passthrough<T>(
-    input: in T,
-    output: out T,
-) {
-    output := input
-}
-```
-
-类型参数通常和 interface 配合使用：
-
-```syl
-cell Buffer<T, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    upstream: in Stream<T>.sink,
-    downstream: out Stream<T>.source,
-)
-```
-
-`T` 是数据的负载类型，`D` 是时钟域。两个参数独立。
-
-## 参数约束
-
-### 值参数约束
-
-可以在模块体内检查参数合法性：
-
-```syl
-cell FIFO<W: nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    data_in: in UInt<W>,
-    data_out: out UInt<W>,
-) {
-    if W == 0 {
-        compile_error("FIFO width must be greater than 0")
+cell AddressStage<
+    DEPTH: nat, W: nat = max(1, clog2(DEPTH)), PIPE: bool = true, D: Domain,
+>(
+    clk: in Clock<D>, rst: in Reset<D>, addr: in UInt<W>,
+) -> q: UInt<W> {
+    if PIPE {
+        reg saved: UInt<W> reset(rst, 0)
+        next saved := addr
+        q := saved
+    } else {
+        q := addr
     }
-    if W > 1024 {
-        compile_error("FIFO width exceeds implementation limit")
-    }
-    data_out := data_in
 }
-```
 
-### 类型参数约束
-
-类型参数没有显式约束语法。如果实例化时类型参数不满足使用要求，编译器在展开时报告错误。
-
-## 参数化设计模式
-
-### 位宽参数化
-
-最常见的参数化模式：
-
-```syl
-cell Adder<W: nat>(
-    a: in UInt<W>,
-    b: in UInt<W>,
-    result: out UInt<W>,
+cell Top<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, addr: in UInt<4>,
+    delayed: out UInt<4>, direct: out UInt<4>,
 ) {
-    result := a + b
+    let slow = place AddressStage<9, _, _, D>(clk: clk, rst: rst, addr: addr)
+    let fast = place AddressStage<9, _, false, D>(clk: clk, rst: rst, addr: addr)
+    delayed := slow
+    direct := fast
 }
 ```
 
-### 深度参数化
+先看前两个参数的关系。`W` 的默认值引用了前面声明的 `DEPTH`。当深度为 9 时，三位只能编码八个不同的地址，因此 `clog2(9)` 的结果是 4。第一个实例 `AddressStage<9, _, _, D>` 对 `W` 和 `PIPE` 都采用默认值。第二个实例 `AddressStage<9, _, false, D>` 保留相同的位宽，显式关闭地址寄存器。下划线保留了参数的位置，后面的实参就能与声明一一对应。
+
+在 `place` 和 `inplace` 调用中，`_` 表示采用该位置的 `nat` 或 `bool` 默认值。编译器不会根据连接的信号猜测这个位宽。对于必填的数值、类型或时钟域参数，要显式给出实参。圆括号内的时钟和复位端口按名称连接，调整具名端口的书写顺序不会改变尖括号内的泛型参数顺序。
+
+试着把两个实例的深度都改成 17。这时默认地址位宽增至五位。把 `Top` 里的三个 `UInt<4>` 端口一起改成 `UInt<5>`，再运行检查。还可以把深度改成 1，并使用 `UInt<1>` 端口。由于 `clog2(1)` 为零，而硬件向量的位宽必须为正数，`max(1, clog2(DEPTH))` 会为单个条目保留一位地址。
+
+真正访问存储器时，要分别考虑三个问题。首先，深度必须大于零。深度为零时，上面的公式也会算出一位地址。其次，如果允许调用方覆盖 `W`，还得检查指定的位宽是否足以覆盖所有条目。最后，运行时要限制实际访问的地址。九个条目的有效下标是 0 到 8，四位地址却还能表示 9 到 15。`AddressStage` 只负责传递地址，内部没有存储器，也没有越界检查。
+
+恢复原始示例后，运行 `sylc emit example.syl --top Top --out design.sv`。在生成的 SystemVerilog 中找到参数化模块 `AddressStage` 的两个实例。它们都将 `DEPTH` 设为 9，只有第二个显式设置了 `PIPE`。单元内部的 `if PIPE` 在展开时决定每个实例采用哪种结构，运行时没有用来切换这两条路径的输入引脚。
+
+要观察延迟差异，可以先让 `rst` 在一个时钟上升沿保持高电平，随后撤销复位，在下一个上升沿采样 `addr=5`。此时两个输出都是 5。趁下一个上升沿还没到来，把 `addr` 改成 4，组合逻辑稳定后，`direct` 变成 4，`delayed` 仍为 5。此时拉高 `rst`，`delayed` 要等到上升沿才清零。复位期间直通路径仍然传递 4。如果地址还带有有效位，也要让对应的有效位与地址保持相同的延迟。
+
+## 用类型参数传递完整的数据包
+
+如果变化的只有数据位数，位宽参数就足够了。如果还要复用同一条连接来传递不同结构的数据，可以把整个类型作为参数。下面的 `Tagged<W>` 定义字段，`tag<W>` 构造一个值，`Forward<T>` 通过一个端口接收这个完整的值。
 
 ```syl
-cell PipelineStage<T, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    upstream: in Stream<T>.sink,
-    downstream: out Stream<T>.source,
-)
-```
-
-### 组件参数化
-
-将子模块的类型作为参数：
-
-```syl
-cell ComputeUnit<T>(
-    input: in T,
-    output: out T,
-)
-```
-
-## 参数化模块的测试
-
-参数化模块的测试需要覆盖不同的参数值组合。基本方法：
-
-1. 使用最小参数值测试边界
-2. 使用典型参数值测试正常功能
-3. 使用非法参数值测试错误检查
-
-测试时实例化不同参数值的模块，验证每种组合的行为。
-
-## 常见错误
-
-### 值参数不是 Nat
-
-```syl
-# cell Bad<W>(enable: in Bit) { }  // 错误：W 缺少类型
-```
-
-值参数必须显式声明为 `Nat`。
-
-### 实例化时省略必选参数
-
-```syl
-cell Counter<W: nat>(enable: in Bit, count: out UInt<W>)
-
-# let c = place Counter(enable: en, count: out)  // 错误：缺少 W
-```
-
-没有默认值的参数在实例化时必须指定。
-
-### 参数值不合法
-
-```syl
-cell Mem<W: nat>(data: in UInt<W>) {
-    if W > 64 { compile_error("width too large") }
+bundle Tagged<W: nat> {
+    data: UInt<W>, valid: Bit,
 }
 
-# let m = place Mem<128>(data: d)  // 编译错误：width too large
+map tag<W: nat>(data: UInt<W>, valid: Bit) -> Tagged<W> =
+    Tagged<W> {
+        data: data, valid: valid
+    }
+
+cell Forward<T>(item: in T) -> result: T {
+    result := item
+}
+
+cell Top(x: in UInt<8>, present: in Bit) -> y: Tagged<8> {
+    let word = tag<8>(x, present)
+    let forwarded = place Forward<Tagged<8>>(item: word)
+    y := forwarded
+}
 ```
 
-参数值在实例化时检查。
+`Forward<T>` 中的 `T` 没有标注参数种类，它表示一个类型。这里传入的具体类型是 `Tagged<8>`。调用 `tag<8>(x, present)` 时，两个实参按 `map` 的形参顺序对应。构造返回值时，冒号左边写目标字段名，右边写提供该字段值的表达式。每个字段都应按声明的类型填写一次。
+
+生成的连接一共九位。按字段声明的顺序，`data` 占高八位，`valid` 占最低位。当 `x=5` 且 `present=1` 时，打包值为 11。把 `present` 拉低，打包值变为 10，数据字段仍为 5。这里的 `map` 描述组合连接，`Forward` 也没有增加寄存器。
+
+先用 `let forwarded = place Forward<Tagged<8>>(item: word)` 取得实例的具名结果，再通过 `y := forwarded` 驱动输出。在这个预览版中，如果把实例化表达式直接写在 `y :=` 右边，这个示例会报 `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`。使用局部绑定只是给结果取名，不会增加一拍延迟。
+
+## 找出缺少的必填参数
+
+假设一种存储结构要求存储体数量是二的幂。下面的辅助单元只检查数量，不分配存储体。`inplace` 将辅助单元的内容内联展开到调用方。下面先尝试用 `_` 请求一个默认数量。
+
+```syl
+cell Banks<N: nat>() {
+    if !is_pow2(N) {
+        compile_error("bank count must be a power of two")
+    }
+}
+
+cell Top() {
+    inplace Banks<_>()
+}
+```
+
+`E_MIDDLE_TYPE_MISMATCH` 指向第 8 行第 19 列的 `_`。声明 `N: nat` 规定了调用方应当传入哪类值，却没有提供默认值。如果每个设计都应自行选择存储体数量，就在调用处给出具体数值。如果四个存储体适合作为通用默认配置，也可以把声明改为 `N: nat = 4`，这样原来的调用就能通过检查。
+
+## 检查参数是否满足设计约束
+
+保留原来的声明，这次给出具体的数量。先看调用方是否提供了自然数，再看设计是否支持这个数量。
+
+```syl
+cell Banks<N: nat>() {
+    if !is_pow2(N) {
+        compile_error("bank count must be a power of two")
+    }
+}
+
+cell Top() {
+    inplace Banks<3>()
+}
+```
+
+3 是合法的 `nat`。由于 `is_pow2(3)` 返回 `false`，条件成立，展开时会执行 `compile_error`。编译器报告 `E_MIDDLE_COMPILE_ERROR`，指向第 3 行第 9 列。关联位置在第 8 行第 13 列，标出了传入 3 的实例化语句。排查较大设计时，可以先看主诊断了解违反了哪条规则，再沿关联位置找到需要修改的调用方。
+
+`is_pow2(0)` 同样返回 `false`。这条规则会拒绝零个存储体，允许一个存储体。只有设计确实要求数量为二的幂时才使用它。对于支持九个条目的存储器，可以单独检查 `DEPTH < 1`，保留其他合法深度。
+
+## 在仿真中覆盖参数
+
+最后一个示例选择四个存储体，数量是二的幂，可以通过检查。
+
+```syl
+cell Banks<N: nat>() {
+    if !is_pow2(N) {
+        compile_error("bank count must be a power of two")
+    }
+}
+
+cell Top() {
+    inplace Banks<4>()
+}
+```
+
+运行 `sylc emit example.syl --top Top --out design.sv`。当 `N` 固定为 4 时，内联的参数检查不产生硬件。由于辅助单元没有其他逻辑，生成的 `Top` 模块是空的。
+
+要单独测试这条约束，可以直接将 `Banks` 选作仿真顶层。运行 `sylc sim example.syl --top Banks --param N=4 --cycles 0`，仿真器会构建设计并打印 `Banks cycles=0`。再运行 `sylc sim example.syl --top Banks --param N=3 --cycles 0`，仿真器会在初始化时报告 `E_SIM` 和存储体数量错误，此时还没有运行任何时钟周期。参数覆盖只作用于本次仿真选定的顶层。`Top` 中写明的 `Banks<4>` 和之前生成的 RTL 文件都保持原样。
+
+## 相关示例
+
+要复用编译期计算，可以用 Syl 的 `fn` 和 `const`。要描述类似 `tag` 的硬件变换，可以用 `map`。编译器源码 `crates/syl_sema/src/tir/check/mod.rs` 中的 `check_fn` 和 `check_map` 是 Rust 方法。Syl 直接提供 `clog2`、`max` 和 `is_pow2` 等内置函数。相关语法见[编译期构造](/zh/docs/reference/compile-time-constructs)和[内建类型和函数](/zh/docs/reference/builtins)。
+
+`examples/std/mem.syl` 展示了存储器如何检查深度和位宽。若要用 `for` 复制带类型的流接口连接，可以参考 `examples/mvp/lane_array.syl` 和[展开与硬件](/zh/docs/how-to/elaboration-vs-hardware)。`crates/sylc/tests/generic_defaults_test.rs` 还有更多默认值依赖前序参数的例子。结合 [SystemVerilog 输出](/zh/docs/how-to/systemverilog-emission)和[原生仿真](/zh/docs/how-to/native-simulation)，可以对照参数化模块与某种具体配置下的行为。
