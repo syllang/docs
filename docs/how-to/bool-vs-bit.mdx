@@ -1,86 +1,107 @@
 ---
-title: bool vs bit
-description: Understand the strict separation between compile-time Bool and hardware Bit in Syl.
+title: Choosing bool and Bit
+description: Selecting compile-time bool elaboration branches and hardware Bit multiplexers in Syl.
 ---
 
-One of the most important rules in Syl is that **`Bool` and `Bit` are completely distinct types** and are never interchangeable.
+# Choosing `bool` and `Bit`
 
-## Comparison
+When should a choice take effect? In the example below, one setting decides whether a cell inverts its output. Another input chooses between two four-bit words whenever the circuit runs. Changing the setting calls for a different configuration of the cell. Changing the input only requires a new signal value.
 
-| Aspect | `Bool` | `Bit` |
-| :--- | :--- | :--- |
-| **Phase** | Compile-time (Elaboration) | Runtime (Hardware wire) |
-| **Literals** | `true`, `false` | `0`, `1` |
-| **Used in `if`** | Yes (`if cond { ... }`) | No (compile error) |
-| **Used in `select`** | No | Yes (`select { en => a, default => b }`) |
-| **Emitted to SV?** | No (evaluated away) | Yes (`logic` / `wire`) |
+Use a `bool` parameter with `if` for the configuration. Use a `Bit` port with `select priority` for the signal. This guide uses `sylc` at revision `4efc96d` to show where those choices appear in simulation, in the emitted SystemVerilog and in a compiler diagnostic.
 
-## Why Syl Separates Them
+## Reproducing Both Mechanisms in One Design
 
-In Verilog or Chisel, it is easy to confuse a compile-time parameter check with a runtime hardware multiplexer. In Syl:
-- `if` only accepts `Bool` and **eliminates** the untaken branch at elaboration time (zero hardware generated).
-- `select` only accepts `Bit` conditions and **synthesizes** a hardware multiplexer.
+With `sylc` on your `PATH`, save the following two cells as `choice.syl` in an empty directory. Read `Pick` first, then look at how `Demo` connects it twice.
 
 ```syl
--- Compile-time choice (Bool)
-if USE_BYPASS {
-    out_sig := in_sig
-} else {
-    out_sig := reg_sig
+cell Pick<FLIP: bool = false>(sel: in Bit) -> y: UInt<4> {
+    signal data: UInt<4> := select priority { sel => 9, default => 2, }
+    if FLIP { y := not data } else { y := data }
 }
 
--- Runtime multiplexer (Bit)
-out_sig := select {
-    bypass_en => in_sig,
-    default => reg_sig,
+cell Demo<FLIP: bool = false>(low: out UInt<4>, high: out UInt<4>) {
+    let a = place Pick<FLIP>(sel: 0)
+    let b = place Pick<FLIP>(sel: 1)
+    low := a
+    high := b
 }
 ```
 
-## Common Errors & How to Fix Them
+Check the file and simulate both parameter configurations with the three commands below. The first simulation runs with the default parameter value, and the second overrides `FLIP`.
 
-### Error 1: Using `Bit` in an `if` Condition
+```bash
+sylc check choice.syl
+sylc sim choice.syl --top Demo
+sylc sim choice.syl --top Demo --param FLIP=true
+```
+
+All three commands exit with status `0`. The checker is silent. Each simulation prints `Demo cycles=0` followed by two output lines. The circuit has no registers or clocks, so the simulator can settle the outputs without a clock pulse.
+
+| Configuration | Output from instance `a` | Output from instance `b` |
+| --- | --- | --- |
+| Default | `low=0010` | `high=1001` |
+| `--param FLIP=true` | `low=1101` | `high=0110` |
+
+Each `place` creates an instance of `Pick<FLIP>`. The first has `sel: 0` and drives `low`. The second has `sel: 1` and drives `high`. Both receive the same parameter. Comparing columns isolates the effect of the input. Comparing rows isolates the effect of the parameter.
+
+## Using `bool` for Static Elaboration
+
+Both cells declare `FLIP: bool = false`. The parameter is fixed when a particular instance is elaborated. In `Pick`, the statement `if FLIP { y := not data } else { y := data }` chooses which assignment drives the output. The default value `false` selects `y := data`. That explains why the first row contains the selected words unchanged.
+
+Passing `--param FLIP=true` to `sylc sim` selects `y := not data` before simulation starts. Here `not` inverts each of the four bits. The pattern `0010` becomes `1101` (unsigned 13), and `1001` becomes `0110` (unsigned 6). The result still has type `UInt<4>`. A useful check is to add each result to its original value. Both pairs sum to 15, the largest four-bit unsigned number.
+
+Use the exact boolean spellings `true` and `false`. For example, `sylc sim choice.syl --top Demo --param FLIP=1` exits with status `1` and reports `E_SIM` because the numeric parameter has the wrong type for `Demo.FLIP`.
+
+## Using `Bit` for Combinational Hardware
+
+In `Pick`, the port `sel: in Bit` carries a single bit. The expression `select priority { sel => 9, default => 2, }` describes combinational logic. For a known high input, the first arm selects 9 (`1001`). For a known low input, the default arm selects 2 (`0010`). The declaration of `data` provides the four-bit context for both numeric literals.
+
+The same instance of `Pick` can respond to a changing input. In `Demo`, each selector is tied to a constant. A synthesis tool can simplify the resulting logic. To exercise an input change on one instance, select `Pick` as the simulation top.
+
+| Aspect | `bool` | `Bit` |
+| --- | --- | --- |
+| Exact spelling | Lowercase `bool` | Case-sensitive `Bit` |
+| Known values in this example | `false`, `true` | `0`, `1` |
+| Branch construct | Static `if` and `else` | `select priority` |
+| Role in `choice.syl` | Generic parameter `FLIP` | Input port `sel` |
+| Simulation control | `--param FLIP=true` | Drive `sel` on `Pick` |
+
+## Reproducing and Fixing the Elaboration Error
+
+What happens if you move a port directly into a static condition? Save this separate example as `wrong.syl`. It keeps the working design in `choice.syl` available for comparison.
 
 ```syl
--- WRONG: `en` is `Bit`, not `Bool`
-if en {
-    y := a
-} else {
-    y := b
+cell Wrong(sel: in Bit) -> y: Bit {
+    if sel { y := 1 } else { y := 0 }
 }
 ```
 
-**Fix**: Use `select` for hardware conditions:
+Run the following check separately. The example is intended to fail.
 
-```syl
-y := select {
-    en => a,
-    default => b,
-}
+```bash
+sylc check wrong.syl
 ```
 
-### Error 2: Using `Bool` as a Port or `signal` Type
+The command exits with status `1` and reports `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` with the message `elaboration if requires bool condition`. At `wrong.syl:2:8` the compiler underlines `sel`. Even if every instance connects this port to a constant, the declaration still gives it the hardware type `Bit`. The condition in this `if` must have type `bool`.
 
-```syl
--- WRONG: `Bool` cannot be a hardware port
-cell Bad(flag: in Bool, y: out Bit) { ... }
-```
+For a hardware choice, replace the statement on line 2 with `y := select priority { sel => 1, default => 0, }`. For the two known selector values, the output simply follows the input. If you want a direct connection, you can write `y := sel`. The two forms differ for a high-impedance input in four-state simulation, as the next exercise shows.
 
-**Fix**: Use `Bit` for hardware ports/signals, and `Bool` only for `const` or generic parameters:
+## Practical Exercises
 
-```syl
-cell Good<ENABLE_PARITY: Bool>(
-    flag: in Bit,
-    y: out Bit,
-) {
-    if ENABLE_PARITY {
-        y := flag
-    } else {
-        y := 0
-    }
-}
-```
+**Check the default and then vary the input.** Run `sylc sim choice.syl --top Demo --param FLIP=false`. The output matches the default row. To switch one selector, save `[{"drive":{"sel":0},"expect":{"y":2}},{"drive":{"sel":1},"expect":{"y":9}}]` as `pick.json` and run `sylc sim choice.syl --top Pick --stimulus pick.json`. The command checks both values and prints the final `y=1001`. If you add `--param FLIP=true`, change both expectations to 13 and 6 in that order. The final value becomes `y=0110`. A stimulus for `sel` belongs to `Pick` because `Demo` exposes only outputs.
 
-## Summary
+**Compare the two repairs.** In `wrong.syl` try the selection and the direct connection in turn. For each, run `sylc check wrong.syl` and `sylc sim wrong.syl --top Wrong`. Both commands succeed. The checker is silent, and the simulator prints `Wrong cycles=0` followed by `y=0`. Automatic simulation sets this input low. To check both known values, save `[{"drive":{"sel":0},"expect":{"y":0}},{"drive":{"sel":1},"expect":{"y":1}}]` as `select.json` and run `sylc sim wrong.syl --top Wrong --stimulus select.json`. Both repairs pass and finish with `y=1`.
 
-- **`Bool`** = compile-time truth value (`true` / `false`), controls elaboration (`if`).
-- **`Bit`** = physical 1-bit wire (`0` / `1`), controls hardware muxes (`select`).
+Now put `[{"drive":{"sel":"z"}}]` in `probe.json`. Run `sylc sim wrong.syl --top Wrong --stimulus probe.json` for each repair. The direct connection preserves high impedance and prints `y=z`. The selection has an indeterminate guard and different possible results, so it prints `y=x`. Adding `--fail-on-x` rejects both outputs. Choose the behavior that fits the interface.
+
+**Read the generated RTL.** Run `sylc emit choice.syl --top Demo`. Look in the emitted `Pick` module for the parameter `FLIP`, the `generate` block containing `if (FLIP)` and the signal expression `sel ? 9 : 2`. In `Demo`, both instances forward the parameter with `.FLIP(FLIP)`. The selector connections differ. This is why the emitted RTL can keep the choice of inversion open for later elaboration while the simulation uses one fixed configuration per run.
+
+## Debugging Strategy
+
+For `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`, start at the highlighted condition and trace it to its declaration. Does the choice stay fixed for an instance, or can a signal change it? A fixed choice can come from a `bool` parameter or constant. A live control belongs on a `Bit` port or signal. Check the receiving type as well. Here `sel` determines which value to use, and `data` determines the width of that value.
+
+For the original failing cell, `sylc check wrong.syl --diagnostics-format json` writes a JSON report to stderr. The first entry in `diagnostics` has a `location` on line 2, starting at column 8 and ending before column 11. Run `sylc explain E_MIDDLE_ELAB_IF_REQUIRES_BOOL` for a second example with a different data input. Look up other explainable codes with `sylc capabilities --json`.
+
+## Related Guides
+
+Read [Numeric Word Types](/docs/reference/numeric-word-types) to examine how fixed-width word types such as `UInt<4>` behave under reinterpretation, extension, and truncation. Read [Native Simulation](/docs/how-to/native-simulation) to explore stimulus files, waveform capture, and additional `sylc sim` options.

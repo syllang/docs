@@ -1,220 +1,129 @@
 ---
 title: Basic Types
-description: Syl's basic types—Bit, Nat, and Bool—their semantics, operations, and usage rules.
+description: Reference for Syl hardware types Bit, Clock, Reset, and UInt alongside compile-time types nat and bool, with verified diagnostics.
 ---
 
 # Basic Types
 
-Syl has three basic types: `Bit`, `Nat`, and `Bool`. Each serves a distinct role in hardware description and compile-time computation.
+## Separating Hardware Values from Elaboration Parameters
 
----
+Suppose a cell checks a word for zero. Two choices belong to the design of the cell. How many bits are in a word? Should a match produce a high or a low output? The input value can change from one sample to the next. Syl gives the configuration and the signals different types.
 
-## Bit
+Elaboration resolves parameters and determines the structure of a particular instance. Use `nat` for a width and `bool` for a choice that stays fixed in that instance. Ports, signals and registers carry hardware values. In the example below, `UInt<W>` carries the word and `Bit` carries the result. The spellings are case-sensitive.
 
-`Bit` is the fundamental hardware type in Syl. It represents the logic level on a physical wire: `0` or `1`.
+The following checks and diagnostics use `sylc` from revision `4efc96d`. Start in an empty directory with the executable on your search path. No project manifest or external simulator is needed.
 
-```syl
-signal s: Bit := 1
-```
+## Working Example with `ZeroFlag`
 
-### When to Use Bit
-
-`Bit` is used for single-bit signals and ports:
-
-- Control signals: `valid`, `ready`, `enable`
-- Single-bit I/O: `data_in`, `data_out`
-- Status flags: `full`, `empty`, `done`
-
-### Bit Operations
-
-`Bit` supports the following hardware logic operations:
+Save this cell as `zero_flag.syl`. The comparison uses the current input. The output reflects the comparison saved at a clock edge, with optional inversion.
 
 ```syl
-signal a: Bit := x and y    // AND
-signal b: Bit := x or y     // OR
-signal c: Bit := x xor y    // XOR
-signal d: Bit := not x      // NOT
-signal e: Bit := x eq y     // Equality
-```
-
-Note that `and`, `or`, `not`, `xor`, and `eq` are hardware logic operators, corresponding to `&`, `|`, `~`, `^`, and `==` in SystemVerilog.
-
-### Bit vs. Bool
-
-`Bit` is a hardware signal. `Bool` is a compile-time boolean value. They cannot be mixed:
-
-```syl
-signal s: Bit := 1           // OK: Bit literals are 0 or 1
-
-const c: Bool = true         // OK: Bool literals are true or false
-# signal t: Bit := true     // Error: Bool cannot be assigned to Bit
-```
-
-Bit literals are written `0` or `1`. Bool literals are written `true` or `false`.
-
-## Nat
-
-`Nat` represents a non-negative integer. It is used exclusively at compile time and generates no hardware.
-
-```syl
-const WIDTH: Nat = 8
-const DEPTH: Nat = 16
-```
-
-### When to Use Nat
-
-`Nat` is used in the following contexts:
-
-**Generic parameters.** Width parameters on modules or types must be `Nat`:
-
-```syl
-cell Counter<W: Nat>(
-    count: out UInt<W>
-) { }
-```
-
-**Array sizes.** Array lengths must be `Nat`:
-
-```syl
-signal arr: [4] UInt<8>
-```
-
-**Compile-time arithmetic.** `Nat` participates in compile-time calculations:
-
-```syl
-const WORDS: Nat = 4
-const WIDTH: Nat = 8
-const TOTAL: Nat = WORDS * WIDTH
-```
-
-### Nat Operations
-
-`Nat` supports the following compile-time operations:
-
-```syl
-const a: Nat = 10 + 20       // Addition
-const b: Nat = 30 - 15       // Subtraction (result must not be negative)
-const c: Nat = 4 * 8         // Multiplication
-const d: Nat = 16 / 4        // Division
-const e: Nat = 17 % 4        // Modulo
-const f: Nat = 1 << 4        // Left shift
-```
-
-`Nat` operations execute at compile time and emit no hardware. Their results determine type widths and array dimensions.
-
-## Bool
-
-`Bool` represents a compile-time truth value (`true` or `false`). It is used only at compile time and generates no hardware.
-
-```syl
-const debug: Bool = true
-```
-
-### When to Use Bool
-
-**Compile-time conditionals.** `if` conditions must be `Bool`:
-
-```syl
-const ENABLE_DEBUG: Bool = true
-
-cell Top(y: out UInt<8>) {
-    if ENABLE_DEBUG {
-        y := debug_value
+cell ZeroFlag<W: nat = 4, INVERT: bool = false>(
+    clk: in Clock,
+    rst: in Reset,
+    word: in UInt<W>,
+) -> flag: Bit {
+    reg matched: Bit reset(rst, 0)
+    next matched := word eq 0
+    if INVERT {
+        flag := not matched
     } else {
-        y := normal_value
+        flag := matched
     }
 }
 ```
 
-If `ENABLE_DEBUG` is `true`, the compiler keeps the `debug_value` branch; if `false`, it keeps `normal_value`.
+The parameter list `<W: nat = 4, INVERT: bool = false>` gives the cell two defaults. The input `word: in UInt<W>` is four bits wide by default. With `INVERT` set to `false`, `if INVERT` selects the branch `flag := matched`. With `true`, it selects `flag := not matched`. Both configurations have the same data and control ports. There is no input port for changing `INVERT` during a run.
 
-**Compile-time assertions.** Conditions can be checked at compile time:
+The single clock input `clk` supplies the rising edge for the register. In `reg matched: Bit reset(rst, 0)`, the reset is active high and synchronous. When `rst` is high on a rising edge, the register takes `0`. With reset low, `next matched := word eq 0` stores the one-bit comparison result. The word can change between edges while the stored result holds steady.
 
-```syl
-const W: Nat = 4
-const VALID: Bool = W > 0    // Compile-time check that W > 0
+The reset value belongs to the register. The optional inversion applies to its output, including the value seen just after a reset edge. This gives a useful way to check the location of the inverter.
+
+| Sampled inputs | Stored `matched` | `flag` with `INVERT=false` | `flag` with `INVERT=true` |
+| --- | --- | --- | --- |
+| Reset asserted, any word | 0 | 0 | 1 |
+| Reset inactive, word equals zero | 1 | 1 | 0 |
+| Reset inactive, word equals three | 0 | 0 | 1 |
+
+Run the check command below in that same directory.
+
+```bash
+sylc check zero_flag.syl
 ```
 
-### Bool Operations
+`sylc check zero_flag.syl` exits with status `0` and prints nothing. This checks the source without applying any input sequence. To try the first two rows, run `sylc sim zero_flag.syl --top ZeroFlag --cycles 2`. Automatic simulation drives the word to zero and asserts reset for the first cycle. After the second cycle the summary reads `flag=1`. Add `--param INVERT=true` and the final result becomes `flag=0`. Use `--cycles 1` to see the result immediately after reset.
 
-`Bool` supports the following compile-time logic operations:
+For the SystemVerilog representation, run `sylc emit zero_flag.syl --top ZeroFlag`. The generated module retains `W` and `INVERT` as parameters, and a `generate` block contains the two alternatives. A downstream tool can resolve these choices when it elaborates a particular instance.
+
+## Core Type Boundaries
+
+The six types below describe the ports, state and configuration of `ZeroFlag`. The last two are also useful for declaring constants.
+
+| Type | Spelling | Layer | Role in `ZeroFlag` |
+| --- | --- | --- | --- |
+| `Bit` | Uppercase initial | Hardware | A single bit of state or the result of a comparison |
+| `Clock` | Uppercase initial | Hardware | Clock port driving synchronous register updates |
+| `Reset` | Uppercase initial | Hardware | Synchronous reset port bound via `reset(rst, 0)` |
+| `UInt<W>` | Uppercase initial | Hardware | Unsigned `W`-bit hardware word port |
+| `nat` | Lowercase | Compile time | Non-negative integer controlling widths such as `W` |
+| `bool` | Lowercase | Compile time | Compile-time truth value (`true` or `false`) controlling `if` |
+
+Several details matter when you adapt these declarations.
+
+**Literals and operators.** Use `0` and `1` for known values of a `Bit`. Four-state simulation can also show an unknown or high-impedance bit. A comparison such as `word eq 0` yields a `Bit`. The width of `not` depends on its operand. Here `not matched` inverts one bit, while `not word` would invert all `W` bits. The latter cannot drive this one-bit output directly.
+
+**Widths.** A `nat` can be zero, but this word needs a positive width. Run `sylc inspect zero_flag.syl --top ZeroFlag --param W=8 --signal ZeroFlag.word` to see an eight-bit input feeding a one-bit register. Trying `sylc sim zero_flag.syl --top ZeroFlag --param W=0` instead produces `E_SIM` when the simulator constructs the design. A check of the generic source cannot establish that every parameter choice will work.
+
+**Timing.** `Clock` identifies a clock and `Reset` identifies a reset. Each has a distinct role even though both connections are one bit wide. In `reset(rst, 0)`, the second argument gives the register's reset value. The comparison in `word eq 0` uses a zero interpreted in the context of the word.
+
+**Spelling.** In this file, replacing `nat` with `Nat` or `bool` with `Bool` produces `E_MIDDLE_UNKNOWN_TYPE`. Correct the spelling before investigating any further errors that depend on that parameter.
+
+## Diagnosing a Boundary Error with `BadFlag`
+
+To observe how the compiler enforces the boundary between `bool` and `Bit`, save the independent failing example below as `bad_flag.syl` in your working directory.
 
 ```syl
-const a: Bool = true and false    // Logical AND (short-circuiting)
-const b: Bool = true or false     // Logical OR (short-circuiting)
-const c: Bool = not true          // Logical NOT
-const d: Bool = (4 > 2)           // Comparison
-const e: Bool = (8 == 8)          // Equality
-```
-
-When `and`, `or`, and `not` are applied to `Bool`, they are compile-time logical operators (like `&&`, `||`, `!`). The same keywords on `Bit` are hardware operators; the compiler distinguishes them by context.
-
-## Type Conversion Rules
-
-Implicit conversion between the three basic types is not allowed:
-
-```syl
-# const n: Nat = true     // Error: Bool cannot convert to Nat
-# signal b: Bit = 5       // Error: Nat cannot convert to Bit (5 is not 0 or 1)
-```
-
-When conversion is needed, use a compile-time `fn`:
-
-```syl
-fn bool_to_nat(b: Bool) -> Nat {
-    if b { return 1 } else { return 0 }
+cell BadFlag() -> flag: Bit {
+    flag := true
 }
-
-const result: Nat = bool_to_nat(true)
 ```
 
-## Clock and Reset
+Run this command separately. A nonzero exit status is expected.
 
-In addition to `Bit`, `Nat`, and `Bool`, two closely related primitive types are `Clock<D>` and `Reset<D>`:
-
-**`Clock<D>`.** A clock signal. `D` is a `Domain` type parameter that distinguishes clock domains.
-
-```syl
-cell Top<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-) { }
+```bash
+sylc check bad_flag.syl
 ```
 
-Clock signals connect to `reg` clock inputs. The compiler verifies that a register's clock matches the module's clock domain.
+The compiler exits with status `1`. Both errors point at `true` in `bad_flag.syl:2:13`. The first code, `E_MIDDLE_BOOL_IN_HARDWARE_VALUE`, says the expression uses a compile-time value in a hardware position. The second, `E_MIDDLE_TYPE_MISMATCH`, specifies `expected Bit, got bool`.
 
-**`Reset<D>`.** A reset signal (with optional sync/async and polarity parameters). Its `D` must also match the clock domain.
+Decide what the output should represent. If it should always be high, use a hardware constant. If a configuration should decide whether the output is high or low, use a `bool` parameter in an elaboration `if` and assign a `Bit` in each branch.
 
-**`Domain`.** A clock domain identifier. `Domain` is a type parameter used to bind clocks, resets, and registers to the same domain. Clocks and resets from different domains cannot be mixed.
+For the constant output, change line 2 to `flag := 1` and rerun `sylc check bad_flag.syl`. The command now exits with status `0` without printing anything. One edit addressed both diagnostics.
 
-## Common Errors
+## Practical Exercises
 
-### Confusing Bit and Bool
+Use the same file to see which parts of a diagnostic change with the expression. Keep the four spaces before the assignment to reproduce the column numbers.
 
-```syl
-# signal s: Bit := true    // Error
-# if s { }                  // Error: if condition requires Bool, not Bit
-```
+### Check Both Boolean Literals in Hardware Context
 
-`Bit` is a hardware signal; `Bool` is a compile-time value. Using `Bit` in a compile-time `if` is an error. For hardware conditional selection, use `select`.
+Change the assignment to `flag := false` and run `sylc check bad_flag.syl`. The same two codes point to `bad_flag.syl:2:13`. The underline now covers five characters. If the output should be low, change the assignment to `flag := 0`. The check succeeds.
 
-### Using Nat at Runtime
+### Inspect Structured Diagnostics in JSON
 
-```syl
-# signal s: Nat := 5       // Error: Nat cannot be used for hardware
-```
+Restore `flag := true`. Run `sylc --diagnostics-format json check bad_flag.syl`. The command exits with status `1` and writes one JSON document to stderr. Each item in `diagnostics` has a `code` and, in this example, a `location`. Both locations have `start_line` 2, `start_column` 13 and `end_column` 17. The end is exclusive.
 
-`Nat` exists only at compile time. Use `UInt<W>` for hardware signals.
+Lines and columns start at one. Columns count Unicode scalar values. Byte offsets start at zero and refer to the UTF-8 source. With the file exactly as shown and LF line endings, `byte_start` is 42 and `byte_end` is 46. The four bytes in that range spell `true`. Changing the indentation or line endings may change offsets.
 
-### Literal Ambiguity
+Replace `true` with `1` and repeat the JSON command. It exits with status `0` and writes `{"schema_version":1,"diagnostics":[]}` to stderr.
 
-`0` and `1` can be either `Bit` or `Nat` literals; the compiler infers the type from context:
+## Debugging Strategy for Basic Type Errors
 
-```syl
-signal b: Bit := 0          // 0 is a Bit literal
-const n: Nat = 0            // 0 is a Nat literal
-```
+Group errors by file and source range. Read the declared destination type and then identify the type of the expression at the marked location. A comparison can be valid in a hardware assignment and still be invalid as an elaboration condition.
 
-## Next
+For example, change `if INVERT` to `if matched` in a copy of `zero_flag.syl`. The checker reports `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`. The register can change while the circuit runs, so use a hardware selection for a choice controlled by its value. Restore the parameter condition for the original design.
 
-After basic types, see [Numeric Word Types](/docs/reference/numeric-word-types) for `UInt<W>`.
+For an offline explanation, try `sylc explain E_MIDDLE_BOOL_IN_HARDWARE_VALUE --json`. The result on stdout includes a suggestion and an example edit. Find other supported codes in `diagnostics.explainable_codes` from `sylc capabilities --json`.
+
+## Next Steps
+
+Continue to [Numeric Word Types](/docs/reference/numeric-word-types) for `UInt<W>` representation, width rules, extension, and truncation, or read [Bool vs Bit](/docs/how-to/bool-vs-bit) to choose between compile-time `bool` elaboration and combinational `Bit` hardware logic.

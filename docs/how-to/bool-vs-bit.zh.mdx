@@ -1,133 +1,107 @@
 ---
-title: Bool 与 Bit
-description: 理解 Syl 中编译期布尔值和硬件电平的区别。
+title: 如何选择 bool 与 Bit
+description: 在 Syl 中区分编译期 bool 展开分支与硬件 Bit 多路选择器的实用指南。
 ---
 
-# Bool 与 Bit
+# 如何选择 `bool` 与 `Bit`
 
-Syl 中有两个相似的名称：`Bool` 和 `Bit`。它们经常被混淆。本文说明两者的区别和使用场景。
+一个选择应该在什么时候生效？下例中，一项配置决定单元是否将输出取反，另一个输入则在电路运行时从两个四位字中选出一个。改变前者需要调整单元配置，改变后者只需给输入施加新的信号值。
 
----
+配置选择使用 `bool` 参数和 `if`。信号选择使用 `Bit` 端口和 `select priority`。本指南使用提交 `4efc96d` 对应的 `sylc`，通过仿真结果、生成的 SystemVerilog 和编译器诊断说明两种选择的区别。
 
-## Bool
+## 在同一设计中复现两种机制
 
-`Bool` 是编译期布尔值。它有两个值：`true` 和 `false`。
-
-```syl
-const debug: Bool = true
-const is_valid: Bool = (W > 0)
-```
-
-**使用场景：**
-
-- 编译期 `if` 条件
-- 编译期断言
-- `fn` 函数的参数和返回值
-
-**运算：**
+将 `sylc` 加入 `PATH`，在空目录下把以下两个单元保存为 `choice.syl`。先读 `Pick`，再看 `Demo` 如何连接它的两个实例。
 
 ```syl
-const a: Bool = true and false
-const b: Bool = true or false
-const c: Bool = not true
-const d: Bool = (8 > 4)
-```
-
-`Bool` 的运算在编译期执行，不生成硬件。
-
-## Bit
-
-`Bit` 是硬件信号的电平值。它有两个值：`0` 和 `1`。
-
-```syl
-signal valid: Bit := 1
-signal ready: Bit
-```
-
-**使用场景：**
-
-- 模块端口
-- 信号声明
-- 寄存器
-
-**运算：**
-
-```syl
-signal a: Bit := x and y
-signal b: Bit := x or y
-signal c: Bit := x xor y
-signal d: Bit := not x
-```
-
-`Bit` 的运算生成硬件逻辑门。
-
-## 关键区别
-
-| 特性 | Bool | Bit |
-|------|------|-----|
-| 执行阶段 | 编译期 | 硬件期 |
-| 值 | true / false | 0 / 1 |
-| 生成硬件 | 否 | 是 |
-| 适用声明 | const, fn | signal, reg, port |
-| 运算符 | and, or, not | and, or, not |
-
-虽然运算符写法相同（`and`、`or`、`not`），但编译器根据操作数类型选择正确的运算。
-
-## 常见错误
-
-### Bool 赋值给 Bit
-
-```syl
-# signal s: Bit := true  // 错误
-signal s: Bit := 1        // 正确
-```
-
-### Bit 赋值给 Bool
-
-```syl
-# const c: Bool = some_signal  // 错误：Bit 不能赋值给 Bool
-```
-
-### Bool 在硬件中使用
-
-```syl
-# signal result: Bit := a and debug_flag  // 错误：debug_flag 是 Bool
-```
-
-## 转换
-
-Syl 没有提供 `Bool` 和 `Bit` 之间的隐式转换。需要转换时使用 `fn`：
-
-```syl
-fn bool_to_bit(b: Bool) -> Bit {
-    if b { return 1 } else { return 0 }
+cell Pick<FLIP: bool = false>(sel: in Bit) -> y: UInt<4> {
+    signal data: UInt<4> := select priority { sel => 9, default => 2, }
+    if FLIP { y := not data } else { y := data }
 }
 
-const enable_debug: Bool = true
-signal debug_en: Bit := bool_to_bit(enable_debug)
+cell Demo<FLIP: bool = false>(low: out UInt<4>, high: out UInt<4>) {
+    let a = place Pick<FLIP>(sel: 0)
+    let b = place Pick<FLIP>(sel: 1)
+    low := a
+    high := b
+}
 ```
 
-## 为什么会混淆
+使用下面三条命令检查源码并仿真两种参数配置。第一次仿真使用默认参数，第二次覆盖 `FLIP`。
 
-Bool 和 Bit 的混淆很常见，因为两种值在概念上有对应关系：`true` 对应 `1`，`false` 对应 `0`。在 Verilog 中，这两者没有区别。`reg` 既可以存 `true`/`false` 也可以存 `0`/`1`。
+```bash
+sylc check choice.syl
+sylc sim choice.syl --top Demo
+sylc sim choice.syl --top Demo --param FLIP=true
+```
 
-Syl 区分两者是为了让编译器能够判断：如果一段代码操作 `Bool`，它应该在展开期执行；如果操作 `Bit`，它应该生成硬件。这种设计让编译器可以在不运行仿真的情况下发现类型错误。在大型项目中，这种区分减少了调试时间。
+三条命令都以状态码 `0` 退出。检查命令无输出。每次仿真先打印 `Demo cycles=0`，然后打印两行输出。电路没有寄存器或时钟，无需时钟脉冲即可求得稳定的输出。
 
-## 在实际代码中识别
+| 配置 | 实例 `a` 的输出 | 实例 `b` 的输出 |
+| --- | --- | --- |
+| 默认值 | `low=0010` | `high=1001` |
+| `--param FLIP=true` | `low=1101` | `high=0110` |
 
-阅读 Syl 代码时，可以通过以下方式快速区分 `Bool` 和 `Bit`：
+每个 `place` 创建一个 `Pick<FLIP>` 实例。第一个实例连接 `sel: 0`，驱动 `low`。第二个实例连接 `sel: 1`，驱动 `high`。两个实例收到相同的参数。横向比较两列可以看出输入的作用，纵向比较两行可以看出参数的作用。
 
-- `const` 声明中的值通常是 `Bool` 或 `Nat`
-- `signal` 或 `reg` 声明中的值通常是 `Bit` 或 `UInt<W>`
-- `fn` 的返回值类型是 `Bool` 或 `Nat`
-- `map` 的返回值类型是 `Bit` 或 `UInt<W>`
-- 编译期 `if` 的条件是 `Bool`，硬件期 `select` 的条件是 `Bit`
+## 使用 `bool` 控制静态展开
 
-## 设计原则
+两个单元都声明了 `FLIP: bool = false`。展开具体实例时会确定这个参数的值。在 `Pick` 中，语句 `if FLIP { y := not data } else { y := data }` 决定用哪条赋值驱动输出。默认值 `false` 选择 `y := data`，因此表中第一行原样输出选中的字。
 
-Syl 区分 `Bool` 和 `Bit` 是为了明确计算阶段：
+给 `sylc sim` 传入 `--param FLIP=true`，会在仿真开始前选择 `y := not data`。这里 `not` 对四位数据逐位取反。`0010` 变成 `1101`（无符号数 13），`1001` 变成 `0110`（无符号数 6）。结果的类型仍为 `UInt<4>`。可以把每个结果与原值相加来核对。两组的和都是 15，即四位无符号数的最大值。
 
-- 编译期的条件选择使用 `Bool`，不生成硬件
-- 硬件的条件选择使用 `select` 或 `match`，生成组合逻辑
+请使用布尔值的准确拼写 `true` 和 `false`。例如，运行 `sylc sim choice.syl --top Demo --param FLIP=1` 时，数字参数与 `Demo.FLIP` 所需的类型不符，命令会以状态码 `1` 退出并报告 `E_SIM`。
 
-如果两者混用，编译器无法确定一段代码应该在展开期执行还是生成硬件。
+## 使用 `Bit` 构建组合硬件
+
+在 `Pick` 中，端口 `sel: in Bit` 承载一位信号。表达式 `select priority { sel => 9, default => 2, }` 描述组合逻辑。输入为确定的高电平时，第一个分支选择 9（`1001`）。输入为确定的低电平时，默认分支选择 2（`0010`）。两个数字字面量都从 `data` 的声明获得四位宽的上下文。
+
+同一个 `Pick` 实例可以响应输入变化。在 `Demo` 中，每个实例的选择输入都接到常量，综合工具可以化简相应的逻辑。要观察单个实例如何响应输入变化，请选择 `Pick` 作为仿真顶层。
+
+| 维度 | `bool` | `Bit` |
+| --- | --- | --- |
+| 精确拼写 | 小写 `bool` | 区分大小写 `Bit` |
+| 本例中的已知值 | `false`、`true` | `0`、`1` |
+| 分支语句 | 静态 `if` 与 `else` | `select priority` |
+| 在 `choice.syl` 中的作用 | 泛型参数 `FLIP` | 输入端口 `sel` |
+| 仿真控制方式 | `--param FLIP=true` | 驱动 `Pick` 上的 `sel` |
+
+## 复现并修复展开类型错误
+
+如果把端口直接放到静态条件中会怎样？将下面的示例单独保存为 `wrong.syl`，保留可以正常运行的 `choice.syl` 作对照。
+
+```syl
+cell Wrong(sel: in Bit) -> y: Bit {
+    if sel { y := 1 } else { y := 0 }
+}
+```
+
+单独运行下面的检查，预期结果是失败。
+
+```bash
+sylc check wrong.syl
+```
+
+命令以状态码 `1` 退出，报告 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`，消息为 `elaboration if requires bool condition`。编译器在 `wrong.syl:2:8` 标出了 `sel`。即使所有实例都将这个端口接到常量，端口声明仍然赋予它硬件类型 `Bit`。这里的 `if` 条件必须具有 `bool` 类型。
+
+若要在电路运行时选择输出，将第 2 行替换为 `y := select priority { sel => 1, default => 0, }`。对于两个已知的选择值，输出都等于输入。若设计意图是直连，可以写成 `y := sel`。在四态仿真中，两种写法对高阻态输入的响应有所不同，下面的练习会展示这一点。
+
+## 实践练习
+
+**检查默认值，再改变输入。** 运行 `sylc sim choice.syl --top Demo --param FLIP=false`，结果与表中默认配置一致。要切换一个实例的选择输入，请将 `[{"drive":{"sel":0},"expect":{"y":2}},{"drive":{"sel":1},"expect":{"y":9}}]` 保存为 `pick.json`，运行 `sylc sim choice.syl --top Pick --stimulus pick.json`。命令检查两个值，打印最终的 `y=1001`。若加上 `--param FLIP=true`，请按顺序把两个预期值改为 13 和 6。最终值变成 `y=0110`。针对 `sel` 的激励应当施加到 `Pick`，因为 `Demo` 只对外提供输出端口。
+
+**比较两种修复方法。** 在 `wrong.syl` 中依次尝试选择表达式和直连。每次都运行 `sylc check wrong.syl` 和 `sylc sim wrong.syl --top Wrong`。两条命令都能成功。检查命令无输出，仿真器依次打印 `Wrong cycles=0` 和 `y=0`。自动仿真将这个输入置为低电平。要检查两个已知值，将 `[{"drive":{"sel":0},"expect":{"y":0}},{"drive":{"sel":1},"expect":{"y":1}}]` 保存为 `select.json`，运行 `sylc sim wrong.syl --top Wrong --stimulus select.json`。两种修复都能通过，最终输出均为 `y=1`。
+
+接着将 `[{"drive":{"sel":"z"}}]` 写入 `probe.json`，分别对两种修复运行 `sylc sim wrong.syl --top Wrong --stimulus probe.json`。直连保留高阻态，打印 `y=z`。选择表达式的条件不确定，两个分支结果不同，因此打印 `y=x`。加上 `--fail-on-x` 后，两种输出都会使仿真失败。请根据接口需要选择合适的行为。
+
+**阅读生成的 RTL。** 运行 `sylc emit choice.syl --top Demo`。在输出的 `Pick` 模块中查找参数 `FLIP`、包含 `if (FLIP)` 的 `generate` 块，以及信号表达式 `sel ? 9 : 2`。在 `Demo` 中，两个实例都通过 `.FLIP(FLIP)` 转发同一个参数，各自的选择输入连接则不同。因此生成的 RTL 可以把是否取反的选择留给下游展开，而每次仿真都使用一组固定配置。
+
+## 调试策略
+
+遇到 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` 时，从标出的条件追溯到声明处。选择对每个实例都固定吗，还是可以由信号改变？固定选择可以来自 `bool` 参数或常量，动态控制则适合用 `Bit` 端口或信号。还要检查接收方的类型。这里 `sel` 决定选哪个值，`data` 决定该值的位宽。
+
+使用最初会失败的单元时，`sylc check wrong.syl --diagnostics-format json` 会把 JSON 报告写到标准错误流。`diagnostics` 第一项的 `location` 在第 2 行，从第 8 列开始，到第 11 列之前结束。运行 `sylc explain E_MIDDLE_ELAB_IF_REQUIRES_BOOL` 可查看另一个带独立数据输入的示例。其他可解释的诊断码可用 `sylc capabilities --json` 查询。
+
+## 相关指南
+
+阅读[数值字类型](/zh/docs/reference/numeric-word-types)了解 `UInt<4>` 等定宽数值字在重解释、扩展与截断下的行为，并阅读[原生仿真](/zh/docs/how-to/native-simulation)了解激励文件、波形输出与更多 `sylc sim` 选项。

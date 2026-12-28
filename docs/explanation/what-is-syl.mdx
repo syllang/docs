@@ -1,185 +1,108 @@
 ---
 title: What is Syl
-description: Meet Syl — a standalone hardware description language with native hardware semantics, independent of any host language.
+description: Learn what Syl is, how clocked digital hardware works in one small cell, and how to check, simulate, and trace it locally.
 ---
 
 # What is Syl
 
-Syl is a hardware description language (HDL) for digital circuit design. You use Syl to describe registers, combinational logic, pipelines, and interface connections. The Syl compiler translates your design into synthesizable SystemVerilog (supporting both single-file output and multi-file module bundles with `filelist.f`) for downstream synthesis and verification tools.
+## The Engineering Problem
 
-Syl is a standalone hardware description language designed from first principles, differing fundamentally from traditional HDLs and embedded DSLs.
+Syl is an open-source hardware description language for digital circuits. You describe the connections between blocks and the rules for updating their state. The compiler checks the design, and can emit SystemVerilog for use with other hardware tools. You can also simulate a Syl design directly and follow a signal through its recorded waveform.
 
----
+Consider a register with a data input and a reset input. What should the output be if both inputs are high at the next rising clock edge? A type checker can detect a width mismatch or conflicting drivers. To check that reset takes priority as intended, drive both inputs high and test the resulting output. On this page you will do both checks with a single register.
 
-## Two Paths in Existing HDLs
+The examples use `sylc` from revision `4efc96d`. With that executable on your search path, you can run the checks, simulation and waveform queries below in an empty directory. These commands need no project manifest or external hardware tools.
 
-Hardware description languages today follow two main paths.
+## Purpose of an HDL and Synthesizable Design
 
-**Traditional HDLs: Verilog / VHDL.** These languages describe hardware structure directly, but their type systems are weak. Connecting an 8-bit signal to a 16-bit port produces no compiler error; driving the same signal from two assignments produces no compiler error either. Bugs surface only during simulation.
+A hardware description language (HDL) lets you describe parts of a circuit that operate concurrently. Combinational logic responds to its inputs, which can change between clock edges. In physical hardware the result takes time to propagate. A register like the one below samples on a rising clock edge and holds the captured value between rising edges. This way of describing registers and the logic between them is called register-transfer level (RTL) design.
 
-**Embedded DSLs: Chisel / SpinalHDL.** These languages are embedded inside Scala and leverage Scala's type system for compile-time checks. Scala's type checker catches some width and port errors, while the FIRRTL backend (Chisel) or Scala runtime (SpinalHDL) performs further hardware rule checks.
+Suppose two such registers share a clock and the second samples the output of the first. At each rising edge the second captures the value the first held just before the edge. Their order in the source file does not change the sampling order. In a real implementation, the data also has to meet the receiving register's timing requirements. A functional simulation helps check the sampled values. Timing analysis checks the physical paths.
 
-Both paths stem from the same historical reason: the hardware industry lacked a standalone language that combined a strong type system with native hardware semantics.
+Syl describes a block with a `cell`. Its ports form the block's interface, `reg` declares state, `next` specifies the next value, and `:=` connects a driver to its destination. For a synthesizable cell, a synthesis tool can map the emitted RTL to logic and storage on a target device. It can also simplify constant expressions and remove unused logic, so a source declaration alone tells you little about resource use.
 
-Syl takes a third path: **a standalone, type-safe language with native hardware semantics.**
+## Reproducing One Small Clocked Design
 
-## Syl vs Embedded DSLs
-
-"Embedded in Scala" is not an implementation detail—it dictates every layer of the developer experience.
-
-| Dimension | Chisel / SpinalHDL | Syl |
-|------|-------------------|-----|
-| **Host dependency** | Requires Scala toolchain (sbt, JVM) and Scala version management | `sylc input.syl`, a single statically linked binary |
-| **Error message path** | Scala type error → FIRRTL pass → hardware semantic error, across three translation layers | Compiler reports directly in Syl terminology in one step |
-| **Elaboration model** | Executed on Scala runtime, allowing arbitrary Scala code (including side effects) | `fn` / `const` compile-time evaluation: pure functions, zero side effects |
-| **Learning curve** | Learn Scala first, then learn the hardware library's idioms | Learn a single language designed specifically for hardware |
-| **Clock domain semantics** | Clocks are ordinary wires; cross-domain connections have no language-level checks | `Clock<D>` / `Reset<D>` are type parameters; cross-domain connections and reset polarity mismatches are rejected at compile time |
-| **Hierarchy control** | `Component` (SpinalHDL) or `Module` (Chisel), with no dedicated syntax for inlining | `cell` (independent hierarchy by default), `inplace` marks inline expansion decided at instantiation |
-| **Interface direction** | `Flipped` / `IMasterSlave` configured via runtime method calls | `view source / sink` declared at the syntax level and fixed at compile time |
-
-The core takeaway of this table is: **every advantage of an embedded DSL (reusing the host language's power) comes with a corresponding cost (the host language leaks into hardware semantics).** Syl refuses that package deal.
-
-## What Problems Syl Solves
-
-### New Problems Introduced by Embedded DSLs
-
-Chisel and SpinalHDL solved the type-safety gap of traditional HDLs, but they introduced a different class of problems.
-
-**Host language leakage.** When you write `RegInit(0.U(8.W))` in Chisel, the line passes Scala's type checker, but the real question is: "What hardware semantics does the Scala expression `0.U(8.W)` generate?" When something goes wrong, the error passes through the Scala compiler, then through FIRRTL passes, before finally reaching your code. Multiple translation layers mean multiple layers of noise.
-
-**Unpredictable elaboration.** Because elaboration runs on the Scala runtime, it can execute arbitrary code—file I/O, network requests, mutable state. This means the same Chisel module instantiated in different contexts can produce different hardware. Debugging requires understanding both the Scala execution path and the hardware generation logic.
-
-**Toolchain startup cost.** Setting up a Chisel project requires installing sbt, a JVM, the right Scala version, and configuring `build.sbt`. Going from `git clone` to seeing your first error often takes 10–30 minutes. With Syl, going from downloading the compiler to compiling your first file takes seconds.
-
-### Syl's Solution: Put Hardware Semantics in the Language
-
-What Syl does not do: it does not use Scala as a metalanguage to generate code.
-
-What Syl does: it designs a language where **the compiler understands what a hardware module, a clock, a reset, and a valid-ready handshake are from the very beginning**.
-
-This means:
+Start in an empty working directory. Save the single-bit register cell below as `capture.syl`.
 
 ```syl
-cell AddOne(x: in UInt<8>, y: out UInt<8>) {
-    y := x + 1
+cell Capture(clk: in Clock, rst: in Reset, d: in Bit) -> q: Bit {
+    reg held: Bit reset(rst, 0)
+    next held := d
+    q := held
 }
 ```
 
-When the compiler reports an error, it says:
-- `expected 'UInt<8>', found 'UInt<16>'` — the error directly gives the expected and actual types, with no irrelevant stack trace
-- `multiple drivers for signal 'y'` — reported directly during hardware semantic analysis
-- `port 'b' not connected in instance 'inst'` — the compiler knows what a "port connection" is without external tools
+`Capture` takes three inputs. The clock `clk` has type `Clock`, the active-high synchronous reset `rst` has type `Reset`, and the data input `d` has type `Bit`. The return port `q` is also a `Bit`. On each rising edge of `clk`, the declaration `reg held: Bit reset(rst, 0)` gives the register a reset value of `0` if `rst` is high. Otherwise, `next held := d` makes it capture `d`. The connection `q := held` continuously exposes the stored bit. Changing `d` between rising edges leaves `q` unchanged.
 
-Every error speaks directly in hardware terms.
+Save this stimulus array as `capture.json` in the same directory. In each of these four steps the simulator applies `drive`, pulses the clock listed in `clocks` high and then low, and checks `expect` against the settled output at the end of the step.
 
-## What Syl Is Not
-
-**Syl is not a synthesis tool.** The Syl compiler outputs SystemVerilog; you use standard synthesis tools (such as Yosys or Design Compiler) to convert SV into a netlist.
-
-**Syl is not a verification framework.** Syl performs static checks, but does not provide formal verification or a simulation environment. Verification still uses existing SV simulation flows (such as Verilator).
-
-**Syl is not general-purpose.** Syl is designed exclusively for digital hardware, not analog circuits, mixed-signal, or software programming.
-
-**Syl is not a drop-in replacement for Chisel/SpinalHDL.** Syl is a different design choice: if you accept the cost of a standalone language (learning new syntax, a growing ecosystem), you get more direct error messages, side-effect-free compile-time evaluation, and a zero-host-dependency compiler.
-
-## Syl vs Verilog
-
-| Feature | Verilog | Syl |
-|------|---------|-----|
-| Port connections | No type or width checks | Checked at compile time |
-| Multiple driver detection | Not checked | Compile-time error |
-| Width inference | Partial | Explicit declaration or inference |
-| Generic parameters | `parameter` string/value substitution | Type-safe generics |
-
-The difference between Syl and Verilog is the difference between traditional HDLs and type-safe HDLs—Chisel/SpinalHDL also provide this. The difference between Syl and embedded DSLs is what makes Syl unique.
-
-## Current Capabilities and Engineering Status
-
-Syl uses Salsa to reuse analysis results across edits within a session. It can emit single-file or split SystemVerilog with a file list and source locations. Try [the counter and skid-buffer examples](/docs/how-to/examples) to follow a value from a clocked register into the emitted design. See the [standard library index](/docs/how-to/standard-library) for the modules included in this checkout.
-
-Syl is well suited for: small-to-medium digital system designs, protocol and datapath prototyping, education, and research on static analyzability.
-
-## More Examples
-
-### Module with Generic Parameters
-
-```syl
-cell Counter<W: Nat>(
-    enable: in Bit,
-    load: in UInt<W>,
-    count: out UInt<W>,
-) {
-    reg value: UInt<W>
-    signal next_value: UInt<W> :=
-        select {
-            enable => value + 1,
-            default => value,
-        }
-    next value := next_value
-    count := value
-}
+```json
+[
+  {"drive":{"rst":1,"d":1},"clocks":["clk"],"expect":{"q":0}},
+  {"drive":{"rst":0,"d":1},"clocks":["clk"],"expect":{"q":1}},
+  {"drive":{"d":0},"clocks":["clk"],"expect":{"q":0}},
+  {"drive":{"d":1},"clocks":["clk"],"expect":{"q":1}}
+]
 ```
 
-`<W: Nat>` declares a type parameter `W` that must be a natural number. You specify the concrete value at instantiation:
+Read the array in order. An input omitted from a later `drive` keeps its previous value. In particular, `rst` stays low for the last two pulses. The first two pulses use identical data so that only the reset input changes.
 
-```syl
-let cnt8 = place Counter<8>(enable: en, count: cnt_val)
+| Pulse | `rst` | `d` | Expected `q` | Reason |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 1 | 0 | Reset overrides the data input. |
+| 2 | 0 | 1 | 1 | The register captures the high data bit. |
+| 3 | 0 | 0 | 0 | The next edge captures the low bit. |
+| 4 | 0 | 1 | 1 | The output returns high. |
+
+Run the three commands below in that directory to type-check `capture.syl`, simulate it with `capture.json`, and inspect the recorded waveform transitions.
+
+```bash
+sylc check capture.syl
+sylc sim capture.syl --top Capture --stimulus capture.json --fail-on-x --vcd capture.vcd
+sylc trace --vcd capture.vcd --signal Capture.q --changes
 ```
 
-### Using Interfaces and Views
+## Reading the Compiler, Simulator, and Trace Output
 
-Syl's `interface` groups related ports together. `view` defines the port directions seen from different perspectives:
+The first command, `sylc check capture.syl`, parses the source, resolves names, checks types and runs design-rule checks during elaboration. It exits with status `0` and prints nothing. The stimulus file plays no part in this check.
 
-```syl
-interface Stream<T> {
-    payload: T
-    valid: Bit
-    ready: Bit
+The second command selects `Capture` as the top cell, reads `capture.json` and writes a Value Change Dump (VCD) waveform to `capture.vcd`. The built-in four-state simulator represents zero, one, unknown (`X`) and high impedance (`Z`). Here `--fail-on-x` rejects `X` or `Z` on a top output at the end of any step. All four expectations match. The command exits with status `0` and prints `Capture cycles=4` and `q=1`. The last line gives the final value only.
 
-    view source {
-        out payload
-        out valid
-        in ready
-    }
+The third command reads the recorded waveform. It prints `capture.vcd  ticks 0..=11  sample #11` and `Capture.q = 1  (1 bits, code "s3")`, followed by `#0 x`, `#1 0`, `#4 1`, `#7 0` and `#10 1`. The first entry is the initial value. The other four mark changes. Use the path `Capture.q` to select the output. The short identifier `s3` belongs to this recording.
 
-    view sink {
-        in payload
-        in valid
-        out ready
-    }
-}
-```
+Why does `#0 x` appear in a passing run? At tick zero, reset is high but the register has yet to sample it. The first rising edge at tick 1 clears the register, and the clock returns low at tick 2. By the end of that step the output is known. In this recording, each pulse occupies three VCD ticks for the input drive, rising edge and falling edge. The `#` numbers identify ticks. The simulator reports four cycles separately.
 
-The sender's view is `source` (driving payload and valid, receiving ready). The receiver's view is `sink` (receiving payload and valid, driving ready).
+## Practical Exercises
 
-### Registers and Next-State Logic
+Keep a copy of the original `capture.json`. Rerun the full simulation command after each edit so the waveform reflects the new stimulus. Writing to `capture.vcd` again replaces the previous recording, even when an expectation fails.
 
-```syl
-cell ShiftRegister(clk: in Clock<D>, rst: in Reset<D>, data: in Bit, q: out Bit) {
-    reg r0: Bit reset(rst, 0)
-    reg r1: Bit reset(rst, 0)
-    reg r2: Bit reset(rst, 0)
+### Verify Reset Precedence
 
-    next r0 := data
-    next r1 := r0
-    next r2 := r1
-    q := r2
-}
-```
+In the first object, change only the expected value of `q` from `0` to `1`. The simulation exits with status `1` and reports `E_SIM` with `step 0, Capture.q: expected 1, observed 0`. Step indices start at zero. The location `capture.syl:1:58` identifies the output port, while the incorrect expectation is in the first JSON object. The trace now ends at tick 2. Restore the expected `0` and rerun the simulation before continuing.
 
-Three registers chained into a shift register. On each clock cycle, data shifts right by one bit.
+### Observe a Steady Output in the Trace
 
-## Getting Started
+In the third object change both the driven `d` and the expected `q` to `1`. Run the simulation and trace commands again. The summary still shows `Capture cycles=4` and `q=1`, but the trace now lists only `#0 x`, `#1 0` and `#4 1`. The last two rising edges capture the same high bit. Restore both values in the third object to `0` and regenerate the waveform.
 
-The Syl compiler is built in Rust. On a system with the Rust toolchain installed, clone the repository and run:
+For another check, insert `{"drive":{"d":0},"expect":{"q":1}}` between the second and third objects. This extra step changes the input without pulsing the clock. The output holds until the next edge. The run has five steps and four cycles, and the last two output changes move to ticks 8 and 11. Restore the original array when finished.
 
-```
-cargo build --release
-./target/release/sylc input.syl
-```
+## A Concrete Debugging Strategy
 
-The compiler accepts one or more `.syl` source files and writes SystemVerilog code to standard output or a specified output directory.
+Use the failure message to decide what to inspect next.
 
-Detailed installation and usage instructions are in the [CLI Reference](/docs/reference/cli).
+1. For a source error, run `sylc check capture.syl --diagnostics-format json`. The diagnostics go to stderr. For a code listed in `diagnostics.explainable_codes` by `sylc capabilities --json`, `sylc explain CODE` offers an example correction.
 
-If you have questions about using Syl or feedback on its design, please open an issue in the project repository.
+2. For an unexpected value, keep the stimulus up to and including the first failing step. Run `sylc inspect capture.syl --top Capture --signal Capture.q` to see the driver `Capture.held` and the register boundary.
+
+3. For a suspected sampling error, repeat `--signal` in the trace command to include `Capture.clk`, `Capture.rst`, `Capture.d` and `Capture.held`. Compare the data before the rising edge with the output after it.
+
+## Where Syl Fits and Current Boundaries
+
+Syl targets digital RTL design. The compiler and language server share an analysis engine for source diagnostics. In addition to the local checks above, `sylc emit` writes SystemVerilog as a single file or a set of modules. Inspect the example with `sylc emit capture.syl --top Capture` and look for `always @(posedge clk)` and the reset branch.
+
+Further checks use external tools. `sylc synth` invokes Yosys for synthesis. `sylc prove` and `sylc cover` use SymbiYosys and a solver to check assertions and search for reachable events. `sylc import-sv` uses Verilator to bind supported external modules. A passing run of this example establishes the four sampled results for the supplied inputs.
+
+## Next Steps
+
+Continue to [Basic Types](/docs/reference/basic-types) to learn how Syl separates hardware signals from compile-time parameters, explore [Native Simulation](/docs/how-to/native-simulation) for deeper stimulus workflows, or consult the [CLI Reference](/docs/reference/cli) for all `sylc` subcommands.

@@ -1,233 +1,97 @@
 ---
 title: 数值字类型
-description: UInt\<W\> 的声明、运算和宽度推断规则。
+description: Syl 中定宽无符号与有符号整数的位表示、重解释、扩展与截断参考。
 ---
 
 # 数值字类型
 
-Syl 的数值字类型 `UInt<W>` 表示 W 位无符号整数。位宽 W 在编译期确定，不生成额外的硬件逻辑来动态调整。
+四位模式 `1111` 表示什么值？按无符号数解读，结果是 15。按有符号补码解读，结果是 −1。把这个字扩展到八位时，区别就很明显了。要保留 15，需要在高位补四个零。要保留 −1，需要在高位补四个一。
 
----
+Syl 在类型中记录位宽和符号属性。`UInt<W>` 表示无符号字，`SInt<W>` 表示有符号补码字。位宽 `W` 是类型为 `nat` 的编译期自然数。转换可以改变解读方式或位宽，也可以用一系列操作依次改变两者。通过下面的例子，可以检查每一步保留了哪些位和哪些数值。命令使用提交 `4efc96d` 对应的 `sylc`。
 
-## 声明
+## 复现参考电路
 
-### 端口和信号
-
-```syl
-signal data: UInt<8>            // 8 位无符号信号
-signal addr: UInt<16>           // 16 位无符号信号
-signal result: UInt<32>         // 32 位无符号信号
-```
-
-位宽可以是编译期常量：
+将 `sylc` 加入 `PATH`，在空目录下把以下单元保存为 `words.syl`。单元引出四个结果，方便在一次仿真中比较各项转换。
 
 ```syl
-const W: Nat = 32
-signal value: UInt<W>           // 32 位无符号信号
-```
+const W: nat = 4
 
-也可以是泛型参数，由实例化时指定：
-
-```syl
-cell FIFO<W: Nat>(
-    data_in: in UInt<W>,
-    data_out: out UInt<W>,
-)
-
-// 实例化 8 位 FIFO
-let fifo8 = place FIFO<8>(data_in: din, data_out: dout)
-```
-
-### 字面量
-
-数值字面量的类型根据上下文推断：
-
-```syl
-signal a: UInt<8> := 42         // 42 被推断为 UInt<8>
-signal b: UInt<16> := 42        // 42 被推断为 UInt<16>
-```
-
-如果字面量超出目标类型的表示范围，编译器报错：
-
-```syl
-signal c: UInt<8> := 256        // 错误：256 超出 UInt<8> 范围（0-255）
-```
-
-## 运算
-
-### 算术运算
-
-```syl
-signal a: UInt<8> := x + y      // 加法
-signal b: UInt<8> := x - y      // 减法
-signal c: UInt<8> := x * y      // 乘法
-signal d: UInt<8> := x << 2     // 左移
-```
-
-减法在结果小于 0 时回绕。例如 `UInt<4>` 的 `0 - 1` 结果为 `15`。
-
-### 按位运算
-
-```syl
-signal a: UInt<8> := x and y    // 按位与
-signal b: UInt<8> := x or y     // 按位或
-signal c: UInt<8> := x xor y    // 按位异或
-signal d: UInt<8> := not x      // 按位取反
-```
-
-按位运算在两个操作数的对应位上逐位执行。如果两个操作数宽度不同，编译器报错。
-
-### 比较运算
-
-比较运算返回 `Bit`：
-
-```syl
-signal eq: Bit := x == y        // 相等
-signal ne: Bit := x != y        // 不相等
-signal lt: Bit := x < y         // 小于
-signal gt: Bit := x > y         // 大于
-signal le: Bit := x <= y        // 小于等于
-signal ge: Bit := x >= y        // 大于等于
-```
-
-## 宽度推断
-
-Syl 在编译期跟踪每个运算结果的位宽。
-
-### 二元运算的宽度
-
-两个操作数宽度相同时，结果宽度相同：
-
-```syl
-signal a: UInt<8> := x + y      // 结果也是 UInt<8>
-signal b: UInt<16> := p + q     // 结果也是 UInt<16>
-```
-
-如果两个操作数宽度不同，编译器报错。不会自动扩展或截断：
-
-```syl
-signal x: UInt<8>
-signal y: UInt<16>
-# signal r: UInt<8> := x + y   // 错误：宽度 8 和 16 不匹配
-```
-
-### 字面量的宽度
-
-字面量采用目标类型推断：
-
-```syl
-signal a: UInt<8> := 0          // 0 作为 UInt<8>
-signal b: UInt<16> := 0         // 0 作为 UInt<16>
-```
-
-### 条件选择的分支宽度
-
-`select` 和 `match` 的所有分支必须返回相同宽度的类型：
-
-```syl
-signal s: UInt<8> := select {
-    a => 1,                     // UInt<8>
-    b => 256,                   // 错误：256 超出 UInt<8>
+cell Words(wide_u: out UInt<8>, wide_s: out SInt<8>, low: out SInt<3>, raw: out UInt<W>) {
+    signal u: UInt<W> := 15
+    signal s: SInt<W> := as_sint(u)
+    signal hi: SInt<W> := 7
+    signal lo: SInt<W> := -8
+    wide_u := zext<8>(u)
+    wide_s := sext<8>(s)
+    low := truncate<3>(hi)
+    raw := as_uint(lo)
 }
 ```
 
-## 选择和索引
+接着执行下面两条命令完成静态检查与原生仿真。两条命令直接作用于 `words.syl`，无需项目清单文件或外部仿真器。
 
-### 位选择
-
-```syl
-signal value: UInt<8>
-signal low_bit: Bit := value[0]            // 取第 0 位
-signal high_nibble: UInt<4> := value[4..8] // 取高 4 位
+```bash
+sylc check words.syl
+sylc sim words.syl --top Words
 ```
 
-范围选择 `[start..end]` 的起始索引和结束索引必须是编译期常量。
+`sylc check words.syl` 以状态码 `0` 退出且无输出。`sylc sim words.syl --top Words` 也能成功。第一行显示 `Words cycles=0`，因为这个单元只含组合逻辑。接下来四行分别为 `wide_u=00001111`、`wide_s=11111111`、`low=111` 和 `raw=1000`。仿真器将最高位打印在最左侧。请根据端口声明解读这些数字，负数也会显示为位模式。
 
-### 字段组合
+## 编译期位宽与取值范围
 
-通过 `bundle` 将多个字段组合为一个值：
+声明 `const W: nat = 4` 固定了 `u`、`s`、`hi`、`lo` 和 `raw` 的位宽。另外三个输出的类型直接写明了各自的位宽。这里的位宽描述逻辑值。由于表达式的输入都来自常量，综合工具可以大幅化简这个例子。单凭源码中的位数无法推断实际布线。
 
-```syl
-bundle Pair {
-    high: UInt<4>,
-    low: UInt<4>,
-}
+对四位 `UInt<W>`，全部十六种模式都表示非负数，范围从 0 到 15。`signal u: UInt<W> := 15` 对应位模式 `1111`。四位 `SInt<W>` 用同样的十六种模式表示 −8 到 7。两个边界值分别是位模式为 `0111` 的 `hi` 和位模式为 `1000` 的 `lo`。四位有符号字的最高位权重为 −8，其余位的权重依次为 4、2 和 1。
 
-signal word: UInt<8>
-signal pair: Pair := Pair { high: word[4..8], low: word[0..4] }
-```
+对于正位宽 `W`，无符号数的范围为 `0` 到 `2^W - 1`，有符号数的范围为 `-2^(W-1)` 到 `2^(W-1) - 1`。两种范围都包含端点。下表给出了各输出位模式的解读结果。
 
-## 宽度扩展
+| 输出端口 | Syl 类型 | 驱动表达式 | 打印位模式 | 对应数值 |
+| --- | --- | --- | --- | --- |
+| `wide_u` | `UInt<8>` | `zext<8>(u)` | `00001111` | `15` |
+| `wide_s` | `SInt<8>` | `sext<8>(s)` | `11111111` | `-1` |
+| `low` | `SInt<3>` | `truncate<3>(hi)` | `111` | `-1` |
+| `raw` | `UInt<W>` | `as_uint(lo)` | `1000` | `8` |
 
-当需要将较窄的值赋给较宽的信号时，可以显式构造：
+## 使用 `as_sint` 与 `as_uint` 重解释位模式
 
-```syl
-signal a: UInt<8>
-signal b: UInt<16>
+若模块需要换一种方式解读同一组位，可以使用 `as_sint` 或 `as_uint`。这两个调用都保留位宽和各位的位置。改变解读方式本身无需算术运算，后续操作则可能因为使用了新类型而产生不同的结果。
 
-// 将 a 扩展到 16 位（高位补零）
-signal ext: UInt<16> := select {
-    default => a,              // a = 0xAB → ext = 0x00AB
-}
-```
+从 `signal s: SInt<W> := as_sint(u)` 看起。按有符号数计算，`1111` 等于 `-8 + 4 + 2 + 1`，结果是 −1。反过来，`raw := as_uint(lo)` 保留 `1000` 这组位，将最高位的权重从 −8 改为 8。因此 `raw=1000` 表示正数。
 
-这种方式在高位自动补零。如果需要符号扩展（高位复制最高位），需要自行实现逻辑。
+要观察类型检查，请将 `raw := as_uint(lo)` 改为 `raw := lo`，运行 `sylc check words.syl`。虽然两个字都是四位宽，这条赋值仍会在 `words.syl:11:12` 触发 `E_MIDDLE_TYPE_MISMATCH`。输出需要 `UInt<W>`，而源信号提供的是 `SInt<W>`。继续之前请恢复原来的转换。
 
-## 使用模式：状态计数
+## 使用 `zext` 与 `sext` 扩展位宽
 
-```syl
-cell PulseCounter<W: Nat>(
-    pulse: in Bit,
-    clear: in Bit,
-    count: out UInt<W>,
-) {
-    reg value: UInt<W>
-    signal next_val: UInt<W> := select {
-        clear => 0,
-        pulse => value + 1,
-        default => value,
-    }
-    next value := next_val
-    count := value
-}
-```
+扩展位宽前，先决定如何填充新增的高位。`zext` 补零，`sext` 复制源字的最高位。两种操作都保留输入字的符号属性。尖括号中的数字给出目标的总位宽。对于四位输入，`zext<8>` 和 `sext<8>` 都会增加四位。
 
-`PulseCounter` 对输入脉冲计数。`W` 决定计数器的最大值。`W = 8` 时计数范围 0-255。
+在 `wide_u := zext<8>(u)` 中，低四位保持 `1111`，高四位为零。结果 `wide_u=00001111` 保留了无符号数 15。在 `wide_s := sext<8>(s)` 中，`s` 的符号位是一，所以新增的每一位都是一。结果 `wide_s=11111111` 保留了有符号数 −1。若有符号源字非负，符号位为零，符号扩展就会在高位补零。
 
-## UInt 和 Bit 的关系
+合法的转换也可能给出与设计意图不同的数值。将 `sext<8>(s)` 改为 `zext<8>(s)`，检查器接受类型为 `SInt<8>` 的结果。此时仿真打印 `wide_s=00001111`，表示正数 15。设计时需要自己选择合适的高位填充规则。恢复 `sext<8>(s)` 即可保留原有符号数值。
 
-`Bit` 可以看作 `UInt<1>`，但它们是不同的类型：
+操作顺序也很重要。对原来的 `u`，`as_sint(zext<8>(u))` 先扩展无符号数 15，再把它解读为一个有符号正数。原电路先重解释较窄的输入，再扩展有符号数 −1。
 
-```syl
-signal b: Bit
-# signal u: UInt<1> := b       // 错误：类型不同
-```
+## 使用 `truncate` 截断位宽
 
-如果需要单比特信号，使用 `Bit`。`Bit` 的运算符（`and`、`or`、`not`）和 `UInt<W>` 的按位运算符写法相同，编译器根据操作数类型选择正确的运算。
+在 `low := truncate<3>(hi)` 中，源字为 `SInt<4>`，值为 7，位模式为 `0111`。从最右侧的第 0 位开始编号，该操作丢弃第 3 位，保留低三位 `111`，返回 `SInt<3>`。第 2 位现在是符号位，权重为 −4，因此输出 `low=111` 表示 `-4 + 2 + 1`，即 −1。
 
-## 常见错误
+三位有符号字能表示 −4 到 3。即使原值超出这个范围，截断仍然只保留低位。若设计要求饱和处理，请在截断前显式加入限幅逻辑。
 
-### 超出表示范围
+要检查缩窄后能否保留原值，可把结果扩展回原位宽并与源字比较。对有符号字使用符号扩展，所有丢弃的位都必须与保留的符号位相同。对无符号字使用零扩展，所有丢弃的位都必须为零。
 
-```syl
-signal a: UInt<4> := 16        // 错误：UInt<4> 范围 0-15
-```
+## 实践练习
 
-### 运算回绕
+**改变扩展操作的输入。** 将 `u` 设为 7，重新运行 `sylc check words.syl` 和 `sylc sim words.syl --top Words`。两条命令都能成功。按有符号数解读 `0111` 时，符号位为零，因此得到 `wide_u=00000111` 和 `wide_s=00000111`。独立的两个输出仍为 `low=111` 和 `raw=1000`。再试试 8，预期得到 `wide_u=00001000` 和 `wide_s=11111000`。将 `u` 恢复为 15。
 
-```syl
-signal a: UInt<4> := 15
-signal b: UInt<4> := a + 1     // 结果为 0（回绕）
-```
+**测试窄字范围的两个端点。** 将 `hi` 设为 3 并重新运行两条命令，结果 `low=011` 仍表示 3。设为 `-4` 时，结果是 `low=100`，仍为 `-4`。设为 `-5` 时，结果变成 `low=011`，即正数 3。其他三个输出保持不变。将 `hi` 恢复为 7。
 
-编译器不会自动生成溢出保护。如果设计需要检测溢出，需要额外逻辑。
+**测试超出源字范围的字面量。** 把 `lo` 从 `-8` 改为 `-1` 并运行仿真，可以看到 `raw=1111`（无符号数 15）。再将 `-1` 改为 `-9`，运行 `sylc check words.syl`。命令以状态码 `1` 退出，在 `words.syl:7:27` 处报告 `E_MIDDLE_LITERAL_OUT_OF_RANGE`。源字本身就无法表示 −9。请恢复 `-8`。
 
-### 宽度不匹配的比较
+## 排查位宽与符号问题的策略
 
-```syl
-signal x: UInt<8>
-signal y: UInt<16>
-# signal eq: Bit := x == y     // 错误：宽度不匹配
-```
+检查失败时，先比较源类型和目标类型。在 `-9` 的实验中，`sylc check words.syl --diagnostics-format json` 将诊断写入标准错误流。其 `location` 从第 7 行第 27 列开始，到第 29 列之前结束，覆盖负号和数字。比较两次运行结果时，可以核对诊断码和源码区间。
 
-不同宽度的值不能直接比较。如果设计需要比较不同宽度的值，需要先将较短的信号扩展到相同宽度。
+如果检查通过但数值与预期不符，请按输出位宽和符号属性解读位模式，再沿驱动源找到选择这些位的操作。运行 `sylc inspect --top Words words.syl --signal Words.low --json`，报告会指出 `Words.low` 的驱动源是 `Words.hi`。这样就能将排查范围缩小到截断路径。改变 `u` 的值影响的是扩展结果，不会改变这条路径。
+
+## 相关指南
+
+通过[基本类型](/zh/docs/reference/basic-types)了解硬件值和参数的区别。[定点算术](/zh/docs/how-to/fixed-point)展示了还需要记录二进制小数点位置的示例。
