@@ -1,70 +1,131 @@
 ---
 title: 原理解析总览
-description: 从设计哲学、静态分析模型到编译器内部架构与 Salsa 增量引擎，全面理解 Syl。
+description: 面向工程任务的 Syl 静态检查、信号溯源、编译器中间表示与 Salsa 增量查询导览。
 ---
 
 # 原理解析总览
 
-1. **设计哲学与定位**：为什么 Syl 选择独立于宿主语言、原生支持硬件语义与静态可分析性，以及它的适用边界。
-2. **静态分析模型**：编译期如何拦截多驱动冲突、缺失驱动、端口能力违规、越界索引、聚合不完整、类型与位宽不匹配、跨时钟域 CDC 与复位极性错误，以及循环与跨模块命名消歧。
-3. **编译器内部与增量引擎**：从源码到 SystemVerilog 的完整管线、各层 IR（AST → HIR → TIR → Const MIR / Map IR → EIR → HW IR → SV AST）的职责边界，以及基于 Salsa 0.28.2 的声明级增量查询架构。
+Syl 如何定位重复驱动？波形中的信号对应哪一处源码声明？修改文件后，语言服务器可以复用哪些分析结果？本页以 `syllang/syl` 公开预览修订 `4efc96d` 为准，沿着这三个问题介绍编译流程。该 Cargo 工作区采用 Rust 2024 edition，最低要求为 Rust 1.88。语言和公开 Rust API 仍在演进。
 
----
+如果你希望直接动手操作，可以先阅读[第一个 Cell](/zh/docs/tutorials/first-cell)、[CLI 使用指南](/zh/docs/how-to/sylc)或[参考总览](/zh/docs/reference)。当你需要排查报错原因、将波形信号追踪回源码声明，或确认某个规则归属的编译阶段时，可以从本页进入对应专题。
 
-## 一、设计哲学与定位
+## 设计哲学与定位
 
-| 文章 | 核心内容 |
-|------|----------|
-| [Syl 是什么](/zh/docs/explanation/what-is-syl) | 独立硬件语言与传统 HDL、嵌入式 DSL（Chisel / SpinalHDL）的本质差异 |
-| [为什么静态可分析性重要](/zh/docs/explanation/why-static-analyzability) | 编译期硬件语义检查如何替代昂贵的仿真排错循环 |
-| [用户指南](/zh/docs/explanation/users) | 目标用户群体、适用场景、迁移对照与项目组织建议 |
+Syl 是一门独立的静态检查硬件描述语言，既能编译生成 SystemVerilog，又在命令行编译器与语言服务器之间共享同一套增量分析引擎。入门专题说明为什么 Syl 在语言内部直接定义硬件语义，以及硬件团队如何评估项目适配范围。
 
-## 二、静态分析模型
+| 文章 | 核心主题 |
+| --- | --- |
+| [Syl 是什么](/zh/docs/explanation/what-is-syl) | 独立硬件语言定位、原生硬件语义，以及与传统 HDL 和嵌入式 DSL 的对比 |
+| [为什么静态可分析性重要](/zh/docs/explanation/why-static-analyzability) | 在编译阶段拦截结构与语义硬件约束的工程收益 |
+| [用户指南](/zh/docs/explanation/users) | 适用工程场景、目标团队、迁移对照与项目目录组织 |
 
-Syl 编译器在编译期执行多层静态检查，确保通过编译的设计满足硬件结构与语义约束：
+## 追踪位宽错误与驱动归属错误
 
-| 文章 | 核心内容 |
-|------|----------|
+在仓库根目录运行 `sylc check examples/std/skid.syl`，编译器会解析源码和导入关系，检查语义，随后执行硬件设计规则检查（DRC），全程不输出 RTL。在配置了工作区根目录的项目内，`sylc --diagnostics-format json check` 可直接读取 `syl.toml` 指定的输入。下面两个例子说明如何区分类型错误与连线错误。
+
+假设输入 `x` 的类型为 `Bit`，输出 `y` 的类型为 `UInt<1>`。写入 `y := x` 会触发 `E_MIDDLE_TYPE_MISMATCH`。两者都占一位，但类型不同。修改赋值前，先核对声明和设计期望的数据表示。`syl_sema` 负责名字解析、类型和访问能力检查、编译期求值，也会检查函数、映射和聚合数据的结构。
+
+现在把两个端口都声明为 `Bit`。即使值相同，写两次 `y := x` 仍会触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。关联位置会指出前一次驱动和本次冲突。若删掉两处赋值，又会因为输出无人驱动而触发 `E_MIDDLE_UNDRIVEN_OUT`。这两条诊断的来源字段是 `syl_sema::driver`。实际检查在 `syl_elab` 中针对展开后的设计执行，这时可以看到跨实例连线、每个目标被驱动的范围以及驱动的生效条件。
+
+命令行参数解析成功后，`--diagnostics-format json` 会向标准错误流写入一个版本为 1 的 JSON 文档。每条诊断给出严重级别和消息，代码、来源和位置可以为 `null`。位置包含 URI、从零开始的 `byte_start` 与 `byte_end` 字节偏移，以及从一开始的行列号。若多处声明共同导致冲突，请同时查看 `related` 数组。运行 `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json` 可以离线查看修正示例。支持解释的代码列在 `sylc capabilities --json` 的 `diagnostics.explainable_codes` 中。
+
+| 文章 | 涵盖内容 |
+| --- | --- |
+| [类型与宽度不匹配](/zh/docs/explanation/width-and-type-mismatches) | 显式位宽规则、`Bit` 与 `UInt<1>` 区分以及函数与映射的早期校验 |
 | [多驱动冲突](/zh/docs/explanation/driver-overlap) | 单一连续驱动规则、`select unique` 重叠检测与子模块驱动冲突 |
-| [缺失驱动](/zh/docs/explanation/missing-drivers) | `out` 端口、返回值与条件分支的驱动覆盖检查 |
-| [能力违规](/zh/docs/explanation/capability-violations) | `in` / `out` / `inout` 端口方向与读写权限检查 |
-| [边界与索引](/zh/docs/explanation/bounds-and-indexing) | 数组索引、位选择与范围切片的编译期边界检查 |
-| [聚合完整性](/zh/docs/explanation/aggregate-completeness) | `bundle` 字段、`interface` 视图、`match` 分支与实例化端口完整性 |
-| [类型与宽度不匹配](/zh/docs/explanation/width-and-type-mismatches) | 显式位宽规则、`Bit` 与 `UInt<1>` 区分，以及 `check_fn` / `check_map` 声明期提前拦截 |
-| [跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains) | CDC 静态图分析、`@cdc_sync` 不变式、禁止 `inplace` 穿透的原因与复位极性校验 |
-| [循环诊断与命名消歧](/zh/docs/explanation/cycles-and-disambiguation) | `const` 循环、递归类型、模块导入环与跨模块确定性硬件命名消歧 |
-| [诊断索引](/zh/docs/explanation/diagnostic-index) | Syl 编译器各阶段诊断代码、级别与语义速查 |
+| [缺失驱动](/zh/docs/explanation/missing-drivers) | `out` 端口、模块输出与条件分支的完备驱动检查 |
+| [能力违规](/zh/docs/explanation/capability-violations) | `in`、`out` 与 `inout` 端口方向和读写能力约束 |
+| [边界与索引](/zh/docs/explanation/bounds-and-indexing) | 数组索引、位选择与范围切片的编译期越界检查 |
+| [聚合完整性](/zh/docs/explanation/aggregate-completeness) | `bundle` 字段、`interface` 视图、`match` 分支与端口绑定完整性 |
+| [跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains) | 静态跨时钟域分析、`@cdc_sync` 不变式与复位极性检查 |
+| [循环诊断与命名消歧](/zh/docs/explanation/cycles-and-disambiguation) | 常量环、递归类型、导入环与跨模块确定性硬件命名消歧 |
+| [诊断索引](/zh/docs/explanation/diagnostic-index) | 各编译阶段诊断代码、级别与含义总表 |
 
-## 三、编译器内部与增量引擎
+其他诊断代码及其含义可查阅[诊断参考](/zh/docs/reference/diagnostics)。
 
-Syl 编译器采用阶段独立、单拥有者（Single Owner）的 IR 架构，并由 Salsa 0.28.2 驱动增量计算：
+## 从源码到 RTL 再回到源码追踪信号
 
-```mermaid
-flowchart TB
-    Source["Syl 源代码"]
-    P2["前端 (syl_syntax)\n词法分析 + 语法解析 -> AST"]
-    P3["语义分析 (syl_hir / syl_sema)\nHIR -> TIR -> Const MIR / Map IR"]
-    P5["不透明摘要 (OpaqueItemSummary)\n外部模块与 CDC 边界描述"]
-    P4["展开与 DRC (syl_elab)\nEIR -> 驱动/连接检查 -> HW IR"]
-    P6["后端发射 (syl_hw / syl_emit)\nHW IR 规范化 -> SV AST -> SystemVerilog"]
+以两项容量的缓冲器 `SkidBuffer` 为例，从原生仿真记录中的输出数据追溯到源码声明和生成的 RTL。以下命令在仓库根目录的 Unix shell 中执行，使用 Cargo 默认的输出目录。
 
-    Source --> P2
-    P2 --> P3
-    P3 --> P4
-    P5 -.-> P4
-    P4 --> P6
-    P4 --> Sim["原生仿真：syl_sim 与 SimDesign"]
+```sh
+cargo build --locked -p sylc
+mkdir -p target/tour
+target/debug/sylc check examples/std/skid.syl
+target/debug/sylc test examples/std/skid.syl \
+  --plan examples/verification/skid_test.json --replay target/tour/skid.json
+target/debug/sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 \
+  --stimulus target/tour/skid.json --vcd target/tour/skid.vcd
+target/debug/sylc emit examples/std/skid.syl --top SkidBuffer \
+  --out target/tour/skid.sv --source-map target/tour/skid.map.json
+target/debug/sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 \
+  --vcd target/tour/skid.vcd --source-map target/tour/skid.map.json \
+  --signal SkidBuffer.down.payload --changes
+target/debug/sylc inspect examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 \
+  --signal SkidBuffer.down.payload --json
 ```
 
-| 文章 | 核心内容 |
-|------|----------|
-| [编译流水线](/zh/docs/explanation/pipeline) | 从源代码到多文件 SystemVerilog 发射的完整阶段划分与数据流 |
-| [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture) | Salsa 0.28.2 声明级查询、单次解析去重、LSP 快慢通道隔离与压测数据 |
-| [语法与 AST](/zh/docs/explanation/syntax-ast) | 词法分析、错误恢复解析、Arena 分配与 `Reset` 极性 / `@cdc_sync` 语法 |
-| [HIR 与 TIR](/zh/docs/explanation/hir-and-tir) | 稳定 ID、名字解析、类型推导与 `check_fn` / `check_map` / CDC 语义 |
-| [常量 MIR 与 Map IR](/zh/docs/explanation/const-mir-and-map-ir) | 纯函数编译期求值、`owner_const_mir` / `owner_map_ir` 声明级隔离 |
-| [展开与 EIR](/zh/docs/explanation/elab-and-eir) | `module_eir_stage` 定向构建、`EirNameDisambiguator`、`mem` 原语降级与 DRC |
-| [HW IR 与 SV IR](/zh/docs/explanation/hw-and-sv-ir) | 多文件 `EmittedSvBundle` / `filelist.f`、复位极性 SV 发射与可综合 RAM |
-| [原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu) | 字级调度、状态语义、CPU/GPU 实测交叉区间与缓存成本 |
-| [仓库地图](/zh/docs/explanation/repository-map) | Workspace crate 依赖拓扑、13 个标准库模块与仿真/一致性测试布局 |
-| [测试与贡献指南](/zh/docs/explanation/testing-and-contributing) | `quality_gate.sh`、Verilator + Yosys 门禁、无 inline tests 规范与 API 快照 |
+计划在七个上升沿内核对了两个数据值，导出十步激励。VCD 中 `SkidBuffer.down.payload` 在时间戳 `#4` 变为 `00010001`，在 `#15` 变为 `00100010`。这两个时间戳记录数值变化。判断是否发生传输，还要检查采样沿上 `valid` 和 `ready` 是否同时为高。
+
+追踪结果把信号路径关联到 `examples/std/skid.syl` 中的 `down` 声明，以及 `skid.sv` 中的 `down_payload`。仿真、波形追踪和硬件检查均使用 `T_WIDTH=8`。生成的 SystemVerilog 保留符号参数 `T_WIDTH`，默认值为 `1`。若要在下游复现此次运行，实例化时将其设为 `8`。
+
+发射器返回带有 `syl_hw::HwOrigin` 来源信息的 `SvModuleMap` 和 `SvSymbol`。命令行工具将其转换为带版本号的 `syl.sourceMap` 文档。符号记录包含 generate 作用域、生成位置以及可用时的源码位置。`start_byte` 和 `end_byte` 是相应文件精确文本上的 UTF-8 半开字节区间，配套位置采用从零开始的 UTF-16 坐标。启用 `--source-comments` 可能移动生成标识符的位置。`trace` 在内存中重新生成 RTL 并核对映射。在使用偏移量跳转前，还需将报告中的摘要与磁盘上的实际文件核对。
+
+若要查看结构关系，`sylc inspect` 会在不可变快照上查询 `syl_session::hardware::HardwareIndex`。指定 `--signal` 后，报告列出所选信号、驱动源、负载、延迟以及两侧的有界路径。层次结构和跨时钟域信息仍覆盖整个特化设计。JSON 模式见 `api/inspect-v1.schema.json`。
+
+如需完整可运行的实操步骤，请阅读[硬件调试](/zh/docs/how-to/hardware-debugging)、[原生仿真](/zh/docs/how-to/native-simulation)、[测试计划](/zh/docs/how-to/test-plans)与[SystemVerilog 发射](/zh/docs/how-to/systemverilog-emission)。
+
+## 各层编译器中间表示的职责
+
+同一个声明在编译过程中会有多种表示。了解每种表示由谁构建、包含什么信息，有助于判断下游工具可以使用哪些事实。
+
+`syl_syntax` 用无损具体语法树保留词法单元、空白和注释。解析器还生成 `AstFile` 等结构化 Rust 语法节点，附带 `syl_span` 源码位置。错误恢复让编辑器可以处理不完整的输入。名字解析和硬件类型检查在后续阶段执行。
+
+`syl_hir` 定义高层中间表示（HIR），`syl_sema` 将语法树转换为这一模型并解析名字。`DefId`、`ExprId` 与 `LocalId` 标识同一个 HIR 存储区中的条目，`PackageId` 属于一次编译会话。共享分析结果的使用方可以复用这些标识，跨独立会话比较时必须先重新映射。
+
+`syl_sema` 负责类型分析（`TirAnalysis`）及记录类型、能力、布局和常量的侧表。它为编译期函数定义常量 MIR，为映射定义 Map IR，并用 `OpaqueItemSummary` 描述受信任的不透明边界。调用方可以通过会话提供摘要元数据。
+
+`syl_elab::HardwareCompiler` 读取类型分析结果，构造展开后的硬件表示（EIR）。展开阶段处理内联放置与硬件命名消歧，收集驱动信息，检查连线、存储器端口和跨时钟域路径。参数和 generate 结构可以保留到后续特化阶段。
+
+`syl_hw::ParametricHwDesign` 表达后端无关的硬件结构（HWIR），包括模块、端口、实例、连线、存储器原语和 `HwOrigin` 来源信息。使用方可以选择顶层和它所依赖的模块。发射器和原生仿真器从这里走向不同的处理流程。
+
+`syl_emit::SystemVerilogBackend` 先规范化 HWIR，再构造私有的 SystemVerilog AST（SV IR）。它为动态写入的 `inout` 引脚生成静态通道译码器，检查 SV IR 结构以及输出文本中的块与分隔符配对。默认的 `emit` 返回字符串。带映射的发射返回 `EmittedSvSource`，多文件发射返回带有文件清单文本的 `EmittedSvBundle`。命令行工具将清单默认命名为 `filelist.f`。
+
+`syl_sim` 特化选定的顶层并求值 generate 结构，构造 `SimDesign`。`comb_eval_order` 让组合赋值在其依赖项求值后执行。参考仿真器支持四态逻辑。CPU JIT、CPU SIMD 和 CUDA 加速路径分别支持两态执行的部分操作。后端选择取决于可用工具和设计使用的操作。
+
+| 文章 | 阶段职责 |
+| --- | --- |
+| [编译流水线](/zh/docs/explanation/pipeline) | 从源码到 SystemVerilog 发射与原生仿真的端到端数据流 |
+| [语法与 AST](/zh/docs/explanation/syntax-ast) | 词法分析、错误恢复解析、无损语法树与类型化 AST 节点 |
+| [HIR 与 TIR](/zh/docs/explanation/hir-and-tir) | HIR 标识的有效范围、名字解析、类型检查与语义侧表 |
+| [常量 MIR 与 Map IR](/zh/docs/explanation/const-mir-and-map-ir) | 编译期纯函数求值与按拥有者隔离的降级表示 |
+| [展开与 EIR](/zh/docs/explanation/elab-and-eir) | 定向单元展开、确定性命名、存储器降级与设计规则检查 |
+| [HW IR 与 SV IR](/zh/docs/explanation/hw-and-sv-ir) | 后端无关 HWIR 规范化、SV IR 降级、源码映射与多文件打包 |
+| [原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu) | 字级调度、四态语义、确定性批量仿真与后端选择策略 |
+
+## 查询缓存、版本契约与失败边界
+
+`syl_session::AnalysisHost` 通过 `apply_document_changes_at_version()` 接收按顺序应用的 UTF-16 编辑。一次非法编辑会让整批修改失效。成功的批次更新文档覆盖层，调用 `snapshot()` 时才发布当前输入并返回不可变的 `AnalysisSnapshot`。
+
+公开的 `AnalysisDatabase` 协调可变输入和查询存储，内部的 `SylDatabase` 使用 Salsa `0.28.2`。只要依赖仍然有效，声明和声明主体的查询结果就可以复用。例如，`crates/syl_session/src/query/elab.rs` 按模块跟踪常量 MIR、Map IR 和 EIR，并读取该模块实际展开的函数、映射和 `inplace` 单元的定义体。通过 `place` 实例化的单元独立展开。驱动信息和 DRC 针对组装后的设计计算，因此修改不透明摘要时可以重新检查而复用模块 EIR。复用范围取决于具体编辑和会话，独立的 CLI 进程不会共享正在运行的 Salsa 数据库。
+
+`syl_query` 的常规导航与分组诊断读取会话提供的语法和语义结果。独立的 `background_elaboration_diagnostics_with_token()` 查询会委托快照的 `package_elaboration_diagnostics_with_token()` 执行包级硬件检查。`syl_lsp` 将这些可取消的后台检查与交互反馈分开调度。
+
+在 `syl.toml` 中列出依赖项、被动 IP 文件 `ip.files` 或设置 `project.exports` 时，应在顶层写明 `schema_version = 1`。即使导出列表为空也需要版本号。常规加载会离线核对 `syl.lock` 中记录的依赖版本和 SHA-256 摘要。`sylc deps fetch` 获取已锁定但本地缺失的 Git 快照。`sylc deps update` 可以更新锁定内容并写入锁文件。受信任的不透明摘要文件自行声明 `schema_version = 1`，可由 `AnalysisHost::load_manifest_opaque_summaries()` 合并。详见[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)。
+
+项目加载、编译、仿真或发射出错时，`sylc` 通常以状态码 `1` 退出。检查成功且只有警告时返回 `0`。Clap 参数用法错误会在命令分发前输出纯文本并返回 `2`。项目与依赖错误包括 `E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_DEPENDENCY_LOCK`、`E_DEPENDENCY_CONFLICT`、`E_DEPENDENCY_CYCLE` 和 `E_OPAQUE_SUMMARY_INVALID`，来源标记为 `syl_session`。
+
+发射 RTL 时，`syl_hw::HwNormalizer::normalize` 先检查传入的完整 HWIR，再执行 `select_top`。只要某个模块包含在这份输入中，即使它位于所选层次之外，也可能触发 `CompileError::InvalidHwir`。后端还区分 `CompileError::Top`、`CompileError::UnsupportedHwir` 和 `CompileError::Verilog`。
+
+硬件检查时，`HardwareIndex` 区分 `HardwareError::Cancelled` 与 `Unavailable`、`UnknownTop`、`AmbiguousTop`、`UnknownSignal`、`InvalidLimit`、`InvalidDesign`、`LimitExceeded`。指定信号后才会枚举组合路径。默认每条路径最多 32 条边（`max_depth`，范围 1–256），两个方向合计最多 64 条路径（`max_paths`，范围 1–1024）。判断路径是否列全前，请检查 `truncated`。
+
+| 文章 | 架构专题 |
+| --- | --- |
+| [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture) | Salsa `0.28.2` 声明级查询粒度、不可变快照与编辑器响应机制 |
+| [仓库地图](/zh/docs/explanation/repository-map) | 16 个 workspace crate 职责、依赖边界、标准库与 CLI 结构 |
+| [测试与贡献指南](/zh/docs/explanation/testing-and-contributing) | 质量门禁、外部 EDA 检查、架构契约测试与贡献规范 |
+
+## 能力范围、限制与支持渠道
+
+发射器检查内部 SV IR 的结构，以及输出文本的块和分隔符配对。可用 Verilator 进一步做静态检查，用 Yosys 综合，用 SymbiYosys 和求解器执行形式验证任务。原生仿真可以检查传输顺序和周期延迟。物理时序仍需实现约束和时序分析，例如跨时钟域格雷码总线各位之间的偏斜。
+
+运行 `sylc capabilities --json` 可查看当前编译器的命令和模式清单。行为一致性测试见 `conformance/README.md`。执行 `scripts/quality_gate.sh` 可运行仓库检查。运行 `python3 scripts/hardware_gate.py --help` 可查看外部硬件检查的分组选项。关于编辑器配置、演进策略与支持途径，请进一步查阅[LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)、[项目状态](/zh/docs/reference/project-status)、[版本与兼容性](/zh/docs/reference/versioning-and-compatibility)以及[支持与反馈](/zh/docs/reference/support)。

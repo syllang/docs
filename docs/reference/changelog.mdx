@@ -1,39 +1,66 @@
 ---
 title: Changelog
-description: Version history and Wave 0–3 capabilities of the Syl compiler.
+description: Engineering change guide for moving from the Wave 0 through Wave 3 baseline to the current Syl preview checkout.
 ---
 
 # Changelog
 
-This page records version changes for the Syl compiler, including Wave 0–3 capabilities.
+This engineering change guide explains how the public preview checkout of `syllang/syl` at revision `4efc96d` diverges from the previously documented Wave 0 through Wave 3 baseline. Language constructs, CLI workflows, and crate APIs remain under active development. Building from source requires Rust `1.88` or newer via `rustup`. See [Project Status](/docs/reference/project-status), [Release Policy](/docs/reference/release-policy), and [Versioning and Compatibility](/docs/reference/versioning-and-compatibility) for current scope and compatibility boundaries.
 
----
+## Preserved Wave 0 through Wave 3 baseline
 
-## 0.1.0 (Latest — Wave 0–3)
+Foundations from Waves 0 through 3 remain in this checkout, with updated crate names, library scope, and capability limits reflecting the current workspace.
 
-### Wave 3: Hardware Semantics & DRC
+### Wave 0 and Wave 1 core compiler
 
-- Added Clock Domain Crossing (CDC) domain enforcement and `@cdc_sync(in, out, dst_clk)` synchronizer boundary attribute (`E_MIDDLE_CDC_VIOLATION`, `E_MIDDLE_INPLACE_ON_CDC_SYNC`).
-- Added `Reset<D, Sync|Async, ActiveHigh|ActiveLow>` polarity and `reg ... reset(..., async, active_low)` modifiers (`E_MIDDLE_RESET_DOMAIN_MISMATCH`, `E_MIDDLE_RESET_CONFIG_CONFLICT`).
-- Added synthesizable memory primitives `mem`, `mem_write`, and `mem_read_sync` (`E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`, `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`, `E_MIDDLE_DIRECT_DRIVE_TO_MEM`).
-- Added JSON/TOML Opaque Summary `schema_version = 1` support (`E_OPAQUE_SUMMARY_PARSE`, `E_OPAQUE_SUMMARY_INVALID`).
+Core constructs remain `cell`, `extern cell`, `interface`, `view`, `bundle`, `enum`, `reg`, `next`, `place`, `select`, `match`, and `use`, along with `fn` body checking, `map` return consistency, recursive `struct` and `bundle` cycle detection, and constant cycle detection. Workspace loading, `syl.toml` root discovery, immutable snapshots, and the private Salsa query database live in `syl_session`, while `syl_query` serves protocol-neutral editor queries. Conformance cases in `conformance/README.md` and Verilator checks validate compiler behavior. See [Repository Map](/docs/explanation/repository-map).
 
-### Wave 2: Standard Library & Tooling
+### Wave 2 standard library and tooling
 
-- Expanded `std.*` standard library to 13 modules (`std.stream`, `std.stage`, `std.pipeline`, `std.skid`, `std.fifo`, `std.mem`, `std.cdc`, `std.arbiter`, `std.pulse`, `std.logic`, `std.bundle`, `std.assert`, `std.vendor`) with 36 public `cell`s.
-- Added `sylc check` and `sylc emit` subcommands with `--out-dir`, `--filelist`, `--source-comments`, and `--diagnostics-format human|json`.
-- Upgraded `syl-lsp` with `TextDocumentSyncKind::INCREMENTAL`, `textDocument/semanticTokens/full`, and a background DRC channel.
+Wave 2 introduced `std.*` modules, `sylc check` and `sylc emit`. The emitter can write an output directory, a file list and source comments. The library now includes verification contracts, bus and AXI blocks, serial controllers and fixed-point utilities alongside `std.stream`, `std.stage`, `std.pipeline`, `std.skid`, `std.fifo`, `std.mem`, `std.cdc`, `std.arbiter` and `std.bundle`. Use `syl_lsp` as the crate and binary name for incremental synchronization and background diagnostics.
 
-### Wave 0–1: Core Compiler & Salsa Queries
+### Wave 3 hardware semantics and opaque summaries
 
-- Implemented Salsa-based incremental query engine (`syl_query`).
-- Added `syl.toml` project manifest root discovery (`E_MANIFEST_PARSE`, `E_MANIFEST_INVALID`, `E_DUPLICATE_MODULE_FILE`).
-- Added full `fn` body type checking (`check_fn`), `map` return consistency (`check_map`), recursive struct/bundle cycle detection (`E_MIDDLE_RECURSIVE_STRUCT`, `E_MIDDLE_RECURSIVE_BUNDLE`), and constant cycle detection (`E_MIDDLE_CONST_CYCLE`).
-- Core language: `cell`, `extern cell`, `interface`, `view`, `bundle`, `enum`, `reg`, `next`, `place`, `select`, `match`, `use`.
-- Architectural contract tests, conformance tests, and Verilator smoke tests.
+Clock domain crossing enforcement, synchronizer boundaries, synchronous and asynchronous `Reset` polarity rules, and synthesizable memory primitives (`mem`, `mem_write`, and `mem_read_sync`) remain active in elaboration. Trusted JSON or TOML opaque summaries require `schema_version = 1`, load via `AnalysisHost::load_manifest_opaque_summaries()` in `syl_session`, and report `E_OPAQUE_SUMMARY_PARSE` or `E_OPAQUE_SUMMARY_INVALID` on invalid files.
 
-### Known Limitations
+## New commands and CLI compatibility
 
-- Signed integer type (`SInt<W>`) is not yet supported.
-- Hardware floating-point is not yet supported.
-- LSP rename, code actions, and signature help are not yet supported.
+Invoking `sylc` without a subcommand retains legacy `emit` behavior. `sylc check` runs parsing, import resolution, semantic checks, and elaboration DRC while rejecting output flags. A zero-input `sylc check` requires a discovered or explicit `syl.toml` with workspace roots, while standalone runs take explicit paths such as `sylc check examples/std/cdc.syl`. Shared flags (`--manifest`, `--no-std`, repeatable `--std-root` and `--package-root`, and `--diagnostics-format`) work before or after any subcommand, placing CLI roots ahead of manifest roots of the same kind and deduplicating first occurrences. Warnings exit `0`, compiler or runtime errors exit `1`, and Clap usage errors print plain text and exit `2`.
+
+`sylc init` and `sylc new` scaffold projects. Use `sylc fmt --check` to check formatting. `sylc build` produces an RTL bundle with `interface.md` and `report.json`. `sylc synth` runs Yosys. `sylc report` reads a saved report, and `--compare` compares mapped resources for the same top and target. `sylc inspect` and `sylc trace` analyze hierarchy, clock crossings, and waveforms, while `sylc sim`, `sylc test`, `sylc prove`, `sylc cover`, and `sylc replay` drive simulation and formal verification. `sylc import-sv`, `sylc csr`, `sylc deps`, `sylc capabilities`, and `sylc explain` handle SystemVerilog binding, register maps, package locks, and automation. See [CLI Reference](/docs/reference/cli) and [SystemVerilog Emission](/docs/how-to/systemverilog-emission).
+
+## Generated RTL widths, source maps, and VCD checks
+
+`sylc emit --top` emits reachable definitions while keeping generic cells parameterized in SystemVerilog. Simulating `examples/std/skid.syl` passes `--param T_WIDTH=8`, while emitted `skid.sv` keeps default width `1`. Downstream SystemVerilog instantiations must explicitly override generic parameters such as `T_WIDTH` to match simulation and synthesis. In `sylc sim`, bind parameters without defaults explicitly. Override a default with `--param` whenever the test requires a different specialization.
+
+`sylc emit --source-map` maps generated RTL names back to Syl declarations for `sylc trace` and VS Code navigation. VCD files can carry `syl.trace.source` SHA-256 digest metadata, and `sylc trace --vcd` with Syl sources requires `--top`. Regenerate RTL, source maps, and VCD files together after source or parameter edits so mappings stay current. `sylc trace --compare` diffs two VCD files in one pass, keeping `X` and `Z` distinct, aligning settled timestamps by default (with `--by-tick` or `--clock` options), and exiting `1` on differences or unpaired tails. See [Hardware Debugging](/docs/how-to/hardware-debugging).
+
+## Legacy projects and explicit package locks
+
+Legacy manifests with only `[project]` and `[paths]` still load offline without `schema_version = 1` or `syl.lock`. Omitted `workspace_roots` defaults to the manifest directory, while explicit `[]` stays empty. Declaring dependencies, passive `ip.files`, or `project.exports` requires `schema_version = 1` before any table in `syl.toml`. Dependencies require a package name and exact semantic version, and only the root project may configure `std_roots`, `package_roots`, or trusted `opaque_summaries`.
+
+Ordinary compilation and `sylc deps check --offline` verify locked manifests, Syl sources, and passive IP files offline without starting Git. Only explicit `sylc deps fetch` or `sylc deps update` calls can acquire Git dependencies, and `sylc deps update` writes `syl.lock`. Run `sylc import-sv` and `sylc csr` from the consuming project or pass `--manifest` because a stale consumer lock blocks those commands even when a vendor lock is fresh. Explicit `--std-root` or manifest `std_roots` override implicit lookup (`SYL_STD_ROOT`, ancestor `share/syl/std` or `examples/std`, and the embedded snapshot), and `--no-std` disables implicit discovery. See [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema), [Configure syl.toml](/docs/how-to/configure-syl-toml), and [Packages and IP](/docs/how-to/packages-and-ip).
+
+## Versioned diagnostics, test plans, and formal checks
+
+`--diagnostics-format json` writes one schema v1 JSON report to stderr on every post-parse command, including passing checks, separating diagnostics from stdout. `sylc capabilities --json` lists commands, arguments, outputs, and `diagnostics.explainable_codes`, while `sylc explain CODE` returns offline causes and examples (such as `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`), or `E_EXPLAIN` for unsupported codes. Error codes cover manifests (`E_MANIFEST_PARSE`, `E_MANIFEST_INVALID`, `E_PROJECT`), dependencies (`E_DEPENDENCY`, `E_DEPENDENCY_LOCK`, `E_DEPENDENCY_CONFLICT`, `E_DEPENDENCY_CYCLE`, `E_DEPENDENCY_FETCH`), and tool stages (`E_CLI`, `E_EMIT`, `E_SIM`, `E_IO`). See [Diagnostics Reference](/docs/reference/diagnostics).
+
+Default `sylc test` selects cells whose names start with `Test` or `test_` and runs one reset cycle followed by 16 test cycles, skipping dependency-private tests. Opt-in `sylc test --plan FILE` runs declarative schema v1 JSON plans (as in `examples/verification/skid_test.json`) bounded to `4 MiB`, `65,536` steps, and `1,000,000` ticks, excluding external instances and `--cycles`, `--reset-cycles`, and `--filter`. Use `--replay`, `--minimize`, and `--failure-vcd` to isolate failures, noting that `plan_only` verdicts require the original plan. See [Test Plans](/docs/how-to/test-plans).
+
+Formal commands separate unbounded proof from bounded checks. `sylc prove --top NAME` runs k-induction on Syl assertions via SymbiYosys with Yices by default or `--solver z3` for unbounded safety. Adding `--bmc` restricts `sylc prove` to a bounded prefix check. `sylc cover` (`--goal` or `--cover-stream`), `sylc sim`, and `sylc test` check bounded traces or reachability witnesses, and `std.contract` cells add assertions with no formal assumptions. `sylc replay --top NAME --witness PATH` reproduces a witness failure natively. See [Formal Verification](/docs/how-to/formal-verification).
+
+## Simulation backends, fixed-point, CSRs, and examples
+
+A direct `sylc sim` trace uses the four-state CPU reference engine. Uninitialized storage starts unknown. `--strict-unique` and `--fail-on-x` require four-state execution. Batch runs use deterministic inputs and default to two-state execution with uninitialized storage and `X` or `Z` projected to zero. Explicit `--backend` selects deterministic input even for one lane unless you request a direct trace with `--stimulus`, `--vcd`, `--extern-model` or `--reference-model`. Direct traces allow `--backend auto` and `--backend cpu-ref`. `--backend auto` routes across `cpu-ref`, `cpu-simd` (`--cpu-mode batch` or `family`), `cpu-jit` (Cranelift compilation for compatible single trajectories of `1,000` cycles or more), and optional `gpu-cuda` (`--gpu-mode batch` or `family`, compiled via `nvcc` with `--gpu-cache-dir`, `SYL_CUDA_CACHE_DIR`, `--no-gpu-cache`, and `SYL_CUDA_ARCH`). Accelerated two-state backends exclude `--strict-unique`, `--fail-on-x`, external cells, dynamic packed indexing, wide division, and direct trace options (`--stimulus`, `--vcd`, `--extern-model`, `--reference-model`). `--replay-vcd` writes a reference trace for a failing batch lane. See [Native Simulation](/docs/how-to/native-simulation) and [Simulation and GPU](/docs/explanation/simulation-and-gpu).
+
+`SInt<W>` is now implemented. `std.fixed` defines packed `SFixed<W, F>` (`F` below `W`) and `UFixed<W, F>` (`F` at most `W`), full-precision `SFixedAdd`, `UFixedAdd`, `SFixedMul`, and `UFixedMul`, and `SFixedRescale` and `UFixedRescale` with static rounding and saturation parameters. Hardware floating-point remains unimplemented. See [Numeric Word Types](/docs/reference/numeric-word-types) and [Fixed-Point Arithmetic](/docs/how-to/fixed-point).
+
+`syl_csr` and `sylc csr` check versioned TOML register maps (`--check`) and emit `SimpleBus` Syl peripherals, C headers, Rust constants, and Markdown references (`--out-dir`). Repository examples cover `examples/std`, `examples/csr`, `examples/dsp`, `examples/dma`, `examples/models` (trusted host JSON Lines v1 programs with a `5000 ms` timeout), `examples/boards/icebreaker`, `examples/rv32` (a five-stage RV32IM SoC that halts on traps and omits privileged execution and interrupts), and `examples/agent/diagnose.py`. See [Register Maps](/docs/how-to/register-maps), [Examples](/docs/how-to/examples), and [Standard Library](/docs/reference/standard-library).
+
+## Editor status, hardware limits, and pre-upgrade checks
+
+Build `syl_lsp` with `cargo build --locked -p syl_lsp` or install via `cargo install --path crates/syl_lsp` for stdio editor integration and signal or RTL navigation in `editors/vscode`. Editor rename and signature help are implemented, while LSP code actions remain absent. See [LSP Reference](/docs/reference/lsp) and [LSP and Editors](/docs/how-to/lsp-and-editors).
+
+`syl_sim` caps specialization at `512` hierarchy levels and `1,000,000` work units, and `HardwareIndex` path queries default to `max_depth` `32` (range `1` to `256`) and `max_paths` `64` (range `1` to `1024`) with a `truncated` flag. In Yosys, `OneHotMux` needs `proc`, `flatten`, and `tribuf -logic`, and `ByteMaskedRam` needs flattening before memory inference. `AsyncFifo` simulation checks order and latency only, `I2cController` omits multi-controller arbitration and bus-clear procedures, and `sylc import-sv` requires Verilator with standalone `.v` or `.sv` files in compilation order. See [Standard Library Storage](/docs/reference/standard-library-storage), [Standard Library Protocols](/docs/reference/standard-library-protocols), and [Verilator and Yosys](/docs/how-to/verilator-and-yosys).
+
+Before upgrading a design, build `sylc` with `cargo build --locked -p sylc`, check `sylc capabilities --json`, verify locked projects with `sylc deps check --offline`, run `sylc check` and `sylc test`, re-emit RTL with `--source-map` to verify top parameter overrides, and run `python3 scripts/hardware_gate.py --preflight` or `scripts/quality_gate.sh` to validate local EDA tools. Follow [First Cell](/docs/tutorials/first-cell) and [Sequential Counter Simulation](/docs/tutorials/sequential-counter-sim) for runnable guides, and consult [Support](/docs/reference/support) for issue reporting.
