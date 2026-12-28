@@ -35,6 +35,38 @@ Initialize all aggregate fields once. Incomplete literals report the first missi
 
 Check reads and writes of fixed lanes when a parameter reduces an array's length, and test both zero-stage bypasses and nonzero delay lines. A `nat` subtraction stops at zero. To store a negative value in a named constant, give it an explicit signed type, as in `const K: SInt<8> = 1 - 3`.
 
+### Check width before division
+
+Save this block as `constants.syl` in an empty directory, then run the listed commands to check it, simulate `CheckConstants`, and emit `constants.sv`.
+
+```syl
+fn keep(v: SInt<8>) -> SInt<8> {
+    return v
+}
+
+const N: nat = 1 - 3
+const K: SInt<8> = 1 - 3
+const A: UInt<8> = 255
+const Raw: UInt<8> = (255 + 1) / 2
+const Wrapped: UInt<8> = (A + 1) / 2
+const Saved = keep(K)
+
+cell CheckConstants(n: out UInt<8>, k: out SInt<8>, raw: out UInt<8>, wrapped: out UInt<8>) {
+    n := N
+    k := Saved
+    raw := Raw
+    wrapped := Wrapped
+}
+```
+
+```bash
+sylc check constants.syl
+sylc sim constants.syl --top CheckConstants
+sylc emit constants.syl --out constants.sv
+```
+
+The circuit has no clock. Simulation reports `cycles=0`. Port `n` is `00000000` because subtraction on `nat` saturates at zero. Port `k` is `11111110`, the eight-bit representation of `-2`. The call to `keep(K)` preserves its value. Port `raw` is `10000000`, or `128`, because the literals in `255 + 1` have no fixed width. The sum reaches `256` before division. Port `wrapped` is `00000000` because `A` holds `255` in a `UInt<8>`. Adding one wraps the eight-bit sum to zero before division.
+
 ## New commands and CLI compatibility
 
 Invoking `sylc` without a subcommand retains legacy `emit` behavior. `sylc check` runs parsing, import resolution, semantic checks, and elaboration DRC while rejecting output flags. A zero-input `sylc check` requires a discovered or explicit `syl.toml` with workspace roots, while standalone runs take explicit paths such as `sylc check examples/std/cdc.syl`. Shared flags (`--manifest`, `--no-std`, repeatable `--std-root` and `--package-root`, and `--diagnostics-format`) work before or after any subcommand, placing CLI roots ahead of manifest roots of the same kind and deduplicating first occurrences. Warnings exit `0`, compiler or runtime errors exit `1`, and Clap usage errors print plain text and exit `2`.

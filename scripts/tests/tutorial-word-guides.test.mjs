@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { read, sylc, sylcResult, workspace } from './tutorial-test-eda.mjs';
+import { eda, read, requireTools, sylc, sylcResult, workspace } from './tutorial-test-eda.mjs';
 import { checkPair, readExamples } from './tutorial-test-reader.mjs';
 
 function guide(path, languages, run) {
@@ -68,4 +68,29 @@ guide('how-to/bool-vs-bit', ['syl', 'bash', 'syl', 'bash'], (t, [choice, command
     'y := select priority { sel => 1, default => 0, }');
   writeFileSync(join(bad, 'fixed.syl'), repaired + '\n');
   assert.equal(sylc(bad, ['check', 'fixed.syl']), '');
+});
+
+guide('reference/changelog', ['syl', 'bash'], (t, [constants, commands]) => {
+  const check = ['check', 'constants.syl'];
+  const sim = ['sim', 'constants.syl', '--top', 'CheckConstants'];
+  const emit = ['emit', 'constants.syl', '--out', 'constants.sv'];
+  const cwd = example(t, constants, commands, 'constants.syl', [check, sim, emit]);
+  assert.equal(sylc(cwd, check), '');
+  assert.equal(sylc(cwd, sim),
+    'CheckConstants cycles=0\nn=00000000\nk=11111110\nraw=10000000\nwrapped=00000000\n');
+  sylc(cwd, emit);
+
+  if (!requireTools(t, 'iverilog', 'vvp')) return;
+  writeFileSync(join(cwd, 'constants_test.sv'), `module bench;
+  wire [7:0] n, k, raw, wrapped;
+  CheckConstants dut(.*);
+  initial begin
+    #1;
+    if ({n, k, raw, wrapped} !== 32'h00fe8000) $fatal(1, "unexpected constant values");
+    $finish;
+  end
+endmodule
+`);
+  eda(cwd, 'iverilog', ['-g2012', '-s', 'bench', '-o', 'constants_test', 'constants.sv', 'constants_test.sv']);
+  eda(cwd, 'vvp', ['constants_test']);
 });
