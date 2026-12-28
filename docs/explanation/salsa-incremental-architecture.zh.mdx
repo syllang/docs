@@ -1,138 +1,128 @@
 ---
 title: Salsa 增量架构与查询引擎
-description: 深入解析 Syl 基于 Salsa 0.28.2 的声明级增量查询架构、单次解析去重、O(1) 代际比对、LSP 快慢通道隔离与 50/100 文件压测数据。
+description: 跟踪一次修改在 Syl 查询引擎中的处理过程，了解语法树共享、按声明进行的类型检查和设计级硬件检查。
 ---
 
 # Salsa 增量架构与查询引擎
 
-Syl 编译器不仅服务于命令行批处理（`sylc`），还直接驱动交互式语言服务器（`syl_lsp`）与只读查询引擎（`syl_query`）。为了让大型硬件工程在编辑时保持毫秒级响应，Syl 在 `syl_session` 中构建了一套基于 **Salsa 0.28.2** 的声明级增量计算引擎。
+修改叶单元里的一条比较表达式，父单元要重新检查多少内容？在 `syl_session` 中，Salsa 会记录每条查询读取的输入，并保存结果供后续复用。即使整个文件需要重新解析，其中某个声明仍可能沿用已有的类型分析结果。请求硬件检查时，编译器才会把设计中各模块的结果汇总起来。
 
-增量引擎结合 `AnalysisHost` / `AnalysisSnapshot` 会话模型、单次解析去重、O(1) 代际比对、`Retained` 指针去重与 LSP 快慢双通道隔离，在 50/100 文件工程下保持毫秒级交互响应。
+对于编辑器或嵌入编译器的应用，可以先在不可变的 `AnalysisSnapshot` 上查询定义，稍后再请求硬件检查。跨多次编辑复用结果需要保留同一个 `AnalysisHost`。每次调用 `sylc` 都会启动新的进程。
 
----
+## 一次修改的三个版本
 
-## 一、Session 与 Snapshot 会话模型
+下面三段源码是 `example.syl` 依次演进的三个完整版本。请为每个版本各建一个空目录，将该版本单独保存为 `example.syl`，在对应目录中运行 `sylc check example.syl`。第一版中，`Flag` 判断八位无符号输入 `x` 是否为零。`Monitor` 通过 `place` 实例化 `Flag`，经由 `matched` 将结果连接到 `y`。
 
-`syl_session` 是编译器的工作区入口，负责管理源文件的打开、更新、关闭与增量快照发布。
+```syl
+cell Flag(x: in UInt<8>) -> hit: Bit {
+    hit := x eq 0
+}
 
-### 文档生命周期与快照获取
-
-```rust
-let mut host = AnalysisHost::new();
-host.open_document(uri, source, version);
-host.update_document(uri, new_source, new_version);
-host.close_document(uri);
-
-let snapshot = host.snapshot()?;
+cell Monitor(x: in UInt<8>) -> y: Bit {
+    let matched = place Flag(x: x)
+    y := matched
+}
 ```
 
-`AnalysisSnapshot` 是某一时刻编译结果的只读视图，包含：
-- 语义分析结果（HIR、TIR）
-- 展开结果（按需触发）
-- 按阶段与包分组的诊断信息
+在预览版本 `4efc96d` 上，检查没有输出，退出码为 `0`。运行 `sylc emit example.syl --top Monitor` 会打印 `Flag` 与 `Monitor` 两个模块的 SystemVerilog。`Flag` 中的赋值为 `assign hit = (x == 0);`。
 
-如果源文件没有变化，后续查询直接命中 Salsa 记忆化缓存（Memo）。如果用户在查询进行中继续输入，查询令牌（`QueryToken`）会触发取消机制：被取消的请求不会将未完成的结果写入成功缓存，新的修订版随即从受影响的查询节点重新计算。
+第二版模拟编辑到一半的状态，新增了 `hit := x eq 1`，尚未删除原来的赋值。调用方和端口连接保持不变。
 
-### 线程安全：`AnalysisSnapshot: Send + Sync`
+```syl
+cell Flag(x: in UInt<8>) -> hit: Bit {
+    hit := x eq 0
+    hit := x eq 1
+}
 
-Salsa 0.28.2 的数据库内部状态是 `Send` 但非 `Sync` 的。为了支持跨线程并发只读查询（例如 LSP 主循环与后台 tokio 任务同时读取快照），`AnalysisSnapshot`（位于 `crates/syl_session/src/snapshot/model.rs`）通过以下同步原语实现 `Send + Sync`：
-
-- `generation: Arc<Mutex<Generation>>`：封装 `SylDatabase`、`RevisionInput`、`generation_id: u64` 与 `inputs: BTreeMap<String, SourceFileInput>`。
-- `inflight: Arc<RwLock<()>>`：读写锁协调发布与查询。`resolve_and_publish` 持有写锁，而 `AnalysisSnapshot::with_db` 持有读锁并克隆 `SylDatabase` 句柄。
-- `owned: Arc<Mutex<Option<Arc<Mutex<Generation>>>>>`：当底层共享代际已被新发布推进时，旧快照惰性构造独立拥有的 `Generation::from_specs`，确保旧快照始终从自己的输入集合回答查询（Snapshot Isolation）。
-- `answers: Mutex<Retained>`：缓存已返回的 `Arc` 回答。
-
----
-
-## 二、Salsa 0.28.2 声明级查询与四项核心优化
-
-在 `Cargo.toml` 中，Syl 显式锁定 `salsa = "=0.28.2"` 与 `salsa-macro-rules = "=0.28.2"`（避免 `salsa-macros` 0.28.2 与 0.28.3+ 的源码不兼容）。在 `crates/syl_session/src/query.rs` 中，`SylDb`（`#[salsa::db]`）与 `SylDatabase`（`storage: salsa::Storage<Self>`）定义了核心输入与追踪查询。
-
-### 1. 单次解析去重（`Arc<ParsedFileOutput>`）
-
-在大型工程中，词法分析与语法解析不应因为“语义分析需要 AST”和“LSP 需要无损树”而执行两次：
-
-- `ParsedFileOutput` 同时打包 `AstFile`、`AstNodeIndex` 与解析诊断。
-- `#[salsa::tracked(returns(ref), no_eq)] fn parsed_file(db: &dyn SylDb, file: SourceFileInput) -> Arc<ParsedFileOutput>` 调用 `SourceParser::new_in(...).parse_file_partial()`。
-- `SnapshotAssembler::add_document`（`crates/syl_session/src/resolver.rs`）通过 `PublishStaging::stage_and_parse` 直接复用 `Arc::clone(parsed_file(...))` 并存入 `AnalysisFile.parsed`。
-
-未修改的文件直接命中 Salsa Memo；克隆 `AnalysisSnapshot` 仅执行 `Arc::clone`，实现零重复解析。
-
-### 2. O(1) 代际比对（Generation Comparison）
-
-每次发布新修订时，`PublishStaging::mark_changed` 在第一次输入变更前原子递增 `generation.generation_id += 1`（即使后续发现阶段被取消，旧快照也会被正确标记为过期）。
-
-当查询调用 `AnalysisSnapshot::with_db` 时，只需在 `inflight.read()` 保护下执行一次 `u64` 整数比对（`generation.generation_id != self.generation_id`）：
-- 若相等，直接克隆 `(generation.db.clone(), generation.revision)` 在共享数据库上执行；
-- 若不等，则释放读锁并回退到 `frozen_generation()`，在 `self.owned` 上隔离执行。
-
-### 3. `Retained` 指针去重
-
-`crates/syl_session/src/snapshot/retain.rs` 中的 `Retained` 结构持有 `hir`、`tir`、`elaboration` 与 `opaque` 四个 `Vec<Arc<...>>`。每次通过 `keep_hir` / `keep_tir` / `keep_elaboration` / `keep_opaque` 保留结果时，都会先用 `Arc::ptr_eq(entry, &value)` 检查是否已存在相同指针：若存在则直接返回既有引用 `&*Arc::as_ptr(existing)`，避免重复压入 `Arc`，在长生命周期快照中有效控制内存增长。
-
-### 4. 声明/Owner 粒度查询拆分
-
-为了防止修改单个函数或模块体部触发全工作区重展开，编译器将下游查询拆分为声明/Owner 粒度（`crates/syl_session/src/query/elab.rs`）：
-- `owner_hir` / `owner_tir`：按声明归属隔离 HIR 与 TIR。
-- `owner_const_mir` / `owner_map_ir`：独立追踪每个 `fn` 与 `map` 的编译期求值 IR。
-- `owner_module_eir`：按规范路径定向构建单模块 EIR。
-- `workspace_elaboration`：仅在需要全工作区 DRC 或 HWIR 发射时聚合驱动事实与跨模块检查。
-
----
-
-## 三、LSP 快慢双通道隔离
-
-在编辑器交互场景中，用户最敏感的是输入时的语法、名字与类型提示延迟，而全工作区展开与跨模块 DRC（设计规则检查）计算量相对较大。为此，`crates/syl_lsp/src/drc/mod.rs` 中的 `BackgroundDrcScheduler` 将诊断发布拆分为两个可独立取消的通道，共享同一 `generation: u64` 与 `Option<Arc<AnalysisSnapshot>>`：
-
-```mermaid
-flowchart TB
-    Edit["did_open / did_change"] --> Fast["快通道 (Fast Lane)\nDiagnostics 令牌\n0ms / 150ms 防抖"]
-    Fast --> FastQuery["grouped_diagnostics_with_token\n仅 Parse + HIR + TIR"]
-    FastQuery --> PubFast["apply_fast_layer 发布"]
-    FastQuery --> Bg["后台 DRC 通道 (Background Lane)\nBackgroundElaboration 令牌\n350ms 防抖 + yield_now"]
-    Bg --> BgQuery["background_elaboration_diagnostics_with_token\n复用同一 Arc<AnalysisSnapshot>"]
-    BgQuery --> PubBg["apply_elaboration_layer 发布"]
+cell Monitor(x: in UInt<8>) -> y: Bit {
+    let matched = place Flag(x: x)
+    y := matched
+}
 ```
 
-1. **快通道（`PublishRequest::run_fast`）**：使用 `CancellationSlot::Diagnostics`。在 `did_open` / `did_close` / `initialized` 时立即执行（`Duration::ZERO`），在 `did_change` 时采用 **150 ms** 防抖。它在 `tokio::task::spawn_blocking` 上运行 `grouped_diagnostics_with_token`（仅包含 Parse、HIR、TIR，展开组为空），并通过 `LspDiagnosticState::apply_fast_layer` 发布。
-2. **后台 DRC 通道（`PublishRequest::run_background`）**：在快通道发布后，获取 `CancellationSlot::BackgroundElaboration` 令牌，经过 **350 ms** 防抖与 `tokio::task::yield_now().await` 让出调度后，直接在同一个 `Arc<AnalysisSnapshot>` 上运行 `background_elaboration_diagnostics_with_token`（无需重新锁定或发布 Host），并通过 `apply_elaboration_layer` 增量合并。
+检查第二版的退出码为 `1`。唯一的诊断 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 位于第 3 行第 5 列。关联位置分别指向先前的驱动（第 2 行第 5 列）和与之冲突的驱动（第 3 行第 5 列）。
 
-`LspDiagnosticState` 会严格拒绝过期代际（快通道拒绝 `generation < latest_generation`，后台通道拒绝 `generation != latest_generation`）与过期文档版本，确保编辑器诊断永不回退。
+两个比较表达式的结果类型都正确。即使比较结果为零，赋值仍然在驱动 `hit`。两个条件不可能同时成立，但两条赋值都构成驱动。代码可以通过解析、名称解析和类型检查，冲突在展开阶段检查硬件驱动时才会出现。
 
----
+第三版删除旧赋值，只留下 `hit := x eq 1`。请在第三个目录中再次运行检查命令和生成 SystemVerilog 的命令。
 
-## 四、50 / 100 文件规模压测数据
+```syl
+cell Flag(x: in UInt<8>) -> hit: Bit {
+    hit := x eq 1
+}
 
-根据 `docs/query-driven-perf.md` 记录的基准测试（2026-11-21，AMD Ryzen 9 7950X 32 线程，Linux，rustc 1.96.0 `--release`，4 层 DAG 拓扑分别生成 65 / 130 个 HWIR 模块，n=7 样本）：
-
-| 指标 | 50 文件 (p50 / p95 µs) | 100 文件 (p50 / p95 µs) |
-|------|----------------------|-----------------------|
-| 冷加载至 HWIR (`cold_load_hwir_us`) | 54,374 / 75,355 | 131,332 / 140,093 |
-| 叶子模块体部编辑 — IDE 查询 (`leaf_body_edit_ide_us`) | **1,629 / 1,691** | **3,039 / 3,210** |
-| 叶子模块体部编辑 — HWIR (`leaf_body_edit_hwir_us`) | 14,585 / 18,783 | 38,701 / 44,046 |
-| 常量签名编辑（影响 4 个叶子）— HWIR (`sig_edit_hwir_us`) | 23,154 / 26,931 | 50,812 / 53,156 |
-| 冷加载至 SV 发射 (`cold_load_emit_us`) | 61,788 / 89,613 | 142,965 / 167,579 |
-| 释放后进程 RSS / HWM (`/proc/self/status`) | 59,488 / 59,488 KB | 101,592 / 101,592 KB |
-
-查询执行增量（50 文件与 100 文件完全一致）：
-- **叶子体部编辑（IDE）**：`parse_delta=1`, `owner_hir_delta=1`, `owner_tir_delta=1`, `owner_module_eir_delta=0`, `workspace_elab_delta=0`（约 1.6 ms / 3.0 ms）。
-- **叶子体部编辑（HWIR）**：`parse_delta=1`, `owner_hir_delta=1`, `owner_tir_delta=1`, `owner_module_eir_delta=1`, `workspace_elab_delta=1`。
-- **常量签名编辑（HWIR）**：`parse_delta=1`, `owner_hir_delta=20`, `owner_tir_delta=20`, `owner_module_eir_delta=4`, `workspace_elab_delta=1`。
-
----
-
-## 五、Query 只读查询接口
-
-在 `syl_query` 与 `AnalysisSnapshot` 上，编辑器和工具链可通过统一接口获取只读结果：
-
-```rust
-let hover = snapshot.hover_at(uri, position)?;
-let definition = snapshot.definition_at(uri, position)?;
-let completions = snapshot.completions_at(uri, position)?;
-let grouped = snapshot.grouped_diagnostics();
+cell Monitor(x: in UInt<8>) -> y: Bit {
+    let matched = place Flag(x: x)
+    y := matched
+}
 ```
 
-- **悬停提示（`hover_at`）**：查询光标位置的类型、端口方向与文档注释。
-- **跳转定义（`definition_at`）**：通过 HIR 名字解析与 `DemandResolver` 跨文件定位声明。
-- **自动补全（`completions_at`）**：基于当前作用域与 `interface` / `bundle` 成员提供候选。
-- **分组诊断（`grouped_diagnostics`）**：按阶段（Parse / HIR / TIR / Elaboration）与包返回结构化诊断。
+`sylc check example.syl` 再次以退出码 `0` 静默结束。将 `sylc emit example.syl --top Monitor` 的输出与第一版比较，只有驱动 `hit` 的表达式从 `(x == 0)` 变成 `(x == 1)`。`Monitor` 中的实例 `matched_inst` 及其连线保持一致。
+
+比较输出可以看出硬件发生了什么变化。要判断编译器是否复用了 `Monitor` 的分析结果，还需要查看同一会话中的查询执行次数。
+
+## 在多次编辑中保留同一个会话
+
+会话入口在 `syl_session/src/host.rs`。下文的 crate 路径均相对于 `crates/`。用 `AnalysisHost::new()` 创建可变的会话宿主，通过 `open_document(uri.clone(), text, version)` 打开第一版，在关闭缓冲区前调用 `snapshot()`。调用成功后即可得到对应版本的 `AnalysisSnapshot`。
+
+后两个版本沿用同一个 URI。将完整的新文本传给 `update_document(&uri, text)`，宿主会自动递增版本号。如果版本号由编辑器维护，请用 `update_document_at_version(&uri, text, version)`。文档必须已经打开，传入的版本号必须大于当前版本。每次先检查更新结果，再请求下一份快照。
+
+`AnalysisSnapshot` 不可变且满足 `Send + Sync`，多个工作线程可以并发查询同一份快照。即使宿主已经发布第三版，持有第一份快照的线程仍能读到第一版。`close_document(&uri)` 会移除该文档的内存副本。如果项目根路径或导入关系仍能找到该文件，后续快照可从磁盘读取。仅存在于内存中的文档则可能不再出现在下一份快照里。
+
+## 共享解析结果与快照隔离
+
+根目录的 `Cargo.toml` 将 `salsa` 和 `salsa-macro-rules` 都锁定为 `0.28.2`，以保持查询宏兼容。`syl_session/src/query.rs` 中的 `SylDb` 定义数据库 trait，`SylDatabase` 提供存储。`syl_session/src/resolver.rs` 每发现一份文档，都会先登记输入并请求解析，再沿导入关系查找其他文件。
+
+Salsa 跟踪的 `parsed_file` 查询读取源码 ID 和文本，调用 `parse_file_partial`，再通过 `Arc<ParsedFileOutput>` 共享抽象语法树、节点索引和解析诊断。`bound_file` 在语义分析前单独处理导入别名。别名绑定变化可能影响名称解析，编辑器仍可查询原始语法树。
+
+克隆快照会共享解析结果，也会复制文件列表、诊断和包元数据等内容。多个工作线程只需要读取同一份快照时，语言服务器会传递 `Arc<AnalysisSnapshot>`。
+
+发布更新时，`syl_session/src/query/store.rs` 先获取 `inflight` 写锁。首次修改输入之前，`mark_changed` 递增 `generation_id`。即使只处理了部分文件就取消发布，旧快照也能检测出共享数据库已经变化。
+
+`syl_session/src/snapshot/model.rs` 中的 `with_db` 在读锁保护下比较两个代际 ID。如果一致，就克隆当前数据库的句柄，并在查询期间保留读锁。此时发布新版本需要等待读者结束。若 ID 不一致，快照会释放读锁，按需用自己保存的输入构建一个冻结的数据库。只有 ID 比较本身的时间复杂度是 `O(1)`。
+
+部分查询返回的引用在数据库解锁后仍需有效。`syl_session/src/snapshot/retain.rs` 为快照保留对应的 `Arc`，通过指针比较确保反复请求同一块内存时只保留一份。
+
+## 修改叶单元会使哪些结果失效
+
+在 `syl_session/src/query/anchors.rs` 中，`owner_hir` 和 `owner_tir` 分别跟踪每个声明的名称解析和类型检查。输入还包括该符号依赖的声明。因此，修改导入的位宽常量也可能影响源码未变的调用方。编译器还会跟踪源码位置，以便在文件前面插入内容后，仍能定位到已经移动的定义。
+
+在 `syl_session/src/query/elab.rs` 中，`owner_module_eir` 分别请求当前模块所需的 Const MIR 和 Map IR 结果。展开过程会读取相关函数、映射和 `inplace` 单元的实现，这些内容已经过类型检查。通过 `place` 实例化时，子单元有自己的模块。只改动子单元的实现时，父模块的 EIR 仍有可能复用。
+
+`syl_session/src/cutover_tests/elab_tests.rs` 用执行次数检验这一差别。`place` 用例修改子单元实现后，`owner_module_eir` 只多执行一次。`inplace` 用例中父模块也要展开子单元，因此多执行两次。测试请求完整设计时，两个用例的 `workspace_elaboration` 都多执行一次。
+
+最后一步的范围取决于请求方。`unit_elaboration` 处理选定的包及其依赖闭包，`workspace_elaboration` 处理工作区中的全部文件。在相应范围内，前端检查通过后，编译器可以汇总各模块的结果，分析硬件驱动、执行设计规则检查并构建 HWIR。第二版的两条赋值就在这里被判定为冲突。
+
+嵌入编译器时要注意诊断接口的区别。`AnalysisSnapshot::semantic_diagnostics` 在 HIR 和 TIR 检查通过后可能触发展开。如果只需要前端反馈，可以使用编辑器的分组诊断接口。
+
+## 编辑器查询与分阶段诊断
+
+导入 `syl_query::AnalysisQueries` 后，即可在 `AnalysisSnapshot` 上使用编辑器查询方法。`syl_query/src/snapshot/api.rs` 中的 `hover_at` 与 `definition_at` 接收 `&DocumentUri` 和 `SourcePosition`，返回 `Option`。`completions_at` 返回 `CompletionResult`。行号从零开始，行内偏移按 UTF-16 码元计算。第二版中，新增赋值的起始位置是 `SourcePosition::new(2, 4)`，对应这段 ASCII 源码中命令行报告的第 3 行第 5 列。
+
+名称带 `_with_token` 后缀的接口接收 `CancellationToken`，支持协作式取消。`syl_session/src/cutover_tests/cancel_tests.rs` 验证了一个并发场景。正在计算的线程收到取消请求后，不会将这次尝试记为成功结果，等待同一查询键的另一个线程仍能完成查询。
+
+语言服务器通过 `syl_lsp/src/drc/mod.rs` 和 `syl_lsp/src/drc/pipeline.rs` 调度诊断。快速阶段调用 `grouped_diagnostics_with_token`，返回解析、HIR 和 TIR 诊断。初始化完成、打开和关闭文档时，一般会立即调度该阶段。文本变更则有 150 毫秒的防抖延迟。
+
+工作区配置正常且快速诊断发布成功后，后台任务再等待 350 毫秒，让出一次调度机会，然后在同一份快照上调用 `background_elaboration_diagnostics_with_token`。第二版的 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 在此阶段才可能出现在编辑器里。如果用户很快改到第三版，中间的错误可能根本不会显示。两个阶段可以独立取消，调度器还会检查代际与文档版本，避免发布过期结果。
+
+硬件查询另有缓存。`syl_lsp/src/snapshot.rs` 为每份编辑器快照至多保留一个供 `syl/inspect` 使用的硬件索引。只有 URI、顶层模块和参数绑定都相同才能复用该索引。请求其他特化版本时，原索引可能被替换。
+
+## 如何解读测量结果
+
+`syl_session/src/cutover_tests/perf_tests.rs` 中的一个测试通过执行次数验证复用行为。它加载十个文件，确认每个文件只解析一次。输入未变时，再取一份快照不会增加解析次数。随后修改一个叶文件，只增加一次解析。测试还会检查快照副本是否共享语法树和节点索引，以及旧快照是否仍能读到原始文本。
+
+更大规模的计时测试默认跳过。在仓库根目录运行 `cargo test -p syl_session --release --lib scale_workspace_measurements -- --ignored --nocapture` 可测量会话开销。测量生成 SystemVerilog 的开销时，运行 `cargo test -p sylc --release --test query_perf_test scale_emit_measurements -- --ignored --nocapture`。
+
+仓库的 `docs/query-driven-perf.md` 记录了 `2026-11-21` 的一组历史测量，使用 Ryzen 9 7950X、Linux、rustc 1.96.0 和 release 构建。两组四层依赖图分别包含 50 和 100 个文件，生成 65 和 130 个 HWIR 模块。每个场景采集七个样本，p95 即最大值。以下耗时按先 50 文件、后 100 文件的顺序列出，每对数字依次表示 p50 和 p95，单位为微秒。
+
+将叶单元中的 `eq 0` 改成 `eq 1`，再请求 HIR、TIR 和包级诊断，耗时为 `1629 / 1691` 和 `3039 / 3210`。相同的修改一直运行到 HWIR，耗时为 `14585 / 18783` 和 `38701 / 44046`。修改四个叶单元共用的位宽常量并请求 HWIR，耗时为 `23154 / 26931` 和 `50812 / 53156`。
+
+冷启动并生成 HWIR，耗时为 `54374 / 75355` 和 `131332 / 140093`。冷启动并生成 SystemVerilog，耗时为 `61788 / 89613` 和 `142965 / 167579`。编辑场景从已经完成预热的宿主开始计时，包含获取新快照和执行查询的时间，不含写文件和编辑器防抖的延迟。
+
+释放快照后，两种规模下的进程常驻内存（RSS）及其峰值（HWM）分别为 `59488 / 59488` KB 和 `101592 / 101592` KB。两组测量在同一进程中完成，峰值会累计，内存分配器也可能保留先前样本使用过的内存。
+
+两种规模下各项查询的执行次数增量一致。依次记录 `parsed_file`、`owner_hir`、`owner_tir`、`owner_module_eir`、`workspace_elaboration` 的执行次数。修改叶单元并请求编辑器所需的分析时，增量为 `1 / 1 / 1 / 0 / 0`。相同修改运行到 HWIR 时为 `1 / 1 / 1 / 1 / 1`。修改共享常量并运行到 HWIR 时为 `1 / 20 / 20 / 4 / 1`。
+
+这些数据只反映当时的测试负载。排查编辑变慢的原因时，可以先看哪些声明依赖本次修改，以及客户端是否请求了硬件检查。三个场景中重新解析的文件数量完全相同。
+
+延伸阅读请参阅 [编译流水线](/zh/docs/explanation/pipeline)、[展开与 EIR](/zh/docs/explanation/elab-and-eir)、[驱动重叠](/zh/docs/explanation/driver-overlap)、[Rust 嵌入](/zh/docs/how-to/rust-embedding)、[LSP 与编辑器](/zh/docs/how-to/lsp-and-editors) 和 [LSP 参考](/zh/docs/reference/lsp)。

@@ -334,3 +334,34 @@ circuitGuide('explanation/hw-and-sv-ir', [
   ok,
   ok,
 ]);
+
+circuitGuide('explanation/salsa-incremental-architecture', [
+  ok,
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'hit := x eq 1')],
+  ok,
+]);
+
+circuitGuide('explanation/testing-and-contributing', [
+  [at('E_MIDDLE_UNDRIVEN_OUT', 'word: UInt<2>')],
+  ok,
+]);
+
+circuitGuide('how-to/native-simulation', [
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('explanation/simulation-and-gpu', [
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('explanation/users', [
+  ok,
+  [at('E_MIDDLE_NOT_DRIVABLE', 'button')],
+  [at('E_MIDDLE_TYPE_MISMATCH', 'x')],
+  [at('E_MIDDLE_UNDRIVEN_OUT', 'y: out UInt<8>')],
+  ok,
+]);

@@ -1,179 +1,90 @@
 ---
 title: 测试与贡献
-description: 如何运行 quality_gate.sh、check_std_sim.sh（Verilator + Yosys）、理解架构合约、无 inline tests 规范与公共 API 快照校验。
+description: 根据 Syl 编译器改动选择回归测试，运行工作区检查，并核对提交和拉取请求的标题与范围。
 ---
 
 # 测试与贡献
 
-Syl 编译器通过单元测试、架构合约测试、黄金测试、一致性测试以及 Verilator + Yosys 仿真综合门禁保障质量。以下说明测试运行方式、质量检查项与贡献流程。
+两位输出即使通过了类型检查，也可能还有一位缺少驱动。补齐驱动后，电路产生的数值也可能与预期不符。这两种问题需要不同的回归测试。先确定最早能发现问题的阶段，再为需要保持的行为选择测试。
 
----
+## 从缺少驱动到仿真通过
 
-## 运行测试
+请为下面两段代码各建一个空目录，把每段单独保存为所在目录下的 `example.syl`，并在该目录中运行对应的命令。第一版的 `Pair` 接收 `low` 和 `high` 两个单比特输入，声明了两位无符号输出 `word`，只驱动了 `word[0]`。
 
-Syl 编译器使用 Cargo 管理测试。在仓库根目录运行：
-
-```bash
-cargo test
+```syl
+cell Pair(low: in Bit, high: in Bit) -> word: UInt<2> {
+    word[0] := low
+}
 ```
 
-这会运行所有 crate 的单元测试和集成测试。
+在预览版本 `4efc96d` 上，运行 `sylc check example.syl` 的退出码为 `1`。第 1 位没有驱动。唯一的诊断 `E_MIDDLE_UNDRIVEN_OUT` 指向第 1 行第 41 列的返回值声明。缺失的赋值本身没有可供标注的源码位置。
 
-如果你想只运行某个 crate 的测试：
+运行 `sylc --diagnostics-format json check example.syl`，可从 `stderr` 读取错误码和源码范围。JSON 中的行、列从 1 开始，字节偏移量从 0 开始，范围不包含结束位置。运行 `sylc explain E_MIDDLE_UNDRIVEN_OUT` 可查看此错误的说明。`sylc capabilities --json` 中的 `diagnostics.explainable_codes` 列出当前编译器能够解释的错误码。
 
-```bash
-cargo test -p syl_syntax
-cargo test -p syl_sema
-cargo test -p syl_elab
+这段代码通过了解析和语义检查，展开阶段才检测到驱动不完整。因此，对应的回归用例应放在 `conformance/elab/negative`。该目录中的 `partial_output.syl` 使用显式 `out` 端口，配套的 `partial_output.codes` 检查同一个错误码。
+
+第二版用 `high` 驱动 `word[1]`，并加入原生仿真测试。`TestPair` 实例化 `Pair`，将 `low` 设为 `1`，将 `high` 设为 `0`。断言用来检查位序。若把两位的赋值对调，输出仍然每位都有驱动，数值却会变成 `2`。
+
+```syl
+cell Pair(low: in Bit, high: in Bit) -> word: UInt<2> {
+    word[0] := low
+    word[1] := high
+}
+
+cell TestPair(clk: in Clock) {
+    let observed = place Pair(low: 1, high: 0)
+    assert(observed eq 1)
+}
 ```
 
-架构合约测试在 `sylc` crate 中：
+现在运行 `sylc check example.syl` 没有输出，退出码为 `0`。在第二个目录中运行 `sylc test example.syl`。原生测试运行器会查找名称以 `Test` 或 `test_` 开头的单元，跳过外部单元和导入的依赖包中的源码。这里它找到 `TestPair`，提供时钟，算出 `observed` 等于 `1`。命令以退出码 `0` 结束，输出 `PASS TestPair cycles=17`、本次运行耗时和 `1 passed, 0 failed`。
 
-```bash
-cargo test -p sylc --test architecture_*
-```
+默认配置为复位预留 1 个周期，随后再运行 16 个周期。`TestPair` 没有复位输入，第一个周期仍会计入总数，此时断言已经生效。运行器提供一个时钟，并驱动它能识别的复位输入。被测设计的其他输入需要在测试单元内部显式提供激励。
 
-一致性测试也是独立的：
+要观察运行时失败，可将第 8 行的 `observed eq 1` 改为 `observed eq 2`。静态检查仍然通过。运行 `sylc test example.syl` 的退出码变为 `1`，`stdout` 中出现 `cycle 1, TestPair.assert[0]: assert failed` 与 `0 passed, 1 failed`，`stderr` 中出现 `E_TEST`。恢复原断言并重新运行测试。为仿真器编写回归测试时，除了退出码，还应核对失败的周期和断言编号，因为找不到匹配的测试单元也会产生 `E_TEST`。
 
-```bash
-cargo test -p sylc --test conformance
-```
+## 回归测试放在哪里
 
-### 一键质量门禁（`scripts/quality_gate.sh`）
+禁止在 Rust 实现文件中内联测试。私有辅助函数的单元测试应放在独立的子模块文件中，例如在 `foo/mod.rs` 旁新建 `foo/tests.rs`。实现文件中可用 `#[cfg(test)] mod tests;` 声明该模块。检查 crate 公共接口的集成测试放在 `crates/<crate>/tests/` 目录中。所有测试文件名都必须包含 `test`。
 
-在提交 PR 前，建议运行仓库提供的一键质量门禁脚本：
+在仓库根目录运行 Cargo 命令。修改解析器时可以先运行 `cargo test -p syl_syntax`，其他阶段选择对应的 crate。检查语言诊断或生成的 SystemVerilog 时，可运行 `cargo test -p sylc --test conformance_test`。若要聚焦前面的输出驱动问题，可在命令末尾加上测试名 `conformance_elab_cases_assert_stable_codes`，它会遍历展开阶段的全部用例。
 
-```bash
-./scripts/quality_gate.sh
-```
+一致性测试入口 `crates/sylc/tests/conformance_test.rs` 直接读取 `conformance/` 下各阶段的 `positive` 和 `negative` 子目录。它只扫描一层目录。请将新用例与现有文件并排放置，让每个 Syl 用例都能独立运行。
 
-`quality_gate.sh` 按顺序执行以下检查：
-1. `cargo fmt --all --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace --all-targets --no-fail-fast`
-4. `scripts/parser_fuzz_smoke.sh`（运行 `syl_fuzz` 语料冒烟测试）
-5. `scripts/check_examples.sh`（编译示例并运行 Verilator lint 与 `scripts/check_std_sim.sh`）
-6. `scripts/check_docs_syl.py`（提取所有 Markdown 中的 ```` ```syl ```` 代码块并验证语法）
-7. `scripts/check_public_api.py --check`（公共 API 快照与消费者校验）
-8. `cargo doc --workspace --no-deps`
-9. `git diff --check`、技术债标记扫描（`MUST_FIX|SHOULD_FIX|FIXME|TODO|HACK|XXX`）与临时文件检查
+`parse` 使用支持错误恢复的解析接口，可以比较恢复过程中收集到的诊断。`sema` 要求语法正确，先做 HIR 名称解析，再检查 TIR。语义反例核对这两步返回的错误。`elab` 的正例与反例都要先通过语义检查，才能进入硬件展开阶段。
 
-## 测试体系
+每个反例都要配一个同名的 `.codes` 文件，每行填写一个错误码，保留顺序和重复项。该检查只比较错误码。若要固定源码位置或错误消息，还需在 Rust 测试中单独断言。正向 Syl 用例无需 `.codes` 文件。`backend/positive` 将 `.syl` 输入与预期的 `.sv` 文本配对。`backend/negative` 将有缺陷的 `.hwir` 数据与 `.codes` 配对，直接测试后端校验。
 
-Syl 的测试分为五个层次。
+## 架构约束与输出基准
 
-### 单元测试（无 inline tests 规范）
+架构测试在 `crates/sylc/tests/` 中分成多个集成测试目标。运行 `cargo test -p sylc --test architecture_contracts_test` 可检查 crate 的职责边界、清单中的依赖关系及依赖图是否有环。若要检查依赖限制和 Rust 文件规模，可将测试目标换成 `architecture_markers_test`。扣除空行和注释后，超过 700 行代码的文件会触发检查失败。
 
-每个 crate 内部有针对具体函数的单元测试。它们测试小粒度的行为，比如解析器的某个语法规则、类型检查器的某个检查逻辑。
+修改编辑器功能时，`architecture_query_lsp_test.rs` 覆盖按包控制的缓存失效和导航。针对编译阶段的测试包括 `architecture_frontend_test.rs` 与 `architecture_elaboration_test.rs`。`architecture_backend_emit_test.rs` 会将生成文本与 `golden/backend_child_top.sv` 逐字比较。更新基准文件前请先审阅实际差异。若修改影响了电路行为，建议在文本比较之外补上行为测试。
 
-**无 inline tests 规范**：在 `crates/*/src/` 的所有非测试生产源码文件中，**严禁内联 `#[test]` 块**。单元测试统一放置在独立的 `*tests.rs` / `tests.rs` 子模块或 `crates/*/tests/` 集成测试文件中，保持生产代码与测试代码物理分离。
+## 工具链与工作区检查
 
-此外，`crates/sylc/tests/architecture_markers_test.rs` 通过 `architecture_rust_files_stay_under_700_lines` 强制约束每个 `.rs` 文件代码行数小于 700 行。
+工作区采用 Rust 2024。根目录的 `Cargo.toml` 声明最低支持的 Rust 版本为 `1.88`。`.github/workflows/ci.yml` 中的 `msrv` 任务读取该值，在 Linux 上运行 `cargo +1.88.0 check --locked --workspace --all-targets --all-features`，对包括测试目标在内的代码做编译检查。实际执行测试的是 `baseline` 任务，使用与 `rust-toolchain.toml` 一致的 stable 通道。单独的硬件验证和工具链打包工作流将 Rust 固定在 `1.96.0`。
 
-### 架构合约测试
+`CONTRIBUTING.md` 要求在发布或大范围变更 API 前运行 `scripts/quality_gate.sh`。本地除 Rust、rustfmt 和 Clippy 外，还需准备 Bash、Git、Python 3、ripgrep、Verilator、GNU Make 和支持 C++17 的编译器。脚本从 `tests/` 下匹配 `test_*.py` 的 Python `unittest` 测试开始，再依次运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace --all-targets --no-fail-fast`。
 
-架构合约测试是一组特殊的集成测试，位于 `sylc/tests/` 目录下。它们的文件名以 `architecture_` 开头：
+随后会用现有语料对解析器做冒烟测试，检查示例、文档语法和 Rust 公共 API，并运行 `cargo doc --workspace --no-deps`。最后检查空白字符、未解决的技术债标记和残留文件，列出规模最大的 Rust 源文件。这份报告统计物理行数，架构测试则按代码行数执行限制。
 
-- `architecture_phase1_ir.rs`：验证每个 IR 单拥有者，端到端编译流
-- `architecture_phase2_frontend.rs`：验证前端的解析和恢复行为
-- `architecture_phase3_sema.rs`：验证语义分析的公开事实接口
-- `architecture_phase4_elab.rs`：验证展开流水线的每个阶段都暴露了输出
-- `architecture_phase5_opaque.rs`：验证不透明摘要的注册和查询
-- `architecture_phase6_backend.rs`：验证后端输出稳定的 SV 代码
-- `architecture_phase7_query_lsp.rs`：验证查询引擎不触发展开
-- `architecture_phase8_std.rs`：验证标准库和其他代码走相同流水线
+`scripts/check_examples.sh` 生成 SystemVerilog，运行 Verilator 静态检查，再调用 `scripts/check_std_sim.sh`、Python 与 Rust 模型检查以及 `scripts/check_icebreaker.sh`。标准库检查需要用 Verilator 构建并运行 `tests/sim/` 中的 C++ 测试平台，覆盖 FIFO、RAM、SPI 和 I2C 等设计。
 
-这些合约测试有两个作用：
+当 `PATH` 中有 Yosys 时，脚本还会检查 RAM 推断、排查部分控制器中的锁存器，并对选定设计做 iCE40 综合。报告综合结果前请先检查日志中的 `SKIP` 提示。若要为 iCEBreaker 设计布线并生成位流，需安装 Yosys、`nextpnr-ice40` 和 `icepack`，再运行 `scripts/check_icebreaker.sh --bitstream target/icebreaker-check`。输出路径必须尚不存在。该命令生成镜像，不会烧写开发板。
 
-**第一，维护架构边界。** 每个合约测试都检查 crate 之间的依赖关系是否合规。例如，`syl_sema` 的生产代码不能依赖 `syl_elab`。如果有人在 `syl_sema` 中添加了 `use syl_elab`，合约测试会失败。
+如需运行独立的硬件验证流程，可用 `python3 scripts/hardware_gate.py --help` 查看分组。用 `python3 scripts/hardware_gate.py --group rtl --preflight` 预先检查 RTL 组依赖的工具是否可用。该组除了 Verilator 还需要 Yosys 和 Icarus Verilog。去掉 `--preflight` 即可执行检查。
 
-**第二，验证阶段输出。** 每个合约测试都检查该阶段的输出是否结构完整。例如，展开阶段的合约测试验证：从 TIR 开始，经过展开流水线，最终输出的 HW IR 可以正确转换为 SystemVerilog。
+`scripts/check_docs_syl.py` 将 `examples/` 下的 Syl 源码与仓库 `.md` 文件中标为 `syl` 的代码块交给解析器，以 `--expect-clean` 检查语法。类型检查与独立的 MDX 文档站需要另行验证。
 
-### 黄金测试
+`scripts/check_public_api.py --check` 从 rustdoc JSON 提取工作区库 crate 的公共接口。为使用尚未稳定的 JSON 选项，脚本默认在 rustdoc 子进程中把 `RUSTC_BOOTSTRAP` 设为 `1`。它会核对 `api/public-surface.txt`、检查 `api/public-api-consumers.md` 中对应的条目，并禁止公共通配符重导出。如确实需要修改 Rust API，运行 `scripts/check_public_api.py --bless`，审阅两个文件的差异后再次运行 `--check`。请说明新接口的使用方。
 
-黄金测试（Golden Test）比较编译器输出和预先存储的期望输出。黄金文件位于 `sylc/tests/golden/` 目录下。
+## 问题反馈、提交范围与拉取请求
 
-例如，`architecture_phase6_backend.rs` 中的一个测试会编译一段 Syl 代码，将输出的 SystemVerilog 和 `golden/phase6_child_top.sv` 文件的内容进行逐字节比较。如果两者不一致，测试失败。
+报告缺陷时请提供实际现象、预期行为、最小复现样例、运行环境以及完整诊断。以 `Pair` 为例，附上完整输入，说明是退出码出错，还是诊断标注的范围有误。每个拉取请求聚焦一项连贯的改动，写明原因、验证方法以及对用户和 API 使用方的影响。
 
-黄金测试的变化需要审慎处理：如果故意修改了输出格式，需要同时更新黄金文件。如果无意中修改了输出格式，黄金测试会发现回归。
+提交标题和拉取请求标题采用 `type(scope): subject`。从 `.commit-scope.json` 中选择能覆盖修改路径的最小范围。例如，若修复只涉及 `crates/syl_elab/` 及 `conformance/` 下的回归用例，可以使用 `syl_elab+conformance`。最多可用 `+` 连接三个互不重复的范围。互不相关的改动请分开提交。
 
-### 一致性测试
+运行 `python3 scripts/validate_commit_scope.py commit HEAD` 可根据最近一次提交修改的路径校验其标题。CI 逐个核对提交，对拉取请求标题则只检查标题格式和范围表达式是否合法。破坏性变更采用 `type(scope)!: subject`，允许在其他路径做配套修改。所选范围必须覆盖至少一条已修改路径，并且是能够描述主要破坏性变更的最小有效范围。
 
-一致性测试（Conformance Test）检查编译器对特定语言特性的支持和错误检测。测试用例位于 `conformance/` 目录下：
-
-```
-conformance/
-├── parse/       # 语法解析测试
-│   ├── positive/  # 应该通过解析的代码
-│   └── negative/  # 应该触发语法错误的代码
-├── sema/        # 语义分析测试
-│   ├── positive/
-│   └── negative/
-└── elab/        # 展开测试
-    ├── positive/
-    └── negative/
-```
-
-每个测试用例是一个 `.syl` 文件，配套一个 `.codes` 文件描述期望的诊断信息。
-
-### Verilator 仿真与 Yosys 综合门禁（`scripts/check_std_sim.sh`）
-
-`scripts/check_std_sim.sh` 对 `examples/std/` 下的 6 个核心包（`pulse`、`skid`、`arbiter`、`cdc`、`mem`、`fifo`）执行真实硬件验证：
-- **Verilator lint 与 C++ 联合仿真**：使用 `verilator --cc --exe --build` 配合 `tests/sim/<package>_test.cpp` 编译并运行仿真，覆盖 `EdgeDetector`、`PulseStretcher`、`WordSkidBuffer`、`FixedPriorityArbiter4`、`RoundRobinArbiter4`、`Sync2FF`、`Sync2FFAsyncLow`、`PulseSynchronizer`、`SinglePortRam`、`SimpleDualPortRam`、`DistributedRam`、`SyncFifo` 与 `StreamSyncFifo`。
-- **Yosys 综合门禁**：当环境中存在 `yosys` 时，对 `mem.sv`（三种 RAM）与 `cdc.sv`（`Sync2FFAsyncLow`）运行 `hierarchy -check; proc; memory; check -assert; stat`，确保生成代码可综合。
-
-## 代码质量检查
-
-Syl 使用以下工具保证代码质量：
-
-**Cargo clippy。** 运行 Rust 的 lint 工具：
-
-```bash
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-**公共 API 快照校验。** 通过 `scripts/check_public_api.py --check` 提取所有工作区库 crate 的 rustdoc JSON，禁止公共 glob 重导出，并与 `api/public-surface.txt` 逐项比对，同时校验 `api/public-api-consumers.md` 中的消费者登记。
-
-**Mermaid 检查。** 文档中的 mermaid 图需要经过语法校验：
-
-```bash
-pnpm check:mermaid <mdx-file>
-```
-
-**阅读时间检查。** 每篇文档的阅读时间需要落在 6 到 20 分钟之间：
-
-```bash
-pnpm check:readtime <mdx-file>
-```
-
-## 贡献流程
-
-### 报告问题
-
-在 GitHub Issues 中报告 bug 或提出功能请求。报告 bug 时请包含：
-
-- 观察到的问题描述
-- 期望的行为
-- 最小可复现示例
-- 环境信息和诊断输出
-
-### 提交 PR
-
-提交 Pull Request 时请遵循以下原则：
-
-**聚焦。** 一个 PR 只解决一个问题。无关的修改请放在另一个 PR 中。
-
-**说明改动原因。** 在 PR 描述中解释改了什么、为什么改、如何验证。
-
-**标注用户可见影响。** 如果改动改变了命令行接口的输出、新增或修改了诊断信息、影响了公共 API，请在 PR 描述中明确说明并同步更新 `api/public-surface.txt`。
-
-**更新测试。** 新增功能需要配套测试，修复 bug 需要添加回归测试。
-
-**通过 CI。** 提交前在本地运行 `./scripts/quality_gate.sh`，确保不会引入回归。
-
-## 下一步阅读
-
-现在你已经了解了 Syl 编译器的完整架构。如果还有疑问，可以参考以下文档：
-
-- [仓库地图](/zh/docs/explanation/repository-map)：crate 的依赖关系和职责
-- [编译流水线](/zh/docs/explanation/pipeline)：每个阶段的执行细节
+延伸阅读请参阅 [缺失驱动](/zh/docs/explanation/missing-drivers)、[仓库地图](/zh/docs/explanation/repository-map)、[编译流水线](/zh/docs/explanation/pipeline)、[原生仿真](/zh/docs/how-to/native-simulation)、[Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)、[CLI 参考](/zh/docs/reference/cli) 和 [诊断参考](/zh/docs/reference/diagnostics)。

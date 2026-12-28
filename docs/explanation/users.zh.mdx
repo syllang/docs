@@ -1,151 +1,124 @@
 ---
-title: 用户指南
-description: Syl 的目标用户群体和适用场景。
+title: 用户与 HDL 迁移指南
+description: 判断 Syl 是否适合现有数字设计，移植一个时序计数器，并沿着子模块的输出检查数据如何从八位扩展到十六位。
 ---
 
-# 用户指南
+# 用户与 HDL 迁移指南
 
-Syl 面向需要强静态保证与现代工具链的硬件团队与芯片设计项目。以下列出核心目标用户与典型适用场景。
+## 什么时候适合用 Syl
 
----
+Syl 用来描述数字电路，可以生成 SystemVerilog。如果想在现有项目中试用 Syl，可以先选一个小模块，挑几个时钟沿，预测每个时钟沿过后的输出。写下端口位宽、各条信号的驱动方、复位方式，以及多个更新条件同时成立时的优先级。即使换了 HDL 的语法，这些设计要求也要保留下来。
 
-## Syl 适合谁
+学习数字电路时，可以把一个八位计数器的源码与生成的 RTL 对照起来看。硬件团队可以用 Syl 为数据通路、状态机、流接口和协议逻辑搭建原型，再用现有工具处理生成的 SystemVerilog。对语言实现感兴趣的读者可以研究编译器与语言服务器共用的增量分析引擎。仓库中也提供了语言服务器和 VS Code 扩展，方便定位信号与生成的 RTL。
 
-**学习硬件描述语言的学生。** Syl 的编译器在编译期做完整检查，错误信息明确，适合作为学习数字电路设计的语言。
+本文使用 Syl 预览版 `4efc96d`。语言和公共 API 仍在演进。运行 `sylc capabilities --json` 可以查看本机编译器提供的命令、参数和输出。字段 `diagnostics.explainable_codes` 列出了可以离线查询解释的诊断码。例如，`sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 会说明如何对照驱动范围重叠的几处源码。
 
-**探索语言设计的工程师。** Syl 的设计目标之一是静态可分析性。如果你对这个方向感兴趣，Syl 是一个可运行的研究平台。
+先明确要验证的问题，再选择工具。静态分析能发现端口方向错误、位宽不匹配和驱动冲突。原生仿真和验证计划可以检验指定的输入序列，VCD 波形可以显示信号随时间的变化。形式化命令借助 SymbiYosys 等外部工具，在给定假设下检查指定属性。编译通过本身不能证明功能正确或物理时序达标。模拟电路建模和流片签核还需要专门的工具与验证依据。编译器的检查范围见[项目状态](/zh/docs/reference/project-status)和[静态可分析性](/zh/docs/explanation/why-static-analyzability)。
 
-**快速原型验证的团队。** 如果团队在项目早期需要快速验证硬件架构，Syl 可以在编译阶段捕获连接错误，减少仿真等待时间。
+## 运行示例
 
-## Syl 不适合谁
+请为每个示例准备一个空目录，将单个代码块保存为 `example.syl`，在该目录中运行 `sylc check example.syl`。示例 1 和 5 可以通过检查。示例 2、3、4 各有一处预期错误。下文的行号和列号都针对单个文件，第一条 `cell` 声明位于第一行。
 
-**生产项目团队。** Syl 处于早期阶段，编译器可能包含未发现的 bug。不建议用于投片项目。
+## 移植时序计数器
 
-**需要成熟工具链的团队。** Syl 的 LSP 支持、波形调试、覆盖率分析等工具尚在开发中。如果需要成熟的工具链，建议使用 Verilog 或 VHDL。
-
-**混合信号设计者。** Syl 只支持数字电路描述，不支持模拟电路或混合信号。
-
-## 使用 Syl 的项目类型
-
-Syl 适合以下类型的项目：
-
-- 小型数字模块（计数器、加法器、移位寄存器）
-- 有限状态机
-- 流接口处理逻辑
-- 流水线数据通路
-- 协议解析器
-
-## 工作流程
-
-使用 Syl 的典型工作流程：
-
-1. 用 Syl 描述硬件设计
-2. 运行 `sylc` 编译器，检查是否有编译错误
-3. 根据编译器输出修正类型错误、连接错误和驱动冲突
-4. 编译器输出 SystemVerilog 代码
-5. 使用标准仿真工具对 SV 代码进行仿真验证
-6. 使用综合工具将 SV 代码转换为网表
-
-## 学习路径
-
-如果你是 Syl 新手，推荐以下学习顺序：
-
-1. 阅读"什么是 Syl"了解基本概念
-2. 通过"语言基础"章节了解类型系统和语法
-3. 查看 `examples/mvp/` 目录中的示例代码
-4. 尝试修改示例并观察编译器的输出和错误信息
-5. 阅读"模式"章节了解接口、流水线等常用设计模式
-
-## 从其他语言迁移
-
-如果你从其他硬件描述语言迁移到 Syl，以下是对照：
-
-**从 Verilog 迁移。** Syl 的 `cell` 对应 Verilog 的 `module`，`:=` 对应 `assign`，`next` 对应时序逻辑。Syl 的端口方向是强制的，不能省略。`inout` 端口需要特别声明，不会自动推断。
-
-**从 Chisel 迁移。** Chisel 的 `Wire` 对应 Syl 的 `signal`，`RegInit` 对应 `reg reset(rst, init)`，`:=` 运算符的语义类似。Syl 不需要 `import` Chisel 库。
-
-**从 SpinalHDL 迁移。** SpinalHDL 的 `Bool` 对应 Syl 的 `Bit`，`Bits(width)` 对应 `UInt<W>`。SpinalHDL 的 `Area` 对应 Syl 的 `cell`。
-
-## 编写可维护的 Syl 代码
-
-### 命名规范
-
-- 模块名使用大驼峰：`Counter`、`StreamBuffer`
-- 端口名和信号名使用小驼峰或下划线：`data_in`、`valid`、`ready`
-- 常量名使用大写：`DATA_WIDTH`、`FIFO_DEPTH`
-- 类型参数使用大写单字母：`W`、`T`、`D`
-
-### 模块组织
-
-一个文件通常包含一个主要模块和相关类型的定义。紧密相关的模块可以放在同一文件中。跨文件引用使用 `use` 路径导入。
-
-### 使用注释
-
-Syl 代码使用 `#` 行注释。注释应该说明"为什么这样做"——代码本身已经表达了"做了什么"。
-
-## 示例项目
-
-仓库的 `examples/` 目录包含以下参考设计：
-
-- `mvp/counter.syl`：带使能和复位的计数器
-- `mvp/lane_array.syl`：通道阵列，展示泛型参数和数组
-- `mvp/stream_buffer.syl`：流缓冲，展示接口和视图
-- `mvp/com_alu.syl`：组合 ALU，展示 map 和 match
-- `pipeline_user.syl`：流水线 ALU，展示标准库的 Stream 和 Stage 使用
-
-## 文件组织建议
-
-Syl 项目的典型文件结构：
-
-```
-project/
-├── src/
-│   ├── top.syl       # 顶层模块
-│   ├── counter.syl   # 子模块
-│   └── types.syl     # 类型定义
-├── vendor/
-│   └── ip.syl        # 外部模块声明
-└── build.sv          # 编译器输出
-```
-
-编译时指定所有源文件：
-
-```
-sylc src/top.syl src/counter.syl src/types.syl vendor/ip.syl -o build.sv
-```
-
-## 常见错误及处理
-
-### 端口方向错误
+先决定清零与使能同时有效时该做什么。这里让清零优先。计数器还需要同步、高电平有效的复位，并且在使能撤销后保持计数值。
 
 ```syl
-cell Bad(x: in Bit) {
-    x := 1  // 错误：in 端口不能被赋值
+cell Count<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, clear: in Bit, enable: in Bit,
+) -> value: UInt<8> {
+    reg count: UInt<8> reset(rst, 0)
+    next count := select priority {
+        clear => 0,
+        enable => count + 1,
+        default => count,
+    }
+    value := count
 }
 ```
 
-`in` 端口由外部驱动，模块内部只能读取。如果需要从模块内部驱动，使用 `out` 方向。
+如果你熟悉 Verilog 或 SystemVerilog，可以把 `cell` 看作模块边界。四个输入端口都用 `in` 声明方向，箭头后的具名结果 `-> value: UInt<8>` 对应输出端口。域参数 `D` 将 `Clock<D>` 与 `Reset<D>` 关联到同一个时钟域。调用方仍需提供实际的时钟和复位信号。
 
-### 类型宽度不匹配
+把 `count` 看作当前状态。`next count :=` 右侧的表达式计算下一个上升沿要写入的值。`select priority` 采用第一个条件成立的分支。复位无效时，只要清零信号有效，即使同时使能也会选中零。清零无效且使能有效时，计数值加一。默认分支将当前值反馈给寄存器。八位加法从 255 回绕到零。`value := count` 持续将计数值送到输出，不会再增加一级寄存器。
+
+运行 `sylc emit example.syl --top Count --out count.sv`，找到由 `clk` 上升沿触发的 `always` 块。块内先判断复位，再根据清零和使能选择下一个值。在两个时钟沿之间拉高 `rst`，输出仍会保持原值，直到上升沿采样到复位信号。
+
+可以用四个上升沿测试这次移植。起初拉高复位和使能，拉低清零信号。第二个上升沿前撤销复位。第三个上升沿前拉低使能。第四个上升沿前同时拉高 `clear` 和 `enable`。每个上升沿之后的预期输出依次为 0、1、1、0。第三拍检查寄存器能否保持原值，第四拍可以分辨清零与使能哪一个优先。更多示例见 [Verilog 迁移指南](/zh/docs/how-to/from-verilog)和[时序计数器仿真教程](/zh/docs/tutorials/sequential-counter-sim)。
+
+## 从 Chisel 和 SpinalHDL 迁移
+
+移植 Chisel 设计时，可以先用 `signal` 表达 `Wire`，用带显式复位的 `reg` 表达 `RegInit`。逐一核对原设计的复位极性，以及复位是否在时钟沿生效。若有多个条件会更新同一个寄存器，可以像 `Count` 一样把优先级写在同一个表达式里。在现有更新之后再加一条无条件的 `next count := 0`，会报 `E_MIDDLE_DUPLICATE_NEXT_DRIVER`。
+
+组合连线也会遇到类似的问题。对普通输出 `y` 的全部位连续写两条无条件赋值，会报 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。写在后面的赋值没有更高的优先级。如果检查器能确定两个驱动覆盖的位互不重叠，就可以分别驱动不同的切片。对于双向引脚，应显式声明 `inout` 并单独检查驱动使能逻辑。详见 [Chisel 迁移指南](/zh/docs/how-to/from-chisel)和[驱动重叠](/zh/docs/explanation/driver-overlap)。
+
+SpinalHDL 中的硬件类型 `Bool` 对应 Syl 的 `Bit`。展开期的布尔选择使用小写 `bool`。每拍都可能变化的控制信号适合放在硬件输入端口上，决定某个实例是否包含寄存器的参数则在展开时确定。表示原始位模式可以用 `Bits<W>`，做无符号算术运算可以用 `UInt<W>`。如果原来的 `Area` 只是为了组织局部代码，可以把这部分逻辑留在原单元中。需要独立的模块边界时，再定义一个 `cell` 并通过 `place` 实例化。详见 [SpinalHDL 迁移指南](/zh/docs/how-to/from-spinalhdl)。
+
+## 排查三种连线错误
+
+接下来的三个文件分别展示连接中容易出错的地方。看到诊断后，先确认报错的代码属于哪个单元，再检查由谁驱动、传递的值是什么类型，以及接收端口从哪里取得驱动。
+
+### 驱动了输入端口
 
 ```syl
-cell Bad(x: in UInt<8>, y: out UInt<16>) {
-    y := x  // 错误：UInt<8> 不能赋值给 UInt<16>
+cell Miswired(button: in Bit) {
+    button := 1
 }
 ```
 
-8 位信号不能直接赋值给 16 位端口。需要使用类型转换或显式扩展。
+`E_MIDDLE_NOT_DRIVABLE` 指向第 2 行第 5 列的 `button`。输入值由外部电路或测试平台提供。测试时，如果希望输入保持高电平，就从测试平台驱动它。如果需要在单元内部生成一个值，可以驱动局部信号或输出端口。
 
-### 未连接端口
+### 扩展无符号数据的位宽
 
 ```syl
-cell Sub(a: in Bit, b: out Bit) { }
-
-cell Top(y: out Bit) {
-    let inst = place Sub(a: y)  // 错误：b 未连接
+cell Widen(x: in UInt<8>) -> y: UInt<16> {
+    y := x
 }
 ```
 
-实例化时所有端口都需要连接。未连接的端口会被编译器报告为错误。
+`E_MIDDLE_TYPE_MISMATCH` 指向第 2 行第 10 列的 `x`。目标需要 `UInt<16>`，表达式提供的却是 `UInt<8>`。用 `y := zext<16>(x)` 可以在扩展位宽时保持无符号数值不变。参数 16 是结果的总位宽，因此这次操作在高位补了八个零。如果需要缩窄位宽，先确定要保留哪些位，再选择切片或显式截断。详见[位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)。
 
-每个示例都可以单独编译：`sylc examples/mvp/counter.syl`。
+### 父模块的输出没有驱动
+
+```syl
+cell BytePath(x: in UInt<8>, enable: in Bit, y: out UInt<8>) {
+    y := select priority { enable => x, default => 0 }
+}
+
+cell Top(x: in UInt<8>, y: out UInt<8>) {
+    place BytePath(x: x, enable: 1)
+}
+```
+
+`BytePath` 驱动了自己的输出 `y`。父模块 `Top` 中还有一个同名端口。实例化语句只连接了 `x` 和 `enable`，两个输出不会因为同名就自动相连。`E_MIDDLE_UNDRIVEN_OUT` 指向父模块的端口声明，位于第 5 行第 25 列。
+
+这个版本中，父子模块的输出都是八位，在实例化语句中补上 `y: y` 即可接通。左边的名字标识子模块端口，右边的名字表示 `Top` 中的连接目标。如果试图反过来读取父模块的输出去驱动子模块输入，就会报 `E_MIDDLE_NOT_READABLE`。父模块中的其他逻辑也需要读取子模块结果时，可以先把结果接到局部信号。详见[缺失驱动](/zh/docs/explanation/missing-drivers)。
+
+## 检查修复后的数据通路
+
+最后一个示例为 `Top` 增加了按键输入，把输出扩展到十六位。子模块依然只处理一个字节。可以沿着信号路径查看数据在哪里改变了位宽。
+
+```syl
+cell BytePath(x: in UInt<8>, enable: in Bit, y: out UInt<8>) {
+    y := select priority { enable => x, default => 0 }
+}
+
+cell Top(x: in UInt<8>, button: in Bit, y: out UInt<16>) {
+    signal byte_out: UInt<8>
+    place BytePath(x: x, enable: button, y: byte_out)
+    y := zext<16>(byte_out)
+}
+```
+
+通过 `enable: button` 这条连接，父模块可以控制子模块。子模块通过 `y: byte_out` 驱动局部信号 `byte_out`。父模块读取该八位信号，用 `zext<16>(byte_out)` 驱动自己的输出。两个单元都是组合逻辑。
+
+在最后一个示例的目录里新建 `steps.json`，写入 `[{"drive":{"x":255,"button":0},"expect":{"y":0}},{"drive":{"button":1},"expect":{"y":255}}]`。运行 `sylc sim example.syl --top Top --stimulus steps.json --fail-on-x --vcd top.vcd`。第一步关闭数据通路，第二步保持输入字节不变并打开通路。仿真器显示 `Top cycles=0` 和 `y=0000000011111111`。两个检查步骤都已执行，期间没有时钟脉冲。
+
+运行 `sylc trace example.syl --top Top --vcd top.vcd --signal Top.byte_out --changes`，可以看到内部连线从 `00000000` 变为 `11111111`。若这条连线上的字节正确，顶层输出却有误，就检查子模块之后的位宽转换。若连线上的数值已经出错，则先检查子模块的数据输入和使能连接。
+
+运行 `sylc emit example.syl --top Top --out design.sv`，核对实例的端口连接、八位连线和十六位结果。逐个检查子模块端口，尤其要留意控制输入。仿真器的 `--fail-on-x` 选项可以在每一步结束时报告顶层输出中的未知值。即使每一位都确定，数值也可能有误，所以激励里还写明了预期结果。之后，还要用项目选定的 SystemVerilog 仿真器和综合流程验证生成的 RTL。详见 [SystemVerilog 生成指南](/zh/docs/how-to/systemverilog-emission)和[原生仿真指南](/zh/docs/how-to/native-simulation)。
+
+## 扩展到多文件项目
+
+相关单元可以放在同一个文件里。若要尝试拆分文件，可以在不含项目清单的新目录中，把最后一个示例的 `BytePath` 放入 `src/byte_path.syl`，把 `Top` 放入 `src/top.syl`。在 `Top` 声明上方加上 `use src.byte_path.BytePath`。从包含 `src` 的目录运行 `sylc check src` 和 `sylc emit src --top Top --out design.sv`。使用项目清单时的目录安排可参阅[多文件项目教程](/zh/docs/tutorials/multi-file-project)。
+
+单元和信号的命名习惯可以参考 `Count` 和 `byte_out`。行注释使用 `//`。更多设计示例见 `examples/mvp/counter.syl`、`examples/mvp/comb_alu.syl`、`examples/mvp/lane_array.syl`、`examples/mvp/stream_buffer.syl` 和 `examples/pipeline_user.syl`。命令说明与类型转换规则分别位于 `crates/sylc/README.md` 和 `docs/hardware-values-and-memory.md`。若要了解编译器如何构建实例连接，可以阅读 `crates/syl_elab/src/eir/build/connections/mod.rs`。

@@ -1,129 +1,131 @@
 ---
 title: 原生仿真与 GPU 加速
-description: 字级调度、四态与两态执行语义，以及 CPU 和 CUDA 路由所依据的实测成本。
+description: 了解仿真器如何调度电路、两态批量仿真和四态单轨迹跟踪如何采样，以及 Syl 如何选择 CPU 或 CUDA 后端。
 ---
 
-## 同一份特化设计，各实例独立保存状态
+# 原生仿真与 GPU 加速
 
-`SimDesign::lower` 接收 `syl_elab::ElaborationOutput`、顶层 cell 和参数绑定，求出位宽、展开生成作用域、拆分接口端口，并为信号、寄存器、RAM 端口和断言分配具体 ID。`InstanceFamily` 按规范模块与求值后的参数绑定归组。成员共享模板，各自保留独立存储、层次路径和源码范围，因此 GPU 执行同一份子实例代码后仍能定位出错实例。
+电路里有四个累加器，可以在一条仿真轨迹内并行计算。也可以给同一份电路施加多组不同的输入，分别计算多条轨迹。这两种并行方式对电路的要求不同。仿真器选择后端时，先考虑需要保留哪些信号状态和时钟事件，再判断哪些计算彼此独立。
 
-若两个赋值访问打包总线中互不重叠的切片，按整字建图可能产生假环。下降阶段沿相连切片的边界拆分固定读取、复制及按位 AND/OR/XOR。Tarjan 强连通分量（SCC）算法识别跨实例的真实组合反馈。对于无环图，`comb_eval_order` 按依赖优先顺序排列可执行赋值。寄存器和同步 RAM 读输出切断组合路径。
+这里的命令和选择阈值适用于 Syl 预览版 `4efc96d`。请把下方三段代码分别保存为三个空目录中的 `example.syl`，在各自目录运行 `sylc check example.syl`。三个示例都能通过静态检查，没有诊断信息。下文演示的仿真错误均报告 `E_SIM`，退出码为 `1`。跟踪波形和回放断言的具体步骤见[运行原生仿真](/zh/docs/how-to/native-simulation)。
 
-```mermaid
-flowchart TB
-    E["展开后的硬件、顶层与参数"] --> D["SimDesign：字级 IR、InstanceFamily 与源码范围"]
-    D --> S["切片依赖与 Tarjan SCC 调度"]
-    S --> R["CpuRef：四态或两态"]
-    S --> F["快速字程序"]
-    F --> L["单轨迹：标量字运算"]
-    F --> J["Cranelift CpuJit：SSA 与活跃位"]
-    F --> H["CPU Mode 2：实例族 SIMD"]
-    F --> T["分块多轨迹 SIMD"]
-    S --> G["生成 CUDA 代码"]
-    G --> M1["BatchPerThread"]
-    G --> M2["InstanceFamilyParallel"]
-    L --> C["首错的激励步、轨迹与断言 ID"]
-    J --> C
-    H --> C
-    T --> C
-    M1 --> C
-    M2 --> C
-    C --> V["CpuRef 回放，返回源码范围与可选 VCD"]
+## 区分硬件实例和仿真轨迹
+
+在 `Bank` 中，每个 `Lane` 都有自己的八位累加器。上升沿到来时，若复位有效，`acc` 清零。否则将输入字节与旧值相加，保留结果的低八位。
+
+```syl
+cell Lane<D: Domain>(clk: in Clock<D>, rst: in Reset<D>,
+    d: in UInt<8>, q: out UInt<8>) {
+    reg acc: UInt<8> reset(rst, 0)
+    next acc := acc + d
+    q := acc
+}
+
+cell Bank<N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>,
+    d: in [N] UInt<8>, q: out [N] UInt<8>) {
+    let lanes = for i in 0..N {
+        place Lane<D>(clk: clk, rst: rst, d: d[i], q: q[i])
+    }
+}
 ```
 
-## 数值、边沿与断言
+运行 `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 7 --cycles 8 --seed 42`，结果为 `Bank backend=cpu-simd batch=7 cycles=8 seed=42 digest=133977705149`。
 
-T2 `CpuRef` 以数据位平面和未知位平面表示打包的 `Value`。已知位直接读取数据位；未知位对应的数据位为 0 时编码 X，为 1 时编码 Z。未初始化的寄存器、RAM 存储字与同步读输出初值为 X。同时到达的时钟边沿先采样旧存储值，再统一提交更新。同步读写同一地址时读到旧字。同步复位在时钟边沿采样复位表达式，异步复位置为有效时立即采样，仅释放复位不会改写存储。嵌入仿真器的应用须为每个 `extern` 实例注册 `ExternModel`，缺少模型时运行错误给出 Syl 实例路径。
+参数 `N=4` 表示每份被测设计包含四个累加器。批量大小 `B=7` 表示要仿真七条轨迹，各有独立的状态和输入序列。因此总共需要保存 28 个累加器的状态。改变 `N` 会改变电路结构和端口位宽。改变 `B` 则会保留原电路。
 
-加速批处理使用两态语义，存储初值为零，表达式中的 X/Z 位投影为零。加速子集支持单个外部时钟、同步复位、固定切片、多字宽总线，以及字宽不超过 64 位的 RAM。外部 cell、动态打包索引和宽位除法等运算超出该子集。检查 X 传播、异步复位或同时触发多个时钟时使用参考轨迹。对于确定性输入，`--fail-on-x` 和 `--strict-unique` 同样要求参考语义。
+把这条命令中的 `auto` 换成 `cpu-ref`、`cpu-simd`，或在支持本机编译的主机上换成 `cpu-jit`，都能得到 `digest=133977705149`。要理解这个结果能说明什么，需要先看仿真器如何特化电路、采样和计算摘要。
 
-SplitMix64 根据种子、全局轨迹号、激励步、端口字索引及分字偏移生成激励。各后端对末拍输出字做加权归约，得到 64 位摘要。对于断言，归约保留最小的 `(激励步, 轨迹号, 断言 ID)`，结果与工作线程完成顺序无关。加速扫描持续到请求的最后一拍。回放按原有状态模式重新生成这一条轨迹，验证断言，并可将截至失败边沿的层次化波形写入 VCD。
+## 安排电路的求值顺序
 
-## 两个并行维度
+`SimDesign::lower` 根据选定的顶层和参数值特化已经展开的设计，确定各处位宽和生成的实例，展平接口端口，并保留层次路径与源码位置。来自同一模块且参数求值结果相同的实例会归入同一个实例族 `InstanceFamily`。`Bank` 中的四个成员可以共用一份代码，各自保留独立的寄存器。
 
-`B` 表示独立轨迹数，`N` 表示单个 DUT 内重复的实例数。在 CPU 上，`FastProgram` 将排好序的赋值和上升沿更新编译成扁平的 `FastOp` 数组。各工作线程独占一组按数组结构（SoA）存储的分块，每行连续存放不同轨迹同一位置的小端 `u64` 分字。七种特化设计的实测激励、稳定求值及时钟循环均为零堆分配。以 `-Ctarget-cpu=native` 构建的发布内核在 Ryzen 9 7950X 上使用八路 AVX-512 `vpaddq` 和 `vpandq`。
+调度器需要知道哪些赋值会读取其他赋值的结果。若把打包输出 `q` 当成一个整体，就可能忽略各字节切片之间的独立性。仿真器沿相关位段的边界拆分固定切片、复制操作以及支持的按位表达式，再用 Tarjan 算法寻找强连通分量，检测组合反馈。对于无环逻辑，每个赋值都可以在其依赖项就绪后再求值。
 
-CUDA **Mode 1**（`BatchPerThread`）为每个线程分配一条完整轨迹，沿 `B` 维度并行。**Mode 2**（`InstanceFamilyParallel`）为每个线程块分配一条轨迹，块内线程在独立子树上执行同一份模板，再同步汇总父实例输出。各成员独立持有寄存器、RAM 和断言 ID。强制 family 模式且没有可映射的独立子实例时使用单线程块，因此串行依赖链增大 `N` 的收益有限。
+多个上升沿同时到达时，寄存器先采样旧状态，再一起更新。同步 RAM 读端口使能时，如果在同一时刻向同一地址写入数据，读端口读到的是旧值。寄存器和同步读端口的输出都能切断组合依赖路径。相关规则见[硬件语义](/zh/docs/reference/hardware-semantics)。
 
-四种基准源码位于 `examples/benchmarks/`。`wide_alu_array.syl` 的独立处理单元可共用模板；`deep_fsm_chain.syl` 中每级输出驱动下一级，形成组合依赖。`shared_ram_arbiter.syl` 的两个请求端口争用同一份 RAM，独立轨迹各自持有 RAM 副本。`fault_hunt_pipeline.syl` 在子实例中检测字节序列，用于核对首错坐标和回放。
+## 解读批量输出摘要
 
-## 单轨迹加速的四个层次（`B=1`）
+仿真器用 SplitMix64 生成数据激励。计算时用到种子、从零开始的轨迹编号、从一开始的周期编号，以及各个 64 位字在顶层端口中的位置。宽端口占用多个字，低位字排在前面。顶层复位信号在第一个周期有效。调整 CPU 工作线程数不会改变某一条轨迹的输入序列。
 
-1. **每拍一次求值。** 单时钟设计的组合逻辑不读取时钟引脚（`!clock_used_in_comb`）时，快速循环可将激励、高相位求值与边沿提交融合。寄存器、同步 RAM 和断言采样提交前的值。中间拍可跳过低相位输出传播；观测某个轨迹前缀或计算最终摘要时，才按需对可见的低相位输出求稳。
-2. **标量字运算。** 只有一个通道时，`CpuSimd` 直接执行标量字指令。符合条件的小位宽双输入优先选择可折叠为一个立即数容纳的查找表（LUT）。位宽超过 64 位时，加减法在分字间传递进位或借位，有序比较根据最高的不同分字及符号判定大小，并处理未占满的最高分字。
-3. **Cranelift 原生代码。** 纯 Rust 的 `CpuJit` 后端将确定性周期循环编译为 64 位宿主机器码。组合中间量表示为 SSA 值，供寄存器分配使用。反向活跃位分析消除不影响边沿或可见输出的操作。即使端口未观测断言条件，`Check` 指令也会保留条件及其依赖。
-4. **单轨迹内部 SIMD。** CPU Mode 2 将同一 `InstanceFamily` 中至少四个相互独立的顶层同构子实例映射到 SIMD 通道。编译器检查子树间的依赖并比对归一化的局部字节码。各成员保有独立状态，父实例的寄存器、RAM 和断言可在同一上升沿采样子实例输出。实测发布二进制使用 AVX2 YMM 指令，包括 `vpsubq`、`vpand` 和 `vpxor`。`DeepFsmChain` 等组合依赖链必须逐级求值。
+摘要只使用最后一个周期稳定后的输出字。按端口顺序从零开始给输出字编号，设字索引为 `i`，轨迹编号为 `b`。每个输出字的值乘以权重 `2 × (i × B + b) + 1`，所有乘积相加后对 `2^64` 取模。计算时，X 和 Z 位都按零处理。
 
-## 实测吞吐与启动成本
+即使末拍输出不同，摘要也可能相同。假设每条轨迹只有一个输出字，两条轨迹的权重分别为一和三。那么 `(3, 0)` 和 `(0, 1)` 的加权和都是三。摘要不一致时值得进一步排查。要确定两次执行从哪里开始出现差异，可以逐个采样点比较各项输出。
 
-CPU 矩阵使用 Ryzen 9 7950X（16 核/32 线程）及调优的 Verilator 5.052，每周期求值两次，采用 `-O3 -march=native`，各测点取实测最快的工作线程配置。GPU 矩阵使用 RTX 2080 Ti、CUDA 13.4（`nvcc` 13.4.92，`-O3 -arch=sm_75`）。吞吐单位为整批每秒推进的**百万个完整 DUT 周期**。CPU 热执行计时包含激励和最终摘要，GPU 内核计时不含进程启动、传输和归约。
+断言失败的位置单独计算。仿真器按字典序选择最小的 `(cycle, trajectory, assertion ID)`，即先比较周期，再比较轨迹编号，最后比较断言编号。结果与工作线程的完成顺序无关。随后 `cpu-ref` 按原来的状态模式重新生成选中的轨迹，核实断言失败。指定 `--replay-vcd` 还能保存截至失败沿的波形。
 
-`SimpleDualPortRam`（深度 16，`B=4096`）：
+## 选择 CPU 执行方式
 
-| 引擎 | 每条轨迹周期数 | 冷准备或编译 | 热循环或内核 | 百万周期/秒 |
-| --- | ---: | ---: | ---: | ---: |
-| CPU SIMD (SoA, 32T) | 256 | 2.049 ms | 0.6653 ms | 1,576 |
-| Verilator (1 × 32) | 256 | 4,413 ms | 2.894 ms | 362 |
-| CUDA (Mode 1) | 1,000 | 1,954.19 ms | 0.4669 ms | 8,772 |
+SIMD 后端将排好顺序的操作编译成 `FastProgram`。运行多条轨迹时，它把不同轨迹上同一位置的字连续存放，使一条向量指令能同时处理一组轨迹的对应数据。各个工作线程分组处理轨迹，可用 `--threads` 指定请求的线程数。
 
-在此 RAM 测点，已编译 GPU 程序的进程墙钟仍为 224.07 ms。对于 `LaneArray N=64, B=4096`，每条轨迹运行 16 拍，Verilator 吞吐为 11.54 Mcycles/s，SoA 为 2.37 Mcycles/s。CPU 短故障搜索在 `B=4096` 时定位到轨迹 3073、第 500 个边沿。16 个 SoA 工作线程的**冷启动总耗时为 3.14 ms**。Verilator 的**冷启动总耗时为 4.425 s**（构建 4.415 s，16 个宿主工作线程运行 9.637 ms）。[CPU 实测数据](https://github.com/syllang/syl/blob/3c7f4f48a9c7048e6325f67b4bb219981ed72d60/docs/benchmarks/t3_cpu_simd_verilator.md)
+当 `B=1` 且 CPU 模式为默认值时，显式指定 `--backend cpu-simd` 会让仿真器在顶层的直接子实例中寻找至少四个相互独立的同构实例。仿真器检查依赖关系并比较局部操作，确认满足条件后，再把这些子实例映射到 SIMD 通道。`Bank` 的累加器就符合要求。若各级通过组合逻辑串联，仍须依次求值。没有合适的实例族时，其他条件都满足的设计可以使用标量字运算。若要指定映射方式，在 `B=1` 时可用 `--cpu-mode batch` 测量标量基线，或用 `--cpu-mode family` 要求单条轨迹内存在可用的实例族。
 
-`LaneArray N=64`、每条轨迹 1,000 拍时，CUDA 冷编译在 Mode 1 耗时 17.155 s，在 Mode 2 耗时 2.311 s（**7.4×**）。`B=1` 时，内核加速 **18.1×**（121.753 降至 6.719 ms），对应热进程墙钟分别为 429.30 和 350.42 ms。增大 `B` 后，两种内核的快慢顺序反转。[GPU 实测数据](https://github.com/syllang/syl/blob/c510fed65b21a24e3d038a7db67441983a450cc4/docs/benchmarks/t3_rtx2080ti_gpu.md)
+`cpu-jit` 后端通过 Cranelift 将确定性的仿真循环编译为主机机器码。它会分析哪些位可能影响后续状态、断言或可见输出。对于 `Bank` 这类组合逻辑不读取时钟引脚的电路，循环可以逐拍采样、提交更新，等到需要观察输出时再计算低电平阶段的稳定值。显式选择 JIT 也能运行多条轨迹，编译后的循环会依次处理每一条轨迹。
 
-| B | Mode 1 (ms) | Mode 2 (ms) |
-| ---: | ---: | ---: |
-| 1 | 121.753 | 6.719 |
-| 256 | 284.420 | 27.881 |
-| 1,024 | 519.602 | 391.434 |
-| 4,096 | 619.605 | 1,660.121 |
-| 16,384 | 1,164.445 | 7,375.405 |
+在默认 CPU 模式下，若两态批次只有一条轨迹且不足 1,000 个周期，`auto` 会选择 `cpu-ref`。从 1,000 个周期开始，仿真器会尝试 JIT。如果已经生成快速执行程序，但 JIT 编译失败，就使用 `cpu-simd`。如果无法生成快速执行程序，就使用 `cpu-ref`。
 
-## 与 Verilator 5.052 对比的单轨迹基准
+运行 `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 1 --cycles 999 --seed 42`，结果中应包含 `backend=cpu-ref`。把周期数改为 `--cycles 1000`，支持 JIT 的主机上应能看到 `backend=cpu-jit`。在 1,000 周期的配置下，JIT、两种 CPU SIMD 映射和 `cpu-ref` 的结果都包含 `digest=3465932304`。
 
-每个设计在 Ryzen 9 7950X 上以一条轨迹运行 100,000 个完整 DUT 周期，进程固定到逻辑 CPU 4。Rust 1.96.0 使用 release 模式和 `-C target-cpu=native`。Verilator v1x1 使用一个进程和 `--threads 1 --assert -O3`，GCC 16.2.1 使用 `-O3 -march=native`。所有引擎使用相同的 SplitMix64 激励，种子为 0，轨迹号为 0，首拍复位。热吞吐单位为每秒百万个完整 DUT 周期。破折号表示该设计没有符合条件的独立实例族。
+## 将轨迹映射到 CUDA
 
-| 设计 | CpuRef | 标量 CpuSimd | Family SIMD | CpuJit | Verilator v1x1 | JIT / Verilator |
-|---|---:|---:|---:|---:|---:|---:|
-| RoundRobinArbiter4 | 0.0683 | 3.39 | — | 163.94 | 21.89 | 7.49× |
-| SimpleDualPortRam | 0.87 | 19.98 | — | 212.30 | 23.69 | 8.96× |
-| SyncFifo-D8 | 0.11 | 4.29 | — | 155.50 | 20.29 | 7.66× |
-| SyncFifo-D64 | 0.11 | 4.32 | — | 156.76 | 20.57 | 7.62× |
-| LaneArray-N1 | 0.0539 | 4.23 | — | 210.44 | 19.33 | 10.88× |
-| LaneArray-N4 | 0.0129 | 1.10 | 2.14 | 59.20 | 7.43 | 7.97× |
-| LaneArray-N16 | 0.0033 | 0.29 | 1.06 | 16.87 | 3.82 | 4.42× |
-| LaneArray-N64 | 0.0008 | 0.0671 | 0.34 | 3.69 | 0.84 | 4.42× |
-| WideAluArray | 0.0336 | 2.22 | 3.99 | 102.71 | 20.10 | 5.11× |
-| DeepFsmChain | 0.0024 | 0.32 | — | 6.87 | 4.58 | 1.50× |
-| SharedRamArbiter | 0.0753 | 3.88 | — | 95.24 | 15.21 | 6.26× |
-| FaultHuntPipeline | 0.0954 | 3.38 | — | 160.56 | 23.30 | 6.89× |
+在能运行 `nvcc` 且有可用 CUDA 设备的主机上，取最初运行七条轨迹的 `Bank` 命令，把 `--backend auto` 换成 `--backend gpu-cuda --gpu-mode batch --gpu-cache-dir cache`。随后改用 `--gpu-mode family` 再运行一次。两次输出应分别包含 `backend=gpu-cuda/batch` 和 `backend=gpu-cuda/family`，摘要都是 `digest=133977705149`。
 
-`CpuJit` 的热吞吐为 Verilator 的 **1.50×–10.88×**。在 `!clock_used_in_comb` 条件下，JIT **每拍仅执行一次保留活跃位的高相位求值**，随后提交边沿，末拍对低相位可见输出求稳。Verilator **每拍调用两次 `eval()`**，分别在低相位和上升沿，循环结束后再执行一次低相位求值。吞吐比包含周期融合和死位消除所减少的工作量。Rust 热计时包含工作区初始化、激励、采样、末拍求稳与摘要归约。Verilator 在热计时前初始化模型。逐拍验证比对了每个输出分字，1,024 拍与 100,000 拍的全部 104 条摘要记录均与参考引擎一致。
+`batch` 模式让每个 GPU 线程执行一条完整轨迹。`family` 模式则让每个线程块执行一条轨迹。块内线程在各自的子实例上执行相同代码，再同步汇总父实例的输出。选中的实例族必须能放进一个线程块。没有可映射的子实例族时，强制选择 `family` 可能得到单线程块。自动选择 GPU 映射时，若 `B ≤ 256`，仿真器会尝试映射至少含四个顶层直接子实例的兼容实例族。若批量更大或实例族检查失败，就采用 `batch` 映射。
 
-### 编译与首拍墙钟
+请使用归自己所有的私有缓存目录。首次编译运行程序时，结果中会出现 `cache=miss`。重复运行相同命令则可能看到 `cache=hit`。缓存键包括生成的代码、目标架构和编译器版本。只改变种子时可以复用已编译的程序。即使命中缓存，主机仍需检查工具链和设备。若只想使用临时目录编译，请把 `--gpu-cache-dir cache` 换成 `--no-gpu-cache`。
 
-表中单位均为毫秒。100,000 拍样本中，从已特化设计开始的 JIT 编译耗时 **0.52–41.64 ms**，包含字节码准备、活跃位分析、原生代码生成与链接。Verilator 从空目录构建可执行模型，每个设计耗时 **4.46–5.08 s**。另行测量的单拍墙钟对 JIT 包含前端与进程启动，对 Verilator 包含 RTL 生成、构建与进程启动。
+对于符合加速条件的多轨迹两态仿真，在默认映射模式下，`B × cycles` 达到 4,000,000 时，`auto` 会考虑 CUDA。若命中匹配的缓存程序，门槛降至 256,000。若可映射的实例族至少有 16 个成员，且每条轨迹至少运行 1,000 个周期，也可能选中 CUDA。若在选择阶段发现 CUDA 不可用，就沿用已生成的 CPU SIMD 程序。
 
-| 设计 | JIT 编译 | JIT 首拍墙钟 | Verilator 构建 | Verilator 首拍墙钟 |
-| --- | ---: | ---: | ---: | ---: |
-| RoundRobinArbiter4 | 1.11 | 4.44 | 4461.8 | 4464.1 |
-| SimpleDualPortRam | 0.52 | 3.68 | 4907.7 | 4909.7 |
-| SyncFifo-D8 | 1.01 | 4.55 | 4807.9 | 4809.9 |
-| SyncFifo-D64 | 0.88 | 4.82 | 4568.0 | 4570.1 |
-| LaneArray-N1 | 0.79 | 4.75 | 4670.4 | 4672.4 |
-| LaneArray-N4 | 3.72 | 6.35 | 4550.3 | 4553.4 |
-| LaneArray-N16 | 10.04 | 15.26 | 4461.1 | 4463.1 |
-| LaneArray-N64 | 41.64 | 47.14 | 5078.5 | 5080.8 |
-| WideAluArray | 1.37 | 6.59 | 4842.2 | 4844.4 |
-| DeepFsmChain | 22.07 | 26.88 | 5022.0 | 5024.5 |
-| SharedRamArbiter | 1.28 | 4.80 | 4900.7 | 4903.1 |
-| FaultHuntPipeline | 0.84 | 4.30 | 5080.5 | 5082.5 |
+试运行 `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 4096 --cycles 1000 --seed 42`。这组参数在 CUDA 主机上选中了 `gpu-cuda/batch`，在隐藏设备后选中了 `cpu-simd`，两者均得到 `digest=36168385846533919`。显式指定 `--backend gpu-cuda` 就必须有可用的 CUDA 环境。搜索路径中找不到编译器时会报告 `nvcc is unavailable`。若已安装编译器，但探测不到可用设备，消息为 `nvcc is installed but no usable CUDA device is available`。
 
-每个设计的两档周期数复用同一次 Verilator 构建。首次热执行不足 250 ms 时取三个独立进程的中位数，否则记录一次。[单轨迹基准报告](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_jit_verilator.md) · [原始测量数据](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_b1.json)
+## 观察寄存器更新前的断言
 
-## `auto` 如何使用实测结果
+参考解释器支持两态和四态两种模式。在四态模式下，每一位都有数据位和未知标记。若设置了未知标记，数据位为零表示 X，为一表示 Z。未初始化的寄存器和 RAM 字在四态模式下初值为 X，在两态模式下初值为零。存储器镜像可以为指定地址提供初值。
 
-1. 直接跟踪与四态检查使用 `CpuRef`。默认 CPU 模式下，确定性单轨迹不足 1,000 拍时使用 `CpuRef`。从 1,000 拍起，符合条件的两态设计选择 `CpuJit`。无法编译为 `FastProgram` 时使用 `CpuRef`，快速程序已编译但 JIT 不可用时回退至 `CpuSimd`。
-2. 多轨迹短任务使用 CPU SIMD。CUDA 工具链和设备可用时，若 `B × 周期数 >= 4,000,000`，或该乘积 `>= 256,000` 且命中缓存，即选择 CUDA。多轨迹运行中，至少 16 个可映射子实例且运行至少 1,000 拍的设计也可选 CUDA。CUDA 选择失败时，自动路由保留 CPU SIMD 程序。
-3. 在 CUDA 内部，`B <= 256` 时自动映射尝试使用至少四个独立直属子实例的实例族。`B > 256` 或实例族映射失败时使用 Mode 1。这一保守阈值适用于多种设计；`N=64` 时的实测内核交叉区间位于 `B=1024` 和 `B=4096` 两个采样点之间。
+第二个电路没有复位信号。断言在上升沿采样 `prior` 时，写入一的操作尚未生效。
 
-T4 使用相同输入测量 CLI 缓存时，端到端墙钟从未命中的 **2,355 ms** 降至命中的 **576 ms**。热运行的 **`nvcc` 编译调用为零**。工具链发现仍会查询 `nvcc --version`，主机仍需探测设备并启动已编译的程序。[运行缓存批处理并回放故障](/zh/docs/how-to/native-simulation)
+```syl
+cell Probe(clk: in Clock) -> q: Bit {
+    reg prior: Bit
+    next prior := 1
+    assert(prior)
+    q := prior
+}
+```
+
+运行 `sylc sim example.syl --top Probe --cycles 0`，让初始输入稳定下来，不施加时钟脉冲。此时输出包含 `q=x`。再运行 `sylc sim example.syl --top Probe` 仿真一个周期。默认的四态单轨迹跟踪会跳过条件未知的断言，并输出 `q=1`。若给这条单周期命令加上 `--fail-on-x`，同样的采样值会使仿真器在第一周期指向 `example.syl:4:5`，报告 `assertion condition is unknown`。
+
+现在运行 `sylc sim example.syl --top Probe --backend cpu-ref`。只指定后端就会启动确定性的两态批量仿真。初始值为零，断言条件为假，所以同一行的诊断变为 `assert failed`。在这条命令后加上 `--vcd trace.vcd` 就能回到四态单轨迹跟踪，从波形中看到寄存器由 X 变为一。
+
+批量仿真中，`--fail-on-x` 和 `--strict-unique` 都要求使用四态参考仿真。后端可选 `auto` 或 `cpu-ref`，若同时强制指定加速后端则会报错。`--fail-on-x` 在每步结束时检查顶层输出，并在采样沿检查断言的复位信号和已启用断言的条件是否未知。`--strict-unique` 则会在 `unique` 选择中有多个分支条件同时成立时报错。例如，`sylc sim example.syl --top Probe --batch 7 --strict-unique` 能成功运行，输出中有 `backend=cpu-ref` 和 `digest=49`。检查选项详见 [CLI 参考](/zh/docs/reference/cli)。
+
+## 判断设计能否使用加速后端
+
+第三个电路使用异步复位。即使没有时钟脉冲，复位生效时也会清零 `saved`。仅释放复位会保留寄存器原值。
+
+```syl
+cell AsyncSample(clk: in Clock, rst: in Reset<Async, ActiveHigh>, d: in Bit) -> q: Bit {
+    reg saved: Bit reset(rst, 0)
+    next saved := d
+    q := saved
+}
+```
+
+要观察这一过程，请将下面的数组保存为 `async.json`。
+
+`[{"drive":{"rst":1,"d":1},"expect":{"q":0}},{"drive":{"rst":0},"expect":{"q":0}},{"clocks":["clk"],"expect":{"q":1}},{"drive":{"rst":1},"expect":{"q":0}}]`
+
+运行 `sylc sim example.syl --top AsyncSample --stimulus async.json`。只有第三步施加了时钟脉冲，采到一。最后一步没有脉冲，但复位信号有效，所以命令打印 `AsyncSample cycles=1` 和 `q=0`。
+
+改用生成的激励，运行 `sylc sim example.syl --top AsyncSample --backend auto --batch 7 --cycles 8 --seed 42`。由于设计使用了异步复位，仿真器选用 `cpu-ref`，输出 `digest=31`。将 `auto` 换成 `cpu-simd` 就会收到后端不支持该设计的错误。
+
+加速后端支持两态设计，最多使用一个由顶层提供的时钟，复位必须是同步的。外部实例和双向引脚也超出加速后端的支持范围。需要绑定外部单元时，请按[参考模型](/zh/docs/how-to/reference-models)中的方法使用单轨迹参考仿真。其他限制因后端而异。例如，CUDA 要求至少一个输出，并拒绝字宽超过 128 位的 RAM。较宽的打包端口仍可按切片处理。
+
+## 解读测试和计时报告
+
+后端选择和批量执行的实现分别位于 `crates/syl_sim/src/backend.rs` 和 `crates/syl_sim/src/batch_run.rs`。在 `crates/syl_sim/tests` 中，`backend_router_test.rs` 直接指定设备是否可用以及缓存是否命中，因此在任何主机上都能测试阈值。`jit_cpu_test.rs` 中的一项比较覆盖十二个设计，核对初始输出和前 16 拍的逐拍输出。`gpu_cuda_test.rs` 中的设备测试则在两种 CUDA 映射下分别运行七条轨迹，在每一拍逐字核对输出和两态参考结果。大多数用例运行 23 个周期，较深的 RAM 运行 256 个周期。CUDA 不可用时，可以跳过设备执行部分。
+
+[CPU 批量测量报告](https://github.com/syllang/syl/blob/3c7f4f48a9c7048e6325f67b4bb219981ed72d60/docs/benchmarks/t3_cpu_simd_verilator.md)展示了电路结构如何影响吞吐量。在 Ryzen 9 7950X 上运行 4,096 条轨迹时，实测最快的 Verilator 配置运行 `LaneArray-N64` 比 CPU SIMD 快，运行 `SimpleDualPortRam` 时两者次序相反。每个周期都推进一份完整设计，不论内部有多少个子实例。
+
+[单轨迹报告](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_jit_verilator.md)和[原始数据](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_b1.json)分别记录了编译耗时、首个周期的总耗时和完成准备后的吞吐量。在报告收录的 100,000 周期 `WideAluArray` 测量中，JIT 和单线程 Verilator 5.052 的吞吐量分别为 102.71 和 20.10 Mcycles/s，单位是每秒百万个完整设计周期。JIT 循环可以推迟中间周期的低电平阶段求值，Verilator 测试程序则在每个周期调用两次 `eval()`。
+
+[RTX 2080 Ti 测量报告](https://github.com/syllang/syl/blob/c510fed65b21a24e3d038a7db67441983a450cc4/docs/benchmarks/t3_rtx2080ti_gpu.md)对含 64 个子实例的 `LaneArray` 每条轨迹运行 1,000 个周期，每种映射在每个测点各采样一次。`B=1` 时，`batch` 和 `family` 的核函数耗时分别为 121.753 毫秒和 6.719 毫秒。使用预先编译好的程序时，计入进程启动、内存分配、数据传输和清理的总耗时分别为 429.30 毫秒和 350.42 毫秒。到了 `B=4096`，`batch` 的核函数耗时更短。这些历史数据对应当时的主机和工作负载。给自己的设计选后端时，可以按实际使用方式测量端到端耗时。
