@@ -1,238 +1,142 @@
 ---
 title: Why Static Analyzability Matters
-description: Understand why Syl's static analysis is more direct than embedded DSLs and what real problems compile-time checks solve.
+description: Diagnose four errors in an accumulator, then see how two designs that pass the same checks can give different sums.
 ---
 
 # Why Static Analyzability Matters
 
-Static analyzability in Syl means verifying hardware properties—widths, drivers, clock domains, and reset polarity—directly from source declarations without executing a host program.
+An accumulator has a sixteen-bit output. After reset you add `250`, then `10`. Should the output be `260` or `4`? Both results are possible in a design that passes `sylc check`. The answer depends on where the addition takes place and how many bits the register stores.
 
----
+In Syl preview revision `4efc96d`, you can investigate that question in two stages. First use the compiler to find inconsistent widths, competing drivers, repeated port bindings and incomplete control logic. Then follow a sequence of clock edges to check whether a legal circuit implements the arithmetic and control priorities you intended.
 
-## Two Levels of Static Analysis
+Syl parses hardware declarations directly. It resolves names, checks types and compile-time expressions, elaborates cells and analyzes driver and clock relationships. An embedded hardware DSL can use a host program to construct a circuit graph, with checks distributed across the host type system, the hardware library and backend passes. Conventional HDL tools also provide compilation and lint checks. In Syl, the declarations you write give the checker source locations for hardware concepts such as a port binding or a driver. Reading its diagnostics requires understanding what each of those declarations promises.
 
-Static analysis in hardware can happen at two levels.
+## Run the five examples
 
-**Traditional HDL level (Verilog / VHDL).** The compiler only handles syntax and basic semantic checks. Width mismatches, unconnected ports, and multiple drivers are left for simulation to uncover. Developers write code → run simulation → inspect waveforms → locate → fix, with each cycle taking tens of minutes to hours.
+Save each block as `example.syl` in its own empty directory and run `sylc check example.syl` there. Each of the first four examples intentionally produces a single error and returns status `1`. The fifth passes without warnings and returns `0`.
 
-**Type-safe HDL level (Chisel / SpinalHDL / Syl).** The compiler (or compiler-like passes) checks widths, port connections, and driver rules before generating a netlist. Developers write code → compile → read errors → fix, catching a large class of bugs without simulation.
+Diagnostics go to `stderr`. Use `sylc --diagnostics-format json check example.syl` to see source ranges and related locations. The line and column numbers below start at one. For help with the first example, try `sylc explain E_MIDDLE_TYPE_MISMATCH`. The `diagnostics.explainable_codes` field in `sylc capabilities --json` lists the codes that your installed compiler can explain.
 
-Syl and Chisel/SpinalHDL both sit at this level. However, "doing static analysis" and "how static analysis is done" are two different questions.
+## Where widening happens
 
-## How Embedded DSLs Do Static Analysis
-
-Static analysis in Chisel and SpinalHDL passes through three layers:
-
-1. **The Scala compiler** checks Scala syntax and types. `RegInit(0.U(8.W))` passes because Scala sees a valid expression.
-2. **The hardware library runtime** executes Scala code and builds an internal graph structure. Width checks and multiple-driver detection happen here.
-3. **Backend passes** (such as FIRRTL) perform another layer of hardware rule checks.
-
-At each layer, error messages must be translated. A width mismatch in the Scala compiler can look like:
-
-```
-type mismatch;
- found   : chisel3.core.UInt
- required: chisel3.core.UInt
-```
-
-Both types are named `UInt`, but they come from different hardware generation contexts. The developer has to read Scala compiler output and understand the hardware library's type hierarchy to map the error back to their own code.
-
-## How Syl Does Static Analysis
-
-From parsing to code generation, Syl operates entirely under Syl semantics. The compiler natively understands:
-
-- **cell**: a hardware unit with ports, internal signals, and connection rules
-- **interface / view**: a group of ports and their directional relationships
-- **Clock\<D\> / Reset\<D\>**: clock domains as part of the type system
-- **driver**: the driving source of a signal; a signal may have only one driver
-- **port connection**: port bindings at instantiation must be complete
-
-Because the language natively supports these concepts, compiler errors speak directly in hardware terms:
-
-```
-error[E_MIDDLE_TYPE_MISMATCH]: expected 'UInt<8>', found 'Bit'
-  ┌─ input.syl:2:9
-  │
-2 │     y := x
-  │         ^ expected 'UInt<8>', found 'Bit'
-```
-
-Error path: parsing → semantic analysis → type checking → hardware rule checking, all inside the Syl compiler, with no host-language translation layer.
-
-## What Syl Checks at Compile Time
-
-### Type Checking
+`Widen` has an eight-bit input `x` and a sixteen-bit output `y`. The assignment leaves the meaning of the upper eight bits unspecified.
 
 ```syl
-cell Bad(x: in UInt<8>, y: out UInt<16>) {
+cell Widen(x: in UInt<8>) -> y: UInt<16> {
     y := x
 }
 ```
 
-`x` is 8 bits and `y` is 16 bits. The compiler reports a type mismatch. In Verilog, this assignment compiles without error: `x` is placed in the lower 8 bits of `y` and the upper 8 bits are zero-padded. If the designer intended the upper 8 bits to carry another signal, the bug is only caught in simulation.
+The checker reports `E_MIDDLE_TYPE_MISMATCH` at `2:10` on the right-hand side `x`. It expected `UInt<16>` and received `UInt<8>`. If the output should represent the same unsigned number, use `y := zext<16>(x)`. The assignment now passes. The low eight bits come from `x` and the high eight bits are zero.
 
-### Multiple Driver Checking
+The position of this conversion matters. Extending both operands before addition gives the sum room to grow. Extending a stored eight-bit result preserves only the bits already in the register. This distinction accounts for the two possible answers to the opening question.
+
+## Concurrent drivers and port directions
+
+Suppose you want to forward a value or force it to zero. What hardware would choose between these two assignments?
 
 ```syl
-cell DoubleDrive(y: out UInt<8>) {
-    y := 1
-    y := 2
+cell DoubleDrive(x: in UInt<8>) -> y: UInt<8> {
+    y := x
+    y := 0
 }
 ```
 
-The same output `y` is assigned twice. The compiler reports a multiple-driver conflict. In Verilog, multiple drivers manifest as `X` (unknown) in simulation, forcing the designer to trace waveforms backward to find the source.
+Both statements drive all eight bits of `y` concurrently. The checker reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at `3:5`. A related location at `2:5` points to the earlier driver. In a larger design, inspect both ranges before changing either statement. The second statement has no priority over the first.
 
-### Port Connection Checking
+Remove `y := 0` for unconditional forwarding. If you need both outcomes, add a control input and drive `y` once with a selection expression. The accumulator below uses `select priority` to choose among operations in one place.
+
+Direction is a separate check. A single assignment can fail even when it has no competition. For instance, `x := 1` on an ordinary `in UInt<8>` port produces `E_MIDDLE_NOT_DRIVABLE`. On an interface, the chosen view supplies the direction of each field.
+
+## One signal, two input ports
+
+A caller can route one signal to several inputs. To see what goes wrong here, read the argument names on the left of each binding.
 
 ```syl
-cell Sub(a: in UInt<8>, b: out UInt<8>) { }
+cell Add(a: in UInt<8>, b: in UInt<8>) -> sum: UInt<8> {
+    sum := a + b
+}
 
-cell Top(y: out UInt<8>) {
-    let inst = place Sub(a: y)
+cell Wrap(x: in UInt<8>) -> y: UInt<8> {
+    let result = place Add(a: x, a: x, b: x)
+    y := result
 }
 ```
 
-When instantiating `Sub`, only port `a` is connected while `b` is omitted. The compiler reports a missing connection. In Verilog, an unconnected port defaults to high-impedance (`Z`), which is rarely what the designer intended.
+In `Wrap`, the second binding of `a` triggers `E_MIDDLE_DUPLICATE_ARGUMENT` at `6:37`. Replace the call with `place Add(a: x, b: x)`. This passes. Each formal input has one connection, and both read the same `x`. The child drives its named result `sum`. The caller binds that result to `result` with `let` and drives `y` from it. A child remains responsible for driving its ordinary output ports even when the parent has no use for a particular output.
 
-### Signal Direction (Capability) Checking
+This correction implements doubling in eight bits. If the intended operation was adding two distinct values, the corrected call still has a functional error. Named arguments help a reviewer spot the repeated source. The types alone give the compiler no reason to expect a different source for `b`.
+
+## Covering the declared operations
+
+An accumulator can hold its previous value, add an input or clear the sum. The enum declares all three operations, but the decoder below handles only two.
 
 ```syl
-cell Top(x: in UInt<8>, y: out UInt<8>) {
-    x := 1
+enum Action { Hold, Add, Clear }
+
+cell Update(op: in Action, q: in UInt<8>, x: in UInt<8>) -> y: UInt<8> {
+    y := match op {
+        .Hold => q,
+        .Add => q + x,
+    }
 }
 ```
 
-`x` is declared as `in`, yet the module body assigns to it. The compiler reports a capability violation: `in` ports can only be read, never driven.
+`E_MIDDLE_INVALID_MATCH` points to `op` at `4:16` and names the missing `.Clear` case. Add `.Clear => 0,` to the `match` expression. Each declared operation now produces an eight-bit value. The result type matters as well as coverage. The zero literal takes its type from the context.
 
-### Constant Evaluation Checking
+The dot in `.Hold` introduces a pattern for a variant of the matched type. To produce a value in an expression, use its qualified name, such as `Action.Hold`. An explicit arm for each variant makes a missing case visible when you add an operation. A final wildcard can define a fallback for unused encodings, but it can also cover a newly added variant. Review that fallback when the enum changes.
 
-```syl
-const W: Nat = 4
+## Follow the sum across five clock edges
 
-cell Top(y: out UInt<W>) {
-    y := 1
-}
-```
-
-`W` evaluates to 4 at compile time, producing a port of width `UInt<4>`. If `W` cannot be determined at compile time (for example, if it depends on a runtime value), the compiler reports an error.
-
-### Select Branch Checking
+The complete design fixes the data width with `const W: nat = 8`. The input `din`, the state `q` and the update result all use this width. Only `total` has sixteen bits. The register samples the update on each rising edge. Its synchronous active-high reset takes precedence over the selected operation. With reset inactive, `select priority` chooses `clear` before `en`.
 
 ```syl
-signal s: UInt<8> := select priority {
-    a => 1,
-    b => 2,
-    default => 3,
-}
-```
+const W: nat = 8
 
-The compiler verifies that all branches return the same type. If any branch returns `UInt<16>`, the compiler reports a type mismatch.
+@layout(onehot)
+enum Action { Hold, Add, Clear }
 
-In Verilog, different branches of a `case` statement can assign values of different widths without any compile-time error.
-
-### Enum Match Exhaustiveness Checking
-
-```syl
-enum State {
-    Idle,
-    Run,
-    Done,
+cell Update(op: in Action, q: in UInt<W>, x: in UInt<W>) -> y: UInt<W> {
+    y := match op {
+        .Hold => q,
+        .Add => q + x,
+        .Clear => 0,
+        _ => q,
+    }
 }
 
-signal next_state: State := match state {
-    State.Idle => State.Run,
-    State.Run => State.Done,
-}
-```
-
-The compiler checks that `match` covers every enum variant. The example above omits `Done`, so the compiler reports an inexhaustive match.
-
-In Verilog, `case` statements do not require covering all branches; uncovered cases silently retain their previous value, which is often unintended.
-
-Enum variants must be referenced by qualified name (`State.Idle`) in expressions. Qualified names allow the compiler to determine the variant's enum type directly from the expression structure.
-
-### Enum Encoding Layout
-
-Syl's `enum` supports explicit discriminants and hardware representation widths:
-
-```syl
-enum Opcode: UInt<4> {
-    Nop = 0,
-    Load,
-    Store = 8,
-    Halt,
-}
-```
-
-- Variants without explicit values increment from the previous value: `Load = 1`, `Halt = 9`
-- `: UInt<4>` specifies a 4-bit hardware width; all discriminants must fit within that width
-- The compiler infers the minimum width from the largest discriminant rather than the variant count
-
-In addition, the built-in `@layout` attribute supports two specialized encoding modes:
-
-```syl
-@layout(flags)
-enum Access: Bits<4> {
-    Read,
-    Write,
-    Exec,
-    Admin,
-}
-```
-
-`@layout(flags)` automatically assigns one-hot values (`Read = 0b0001`, `Write = 0b0010`) and allows bitwise combination. `@layout(onehot)` assigns the same encoding values, but represents mutually exclusive states and forbids combination.
-
-## The Cost of Static Analyzability
-
-Static analyzability is not free. Different approaches carry different costs.
-
-**Traditional HDLs:** Almost no compile-time constraints, but the designer bears the verification burden. Every module connection must be verified manually or via lint tools. Simulation time grows linearly with design size.
-
-**Embedded DSLs:** Require learning and maintaining the host language (Scala) and its toolchain. Interpreting Scala compiler errors requires extra experience. Side effects during elaboration (file I/O, mutable state) add another debugging dimension.
-
-**Syl:** Requires learning a new language's syntax and type system. The standard library is smaller than Chisel/SpinalHDL, and the ecosystem is younger than Scala's. In exchange, the compiler speaks to you directly in hardware semantics, and elaboration is purely functional and predictable.
-
-## A Concrete Example: Full Comparison
-
-Suppose you want to design a simple accumulator: on each clock cycle, add an 8-bit input to an internal accumulator and output the current sum.
-
-Verilog version:
-
-```verilog
-module Accumulator(
-    input clk,
-    input rst,
-    input [7:0] din,
-    output reg [7:0] dout
-);
-    always @(posedge clk) begin
-        if (rst)
-            dout <= 0;
-        else
-            dout <= dout + din;
-    end
-endmodule
-```
-
-This code compiles, but leaves several questions open: is `rst` active-high or active-low? If `din` becomes 16 bits wide, will `dout` silently truncate or extend? What happens on addition overflow?
-
-Syl version:
-
-```syl
 cell Accumulator<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    din: in UInt<8>,
-    dout: out UInt<8>,
-) {
-    reg value: UInt<8> reset(rst, 0)
-
-    signal next_value: UInt<8> := value + din
-    next value := next_value
-    dout := value
+    clk: in Clock<D>, rst: in Reset<D>,
+    en: in Bit, clear: in Bit, din: in UInt<W>,
+) -> total: UInt<16> {
+    reg q: UInt<W> reset(rst, 0)
+    signal op: Action := select priority {
+        clear => Action.Clear,
+        en => Action.Add,
+        default => Action.Hold,
+    }
+    let step = place Update(op: op, q: q, x: din)
+    next q := step
+    total := zext<16>(q)
 }
 ```
 
-- Port directions are explicit. The compiler checks that `dout` is only driven and never read.
-- Widths are explicit. If `din` changes to `UInt<16>`, the addition result type changes and the compiler requires you to handle the width change explicitly.
-- `reset(rst, 0)` explicitly specifies the reset signal and reset value. The compiler checks that the reset signal type and value type match.
+Run `sylc emit example.syl`. In the generated SystemVerilog, trace the eight-bit register `q` through `Update` and back through the eight-bit wire `step`. The connection to `total` extends `q` on a separate output path. This is the RTL before synthesis.
+
+To reproduce the arithmetic, start with `en` high, `clear` low and `din` set to `250`. Assert `rst` for the first rising edge and deassert it for the remaining four. Keep the input at `250` for the second edge, then change it to `10` and leave it there. Lower `en` for the fourth edge. Raise `clear` and `en` together for the fifth. After each edge the observed values of `total` are `0`, `250`, `4`, `4` and `0`.
+
+On the third edge the mathematical sum is `260`. Its low eight bits represent `4`. That is what `q` stores, and zero extension preserves it. To keep the carry for this sequence, change `W` to `16` and repeat. This widens the input, the addition and the register together. The third and fourth totals are now `260`. Changing only `din` to `UInt<16>` leaves the update input at eight bits and triggers `E_MIDDLE_TYPE_MISMATCH` at `x: din`.
+
+For a separate experiment, restore `W` to `8` and swap the `clear` and `en` arms of `select priority`. This also passes checking. On the final edge the adder now wins and the stored value becomes `14`. A test that never asserts both controls together would miss the change.
+
+## Declared encodings and values on wires
+
+`@layout(onehot)` gives `Hold`, `Add` and `Clear` the values `1`, `2` and `4`. A three-bit input can represent eight distinct binary values. In the accumulator the selector produces only the three named operations. If you exercise `Update` separately, its final `_ => q,` arm holds the old value for the other five codes. For example, with `q` equal to `99` and `x` equal to `6`, operation `2` yields `105` and operation `3` yields `99`.
+
+Both `@layout(flags)` and `@layout(onehot)` assign powers of two by default. The flags layout also allows an explicit `0`. For an ordinary ordinal enum, `Nop = 0, Load, Store = 8, Halt` gives the values `0`, `1`, `8` and `9`. The largest value requires four bits even though there are only four variants. Declaring `UInt<4>` supplies that width explicitly.
+
+See `crates/syl_sema/src/tir/enum_layout.rs` for discriminants, `crates/syl_sema/src/tir/check/pattern.rs` for pattern coverage and `crates/syl_elab/src/driver/drc/checker.rs` for driver checks. Compare the control logic in `examples/mvp/job_controller.syl` with the combinational operations in `examples/mvp/comb_alu.syl`.
+
+## Further reading
+
+[Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) covers conversions. For wiring errors, see [Driver Overlap](/docs/explanation/driver-overlap), [Capability Violations](/docs/explanation/capability-violations) and [Aggregate Completeness](/docs/explanation/aggregate-completeness). [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) follows the paths between registers in different domains.

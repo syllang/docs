@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { read, sylc, sylcResult, workspace } from './tutorial-test-eda.mjs';
+import { checkPair, readExamples } from './tutorial-test-reader.mjs';
+import { tutorialCommit } from './tutorial-test-source.mjs';
+
+// Each fenced example is a fresh file. The expected codes and source selections
+// live outside the article so an unrelated error cannot make a negative case pass.
+const ok = [];
+const at = (code, selection) => ({ code, selection });
+const normalized = (value) => value.replace(/\s+/g, ' ').trim();
+
+function circuitGuide(route, cases) {
+  test(route, async (t) => {
+    const pages = ['', '.zh'].map((locale) => {
+      const file = 'docs/' + route + locale + '.mdx';
+      const page = readExamples(file, read(file));
+      assert.ok(page.inline.has(tutorialCommit().slice(0, 7)), file + ' has a stale revision');
+      return page;
+    });
+    checkPair(...pages, cases.map(() => 'syl'));
+
+    // checkPair requires byte-identical Syl in both languages. Never interpret
+    // command lines, filenames or expected verdicts supplied by the document.
+    for (const [index, block] of pages[0].blocks.entries()) {
+      await t.test(block.where, (sub) => {
+        const cwd = workspace(sub);
+        const source = Buffer.from(block.source + '\n');
+        writeFileSync(join(cwd, 'example.syl'), source);
+        const expected = cases[index];
+        const { diagnostics } = sylcResult(cwd, ['check', 'example.syl'], expected.map((e) => e.code));
+        if (!expected.length) {
+          assert.ok(sylc(cwd, ['emit', 'example.syl']).trim(), 'Expected SystemVerilog output');
+          return;
+        }
+        for (const [i, issue] of diagnostics.entries()) {
+          const { byte_start: start, byte_end: end } = issue.location;
+          assert.ok(Number.isInteger(start) && Number.isInteger(end));
+          assert.ok(0 <= start && start < end && end <= source.length);
+          assert.equal(normalized(source.subarray(start, end).toString()), expected[i].selection, issue.code);
+        }
+      });
+    }
+  });
+}
+
+circuitGuide('explanation/missing-drivers', [
+  [at('E_MIDDLE_UNDRIVEN_OUT', 'flags: UInt<2>')],
+  [at('E_MIDDLE_SELECT_REQUIRES_DEFAULT', 'select priority { visible => failed, }')],
+  ok,
+  [
+    at('E_MIDDLE_UNDRIVEN_READ', 'flags[1] := alarm'),
+    at('E_MIDDLE_UNDRIVEN_SIGNAL', 'signal alarm: Bit'),
+  ],
+  ok,
+]);
+
+circuitGuide('explanation/driver-overlap', [
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'y := backup')],
+  ok,
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'word[0] := low')],
+  ok,
+  ok,
+]);
+
+circuitGuide('explanation/aggregate-completeness', [
+  [at('E_MIDDLE_MISSING_AGGREGATE_FIELD', 'Pair { left: a }')],
+  [at('E_MIDDLE_MISSING_AGGREGATE_FIELD', 'link.right')],
+  [at('E_MIDDLE_INVALID_MATCH', 'side')],
+  [at('E_MIDDLE_UNDRIVEN_OUT', 'y: out Bit')],
+  ok,
+]);
+
+circuitGuide('explanation/capability-violations', [
+  [at('E_MIDDLE_NOT_DRIVABLE', 'x')],
+  [at('E_MIDDLE_NOT_READABLE', 'y')],
+  ok,
+  [at('E_MIDDLE_CONTINUOUS_DRIVE_TO_REG', 'sample')],
+  ok,
+]);
+
+circuitGuide('explanation/bounds-and-indexing', [
+  [at('E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS', 'y := words[4]')],
+  [at('E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS', 'y := words[sel]')],
+  [at('E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS', 'y := word[8]')],
+  [at('E_MIDDLE_FORMAT', '8:5')],
+  ok,
+]);
+
+circuitGuide('explanation/width-and-type-mismatches', [
+  [at('E_MIDDLE_TYPE_MISMATCH', 'a')],
+  [at('E_MIDDLE_LITERAL_OUT_OF_RANGE', '16')],
+  [at('E_MIDDLE_RETURN_TYPE_MISMATCH', 'wide')],
+  [at('E_MIDDLE_TYPE_MISMATCH', 'b')],
+  ok,
+]);
+
+circuitGuide('explanation/cycles-and-disambiguation', [
+  [
+    at('E_MIDDLE_CONST_CYCLE', 'B'),
+    at('E_MIDDLE_CONST_CYCLE', 'A'),
+  ],
+  ok,
+  [at('E_MIDDLE_RECURSIVE_BUNDLE', 'link: Node')],
+  ok,
+  ok,
+]);
+
+circuitGuide('explanation/why-static-analyzability', [
+  [at('E_MIDDLE_TYPE_MISMATCH', 'x')],
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'y := 0')],
+  [at('E_MIDDLE_DUPLICATE_ARGUMENT', 'x')],
+  [at('E_MIDDLE_INVALID_MATCH', 'op')],
+  ok,
+]);
+
+circuitGuide('explanation/diagnostic-index', [
+  [at('E_SYNTAX_PARSE', '}')],
+  [at('E_MIDDLE_UNRESOLVED_NAME', 'data')],
+  [at('E_MIDDLE_TYPE_MISMATCH', 'x')],
+  [at('E_MIDDLE_UNDRIVEN_OUT', 'y: out Bit')],
+  ok,
+]);
+
+circuitGuide('reference/diagnostics', [
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'y := b')],
+  ok,
+  [at('E_MIDDLE_FORMAT', ':foo')],
+  ok,
+  ok,
+]);

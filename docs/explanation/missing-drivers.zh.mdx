@@ -1,83 +1,139 @@
 ---
 title: 缺失驱动
-description: Syl 编译器对缺失驱动的检测。
+description: 从两位状态字入手，定位未驱动的输出位、选择器遗漏的默认值和某种配置下缺失的局部信号驱动。
 ---
 
 # 缺失驱动
 
-Syl 编译器检测 `out` 端口和输出信号是否被赋值。每个输出必须至少有一个驱动源。
+代码里明明有 `flags[0] := busy`，编译器为什么还会提示 `out flags is not driven`？这条消息给出了未能通过完整性检查的输出端口名。要找出缺口，先看端口有多宽，再逐位查找提供该位值的硬件。
 
----
+假设软件需要读一个两位状态字。低位表示设备是否忙碌，高位在允许显示告警时反映故障状态。隐藏告警时，高位应当清零。即使某个产品配置完全关闭了告警功能，状态字的两位也都需要驱动。
 
-## 检查规则
+排查时可以从输出一路向前追溯。输出本身可能漏接了一位，生成该位的选择器可能遗漏了默认值，也可能两位都有赋值，但其中一位读取的局部信号仅在某个展开分支中有驱动。诊断代码和源码中标出的位置可以帮助区分这几种情况。
 
-每个 `out` 端口必须在模块内部被驱动：
+## 运行示例
+
+本页示例使用修订版 `4efc96d`。每个代码块都是一份独立的 `example.syl`，请在空目录里运行。包含两个单元的示例需要把两个定义保存在同一文件中。切换示例时替换整个文件，以免重复定义 `Status`。
+
+在该目录运行 `sylc check example.syl`。失败的示例返回退出码 `1`，通过的示例返回 `0` 且没有输出。若要查看结构化诊断，运行 `sylc --diagnostics-format json check example.syl`。编译器会向标准错误流写入一份 JSON 文档。检查通过且没有警告时，其中的 `diagnostics` 数组为空。下文的行号和列号均从 1 开始。
+
+## 找出漏接的位
+
+先接入忙碌标志。`->` 后的命名返回值声明了一个名为 `flags` 的输出。
 
 ```syl
-cell Bad(y: out Bit) {
-    // 错误：y 没有被驱动
+cell Status(busy: in Bit) -> flags: UInt<2> {
+    flags[0] := busy
 }
 ```
 
+`E_MIDDLE_UNDRIVEN_OUT` 指向第 1 行第 30 列的 `flags: UInt<2>`，消息是 `out flags is not driven`。从标出的声明可以看出，`UInt<2>` 需要覆盖第 `0` 位和第 `1` 位。第 2 行已经驱动第 `0` 位，但没有任何赋值或子单元输出接到第 `1` 位。
+
+命名返回值和端口列表中显式声明的 `out` 端口都要满足相同的驱动覆盖要求。一个空实现 `cell Status() -> flags: UInt<2> { }` 也会收到这条诊断。单看错误码无法判断是全部位都缺少驱动，还是只漏了一位。补写赋值前，先检查整字赋值、单个位的赋值和子单元输出连接。
+
+如果这个版本永远不显示故障，可以补上 `flags[1] := 0`，让高位恒为零。这里还要支持按需显示故障，因此高位需要随输入变化。
+
+## 为选择器补上默认值
+
+增加两个输入。`failed` 表示是否发生故障，`visible` 决定是否显示告警。
+
 ```syl
-cell Good(y: out Bit) {
-    y := 1    // 正确
+cell Status(busy: in Bit, failed: in Bit, visible: in Bit) -> flags: UInt<2> {
+    flags[0] := busy
+    flags[1] := select priority {
+        visible => failed,
+    }
 }
 ```
 
-## 条件赋值
+这次的错误码是 `E_MIDDLE_SELECT_REQUIRES_DEFAULT`。诊断从第 3 行第 17 列的 `select priority` 开始，延伸到第 5 行的右花括号。考虑 `visible = 0` 时的情况。唯一的条件分支没有选中，表达式也没有提供默认值。
 
-如果端口在条件语句中被驱动，编译器检查所有条件分支：
+在现有分支后面加上 `default => 0,` 就能在隐藏告警时将高位清零。如果只补一条条件互补的 `not visible => 0,`，检查仍会报告缺少默认分支。编译器会检查表达式中是否显式写出了 `default`。
+
+控制条件的类型决定了该怎样表达这个选择。这里的 `visible` 是硬件输入，类型为 `Bit`，电路运行期间可以改变。若在单元体中直接写语句级的 `if visible`，会收到 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`。这个位置的 `if` 用来决定展开哪些硬件结构，需要一个编译期的 `bool` 值。详见[展开期与硬件期](/zh/docs/how-to/elaboration-vs-hardware)。
+
+## 把子单元输出接到第 1 位
+
+补齐默认分支后，可以把选择器留在 `Status` 中。下面把它移到 `Alarm` 中，展示怎样用子单元输出驱动父单元状态字中的一位。
 
 ```syl
-cell Conditional(y: out Bit, enable: in Bit) {
-    y := select {
-        enable => 1,
+cell Alarm(failed: in Bit, visible: in Bit, alarm: out Bit) {
+    alarm := select priority {
+        visible => failed,
         default => 0,
     }
-    // 正确：所有分支都驱动了 y
+}
+
+cell Status(busy: in Bit, failed: in Bit, visible: in Bit) -> flags: UInt<2> {
+    flags[0] := busy
+    place Alarm(failed: failed, visible: visible, alarm: flags[1])
 }
 ```
 
-## 实例化驱动
+检查通过。理解 `alarm: flags[1]` 这条连接时，先看子单元里的端口声明。左边的 `alarm` 是子单元的端口名，方向为 `out`，因此子单元向右边的 `flags[1]` 输出数据。另外两个连接把输入值送进子单元。父单元直接驱动 `flags[0]`，子单元驱动 `flags[1]`。此时如果再在父单元里写 `flags[1] := 0`，就会触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。详见[多驱动冲突](/zh/docs/explanation/driver-overlap)。
 
-如果端口被连接到子模块实例，子模块被视为驱动源：
+可以用一次简短的仿真核对高低位。在这份含有两个单元的示例旁边创建 `input.json`，内容为 `[{"drive":{"busy":1,"failed":1,"visible":0},"expect":{"flags":"01"}},{"drive":{"visible":1},"expect":{"flags":"11"}}]`。运行 `sylc --diagnostics-format json sim example.syl --top Status --stimulus input.json`。两步的期望值都能通过检查。第二步只改变了 `visible`，低位保持为一，高位从零变成一。最终输出中会出现 `flags=11`。
 
-```syl
-cell Top(y: out Bit) {
-    let d = place Driver(y: y)
-    // 正确：Driver 驱动 y
-}
-```
+即使写明了默认值，四态仿真中也可能出现未知值。将 `input.json` 替换为 `[{"drive":{"busy":1,"failed":1,"visible":"x"}}]`，再执行同一条命令。此时两个分支给出的告警值不同，输出是 `flags=x1`。把 `failed` 改成 `0` 后，两个分支都给出零，输出随之变为 `flags=01`。两次仿真中高位都有驱动，能否确定它的值还取决于输入。
 
-## 常见错误
+## 从两条诊断追溯到同一处遗漏
 
-### 忘记连接输出
+如果某款产品在编译时就能确定是否需要告警功能，可以用参数控制告警通路。下面的版本显式声明了 `out` 端口，并引入一个局部信号。
 
 ```syl
-cell Top(y: out Bit) {
-    // 错误：y 没有被赋值或连接
-}
-```
-
-### 条件分支未覆盖
-
-```syl
-cell Top(y: out Bit, sel: in Bit) {
-    signal internal: UInt<8>
-    y := select {
-        sel => 1,
-        // default 分支缺失
+cell Status<WITH_ALARM: bool>(
+    busy: in Bit, failed: in Bit, flags: out UInt<2>,
+) {
+    signal alarm: Bit
+    if WITH_ALARM {
+        alarm := failed
     }
+    flags[0] := busy
+    flags[1] := alarm
 }
 ```
 
-确保 `select` 或 `match` 覆盖所有分支。
+`WITH_ALARM` 是 `bool` 类型的参数。`alarm` 的声明以及读取它的赋值都在条件语句外，无论参数取何值都会保留。只有当 `WITH_ALARM` 为真时，展开结果中才有 `alarm := failed` 这条驱动。
 
-### 模块返回值未绑定
+编译器依次报告两条错误。
+
+- `E_MIDDLE_UNDRIVEN_READ` 标出第 9 行第 5 列的 `flags[1] := alarm`。关闭告警功能时，这里仍要读取 `alarm`，但此时没有硬件给它提供值。
+- `E_MIDDLE_UNDRIVEN_SIGNAL` 标出第 4 行第 5 列的 `signal alarm: Bit`。这种普通局部信号只要在当前配置中声明了，就需要驱动。即使没有代码读取它，也可能收到这条诊断。
+
+输出的两位都出现在赋值左侧。沿高位赋值的右侧再往前追一步，就能找到缺失的驱动。删掉读取语句会让 `flags[1]` 失去驱动。如果保留现有条件赋值，再无条件写一条 `alarm := 0`，启用告警时又会产生多驱动冲突。
+
+## 补全两种配置
+
+在关闭告警的分支里给 `alarm` 赋零。
 
 ```syl
-cell Top -> result: UInt<8> {
-    // 错误：result 没有被赋值
+cell Status<WITH_ALARM: bool>(
+    busy: in Bit, failed: in Bit, flags: out UInt<2>,
+) {
+    signal alarm: Bit
+    if WITH_ALARM {
+        alarm := failed
+    } else {
+        alarm := 0
+    }
+    flags[0] := busy
+    flags[1] := alarm
 }
 ```
+
+检查返回退出码 `0`。两个分支互斥。`WITH_ALARM=true` 时高位跟随 `failed`，`WITH_ALARM=false` 时高位恒为零。两种配置下，低位都由 `busy` 决定。
+
+要比较同一组输入在两种配置下的结果，把 `input.json` 替换为 `[{"drive":{"busy":1,"failed":1}}]`。运行 `sylc --diagnostics-format json sim example.syl --top Status --param WITH_ALARM=false --stimulus input.json`，输出中会出现 `flags=01`。再把参数换成 `--param WITH_ALARM=true`，就能看到 `flags=11`。参数写在命令行里，因为仿真器施加输入之前就要确定电路结构。
+
+诊断中的“读取前未完全驱动”容易让人联想到语句顺序。可以把两条对 `flags` 的赋值移到 `alarm` 声明之后、完整的 `if` 和 `else` 之前。检查依然通过，因为声明仍在作用域内，两个分支也都提供了驱动。上一版如果只调整语句顺序，参数为假时缺失的驱动仍然不存在。
+
+## 查阅诊断与实现
+
+在终端运行 `sylc explain E_MIDDLE_UNDRIVEN_OUT` 或 `sylc explain E_MIDDLE_UNDRIVEN_READ` 可以查看相应说明。若要进一步了解检查依据，可以按报错位置查找实现。
+
+- `crates/syl_elab/src/driver/drc/coverage.rs` 检查输出的位范围，以及读取所需的驱动覆盖情况。输出完整性检查会跳过 `extern` 单元的实现体。
+- `crates/syl_elab/src/driver/drc/activity.rs` 检查局部信号在其声明生效的条件下是否具备所需驱动。
+- `crates/syl_sema/src/tir/check/expr.rs` 检查硬件选择器的默认分支。
+- `crates/sylc/tests/driver_overlap_test.rs` 包含打包输出部分覆盖和完整覆盖的测试。
+
+结构化值的相关规则见[聚合完整性](/zh/docs/explanation/aggregate-completeness)。诊断输出格式见[诊断参考](/zh/docs/reference/diagnostics)。

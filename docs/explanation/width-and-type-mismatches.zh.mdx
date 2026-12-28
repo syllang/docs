@@ -1,89 +1,117 @@
 ---
 title: 类型与宽度不匹配
-description: Syl 编译器对类型和位宽一致性的检查规则，以及 fn/map 声明期的提前拦截。
+description: 跟踪 Syl 单元、函数与映射中的位宽、字面量、显式转换及单比特类型。
 ---
 
 # 类型与宽度不匹配
 
-Syl 编译器检查每个赋值、表达式、函数体与映射体中的类型和位宽是否一致，并在声明期提前拦截不匹配错误。
+一个加法器接收一个十六位输入和一个八位输入。输出只需低十六位，还是要保留进位？两种设计都有用途。答案决定了相加前两个操作数的位宽、加法器结果的类型，以及后续连接的位宽。先明确每一步需要保留哪些数值。
 
----
+每个例子都是一个独立文件。在空目录中将当前例子单独保存为 `example.syl`，运行 `sylc check example.syl`。每次切换例子时替换整个文件。使用提交 `4efc96d` 对应的 `sylc` 时，前四个例子各报告一条错误，退出码为 1。第五个例子组合了位宽计算、加法器和选择器，退出码为 0，且无诊断输出。下文的行号和列号都从 1 开始。
 
-## 检查规则
+## 扩展端口值的位宽
 
-### 赋值类型匹配
-
-赋值左侧和右侧的类型必须一致：
+先看一次直接连接。先读输出端口的类型，就能知道赋值右侧需要提供什么类型的值。
 
 ```syl
-signal a: UInt<8> := 42       // 正确：UInt<8> = UInt<8>
-signal b: UInt<16> := a       // 错误：UInt<16> ≠ UInt<8>
-```
-
-编译器不会自动扩展或截断位宽。
-
-### 二元运算类型匹配
-
-二元运算的两个操作数必须类型一致：
-
-```syl
-signal r: UInt<8> := a + b    // 正确：两者都是 UInt<8>
-# signal s: UInt<8> := x + y  // 错误：x 是 UInt<8>，y 是 UInt<16>
-```
-
-### 选择分支类型一致
-
-`select` 和 `match` 的所有分支必须返回相同类型：
-
-```syl
-signal s: UInt<8> := select {
-    a => 1,                    // UInt<8>
-    b => 2,                    // UInt<8>
-    default => 0,              // UInt<8>
+cell Widen(a: in UInt<8>, y: out UInt<16>) {
+    y := a
 }
 ```
 
-## `check_fn` 与 `check_map` 的声明期提前拦截
+检查器在 `example.syl:2:10` 报告 `E_MIDDLE_TYPE_MISMATCH`，标记指向 `a`。目标 `y` 需要 `UInt<16>`，输入端口已有类型 `UInt<8>`。两个字都是无符号数，但位宽不同。在这条赋值中，检查器要求明确指定新增八位的取值方式。
 
-在早期实现中，纯函数 `fn` 与组合映射 `map` 的部分类型错误可能要等到被 `cell` 调用或展开时才暴露。在当前架构中，编译器在 TIR 阶段通过 `check_fn` 与 `check_map` 对每个 `fn` 和 `map` 声明独立执行体部类型检查：
+要保留无符号输入值，可以写成 `y := zext<16>(a)`。尖括号中的数字是结果的总位宽。原来的位占据第 7 至第 0 位，第 15 至第 8 位补零。例如，`11111111` 扩展为 `0000000011111111`，数值仍是 255。这样修改后，`sylc check example.syl` 可以通过。
 
-- **`check_fn`**：在声明处校验函数参数类型、局部绑定、控制流分支与 `return` 类型是否与签名一致，无需等待调用点触发。
-- **`check_map`**：在声明处校验映射输入/输出端口类型、`select`/`match` 分支一致性以及表达式位宽，提前拦截未实例化 `map` 中的类型与宽度错误。
+## 检查字面量能否放入目标类型
 
-这种按声明粒度提前拦截的设计，既让 IDE/LSP 能在用户编辑 `fn`/`map` 时即时给出诊断，也避免错误被延迟到下游展开阶段。
-
-## Bit 和 UInt 的区别
-
-`Bit` 和 `UInt<1>` 是不同的类型：
+上一个输入声明了位宽，这里的右侧是一个整数字面量。只要目标硬件类型能表示这个值，检查器就可以利用目标类型来解释字面量。
 
 ```syl
-signal b: Bit
-signal u: UInt<1>
-
-# u := b    // 错误
-# b := u    // 错误
+cell Limit(y: out UInt<4>) {
+    y := 16
+}
 ```
 
-## 常见错误
+检查器在 `example.syl:2:10` 报告 `E_MIDDLE_LITERAL_OUT_OF_RANGE`，标出 `16`。`UInt<4>` 有十六种二进制模式，分别表示 0 到 15。下一个整数 16 需要五位模式 `10000`。
 
-### 隐式宽度扩展
+分别尝试两种修改。把 `16` 改成 `15` 可以通过检查，输出原端口能表示的最大值。保留 `16` 并将输出改为 `UInt<5>` 也可以通过检查，扩宽的端口最大可表示 31。如果接收端需要常量 16，第二种修改保留了这一要求。端口位宽改变会影响连接，还要检查接收端的声明。
+
+## 返回编译期位宽
+
+编译期函数可以为设计选择位宽。下一个例子只有函数定义，可以直接观察没有调用者时的检查结果。
 
 ```syl
-signal narrow: UInt<4> := 15
-signal wide: UInt<8>
-wide := narrow    // 错误：UInt<8> ≠ UInt<4>
+fn width(wide: bool) -> nat {
+    return wide
+}
 ```
 
-### 字面量超出范围
+检查器在 `example.syl:2:12` 报告 `E_MIDDLE_RETURN_TYPE_MISMATCH`。函数 `width` 声明的返回类型是 `nat`，返回表达式却是类型为 `bool` 的参数 `wide`。两者都在编译期求值，但这个开关本身没有给出具体位宽。
+
+可以用这个开关在两个自然数之间选择。最后一个例子中，`if wide { return 16 }` 处理开关为真的情况，后面的 `return 8` 处理另一种情况。调用者可以用 `width(true)` 取得十六位的字宽，或用 `width(false)` 取得八位的字宽。这个函数为当前配置确定硬件位宽，运行期间位宽保持不变。
+
+## 选择加法位宽
+
+`map` 描述以硬件值为输入的组合表达式。下面的定义声明了两个操作数和结果的位宽。请单独检查这份定义。
 
 ```syl
-signal a: UInt<4> := 16    // 错误：超出 0-15 范围
+map add(a: UInt<16>, b: UInt<8>) -> UInt<16> =
+    a + b
 ```
 
-### 函数调用参数类型不匹配
+检查器在 `example.syl:2:9` 报告 `E_MIDDLE_TYPE_MISMATCH`。在这个加法表达式中，左操作数 `a` 决定了右操作数的预期类型 `UInt<16>`。检查器标出 `b`，因为它的类型是 `UInt<8>`。文件中没有单元调用 `add`，只看映射的表达式就能发现错误。
+
+若设计需要十六位回绕结果，可保留原返回类型，将表达式改成 `a + zext<16>(b)`。这样能通过检查，结果保留低十六位。例如，65535 加 1 的十六位结果为零。
+
+若要保留进位，可保持输入声明不变，将结果类型改为 `UInt<17>`，表达式写成 `zext<17>(a) + zext<17>(b)`。这个版本也能通过检查。可能的最大和为 65535 加 255，即 65790，十七位足够表示。请在相加之前扩展操作数。如果较窄的加法已经丢弃进位，再扩展结果也只能对剩下的位进行填充。
+
+位宽规则取决于运算符。移位操作有一个数据操作数和一个移位量。例如，`a << b` 中若 `a` 为八位无符号字，`b` 为三位无符号移位量，结果为八位无符号字，就可以通过检查。该移位量可表示从零到七的位移。四位移位量也能通过这项类型检查。设计允许哪些位移，需要另外确定。
+
+## 从加法结果追踪到输出
+
+将这个完整例子单独保存为 `example.syl`，运行 `sylc check example.syl`。从 `add` 开始，沿 `chosen` 追踪到两个输出。哪些位置可能丢失信息？
 
 ```syl
-fn add(a: UInt<8>, b: UInt<8>) -> UInt<8> { return a + b }
-signal x: UInt<16>
-# add(x, 1)    // 错误：UInt<16> ≠ UInt<8>
+fn width(wide: bool) -> nat {
+    if wide { return 16 }
+    return 8
+}
+
+const W: nat = width(true)
+
+map add(a: UInt<W>, b: UInt<8>) -> UInt<W> =
+    a + zext<W>(b)
+
+cell SelectSum(
+    enable: in Bit, a: in UInt<W>, b: in UInt<8>,
+    y: out UInt<W>, low: out UInt<8>,
+) {
+    signal chosen: UInt<W> := select priority {
+        enable => add(a, b),
+        default => 0,
+    }
+    y := chosen
+    low := truncate<8>(chosen)
+}
 ```
+
+检查通过。常量 `W` 通过 `width(true)` 取得值 16。表达式 `zext<W>(b)` 将八位输入扩展到与 `a` 相同的位宽，加法产生十六位结果。`enable` 为高电平时，`select priority` 选中该结果。`enable` 为低电平时，`default => 0` 中的字面量符合 `chosen` 的预期类型 `UInt<W>`。
+
+输出 `y` 接收 `chosen` 的全部十六位。赋值 `low := truncate<8>(chosen)` 只保留低字节。要观察区别，请将 `[{"drive":{"enable":1,"a":255,"b":2},"expect":{"y":257,"low":1}}]` 保存为 `probe.json`。运行 `sylc sim example.syl --top SelectSum --stimulus probe.json`，仿真器打印 `y=0000000100000001` 和 `low=00000001`。两个输出的低字节一致，只有 `y` 保留了再高一位的值。
+
+接着将 `a` 设为 65535，`b` 设为 1，保持 `enable` 为高电平，将两个预期值都改为零。重新运行仿真，这次进位在十六位加法本身就已丢失。要比较两种位宽配置，可以恢复第一组输入，将常量的初始表达式改为 `width(false)`，两个预期值都改为 1。此时加法和两个输出都是八位宽，扩展和截断都保持原操作数的位宽。
+
+位宽相同还需检查类型是否兼容。`Bit` 信号和 `UInt<1>` 字在逻辑接口上都占一位，直接互相赋值都会失败。另举一例，对于名为 `b` 的位，`as_uint(b)` 得到一位无符号字。对于名为 `u` 的一位字，`u[0]` 得到一个比特。
+
+## 定位不匹配的表达式
+
+做以下每项修改前，请先恢复最后一个例子的原始代码。将 `add(a, b)` 改成 `add(a, a)`，映射定义仍然合法。第二个参数需要 `UInt<8>`，因此第 16 行第 26 列的第二个实参会触发 `E_MIDDLE_TYPE_MISMATCH`。再尝试 `default => b`。错误会移到第 17 行第 20 列。`select` 或 `match` 的每个分支都需要与预期结果类型兼容。若默认情况应返回扩展后的输入，可以写成 `default => zext<W>(b)`。
+
+在编译器源码中，`crates/syl_sema/src/tir/checker.rs` 会访问函数和映射声明。`crates/syl_sema/src/tir/check/mod.rs` 中的 `check_fn` 和 `check_map` 检查签名与主体，因此前面两个未被调用的定义也能报错。操作数、字面量、分支和实参检查见 `crates/syl_sema/src/tir/check/hardware.rs`。扩展和截断的方向规则见 `crates/syl_sema/src/tir/bit_ops.rs`。
+
+要了解实际设计如何利用额外的一位，可以查看 `examples/dma/plan.syl` 中的 `ValidateTransfer`。电路先将地址和长度扩展到 33 位，再计算传输区间的结束地址（不含此地址）。这样就能区分恰好到达 32 位地址边界和越过边界两种情况。运行 `sylc explain E_MIDDLE_TYPE_MISMATCH` 可查看一个更小的诊断示例。运行 `sylc capabilities --json` 后，`diagnostics.explainable_codes` 会列出有内置说明的诊断码。
+
+## 下一步
+
+数组和位选择见[边界与索引](/zh/docs/explanation/bounds-and-indexing)。类型和转换见[如何选择 bool 与 Bit](/zh/docs/how-to/bool-vs-bit)、[基本类型](/zh/docs/reference/basic-types)与[数值字类型](/zh/docs/reference/numeric-word-types)。编译器细节见 [HIR 与 TIR](/zh/docs/explanation/hir-and-tir) 和[诊断索引](/zh/docs/explanation/diagnostic-index)。

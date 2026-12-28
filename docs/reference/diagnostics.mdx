@@ -1,155 +1,130 @@
 ---
 title: Diagnostics
-description: Reference index of real E_* compiler error codes in sylc.
+description: Read source locations, parse JSON diagnostics, look up an error code, and check repairs with sylc.
 ---
 
 # Diagnostics
 
-## Diagnostic Format
+A `sylc` diagnostic tells you what failed and, when possible, where to look. Start with its primary location. Related notes can identify the earlier assignment, declaration, or port connection that explains the conflict. See the [Diagnostic index](/docs/explanation/diagnostic-index) to look up a code by compiler stage and [Builtins](/docs/reference/builtins) for the rules governing clocked statements.
 
-For a diagnostic with a source location, `sylc` prints the file, line and column, then underlines the source span with carets. Related notes use tildes.
+## Reading stderr and JSON
 
-```
-<severity>[<code>]: <message>
-  --> <file>:<line>:<column>
-       |
-<line> | <source>
-       | ^^^^^^^^
-       |
-```
+Run `sylc check example.syl` to read the report in the terminal. The compiler prints the severity, a code in brackets when available, and a message on stderr. For a source diagnostic it shows the file, line, and column. Carets underline the primary span. Tildes mark the source locations of related notes.
 
-- `severity`: `error` or `warning`
-- `code`: Diagnostic code, such as `E_MIDDLE_TYPE_MISMATCH`
-- `message`: Description message
+For scripts, use `sylc --diagnostics-format json check example.syl`. After a command runs, stderr contains one JSON object with `schema_version` set to `1` and a `diagnostics` array. Each entry contains `severity`, `code`, `source`, `message`, `location`, and `related`. The `code`, `source`, and `location` fields can be `null`. Each item in `related` has a `message` and a nullable `location`.
 
-## Errors
+A location supplies the `file` and `uri` together with two ways to identify the same span. `byte_start` and `byte_end` count UTF-8 bytes from zero. The pairs `start_line`, `start_column` and `end_line`, `end_column` use one-based lines and count Unicode scalar values from column one. Both representations include the start and exclude the end. Use byte offsets on the exact file contents the compiler read. Converting line endings before slicing changes the offsets.
 
-### `E_SYNTAX_PARSE`
+Check the process exit status even when you receive a structured result. Successful runs, including runs with warnings, exit with `0`. A reported compiler or simulator error gives status `1`. Argument parsing can fail before diagnostic rendering begins. For example, `sylc --diagnostics-format json explain --json` omits the required `CODE` and exits with `2`, writing plain text to stderr. A subcommand’s `--json` flag controls its own result on stdout. Keep the two streams separate. See the [CLI reference](/docs/reference/cli) for global options.
 
-The parser encountered an unexpected token.
+## Finding an explanation
 
-```
-error[E_SYNTAX_PARSE]: expected identifier
-```
+Run `sylc capabilities --json` and search `diagnostics.explainable_codes` for the exact code. This list describes the explanations installed with your compiler. Other diagnostics can still occur. In preview `4efc96d`, `sylc --diagnostics-format json explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json` returns a version 1 guide on stdout, an empty `diagnostics` array in the report on stderr, and status `0`.
 
-Check for typos or stray characters in the source file.
+If the code is absent or `null`, keep the message and related locations for review. Asking for an unavailable explanation produces `E_EXPLAIN` and status `1`. Keep that lookup failure separate from the diagnostic that prompted it.
 
-### `E_MIDDLE_UNRESOLVED_NAME`
+## Diagnosing and fixing a failure
 
-Name resolution failed to find the referenced identifier.
+Save each block on its own as `example.syl` in an empty directory. Run `sylc --diagnostics-format json check example.syl` there. The byte ranges below assume UTF-8, LF line endings, and the exact text shown, including the arrow in the first comment.
 
-```
-error[E_MIDDLE_UNRESOLVED_NAME]: unresolved name Counter
+The two assignments in `Route` drive the same bit. The check exits with `1` and reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at `4:5`. The primary span `[106,112)` covers `y := b`. The first related note points to `y := a` at `3:5`, bytes `[95,101)`. The second repeats the conflicting location. Compare the targets before changing either assignment. Separate assignments to disjoint bits can be legal. See [Driver overlap](/docs/explanation/driver-overlap).
+
+```syl
+// Two requests → one output
+cell Route(a: in Bit, b: in Bit, sel: in Bit, y: out Bit) {
+    y := a
+    y := b
+}
 ```
 
-Verify that `use` imports and identifier spellings are correct.
+If one drive is redundant, remove it. Here `sel` should choose between two live inputs. Use one `select` expression to drive `y` from `b` when `sel` is high and from `a` otherwise. This version exits with `0` and an empty diagnostic array.
 
-### `E_IMPORT_RESOLVE`
-
-The resolver could not locate a source module for the imported path.
-
-```
-error[E_IMPORT_RESOLVE]: failed to resolve import demo.Counter from file:///project/input.syl
-```
-
-Check the path in `use` and the package roots. Two modules may import each other as long as their constant values have no cyclic dependency.
-
-### `E_MIDDLE_TYPE_MISMATCH`
-
-Type mismatch between expected and actual types.
-
-```
-error[E_MIDDLE_TYPE_MISMATCH]: type mismatch: expected nat, got bool
-  --> input.syl:1:23
-   |
- 1 | fn f() -> nat { clog2(true) }
-   |                       ^^^^
-   |
-error: aborting due to 1 previous errors
+```syl
+cell Route(a: in Bit, b: in Bit, sel: in Bit, y: out Bit) {
+    y := select {
+        sel => b,
+        default => a,
+    }
+}
 ```
 
-Pass a natural number to `clog2`.
+In `Observe`, the `log` call contains an unsupported format specifier. The check exits with `1` and reports `E_MIDDLE_FORMAT` at `2:20`. The range `[82,86)` covers `:foo`. The captured signal `data` can stay in place.
 
-### `E_MIDDLE_NOT_DRIVABLE`
-
-Capability violation: attempted an invalid operation on a port.
-
-```
-error[E_MIDDLE_NOT_DRIVABLE]: x is not drivable in this scope
-  --> input.syl:2:5
-   |
- 2 |     x := 1
-   |     ^
-   |
-error: aborting due to 1 previous errors
+```syl
+cell Observe(clk: in Clock, valid: in Bit, data: in UInt<8>) {
+    log("byte={data:foo}", when: valid)
+}
 ```
 
-`in` ports cannot be driven, and `out` ports cannot be read.
+Use `:x` to log `data` in hexadecimal when `valid` is high. The added assertion requires nonzero data whenever `valid` is high. Both statements use the only `Clock` input. This check exits with `0`. Whether a particular input sequence satisfies the assertion is a question for simulation or verification.
 
-### `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`
-
-Multiple-driver conflict: the same signal is driven by more than one source.
-
-```
-error[E_MIDDLE_DUPLICATE_HARDWARE_DRIVER]: duplicate hardware driver for y
-  --> input.syl:3:5
-   |
- 3 |     y := 0
-   |     ^^^^^^
-   |
-note: previous driver claim
-  --> input.syl:2:5
-   |
- 2 |     y := 1
-   |     ~~~~~~
-   |
-note: conflicting driver claim
-  --> input.syl:3:5
-   |
- 3 |     y := 0
-   |     ~~~~~~
-   |
-error: aborting due to 1 previous errors
+```syl
+cell Observe(clk: in Clock, valid: in Bit, data: in UInt<8>) {
+    log("byte={data:x}", when: valid)
+    assert((not valid) or (not (data eq 0)))
+}
 ```
 
-Every signal may have only one driver. Combine conditional assignments using `select`.
+The `Decode` example passes `check`. Run `sylc --diagnostics-format json sim example.syl --top Decode` on the same file. With `x` at zero, `x eq 0` and `not x` are both true. The simulator prints `y=1` on stdout and reports `W_SIM_UNIQUE` at `2:5` on stderr. The message identifies cycle `0`. The process exits with `0` despite the warning.
 
-### `E_MIDDLE_UNKNOWN_TYPE`
+Add `--strict-unique` to that simulation command. The same overlap now produces `E_SIM` at `2:5` and exit status `1`. To make these branches mutually exclusive, replace `not x` with `x eq 1` and rerun the strict check.
 
-Referenced an undefined type.
-
+```syl
+cell Decode(x: in Bit, y: out Bit) {
+    y := select unique {
+        x eq 0 => 1,
+        not x => 0,
+        default => 0,
+    }
+}
 ```
-error[E_MIDDLE_UNKNOWN_TYPE]: unknown type CustomType
-```
 
-Check the type name spelling and ensure it is imported.
+## Clocked statements and assertions
 
-## Clocked message diagnostics
+Use `log` and `assert` as standalone hardware statements. Using a call as a value can trigger `E_MIDDLE_LOG_STATEMENT_ONLY` or `E_MIDDLE_ASSERT_STATEMENT_ONLY`. Calling `assert` inside a software `fn` produces `E_MIDDLE_INVALID_ELAB_EXPR`.
 
-| Code from `sylc check` | Trigger and correction |
+Give `assert` a positional condition of type `Bit`. A missing condition produces `E_MIDDLE_ASSERT_REQUIRES_CONDITION`, and a different type produces `E_MIDDLE_ASSERT_CONDITION_MUST_BE_BIT`. For `E_MIDDLE_ASSERT_REQUIRES_CLOCK`, supply the sampling clock with `clk:` when the compiler cannot infer a unique `Clock`.
+
+For `E_MIDDLE_FORMAT`, check the literal, braces, captures, format specifiers, and any missing or unused values. Check for duplicate or unknown named arguments. `clk:` expects a `Clock`, `rst:` a `Reset`, and the `log` guard `when:` a `Bit`. An ambiguous clock on `log` also produces this code. Choose `rst:` explicitly if multiple resets in the sampling domain make the choice ambiguous. For `E_MIDDLE_CDC_VIOLATION`, check the domains of the reset, condition, and captured signals. See [CDC and async reset](/docs/how-to/cdc-and-async-reset).
+
+## Looking up a code
+
+First identify the operation that failed. For example, `E_IMPORT_RESOLVE` points to the module search, while `E_MIDDLE_UNKNOWN_IMPORT` means the module was found and the requested member was missing.
+
+| Group | Codes | Focus |
+| --- | --- | --- |
+| Parsing | `E_SYNTAX_PARSE`, `E_SYNTAX_UNEXPECTED_CHARACTER`, `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE`, `E_SYNTAX_UNTERMINATED_STRING`, `E_SYNTAX_DOC_COMMENT` | Look at the preceding delimiter or quote as well as the token at the reported position. |
+| Projects | `E_CLI`, `E_IO`, `E_PROJECT`, `E_IMPORT_RESOLVE`, `E_INVALID_MODULE_PATH`, `E_DUPLICATE_MODULE_FILE`, `E_MANIFEST_PARSE`, `E_MANIFEST_INVALID`, `E_OPAQUE_SUMMARY_PARSE`, `E_OPAQUE_SUMMARY_INVALID` | Check the command options, search roots, file paths, and manifest or summary named in the message. |
+| Names | `E_MIDDLE_UNKNOWN_TYPE`, `E_MIDDLE_UNKNOWN_IMPORT`, `E_MIDDLE_UNRESOLVED_NAME`, `E_MIDDLE_UNKNOWN_ELAB_IDENTIFIER`, `E_MIDDLE_UNKNOWN_PARAMETER`, `E_MIDDLE_DUPLICATE_ARGUMENT`, `E_MIDDLE_TOO_MANY_POSITIONAL_ARGS`, `E_MIDDLE_DUPLICATE_CONST`, `E_MIDDLE_DUPLICATE_FN` | Check spelling, imports, and the callee’s parameter list. Look for an earlier declaration with the same name. |
+| Types | `E_MIDDLE_TYPE_MISMATCH`, `E_MIDDLE_MISSING_AGGREGATE_FIELD`, `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD`, `E_MIDDLE_RECURSIVE_STRUCT`, `E_MIDDLE_RECURSIVE_BUNDLE`, `E_MIDDLE_IMMUTABLE_ASSIGNMENT`, `E_MIDDLE_MISSING_RETURN`, `E_MIDDLE_RETURN_TYPE_MISMATCH`, `E_MIDDLE_HARDWARE_STMT_IN_FN`, `E_MIDDLE_BOOL_IN_HARDWARE_VALUE`, `E_MIDDLE_REQUIRES_NAT`, `E_MIDDLE_CONST_CYCLE` | Compare the expected and actual types. For instance, `clog2(true)` supplies `bool` where `nat` is required. |
+| Hardware | `E_MIDDLE_NOT_DRIVABLE`, `E_MIDDLE_NOT_READABLE`, `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`, `E_MIDDLE_DIRECT_DRIVE_TO_MEM`, `E_MIDDLE_INVALID_CDC_ATTR`, `E_MIDDLE_INVALID_RESET_QUALIFIER`, `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`, `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`, `E_MIDDLE_MEMORY_TARGET_NOT_MEM`, `E_MIDDLE_INPLACE_ON_CDC_SYNC`, `E_MIDDLE_RESET_DOMAIN_MISMATCH`, `E_MIDDLE_RESET_CONFIG_CONFLICT`, `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` | Within a cell, driving an `in` or reading an `out` can violate port direction. Use an internal signal to share a result and `next` for a register update. |
+
+## Backend errors and test aliases
+
+The `emit` command maps the Rust variant `syl_emit::CompileError::Top` to `E_EMIT_TOP` and other backend `CompileError` variants to `E_EMIT`. Use those codes when reading CLI reports. Source checks and file operations can also fail during an `emit` invocation and have their own codes.
+
+`crates/sylc/tests/support/conformance_backend_test.rs` assigns aliases to selected Rust variants. For example, the tests label `DuplicateBinding` as `E_HW_DUPLICATE_BINDING` and `DuplicateModule` as `E_HW_DUPLICATE_MODULE`. The other hardware aliases pair `InvalidIdentifier` with `E_HW_INVALID_IDENTIFIER`, `UnknownInstanceTarget` with `E_HW_UNKNOWN_INSTANCE_TARGET`, and `UnknownReference` with `E_HW_UNKNOWN_REFERENCE`. The tests label `VerilogError::UnsupportedFunctionCall` as `E_SV_UNSUPPORTED_FUNCTION_CALL`. These six labels are local to the test fixtures.
+
+The CLI renderer lives in `crates/sylc/src/diagnostics.rs` and the backend mapping in `crates/sylc/src/emit.rs`. Clocked message checks span `crates/syl_sema/src/tir/check/body/format.rs` and `crates/syl_elab/src/eir/build/statements/assertions.rs`. For project file diagnostics, see [Manifest and opaque schema](/docs/reference/manifest-and-opaque-schema).
+
+## Fields and options at a glance
+
+When investigating `E_SIM`, read the message to distinguish simulator setup problems from output mismatches or assertion failures. A batch assertion failure can identify the lane, global step, hierarchical assertion path, and source location. See [Native simulation](/docs/how-to/native-simulation) for replay options.
+
+| Term | Meaning |
 | --- | --- |
-| `E_MIDDLE_LOG_STATEMENT_ONLY` | `log` appears in a hardware value expression or a software `fn`. Use it as a standalone statement in the cell body. |
-| `E_MIDDLE_ASSERT_STATEMENT_ONLY` | `assert` appears in a hardware value expression. Move it to a standalone statement in the cell body. |
-| `E_MIDDLE_INVALID_ELAB_EXPR` | A software `fn` calls the clocked `assert`. Place the assertion in the cell that samples the condition. |
-| `E_MIDDLE_FORMAT` | The format must be a literal with balanced braces, valid fields and supported specifiers. For example, `log("{data:foo}")` points to `:foo`. Supply every referenced positional argument, use every supplied value and format a supported type. |
-| `E_MIDDLE_FORMAT` | Duplicate or unknown named arguments, a `clk:` other than `Clock`, a `rst:` other than `Reset`, or a log `when:` other than `Bit`. A log without a unique clock needs `clk:`. Both statements need `rst:` if the selected domain has multiple independent resets. |
-| `E_MIDDLE_ASSERT_REQUIRES_CONDITION`, `E_MIDDLE_ASSERT_CONDITION_MUST_BE_BIT` | Supply a positional condition of hardware type `Bit`. |
-| `E_MIDDLE_ASSERT_REQUIRES_CLOCK` | The assertion has no unique clock. Bind `clk:` to its sampling clock. |
-| `E_MIDDLE_CDC_VIOLATION` | The reset or a signal read by the guard, condition, capture or positional argument crosses into the sampling clock domain. Select a matching reset or sample a synchronized signal. |
-
-[Clocked statements and format specifiers](/docs/reference/builtins)
-
-## Native simulation
-
-**`E_SIM` (error, exit 1).** Simulation can fail during specialization, backend selection or execution. A failed `expect` reports the port and its observed value. A failed batch assertion reports its zero-based lane, global stimulus step, hierarchical assertion path and Syl source location. `--replay-vcd` records the verified failing trajectory.
-
-**`W_SIM_UNIQUE` (warning).** A direct reference trace encountered multiple true guards in a `select unique`. The warning carries the guard overlap location. Warnings alone exit 0. With `--strict-unique` the overlap raises `E_SIM` and exits 1.
-
-## Real `E_*` Error Code Index
-
-- **Lexical & Syntax (`syl_syntax`)**: `E_SYNTAX_PARSE`, `E_SYNTAX_UNEXPECTED_CHARACTER`, `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE`, `E_SYNTAX_UNTERMINATED_STRING`, `E_SYNTAX_DOC_COMMENT`
-- **Project, Manifest & Opaque (`syl_session` / `sylc`)**: `E_CLI`, `E_IO`, `E_EMIT`, `E_PROJECT`, `E_IMPORT_RESOLVE`, `E_INVALID_MODULE_PATH`, `E_DUPLICATE_MODULE_FILE`, `E_MANIFEST_PARSE`, `E_MANIFEST_INVALID`, `E_OPAQUE_SUMMARY_PARSE`, `E_OPAQUE_SUMMARY_INVALID`
-- **Semantic & Type Checking (`syl_sema`)**: `E_MIDDLE_TYPE_MISMATCH`, `E_MIDDLE_UNKNOWN_TYPE`, `E_MIDDLE_UNKNOWN_IMPORT`, `E_MIDDLE_UNRESOLVED_NAME`, `E_MIDDLE_UNKNOWN_ELAB_IDENTIFIER`, `E_MIDDLE_UNKNOWN_PARAMETER`, `E_MIDDLE_DUPLICATE_ARGUMENT`, `E_MIDDLE_TOO_MANY_POSITIONAL_ARGS`, `E_MIDDLE_MISSING_AGGREGATE_FIELD`, `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD`, `E_MIDDLE_RECURSIVE_STRUCT`, `E_MIDDLE_RECURSIVE_BUNDLE`, `E_MIDDLE_DUPLICATE_CONST`, `E_MIDDLE_DUPLICATE_FN`, `E_MIDDLE_IMMUTABLE_ASSIGNMENT`, `E_MIDDLE_MISSING_RETURN`, `E_MIDDLE_RETURN_TYPE_MISMATCH`, `E_MIDDLE_HARDWARE_STMT_IN_FN`, `E_MIDDLE_BOOL_IN_HARDWARE_VALUE`, `E_MIDDLE_REQUIRES_NAT`, `E_MIDDLE_INVALID_ELAB_EXPR`, `E_MIDDLE_NOT_DRIVABLE`, `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`, `E_MIDDLE_DIRECT_DRIVE_TO_MEM`, `E_MIDDLE_INVALID_CDC_ATTR`, `E_MIDDLE_INVALID_RESET_QUALIFIER`, `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`, `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`, `E_MIDDLE_MEMORY_TARGET_NOT_MEM`
-- **Elaboration, DRC, CDC & Memory (`syl_elab`)**: `E_MIDDLE_CONST_CYCLE`, `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`, `E_MIDDLE_CDC_VIOLATION`, `E_MIDDLE_INPLACE_ON_CDC_SYNC`, `E_MIDDLE_RESET_DOMAIN_MISMATCH`, `E_MIDDLE_RESET_CONFIG_CONFLICT`, `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`
-- **Backend & SystemVerilog Emission (`syl_sv`)**: `E_EMIT` (production CLI emission error; internal/conformance aliases include `E_HW_DUPLICATE_BINDING`, `E_HW_DUPLICATE_MODULE`, `E_HW_INVALID_IDENTIFIER`, `E_HW_UNKNOWN_INSTANCE_TARGET`, `E_HW_UNKNOWN_REFERENCE`, `E_SV_UNSUPPORTED_FUNCTION_CALL`)
-- **Native simulation (`sylc`)**: `E_SIM`.
+| `schema_version` | Integer version field (`1`) on the JSON diagnostic envelope emitted to stderr |
+| `diagnostics` | Array of diagnostic entries. A warning-only run still has entries. |
+| `severity` | Level of each diagnostic, including `error` and `warning` |
+| `code` | Diagnostic identifier, or `null` when the entry has no code |
+| `source` | Producing compiler or tool stage string or `null` |
+| `location` | Nullable object carrying `file`, `uri`, byte offsets, and line-column coordinates |
+| `related` | Array of secondary notes with `message` and nullable `location` fields |
+| `byte_start` and `byte_end` | UTF-8 byte offsets starting at `0`, including the start and excluding the end |
+| `start_line` and `end_line` | Lines containing the start and end positions, counting from `1` |
+| `start_column` and `end_column` | Columns counting Unicode scalar values from `1`. The end line and column identify the first position beyond the span. |
+| `diagnostics.explainable_codes` | Codes with built-in explanations in this compiler’s `sylc capabilities --json` output |
+| `--diagnostics-format json` | Global flag writing the `schema_version` `1` diagnostic envelope to stderr |
+| `--strict-unique` | Simulator flag promoting `W_SIM_UNIQUE` guard overlaps to `E_SIM` errors with exit status `1` |
+| `--replay-vcd` | Write a reference waveform for the first reproduced batch assertion failure |
+| Conformance-only alias | Label assigned to a Rust error variant by `conformance_backend_test.rs` |

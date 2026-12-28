@@ -1,89 +1,141 @@
 ---
 title: Aggregate Completeness
-description: How the Syl compiler checks completeness of bundle fields, interface views, and match expressions.
+description: Use a two-input selector to diagnose missing bundle fields, unavailable view fields, incomplete enum matches, and undriven outputs.
 ---
 
 # Aggregate Completeness
 
-The Syl compiler checks completeness for `bundle` construction, `interface` views, `match` expressions, and module instantiations.
+Suppose Syl reports that `right` is missing. If it highlights a `Pair` constructor, look for the value that should fill the right half of the pair. If it highlights `link.right`, check which fields the interface view exposes. Both mistakes produce `E_MIDDLE_MISSING_AGGREGATE_FIELD`, but they require different edits.
 
----
+A two-input selector illustrates both failures. It takes a pair of bits, chooses the left bit, the right bit, or the OR of both, and passes the result to its parent cell. That adds two more questions. Does the selector handle every choice? Where does the result go after it leaves the selector?
 
-## Bundle Construction Completeness
+## How to check the examples
 
-Every field must be provided when constructing a bundle:
+Save each code block as `example.syl` in its own empty directory and run `sylc check example.syl` there. Several blocks define cells with the same name. Keeping them separate lets you see one problem at a time. On preview revision `4efc96d`, each of the first four examples reports one error and exits with status `1`. The last example exits with status `0` without diagnostics.
+
+Line and column numbers start at one. To compare the two missing-field errors, run `sylc --diagnostics-format json check example.syl` in each directory. The JSON on standard error includes the diagnostic's `code`, `message`, and `location`. Look at the type named in the message and the expression starting at `location.start_line` and `location.start_column`.
+
+## Supply both fields of a bundle
+
+`Pair` declares two fields of type `Bit`. The output declaration `p: out Pair` tells the compiler what value `Build` must produce. Each field still needs a source.
 
 ```syl
 bundle Pair { left: Bit, right: Bit }
 
-signal p: Pair := Pair { left: 1, right: 0 }    // Valid
-# signal q: Pair := Pair { left: 1 }             // Error: missing 'right'
-```
-
-## Interface View Completeness
-
-Every field of an interface must be accounted for by its views:
-
-```syl
-interface Bad {
-    a: Bit
-    b: Bit
-    view v { out a }
-    // Error: 'b' is not covered by view 'v'
+cell Build(a: in Bit, p: out Pair) {
+    p := Pair { left: a }
 }
 ```
 
-Each view must include or explicitly handle all interface fields.
+The compiler highlights the entire constructor `Pair { left: a }` at line 4, column 10. The message for `E_MIDDLE_MISSING_AGGREGATE_FIELD` names `Pair` and the missing field `right`. The compiler cannot point to a value for `right` because the expression contains only a value for `left`.
 
-## Match Exhaustiveness
+If the two bits should be complementary, use `Pair { left: a, right: not a }`. This passes the check. A different design might need a second input instead. Choose a value that expresses what the right bit means in your circuit. The type declaration supplies no default for it.
 
-`match` expressions must cover every enum variant:
+Write each declared field once and check the spelling against `bundle Pair`. For example, adding `middle: 0` alongside the two valid fields produces `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD`. The constructor check in `crates/syl_sema/src/tir/check/expr.rs` compares the supplied names and value types with the bundle declaration.
+
+## Read through the selected view
+
+Here `PairLink` declares both bits, and its `probe` view exposes only `left` as an input. Follow the type of the port all the way to the view name in `link: in PairLink.probe`.
 
 ```syl
-enum State { Idle, Run, Done }
+interface PairLink {
+    left: Bit
+    right: Bit
+    view probe { in left }
+}
 
-signal next: State := match state {
-    State.Idle => State.Run,
-    State.Run => State.Done,
-    // Error: missing State.Done branch
+cell Probe(link: in PairLink.probe, y: out Bit) {
+    y := link.right
 }
 ```
 
-## Instantiation Port Completeness
+`E_MIDDLE_MISSING_AGGREGATE_FIELD` now points to `link.right` at line 8, column 10. The message names `PairLink.probe`. The field exists on the interface, but a cell receiving this view has no access to it. The view itself can expose a subset of the interface fields.
 
-All ports must be connected at instantiation:
+If the purpose of `Probe` is to observe the left channel, change the assignment to `y := link.left`. This keeps the interface boundary intact. If the cell needs both bits from the link, add `in right` inside `view probe`. Both versions pass. The second edit changes the view for every cell that uses it, so check those connections too.
+
+Field membership and direction answer separate questions. Try adding `out right` to the view while keeping `y := link.right`. The field is now visible, but the read fails with `E_MIDDLE_NOT_READABLE`. The compiler checks the selected field names in `crates/syl_sema/src/capability/field_schema.rs` before it checks the operation on a field.
+
+## Cover every choice in a match
+
+The selector receives a complete `Pair` through `p`. Its control input `side` has type `Side`, so either individual bit or their combination can be requested.
 
 ```syl
-cell Sub(a: in Bit, b: out Bit)
-cell Top(y: out Bit) {
-    let s = place Sub(a: y)
-    // Error: port 'b' of Sub is not connected
+bundle Pair { left: Bit, right: Bit }
+enum Side { Left, Right, Both }
+
+cell Choose(side: in Side, p: in Pair, y: out Bit) {
+    y := match side {
+        .Left => p.left,
+        .Right => p.right,
+    }
 }
 ```
 
-## Common Mistakes
+The diagnostic `E_MIDDLE_INVALID_MATCH` points at the match target `side` at line 5, column 16. Its message identifies `.Both` as the missing variant. The two existing arms already handle the individual bits. To handle the third choice, add `.Both => p.left or p.right,` before the closing brace of the `match`.
 
-### Missing Bundle Field
+A final wildcard arm `_ => p.left or p.right,` also passes. The choice matters when `Side` changes. Try adding a fourth variant called `Neither` to the enum after making each repair. With three named arms, the compiler reports the missing `.Neither` case. With the wildcard, that new choice inherits the OR expression. Naming the arms makes a useful check on future changes when each choice has a distinct meaning.
+
+The wildcard belongs at the end of a `match`. A `select` expression uses `default` for its fallback. The pattern checker in `crates/syl_sema/src/tir/check/pattern.rs` tracks the variants already covered and diagnoses unreachable arms after a wildcard.
+
+## Follow a child output to its destination
+
+A cell can have every argument connected and still leave an output of the enclosing cell undriven. In this example, both cells declare a port called `y`. Read the connection from the perspective of each cell.
 
 ```syl
-bundle Wide { a: Bit, b: Bit, c: Bit }
-signal w: Wide := Wide { a: 1, b: 0 }    // Error: missing 'c'
-```
+cell Copy(a: in Bit, y: out Bit) {
+    y := a
+}
 
-### Missing Match Branch
-
-```syl
-enum State { A, B, C }
-signal next: State := match state {
-    State.A => State.B,
-    State.B => State.C,
-    // Error: missing State.C
+cell Top(x: in Bit, y: out Bit) {
+    signal spare: Bit
+    place Copy(a: x, y: spare)
 }
 ```
 
-### Missing Instantiation Port
+In `place Copy(a: x, y: spare)`, the names on the left of the colons refer to ports of `Copy`. The expressions on the right belong to `Top`. The child's `a` receives `x`, and its `y` drives `spare`. The path ends there. `E_MIDDLE_UNDRIVEN_OUT` highlights the parent declaration `y: out Bit` at line 5, column 21.
+
+Keep `spare` if other logic in `Top` needs to read the result. Add `y := spare` to forward it to the port. If the result goes straight to the parent output, remove the local signal and write `place Copy(a: x, y: y)`. Either repair passes. Combining the direct connection with the forwarding assignment gives the same parent output two drivers.
+
+When reviewing an instance, compare the named bindings with the child signature, then trace each output to its intended destination. The binder in `crates/syl_sema/src/binding/actual_formal.rs` resolves argument names. The coverage check in `crates/syl_elab/src/driver/drc/coverage.rs` examines the drives on outputs after elaboration.
+
+## Check the complete selector
+
+In this design `Top` takes its left input from `link.left` and its right input from a separate port `b`. The restricted `probe` view can stay as declared. The local signal `p` carries both bits into `Choose`, and `y: y` connects its result directly to the parent output.
 
 ```syl
-cell Inst(x: in Bit, y: out Bit, z: in Bit)
-let i = place Inst(x: 1, y: out_sig)    // Error: 'z' is not connected
+bundle Pair { left: Bit, right: Bit }
+enum Side { Left, Right, Both }
+
+interface PairLink {
+    left: Bit
+    right: Bit
+    view probe { in left }
+}
+
+cell Choose(side: in Side, p: in Pair, y: out Bit) {
+    y := match side {
+        .Left => p.left,
+        .Right => p.right,
+        .Both => p.left or p.right,
+    }
+}
+
+cell Top(link: in PairLink.probe, b: in Bit, side: in Side, y: out Bit) {
+    signal p: Pair := Pair { left: link.left, right: b }
+    place Choose(side: side, p: p, y: y)
+}
 ```
+
+This file passes `sylc check example.syl`. To test the behavior, start with `link.left` equal to `1` and `b` equal to `0`. Selecting `.Left` should give `1`, selecting `.Right` should give `0`, and selecting `.Both` should give `1`. Swapping the two field values in the constructor still passes static checking but reverses the first two results.
+
+Next set both inputs to `1`. The `.Both` arm should still produce `1`. This case distinguishes the intended OR from an accidental XOR, which would produce `0`. Both expressions have type `Bit`. For a complete small test, exercise all four input pairs under each of the three choices.
+
+For larger examples, see the bundle constructor in `examples/std_user/custom_stage.syl` and the enum match in `examples/minimal_features.syl`.
+
+## Related documentation
+
+- [Missing Drivers](/docs/explanation/missing-drivers) covers outputs with only some bits or fields driven.
+- [Capability Violations](/docs/explanation/capability-violations) explains how to check read and drive permissions at a view boundary.
+- [Composite Types](/docs/reference/composite-types) describes bundle and enum declarations.
+- [Interfaces and Views](/docs/reference/interfaces-and-views) describes how to expose fields to each endpoint.
+- [Diagnostic Index](/docs/explanation/diagnostic-index) groups related errors. To find codes with built-in explanations, inspect `diagnostics.explainable_codes` in `sylc capabilities --json`. Try `sylc explain E_MIDDLE_UNDRIVEN_OUT`.

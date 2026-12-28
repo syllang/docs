@@ -1,72 +1,110 @@
 ---
 title: Bounds and Indexing
-description: How the Syl compiler checks array indices and bit-slice bounds.
+description: Diagnose and repair array, bit, and slice bounds errors in Syl hardware designs.
 ---
 
 # Bounds and Indexing
 
-The Syl compiler verifies that array indices and bit selections fall within valid bounds.
+An array holds four bytes. Why does `words[4]` fail when bit 4 exists in every byte? The subscript on `words` counts array elements. A subscript on a byte counts bits. Once you know which object you are indexing, you can work out the largest legal index and the type of the value you will get back.
 
----
+The five examples build up to a four-lane byte selector. Check each example on its own. In an empty directory, save just that example as `example.syl` and run `sylc check example.syl`. Replace the entire file before moving to the next example. With `sylc` from revision `4efc96d`, each of the first four checks exits with status 1 and reports one error. The last check exits with status 0 and prints nothing. Line and column numbers start at one.
 
-## Array Index Checking
+## Selecting an Array Element
 
-### Within Bounds
-
-```syl
-signal arr: [4] UInt<8>
-signal x: UInt<8> := arr[0]    // Valid
-signal y: UInt<8> := arr[3]    // Valid
-signal z: UInt<8> := arr[4]    // Error: index 4 is out of range 0-3
-```
-
-### Compile-Time Indices
-
-Indices known at compile time are checked statically. Runtime indices (provided by hardware signals) cannot be fully checked at compile time.
+Read the port type from the outside in. Which number in `[4] UInt<8>` determines how many choices are available to this subscript?
 
 ```syl
-const IDX: Nat = 2
-signal a: UInt<8> := arr[IDX]     // Valid: known at compile time
-signal sel: UInt<8>
-signal b: UInt<8> := arr[sel]     // Runtime selection, not checked at compile time
+cell Pick(words: in [4] UInt<8>, y: out UInt<8>) {
+    y := words[4]
+}
 ```
 
-## Bit Selection Checking
+The outer dimension gives the number of words, four. Numbering starts at zero, so `words[0]` is the first lane and `words[3]` is the last. Each read returns one `UInt<8>`. The value 8 describes the width of a lane. Requesting `words[4]` would require a fifth lane. Making each word wider would leave that problem in place.
+
+The checker reports `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` at `example.syl:2:5`. The underline covers the whole assignment `y := words[4]`. Inside the message, `part(words,4,8)` gives three useful details in order. The array is `words`, the requested element index is `4` and each element occupies `8` bits. Use these details to locate the offending read even when the underline starts on the output.
+
+If the circuit needs the last byte, change the assignment to `y := words[3]`. Rerun `sylc check example.syl`. The file now passes. If the circuit really needs five bytes, changing the index would silently choose a different byte. Review the array declarations at both ends of the connection before changing the interface.
+
+## Bounding a Hardware Selector
+
+A changing input still has a declared width. In this second example, consider the largest number the selector can encode, even if your first test drives only zero.
 
 ```syl
-signal value: UInt<8>
-signal low: Bit := value[0]        // Valid
-signal high: Bit := value[7]       // Valid
-# signal out_of_range: Bit := value[8]  // Error: bit 8 is out of range for UInt<8>
+cell Pick(words: in [4] UInt<8>, sel: in UInt<3>, y: out UInt<8>) {
+    y := words[sel]
+}
 ```
 
-## Range Slice Checking
+Again, `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` starts at `example.syl:2:5`. This time the message includes `part(words,sel,8)`. The selector `sel` has type `UInt<3>`. Its eight binary patterns represent 0 through 7. Values 4 through 7 fall outside the array, and nothing in the port type excludes them. The checker can detect this from the declaration alone.
+
+For four lanes, changing the port to `UInt<2>` passes the check. Its largest value is 3. For a direct unsigned selector of width `k`, the largest encoded index is `2^k - 1`. Compare that value with the array length minus one. A two-bit selector still fails for `[3] UInt<8>` because index 3 is possible. It passes for `[5] UInt<8>`, but can never select lane 4. Staying in range and reaching every lane are separate requirements.
+
+The index type matters too. With `SInt<2>` as the selector type, this example reports `E_MIDDLE_TYPE_MISMATCH` on `sel` at line 2, column 16. For these arrays, the checker accepts an unsigned word, a `Bit` or a compile-time `nat` as an index. Check the range after choosing the type.
+
+If the upstream interface needs three bits and the design calls for wrapping modulo four, keep `UInt<3>` and read `words[sel[1:0]]`. The inner slice keeps the low two bits, so the outer index fits. Inputs 0 and 4 now select the same lane. The same is true for 1 and 5, 2 and 6, and 3 and 7. This passes static checking. If those upper codes mean “invalid request” in your protocol, handle that case explicitly before using the selected data.
+
+## Reading One Bit
+
+The input to the next cell is one word. Its subscript identifies a bit position within the byte.
 
 ```syl
-signal value: UInt<8>
-signal nibble: UInt<4> := value[0..4]    // Valid
-# signal bad: UInt<4> := value[4..9]     // Error: end index 9 is out of range
+cell High(word: in UInt<8>, y: out Bit) {
+    y := word[8]
+}
 ```
 
-## Common Mistakes
+A read from `UInt<8>` with a single index yields a `Bit`. Bit 0 is the least significant bit, and bit 7 is the most significant. Bit 8 would be the ninth bit. The error is `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` at `example.syl:2:5`. The message identifies `idx(word,8)`, a single-bit lookup. Compare this with `part(words,4,8)` in the array example.
 
-### Array Out of Bounds
+The code contains `DRIVER` even though `word[8]` is a read on the right of the assignment. The compiler also checks reads when it validates the connections in the cell. To drive the output with the most significant bit, use `word[7]`. Try `word[0]` as well. Both pass, but they answer different questions about the input. For the byte `10000000` the two results are 1 and 0 respectively.
+
+## Counting Both Slice Endpoints
+
+A four-bit result requires four consecutive positions. Check the endpoints as well as the width of the field.
 
 ```syl
-signal arr: [4] UInt<8>
-signal x: UInt<8> := arr[4]    // Error
+cell Nibble(word: in UInt<8>, y: out UInt<4>) {
+    y := word[8:5]
+}
 ```
 
-### Bit Selection Out of Bounds
+The diagnostic changes to `E_MIDDLE_FORMAT` and highlights `8:5` at `example.syl:2:15`. The syntax is `[high:low]`. For this word the endpoints must be constants satisfying `0 <= low <= high < width`. The result has `high - low + 1` bits because both endpoints are included. The proposed range has the right length, four, but the upper endpoint lies outside the byte.
+
+Use `word[7:4]` for the upper four bits or `word[3:0]` for the lower four. Both fit `y: out UInt<4>`. Changing only the high endpoint in the failing example gives `word[7:5]`. Its endpoints are legal, but it has just three bits, so the output assignment now reports `E_MIDDLE_TYPE_MISMATCH`.
+
+Equal endpoints are legal. A slice such as `word[4:4]` gives a one-bit word of type `UInt<1>`, so change the output to that type when trying it. A single index `word[4]` extracts the same bit as a `Bit`. The two types are distinct.
+
+Reversing the endpoints to `[0:3]` violates `low <= high`. Fix the range first if the checker also reports a type error. Writing `[0..4]` gives `E_SYNTAX_PARSE`. The two dots belong in a range such as `for i in 0..4`, where the loop includes 0, 1, 2 and 3 and stops before 4.
+
+## Checking the Complete Selector
+
+Save this last example on its own as `example.syl`. Predict which output will stay unchanged when you switch lanes without changing the array. Then run `sylc check example.syl`.
 
 ```syl
-signal value: UInt<8>
-signal b: Bit := value[8]      // Error: only 0-7 are valid
+const IDX: nat = 2
+
+cell Pick(
+    words: in [4] UInt<8>, sel: in UInt<2>,
+    fixed: out UInt<8>, nibble: out UInt<4>, msb: out Bit,
+) {
+    signal word: UInt<8> := words[sel]
+    fixed := words[IDX]
+    nibble := word[3:0]
+    msb := word[7]
+}
 ```
 
-### Reversed Range Order
+The check passes. The constant `IDX` has type `nat` and value `2`. The assignment `fixed := words[IDX]` always reads lane 2. The data on that lane can still change. To see the connection, run `sylc inspect example.syl --top Pick --signal Pick.fixed`. Its driver is `Pick.words[23:16]` in the packed representation. Changing `IDX` to `4` triggers `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` on the assignment at line 8, column 5. Restore `2` before continuing.
 
-```syl
-signal value: UInt<8>
-# signal x: UInt<4> := value[4..0]  // Error: in [start..end], start must be < end
-```
+The other two outputs follow `sel`. From the selected byte, `word[3:0]` drives `nibble` and `word[7]` drives `msb`. To try a concrete input, save `[{"drive":{"words":"10001001010101100011010000010010","sel":3},"expect":{"fixed":86,"nibble":9,"msb":1}}]` as `probe.json`. Run `sylc sim example.syl --top Pick --stimulus probe.json`.
+
+Read the input string in groups of eight from the right. Lane 0 holds `00010010`. Lane 2 holds `01010110`, which is 86. Lane 3 holds `10001001`. The simulation reports `fixed=01010110`, `nibble=1001` and `msb=1`. Change `sel` to 1, the expected nibble to 4 and the expected high bit to 0. Run the command again. Only the two outputs derived from the selected byte change.
+
+## Interpreting Bounds Diagnostics
+
+In the compiler source, `crates/syl_sema/src/tir/check/expr.rs` checks the array index type and constant slice endpoints. During elaboration, `crates/syl_elab/src/driver/drc/bounds.rs` computes an upper bound for supported index expressions. A bounds error can mean the compiler could not establish that an expression stays in range. The checks above address array and word selections. A memory address or a more complex index expression needs its own analysis.
+
+For a second example of this diagnostic, run `sylc explain E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`. The `diagnostics.explainable_codes` field of `sylc capabilities --json` lists codes with built-in explanations. In the compiler repository, `examples/benchmarks/wide_alu_array.syl` uses `for lane in 0..N` to connect lanes, and `examples/std/uart.syl` extracts `reload[15:0]`.
+
+## Next Steps
+
+For assignment errors after a successful selection, see [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches). For array shapes and word widths, read [Composite Types](/docs/reference/composite-types) and [Numeric Word Types](/docs/reference/numeric-word-types). [Elaboration and EIR](/docs/explanation/elab-and-eir) and the [Diagnostic Index](/docs/explanation/diagnostic-index) cover compiler checks and diagnostic codes.

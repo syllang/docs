@@ -1,155 +1,130 @@
 ---
 title: 诊断代码
-description: Syl 编译器诊断信息代码参考。
+description: 阅读 Syl 诊断与源码位置，解析 JSON 输出，查询诊断码并验证修复结果。
 ---
 
 # 诊断代码
 
-## 诊断格式
+`sylc` 的诊断消息会说明哪里出了问题，并在能定位时标出相关源码。先看主要报错位置，再看关联提示。触发冲突的另一条赋值语句、声明或端口连接可能在更早的位置。按编译阶段查找常见诊断码，请参阅[诊断索引](/zh/docs/explanation/diagnostic-index)。时钟语句的使用规则见[内置构造](/zh/docs/reference/builtins)。
 
-诊断包含源码位置时，`sylc` 打印文件、行和列，并用脱字符标出对应的源码范围。关联说明用波浪线标出相关位置。
+## 阅读终端消息和 JSON
 
-```
-<severity>[<code>]: <message>
-  --> <file>:<line>:<column>
-       |
-<line> | <source>
-       | ^^^^^^^^
-       |
-```
+运行 `sylc check example.syl` 可以直接在终端查看报告。编译器向标准错误流写入严重级别、方括号中的诊断码（如有）和消息。如果能定位到源码，还会显示文件路径、行号与列号。尖号标出主要报错范围，波浪线标出关联提示对应的源码。
 
-- severity：`error` 或 `warning`
-- code：诊断代码，如 `E_MIDDLE_TYPE_MISMATCH`
-- message：描述信息
+在脚本中可运行 `sylc --diagnostics-format json check example.syl`。命令执行后，标准错误流中会有一个 JSON 对象，其中 `schema_version` 为 `1`，`diagnostics` 是诊断数组。每条记录包含 `severity`、`code`、`source`、`message`、`location` 和 `related`。其中 `code`、`source` 和 `location` 可能为 `null`。`related` 数组中的每一项都有 `message` 和可能为 `null` 的 `location`。
 
-## 错误
+`location` 提供 `file` 与 `uri`，并用两种方式标记同一段源码。`byte_start` 和 `byte_end` 是从零开始的 UTF-8 字节偏移。`start_line` 和 `start_column` 组成起点坐标，`end_line` 和 `end_column` 组成终点坐标。行号与列号都从一开始，列号按 Unicode 标量值计数。两种表示都包含起点、排除终点。按字节截取源码时，请使用编译器读取的原始文件内容。先转换换行符可能导致偏移错位。
 
-### `E_SYNTAX_PARSE`
+即使收到了结构化结果，也要检查进程退出码。成功时返回 `0`，这其中也包括只有警告的情况。编译器或仿真器报告错误时返回 `1`。参数解析失败时，程序可能还没进入诊断输出阶段。例如，运行 `sylc --diagnostics-format json explain --json` 时缺少必需的 `CODE` 参数，退出码为 `2`，标准错误流中是纯文本。子命令的 `--json` 选项单独控制标准输出中的结果。请分开读取这两个输出流。全局选项见[命令行参考](/zh/docs/reference/cli)。
 
-解析器遇到意外的词法单元。
+## 查询诊断码的解释
 
-```
-error[E_SYNTAX_PARSE]: expected identifier
-```
+运行 `sylc capabilities --json`，在 `diagnostics.explainable_codes` 中查找完整的诊断码。这里列出的是当前编译器提供了内置解释的代码，实际诊断还可能包含其他代码。在预览版 `4efc96d` 中运行 `sylc --diagnostics-format json explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json`，标准输出会给出版本为 1 的解释对象，标准错误报告中的 `diagnostics` 数组为空，退出码为 `0`。
 
-检查源码中的拼写或多余字符。
+如果找不到对应的解释或诊断码为 `null`，请保留消息和关联位置，供后续排查。查询没有内置解释的代码时，`explain` 会报告 `E_EXPLAIN` 并返回退出码 `1`。这表示查询失败，仍需根据原始诊断处理源码问题。
 
-### `E_MIDDLE_UNRESOLVED_NAME`
+## 定位问题并验证修复
 
-名字解析未找到引用的标识符。
+请将下面每段代码单独保存到空目录下的 `example.syl`，在该目录中运行 `sylc --diagnostics-format json check example.syl`。下文的字节范围按原样例计算，文件采用 UTF-8 编码和 LF 换行，首段注释中的箭头也要保留。
 
-```
-error[E_MIDDLE_UNRESOLVED_NAME]: unresolved name Counter
+`Route` 的两条赋值语句驱动了同一位。检查返回退出码 `1`，并在 `4:5` 报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。主要报错范围 `[106,112)` 对应 `y := b`。第一条关联提示指向 `3:5` 的 `y := a`，字节范围为 `[95,101)`。第二条关联提示再次标出冲突位置。改动前先比较两条语句的赋值目标。如果分别驱动互不重叠的位，两条赋值可以同时成立。详见[驱动重叠](/zh/docs/explanation/driver-overlap)。
+
+```syl
+// Two requests → one output
+cell Route(a: in Bit, b: in Bit, sel: in Bit, y: out Bit) {
+    y := a
+    y := b
+}
 ```
 
-检查 `use` 导入与标识符拼写。
+如果某条赋值是多余的，可以直接删去。这里两个输入都有用，应由 `sel` 决定输出。改用一个 `select` 表达式驱动 `y`，当 `sel` 为高电平时选择 `b`，否则选择 `a`。检查返回退出码 `0`，诊断数组为空。
 
-### `E_IMPORT_RESOLVE`
-
-解析器无法根据导入路径找到对应的源码模块。
-
-```
-error[E_IMPORT_RESOLVE]: failed to resolve import demo.Counter from file:///project/input.syl
-```
-
-检查 `use` 中的路径与包根目录。只要常量值之间没有循环依赖，两个模块就可以互相导入。
-
-### E_MIDDLE_TYPE_MISMATCH
-
-类型不匹配。
-
-```
-error[E_MIDDLE_TYPE_MISMATCH]: type mismatch: expected nat, got bool
-  --> input.syl:1:23
-   |
- 1 | fn f() -> nat { clog2(true) }
-   |                       ^^^^
-   |
-error: aborting due to 1 previous errors
+```syl
+cell Route(a: in Bit, b: in Bit, sel: in Bit, y: out Bit) {
+    y := select {
+        sel => b,
+        default => a,
+    }
+}
 ```
 
-向 `clog2` 传入自然数。
+`Observe` 中的 `log` 使用了不支持的格式说明符。检查返回退出码 `1`，并在 `2:20` 报告 `E_MIDDLE_FORMAT`。范围 `[82,86)` 对应 `:foo`。保留捕获的信号 `data`，只需更换格式说明符。
 
-### `E_MIDDLE_NOT_DRIVABLE`
-
-当前作用域无法驱动该端口。
-
-```
-error[E_MIDDLE_NOT_DRIVABLE]: x is not drivable in this scope
-  --> input.syl:2:5
-   |
- 2 |     x := 1
-   |     ^
-   |
-error: aborting due to 1 previous errors
+```syl
+cell Observe(clk: in Clock, valid: in Bit, data: in UInt<8>) {
+    log("byte={data:foo}", when: valid)
+}
 ```
 
-`in` 端口不可驱动，`out` 端口不可读取。
+改用 `:x` 后，`valid` 为高电平时，`log` 会以十六进制输出 `data`。新增的断言要求 `valid` 为高电平时 `data` 必须非零。两条语句共用唯一的 `Clock` 输入。静态检查返回退出码 `0`。要判断具体输入序列是否满足断言，还需要仿真或其他验证手段。
 
-### E_MIDDLE_DUPLICATE_HARDWARE_DRIVER
-
-多驱动冲突。同一个信号被多个来源驱动。
-
-```
-error[E_MIDDLE_DUPLICATE_HARDWARE_DRIVER]: duplicate hardware driver for y
-  --> input.syl:3:5
-   |
- 3 |     y := 0
-   |     ^^^^^^
-   |
-note: previous driver claim
-  --> input.syl:2:5
-   |
- 2 |     y := 1
-   |     ~~~~~~
-   |
-note: conflicting driver claim
-  --> input.syl:3:5
-   |
- 3 |     y := 0
-   |     ~~~~~~
-   |
-error: aborting due to 1 previous errors
+```syl
+cell Observe(clk: in Clock, valid: in Bit, data: in UInt<8>) {
+    log("byte={data:x}", when: valid)
+    assert((not valid) or (not (data eq 0)))
+}
 ```
 
-每个信号只能有一个驱动源。使用 `select` 合并多条件赋值。
+`Decode` 可以通过 `check`。对同一个文件运行 `sylc --diagnostics-format json sim example.syl --top Decode`。当 `x` 为零时，`x eq 0` 和 `not x` 同时成立。仿真器向标准输出写入 `y=1`，并通过标准错误流报告 `2:5` 处的 `W_SIM_UNIQUE`。消息指出重叠发生在周期 `0`。本次运行只有警告，退出码仍为 `0`。
 
-### E_MIDDLE_UNKNOWN_TYPE
+在仿真命令后加上 `--strict-unique`，同一处重叠就会在 `2:5` 触发 `E_SIM`，退出码为 `1`。将 `not x` 改为 `x eq 1` 可使两个分支的条件互斥。修改后再运行一次严格模式的仿真。
 
-使用了未定义的类型。
-
+```syl
+cell Decode(x: in Bit, y: out Bit) {
+    y := select unique {
+        x eq 0 => 1,
+        not x => 0,
+        default => 0,
+    }
+}
 ```
-error[E_MIDDLE_UNKNOWN_TYPE]: unknown type CustomType
-```
 
-检查类型名字是否拼写正确，是否已导入。
+## 时钟语句与断言
 
-## 时序消息的编译期诊断
+请把 `log` 和 `assert` 写成独立的硬件语句。将调用结果当作值使用，可能触发 `E_MIDDLE_LOG_STATEMENT_ONLY` 或 `E_MIDDLE_ASSERT_STATEMENT_ONLY`。在软件函数 `fn` 中调用 `assert` 会触发 `E_MIDDLE_INVALID_ELAB_EXPR`。
 
-| `sylc check` 诊断码 | 触发条件与修正 |
+`assert` 的条件应当是类型为 `Bit` 的位置参数。缺少条件时会报告 `E_MIDDLE_ASSERT_REQUIRES_CONDITION`，类型不对时会报告 `E_MIDDLE_ASSERT_CONDITION_MUST_BE_BIT`。遇到 `E_MIDDLE_ASSERT_REQUIRES_CLOCK` 时，如果编译器无法推断出唯一的 `Clock`，请用 `clk:` 指定采样时钟。
+
+遇到 `E_MIDDLE_FORMAT` 时，请检查字符串字面量、花括号、捕获的表达式和格式说明符，看看是否缺少参数或提供了未使用的值。还要核对命名参数是否重复或拼错。`clk:` 要求 `Clock`，`rst:` 要求 `Reset`，`log` 的条件 `when:` 要求 `Bit`。`log` 的时钟有歧义时也会报告此代码。如果采样时钟域内有多个复位信号，无法唯一确定要使用的复位，请用 `rst:` 指定。遇到 `E_MIDDLE_CDC_VIOLATION` 时，应核对复位、条件和捕获信号所属的时钟域。详见[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)。
+
+## 按类别查找诊断码
+
+先确认哪一步失败了。例如，`E_IMPORT_RESOLVE` 指向模块查找问题，而 `E_MIDDLE_UNKNOWN_IMPORT` 表示已经找到模块，但模块中缺少要导入的成员。
+
+| 分组 | 诊断代码 | 检查重点 |
+| --- | --- | --- |
+| 语法解析 | `E_SYNTAX_PARSE`、`E_SYNTAX_UNEXPECTED_CHARACTER`、`E_SYNTAX_UNSUPPORTED_STRING_ESCAPE`、`E_SYNTAX_UNTERMINATED_STRING`、`E_SYNTAX_DOC_COMMENT` | 除报错位置的符号外，还要检查前面的括号和引号是否配对。 |
+| 工程与导入 | `E_CLI`、`E_IO`、`E_PROJECT`、`E_IMPORT_RESOLVE`、`E_INVALID_MODULE_PATH`、`E_DUPLICATE_MODULE_FILE`、`E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_OPAQUE_SUMMARY_PARSE`、`E_OPAQUE_SUMMARY_INVALID` | 核对命令选项、搜索根目录、文件路径，以及消息提到的清单或摘要。 |
+| 名称解析 | `E_MIDDLE_UNKNOWN_TYPE`、`E_MIDDLE_UNKNOWN_IMPORT`、`E_MIDDLE_UNRESOLVED_NAME`、`E_MIDDLE_UNKNOWN_ELAB_IDENTIFIER`、`E_MIDDLE_UNKNOWN_PARAMETER`、`E_MIDDLE_DUPLICATE_ARGUMENT`、`E_MIDDLE_TOO_MANY_POSITIONAL_ARGS`、`E_MIDDLE_DUPLICATE_CONST`、`E_MIDDLE_DUPLICATE_FN` | 检查拼写、导入项和被调用对象的参数列表，查找是否已有同名声明。 |
+| 类型与求值 | `E_MIDDLE_TYPE_MISMATCH`、`E_MIDDLE_MISSING_AGGREGATE_FIELD`、`E_MIDDLE_UNKNOWN_AGGREGATE_FIELD`、`E_MIDDLE_RECURSIVE_STRUCT`、`E_MIDDLE_RECURSIVE_BUNDLE`、`E_MIDDLE_IMMUTABLE_ASSIGNMENT`、`E_MIDDLE_MISSING_RETURN`、`E_MIDDLE_RETURN_TYPE_MISMATCH`、`E_MIDDLE_HARDWARE_STMT_IN_FN`、`E_MIDDLE_BOOL_IN_HARDWARE_VALUE`、`E_MIDDLE_REQUIRES_NAT`、`E_MIDDLE_CONST_CYCLE` | 比较期望类型和实际类型。例如，`clog2(true)` 提供了 `bool`，此处需要 `nat`。 |
+| 硬件规则 | `E_MIDDLE_NOT_DRIVABLE`、`E_MIDDLE_NOT_READABLE`、`E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`、`E_MIDDLE_DIRECT_DRIVE_TO_MEM`、`E_MIDDLE_INVALID_CDC_ATTR`、`E_MIDDLE_INVALID_RESET_QUALIFIER`、`E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`、`E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`、`E_MIDDLE_MEMORY_TARGET_NOT_MEM`、`E_MIDDLE_INPLACE_ON_CDC_SYNC`、`E_MIDDLE_RESET_DOMAIN_MISMATCH`、`E_MIDDLE_RESET_CONFIG_CONFLICT`、`E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` | 在单元内驱动 `in` 端口或读取 `out` 端口，可能违反端口方向约束。要复用输出值，可以先将其赋给内部信号。更新寄存器时使用 `next`。 |
+
+## 后端错误与测试别名
+
+`emit` 命令将 Rust 变体 `syl_emit::CompileError::Top` 映射为 `E_EMIT_TOP`，将后端的其他 `CompileError` 变体映射为 `E_EMIT`。读取命令行报告时，请依据这些诊断码判断后端错误。执行 `emit` 时，源码检查和文件操作也可能失败，它们有各自的诊断码。
+
+`crates/sylc/tests/support/conformance_backend_test.rs` 为部分 Rust 变体定义了一致性测试别名。例如，测试将 `DuplicateBinding` 记为 `E_HW_DUPLICATE_BINDING`，将 `DuplicateModule` 记为 `E_HW_DUPLICATE_MODULE`。其他硬件校验变体中，`InvalidIdentifier` 对应 `E_HW_INVALID_IDENTIFIER`，`UnknownInstanceTarget` 对应 `E_HW_UNKNOWN_INSTANCE_TARGET`，`UnknownReference` 对应 `E_HW_UNKNOWN_REFERENCE`。测试还将 `VerilogError::UnsupportedFunctionCall` 记为 `E_SV_UNSUPPORTED_FUNCTION_CALL`。这六个别名仅用于测试用例。
+
+命令行诊断的输出逻辑见 `crates/sylc/src/diagnostics.rs`，后端错误映射见 `crates/sylc/src/emit.rs`。时钟消息的检查逻辑见 `crates/syl_sema/src/tir/check/body/format.rs` 和 `crates/syl_elab/src/eir/build/statements/assertions.rs`。工程文件诊断详见[清单与不透明摘要格式](/zh/docs/reference/manifest-and-opaque-schema)。
+
+## 字段与选项速查
+
+排查 `E_SIM` 时，先根据消息判断是仿真配置有误、输出与预期不符，还是断言失败。批量仿真的断言失败时，报告可能包含通道编号、全局步号、断言的层次路径和源码位置。回放选项见[原生仿真](/zh/docs/how-to/native-simulation)。
+
+| 术语 | 含义 |
 | --- | --- |
-| `E_MIDDLE_LOG_STATEMENT_ONLY` | `log` 出现在硬件值表达式或软件 `fn` 中。将其作为独立语句放入 cell 主体。 |
-| `E_MIDDLE_ASSERT_STATEMENT_ONLY` | `assert` 出现在硬件值表达式中。将其作为独立语句放入 cell 主体。 |
-| `E_MIDDLE_INVALID_ELAB_EXPR` | 软件 `fn` 调用了时序 `assert`。将断言放入采样该条件的 cell 中。 |
-| `E_MIDDLE_FORMAT` | 格式串必须是字面量，花括号须配对，字段和说明符须有效。例如 `log("{data:foo}")` 会标出 `:foo`。补齐引用的位置参数，使用每个传入的值，并选择受支持的类型。 |
-| `E_MIDDLE_FORMAT` | 命名参数重复或未知、`clk:` 不是 `Clock`、`rst:` 不是 `Reset`，或日志的 `when:` 不是 `Bit`。日志缺少唯一时钟时需要 `clk:`。选定域内存在多个独立复位时，两种语句都需要 `rst:`。 |
-| `E_MIDDLE_ASSERT_REQUIRES_CONDITION`、`E_MIDDLE_ASSERT_CONDITION_MUST_BE_BIT` | 通过位置参数传入硬件类型为 `Bit` 的条件。 |
-| `E_MIDDLE_ASSERT_REQUIRES_CLOCK` | 无法确定断言的唯一时钟。用 `clk:` 绑定采样时钟。 |
-| `E_MIDDLE_CDC_VIOLATION` | 复位或守卫、条件、内联表达式、位置参数读取的信号跨入采样时钟域。选择同域复位，或采样已同步的信号。 |
-
-[时序语句与格式说明符](/zh/docs/reference/builtins)
-
-## 原生仿真
-
-**`E_SIM`（错误，退出码 1）。** 特化、后端选择或执行失败时产生仿真错误。`expect` 不匹配时给出端口和观测值。批处理断言失败时给出从零开始的轨迹号、全局激励步、断言层次路径和 Syl 源码位置。`--replay-vcd` 记录经过验证的失败轨迹。
-
-**`W_SIM_UNIQUE`（警告）。** 直接参考轨迹中的 `select unique` 有多个守卫同时为真，警告指向重叠位置。仅有警告时退出码为 0。启用 `--strict-unique` 后，重叠触发 `E_SIM`，退出码为 1。
-
-## 真实 `E_*` 错误码分类索引
-
-- **词法与语法（`syl_syntax`）**：`E_SYNTAX_PARSE`、`E_SYNTAX_UNEXPECTED_CHARACTER`、`E_SYNTAX_UNSUPPORTED_STRING_ESCAPE`、`E_SYNTAX_UNTERMINATED_STRING`、`E_SYNTAX_DOC_COMMENT`
-- **工程、清单与 Opaque（`syl_session` / `sylc`）**：`E_CLI`、`E_IO`、`E_EMIT`、`E_PROJECT`、`E_IMPORT_RESOLVE`、`E_INVALID_MODULE_PATH`、`E_DUPLICATE_MODULE_FILE`、`E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_OPAQUE_SUMMARY_PARSE`、`E_OPAQUE_SUMMARY_INVALID`
-- **语义与类型检查（`syl_sema`）**：`E_MIDDLE_TYPE_MISMATCH`、`E_MIDDLE_UNKNOWN_TYPE`、`E_MIDDLE_UNKNOWN_IMPORT`、`E_MIDDLE_UNRESOLVED_NAME`、`E_MIDDLE_UNKNOWN_ELAB_IDENTIFIER`、`E_MIDDLE_UNKNOWN_PARAMETER`、`E_MIDDLE_DUPLICATE_ARGUMENT`、`E_MIDDLE_TOO_MANY_POSITIONAL_ARGS`、`E_MIDDLE_MISSING_AGGREGATE_FIELD`、`E_MIDDLE_UNKNOWN_AGGREGATE_FIELD`、`E_MIDDLE_RECURSIVE_STRUCT`、`E_MIDDLE_RECURSIVE_BUNDLE`、`E_MIDDLE_DUPLICATE_CONST`、`E_MIDDLE_DUPLICATE_FN`、`E_MIDDLE_IMMUTABLE_ASSIGNMENT`、`E_MIDDLE_MISSING_RETURN`、`E_MIDDLE_RETURN_TYPE_MISMATCH`、`E_MIDDLE_HARDWARE_STMT_IN_FN`、`E_MIDDLE_BOOL_IN_HARDWARE_VALUE`、`E_MIDDLE_REQUIRES_NAT`、`E_MIDDLE_INVALID_ELAB_EXPR`、`E_MIDDLE_NOT_DRIVABLE`、`E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`、`E_MIDDLE_DIRECT_DRIVE_TO_MEM`、`E_MIDDLE_INVALID_CDC_ATTR`、`E_MIDDLE_INVALID_RESET_QUALIFIER`、`E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`、`E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`、`E_MIDDLE_MEMORY_TARGET_NOT_MEM`
-- **展开、DRC、CDC 与存储器（`syl_elab`）**：`E_MIDDLE_CONST_CYCLE`、`E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`、`E_MIDDLE_CDC_VIOLATION`、`E_MIDDLE_INPLACE_ON_CDC_SYNC`、`E_MIDDLE_RESET_DOMAIN_MISMATCH`、`E_MIDDLE_RESET_CONFIG_CONFLICT`、`E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`
-- **后端与 SystemVerilog 生成（`syl_sv`）**：`E_EMIT`（生产 CLI 生成阶段统一错误码；内部/一致性测试别名包括 `E_HW_DUPLICATE_BINDING`、`E_HW_DUPLICATE_MODULE`、`E_HW_INVALID_IDENTIFIER`、`E_HW_UNKNOWN_INSTANCE_TARGET`、`E_HW_UNKNOWN_REFERENCE`、`E_SV_UNSUPPORTED_FUNCTION_CALL`）
-- **原生仿真（`sylc`）**：`E_SIM`。
+| `schema_version` | 标准错误 JSON 诊断对象的整数版本字段，当前为 `1` |
+| `diagnostics` | 诊断数组。没有任何诊断时才为空，只有警告时仍包含警告记录。 |
+| `severity` | 每条诊断的严重级别，包括 `error` 和 `warning` |
+| `code` | 诊断标识符。没有诊断码时为 `null`。 |
+| `source` | 产生该诊断的编译器或工具阶段名称，可为 `null` |
+| `location` | 可空的位置对象，包含 `file`、`uri`、字节偏移与行列坐标 |
+| `related` | 附注数组，每项包含 `message` 与可空的 `location` |
+| `byte_start` 与 `byte_end` | 从 `0` 开始的 UTF-8 字节偏移，包含起点，排除终点 |
+| `start_line` 与 `end_line` | 起点和终点所在的行，行号从 `1` 开始 |
+| `start_column` 与 `end_column` | 列号按 Unicode 标量值从 `1` 开始计数，终点行列坐标指向范围之外的第一个位置 |
+| `diagnostics.explainable_codes` | 当前编译器在 `sylc capabilities --json` 中列出的可解释诊断码 |
+| `--diagnostics-format json` | 将 `schema_version` 为 `1` 的诊断对象写入标准错误的全局选项 |
+| `--strict-unique` | 将仿真中的 `W_SIM_UNIQUE` 升级为 `E_SIM` 并返回退出码 `1` 的选项 |
+| `--replay-vcd` | 为首次复现的批量仿真断言失败写出参考波形 |
+| 一致性专用别名 | `conformance_backend_test.rs` 为 Rust 错误变体指定的测试标记 |

@@ -1,89 +1,117 @@
 ---
 title: Width and Type Mismatches
-description: How the Syl compiler checks type and bit-width consistency, including early interception via check_fn and check_map.
+description: Trace widths, literals, conversions, and single-bit types across Syl cells, functions, and maps.
 ---
 
 # Width and Type Mismatches
 
-The Syl compiler checks type and bit-width consistency across every assignment, expression, function body, and combinational map, catching mismatches at declaration time.
+An adder takes a sixteen-bit input and an eight-bit input. Should its output keep the low sixteen bits, or should it preserve a carry? Both designs are useful. The answer determines the width of the operands before the addition, the result type of the adder and the widths of the connections that follow. Start by deciding which values must survive each operation.
 
----
+Each example is a separate file. In an empty directory, save only the current example as `example.syl` and run `sylc check example.syl`. Replace the whole file each time. With `sylc` from revision `4efc96d`, the first four examples each report one error and exit with status 1. The fifth example combines a width calculation, an adder and a selector. It exits with status 0 and prints no diagnostics. The line and column numbers below start at one.
 
-## Checking Rules
+## Widening a Port Value
 
-### Assignment Type Matching
-
-The left-hand side and right-hand side of an assignment must have the exact same type:
+Start with a direct connection. Read the type of the output first. It tells you what the right side of the assignment must supply.
 
 ```syl
-signal a: UInt<8> := 42       // Valid: UInt<8> = UInt<8>
-signal b: UInt<16> := a       // Error: UInt<16> != UInt<8>
-```
-
-The compiler never implicitly widens or truncates bit widths.
-
-### Binary Operator Type Matching
-
-Both operands of a binary operation must have matching types:
-
-```syl
-signal r: UInt<8> := a + b    // Valid: both are UInt<8>
-# signal s: UInt<8> := x + y  // Error: x is UInt<8>, y is UInt<16>
-```
-
-### Select Branch Type Consistency
-
-All branches of `select` and `match` must return the same type:
-
-```syl
-signal s: UInt<8> := select {
-    a => 1,                    // UInt<8>
-    b => 2,                    // UInt<8>
-    default => 0,              // UInt<8>
+cell Widen(a: in UInt<8>, y: out UInt<16>) {
+    y := a
 }
 ```
 
-## Early Interception with `check_fn` and `check_map`
+The checker reports `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:10`. The underline points to `a`. The destination `y` expects `UInt<16>`, while the input port already has type `UInt<8>`. Both words are unsigned, but their widths differ. In this assignment the checker requires you to specify how the eight additional bits get their values.
 
-In earlier designs, type errors inside a pure `fn` or combinational `map` could remain hidden until a `cell` instantiated or called them. In the current architecture, the TIR pass runs `check_fn` and `check_map` independently on every `fn` and `map` declaration:
+To preserve the unsigned input value, use `y := zext<16>(a)`. The number in angle brackets gives the total width of the result. The original bits occupy positions 7 through 0, and positions 15 through 8 are zero. For instance, `11111111` becomes `0000000011111111`, so the value stays 255. With this edit, `sylc check example.syl` succeeds.
 
-- **`check_fn`**: Validates parameter types, local bindings, control-flow branches, and `return` types against the function signature at the declaration site, without waiting for a call site.
-- **`check_map`**: Validates map input/output port types, `select`/`match` branch consistency, and expression widths at the declaration site, catching errors even in uninstantiated maps.
+## Fitting a Literal to Its Destination
 
-This declaration-level interception lets the IDE/LSP report diagnostics immediately while editing `fn` or `map` definitions, rather than deferring them to downstream elaboration.
-
-## Difference Between `Bit` and `UInt<1>`
-
-`Bit` and `UInt<1>` are distinct types:
+The previous input had a declared width. Here the right side is a bare integer literal. The checker can use the expected hardware type if the value fits.
 
 ```syl
-signal b: Bit
-signal u: UInt<1>
-
-# u := b    // Error
-# b := u    // Error
+cell Limit(y: out UInt<4>) {
+    y := 16
+}
 ```
 
-## Common Mistakes
+The checker reports `E_MIDDLE_LITERAL_OUT_OF_RANGE` at `example.syl:2:10` and highlights `16`. A `UInt<4>` has sixteen possible binary patterns. They encode the values 0 through 15. The next integer, 16, needs the five-bit pattern `10000`.
 
-### Implicit Width Extension
+Try two changes separately. Replacing `16` with `15` passes and drives the largest value the original output can hold. Keeping `16` and changing the output to `UInt<5>` also passes. The wider port can represent values up to 31. If a receiver expects the constant 16, the second change preserves that requirement. Check the receiver's declaration too, since a change in port width affects the connection.
+
+## Returning a Compile-Time Width
+
+A compile-time function can choose a width for a design. Check the following definition on its own to see which return expression the compiler flags before any caller uses it.
 
 ```syl
-signal narrow: UInt<4> := 15
-signal wide: UInt<8>
-wide := narrow    // Error: UInt<8> != UInt<4>
+fn width(wide: bool) -> nat {
+    return wide
+}
 ```
 
-### Literal Out of Range
+The checker reports `E_MIDDLE_RETURN_TYPE_MISMATCH` at `example.syl:2:12`. The function `width` declares a result of type `nat`. Its return expression is `wide`, a parameter of type `bool`. Both values belong to the compile-time part of the design, but the flag by itself gives no width.
+
+Use the flag to choose between two natural numbers. In the final example, `if wide { return 16 }` handles a true flag. The following `return 8` handles the remaining case. A caller can now use `width(true)` for a sixteen-bit word or `width(false)` for an eight-bit word. The function fixes the word width for that configuration. The width stays constant while the circuit runs.
+
+## Choosing the Width of an Addition
+
+A `map` describes a combinational expression over hardware values. This definition declares the widths of two operands and the result. Check it on its own.
 
 ```syl
-signal a: UInt<4> := 16    // Error: exceeds 0-15 range
+map add(a: UInt<16>, b: UInt<8>) -> UInt<16> =
+    a + b
 ```
 
-### Function Call Argument Type Mismatch
+The diagnostic is `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:9`. In this addition the left operand `a` establishes the expected type `UInt<16>` for the right operand. The checker points to `b` because it has type `UInt<8>`. No cell calls `add` in this file. The error is already visible in the body of the map.
+
+For a wrapping sixteen-bit sum, keep the declared result type and write `a + zext<16>(b)`. This passes the check. The result keeps the low sixteen bits. For example, 65535 plus 1 produces zero in sixteen bits.
+
+To preserve the carry, keep the input declarations, change the result type to `UInt<17>` and use `zext<17>(a) + zext<17>(b)`. This version also passes. The largest possible sum is 65535 plus 255, or 65790, which fits in seventeen bits. Extend the operands before adding. Once a narrower addition has discarded a carry, extending its result can only pad the bits that remain.
+
+Width rules depend on the operator. A shift has a data operand and a shift count. For example, `a << b` passes with an eight-bit unsigned data word `a`, a three-bit unsigned shift count `b` and an eight-bit unsigned result. The count can represent shifts from zero through seven. A four-bit count also passes this type check. Decide separately what shift counts your design should allow.
+
+## Following a Sum to Its Outputs
+
+Save this complete example on its own as `example.syl` and run `sylc check example.syl`. Follow the value from `add` through `chosen` to the two outputs. Where could information be lost?
 
 ```syl
-fn add(a: UInt<8>, b: UInt<8>) -> UInt<8> { return a + b }
-signal x: UInt<16>
-# add(x, 1)    // Error: UInt<16> != UInt<8>
+fn width(wide: bool) -> nat {
+    if wide { return 16 }
+    return 8
+}
+
+const W: nat = width(true)
+
+map add(a: UInt<W>, b: UInt<8>) -> UInt<W> =
+    a + zext<W>(b)
+
+cell SelectSum(
+    enable: in Bit, a: in UInt<W>, b: in UInt<8>,
+    y: out UInt<W>, low: out UInt<8>,
+) {
+    signal chosen: UInt<W> := select priority {
+        enable => add(a, b),
+        default => 0,
+    }
+    y := chosen
+    low := truncate<8>(chosen)
+}
 ```
+
+The check succeeds. The constant `W` gets the value 16 from `width(true)`. The expression `zext<W>(b)` widens the eight-bit input to match `a`. The addition produces a sixteen-bit result. With `enable` high, `select priority` chooses that result. With `enable` low, the literal in `default => 0` fits the expected type of `chosen`, which is `UInt<W>`.
+
+The output `y` receives all sixteen bits of `chosen`. The assignment `low := truncate<8>(chosen)` keeps just the low byte. To see the difference, save `[{"drive":{"enable":1,"a":255,"b":2},"expect":{"y":257,"low":1}}]` as `probe.json`. Run `sylc sim example.syl --top SelectSum --stimulus probe.json`. The simulator prints `y=0000000100000001` and `low=00000001`. Both outputs agree on the low byte. Only `y` retains the next bit.
+
+Next, set `a` to 65535 and `b` to 1, leave `enable` high and change both expectations to zero. Rerun the simulation. This time the carry is lost in the sixteen-bit addition itself. To see the difference between the two configurations, restore the first inputs, change the constant initializer to `width(false)` and set both expected values to 1. The addition and both outputs now have eight bits. In this configuration the extension and truncation keep their operands at the same width.
+
+Width alone cannot establish type compatibility. A `Bit` signal and a `UInt<1>` word both occupy one bit in the logical interface. Direct assignment fails in either direction. For a separate example, given a bit named `b`, `as_uint(b)` yields a one-bit unsigned word. For a one-bit word named `u`, `u[0]` yields a bit.
+
+## Locating the Mismatch
+
+Restore the original final example before each of the following edits. Change `add(a, b)` to `add(a, a)`. The map still has a valid definition. The second argument at line 16, column 26 now triggers `E_MIDDLE_TYPE_MISMATCH` because that parameter expects `UInt<8>`. Next, try `default => b`. The error moves to line 17, column 20. Each arm of a `select` or `match` must be compatible with the expected result. Use `default => zext<W>(b)` if the intended fallback is the extended input.
+
+In the compiler source, `crates/syl_sema/src/tir/checker.rs` visits function and map declarations. The routines `check_fn` and `check_map` in `crates/syl_sema/src/tir/check/mod.rs` check signatures and bodies, which explains the errors in the two unused definitions. The checks for operands, literals, branches and arguments are in `crates/syl_sema/src/tir/check/hardware.rs`. The rules for extension and truncation are in `crates/syl_sema/src/tir/bit_ops.rs`.
+
+For a practical use of an extra bit, see `ValidateTransfer` in `examples/dma/plan.syl`. The circuit widens addresses and lengths to 33 bits before computing the exclusive end addresses of transfers. This lets it distinguish an end exactly at the 32-bit address boundary from one beyond it. For a smaller diagnostic example, run `sylc explain E_MIDDLE_TYPE_MISMATCH`. The available explanations are listed in `diagnostics.explainable_codes` by `sylc capabilities --json`.
+
+## Next Steps
+
+For array and bit selections, see [Bounds and Indexing](/docs/explanation/bounds-and-indexing). [Bool vs Bit](/docs/how-to/bool-vs-bit), [Basic Types](/docs/reference/basic-types) and [Numeric Word Types](/docs/reference/numeric-word-types) cover types and conversions. For compiler details, read [HIR and TIR](/docs/explanation/hir-and-tir) and the [Diagnostic Index](/docs/explanation/diagnostic-index).

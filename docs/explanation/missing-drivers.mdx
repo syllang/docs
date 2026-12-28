@@ -1,83 +1,139 @@
 ---
 title: Missing Drivers
-description: How the Syl compiler detects undriven outputs and missing assignments.
+description: Trace a missing output bit, a selector without a fallback, and a local signal left undriven in one configuration.
 ---
 
 # Missing Drivers
 
-The Syl compiler checks that every `out` port and output signal is assigned. Every output must have at least one driver.
+A diagnostic can say `out flags is not driven` even when the source contains a perfectly valid assignment to `flags[0]`. The compiler reports the name of the output whose coverage it could not establish. To find the gap, start with the width of that output and trace each bit back to the hardware that supplies its value.
 
----
+Consider a two-bit status word. The low bit tells software that the unit is busy. The high bit reports a failure when alarms are visible. Hiding an alarm should clear the high bit. Both bits must have a driver even in a configuration where the alarm feature is disabled.
 
-## Checking Rules
+This small design illustrates three places to look for a problem. An output may have an uncovered bit. A selector may lack a value for the case where no condition holds. A signal feeding an otherwise complete output may have a driver in only one elaboration branch. The diagnostic code and the highlighted source text help distinguish them.
 
-Every `out` port must be driven inside the module:
+## Run the examples
+
+The examples use revision `4efc96d`. Save each block by itself as `example.syl` in a clean directory. The block containing two cells needs both definitions in the same file. Replace the entire file between examples so each version of `Status` stands alone.
+
+Run `sylc check example.syl` from that directory. The failing examples exit with status `1`. The passing examples exit with status `0` and print nothing. For structured diagnostics, run `sylc --diagnostics-format json check example.syl`. This writes one JSON document to standard error. Its `diagnostics` array is empty on a clean check. Line and column numbers below start at one.
+
+## Find the uncovered bit
+
+Start with the busy flag. The named result after `->` declares an output called `flags`.
 
 ```syl
-cell Bad(y: out Bit) {
-    // Error: y is not driven
+cell Status(busy: in Bit) -> flags: UInt<2> {
+    flags[0] := busy
 }
 ```
 
+`E_MIDDLE_UNDRIVEN_OUT` points to `flags: UInt<2>` on line 1, column 30. The message is `out flags is not driven`. The highlighted declaration gives the width of the output. For `UInt<2>`, those positions are `0` and `1`. Line 2 accounts for position `0`. No assignment or child output supplies position `1`.
+
+A named result has the same coverage requirement as a port declared with `out`. An empty implementation such as `cell Status() -> flags: UInt<2> { }` gets the same diagnostic. The code alone cannot tell you whether all bits are missing or just one. Look for whole-word assignments, individual bit assignments and connections to outputs of placed cells before adding a drive.
+
+For a version that never exposes failures, adding `flags[1] := 0` would give the high bit a meaningful value. Our status word must also show a failure when requested, so it needs a runtime choice.
+
+## Provide a fallback for the selector
+
+Add two inputs. `failed` carries the fault indication and `visible` controls whether to show it.
+
 ```syl
-cell Good(y: out Bit) {
-    y := 1    // Valid
+cell Status(busy: in Bit, failed: in Bit, visible: in Bit) -> flags: UInt<2> {
+    flags[0] := busy
+    flags[1] := select priority {
+        visible => failed,
+    }
 }
 ```
 
-## Conditional Assignment
+Checking now reports `E_MIDDLE_SELECT_REQUIRES_DEFAULT`. The diagnostic starts at `select priority` on line 3, column 17 and extends through the closing brace on line 5. Follow the expression for `visible = 0`. The only guarded arm is inactive, leaving no fallback value.
 
-When a port is driven by a conditional expression, the compiler checks that all branches are covered:
+Add `default => 0,` after the guarded arm to clear a hidden alarm. Even a second guard written as `not visible => 0,` leaves the explicit default requirement unsatisfied. The checker looks for a default arm in the expression.
+
+The type of the control determines where to put the decision. Here `visible` is a hardware `Bit`. It can change while the same circuit is running. Writing `if visible` as a statement in the cell body produces `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`. A statement-level `if` in this position chooses which hardware to elaborate and requires a compile-time `bool`. See [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware).
+
+## Connect a child output
+
+The corrected selector can stay in `Status`. Moving it into `Alarm` also shows how a child supplies a single bit of a wider parent output.
 
 ```syl
-cell Conditional(y: out Bit, enable: in Bit) {
-    y := select {
-        enable => 1,
+cell Alarm(failed: in Bit, visible: in Bit, alarm: out Bit) {
+    alarm := select priority {
+        visible => failed,
         default => 0,
     }
-    // Valid: all branches drive y
+}
+
+cell Status(busy: in Bit, failed: in Bit, visible: in Bit) -> flags: UInt<2> {
+    flags[0] := busy
+    place Alarm(failed: failed, visible: visible, alarm: flags[1])
 }
 ```
 
-## Driving via Instantiation
+The check passes. Read the connection `alarm: flags[1]` from the child's declaration. The name on the left identifies the formal port `alarm`. Its direction is `out`, so the child drives the destination on the right. The two input connections carry values into the child. The parent drives `flags[0]` directly, and the child drives `flags[1]`. Adding `flags[1] := 0` in the parent now produces `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`. See [Driver Overlap](/docs/explanation/driver-overlap).
 
-If a port is connected to a submodule instance's output, the submodule counts as its driver:
+You can check the bit order with a short simulation. Save `[{"drive":{"busy":1,"failed":1,"visible":0},"expect":{"flags":"01"}},{"drive":{"visible":1},"expect":{"flags":"11"}}]` as `input.json` beside the two-cell example. Run `sylc --diagnostics-format json sim example.syl --top Status --stimulus input.json`. Both expectations pass. The second step changes only `visible`. The low bit stays high and the high bit changes from zero to one. The final output includes `flags=11`.
 
-```syl
-cell Top(y: out Bit) {
-    let d = place Driver(y: y)
-    // Valid: Driver drives y
-}
-```
+An explicit fallback still permits an unknown value in four-state simulation. Replace the contents of `input.json` with `[{"drive":{"busy":1,"failed":1,"visible":"x"}}]` and repeat the command. The two possible alarm values disagree, so the output is `flags=x1`. Change `failed` to `0` and both alternatives now supply zero, giving `flags=01`. The high bit has a driver in both runs. Its value depends on the inputs.
 
-## Common Mistakes
+## Trace two diagnostics to one missing drive
 
-### Forgetting to Connect an Output
+Now consider a product variant where a parameter decides whether to include the alarm path. This version uses an explicit `out` port and a local signal.
 
 ```syl
-cell Top(y: out Bit) {
-    // Error: y is neither assigned nor connected
-}
-```
-
-### Uncovered Conditional Branches
-
-```syl
-cell Top(y: out Bit, sel: in Bit) {
-    signal internal: UInt<8>
-    y := select {
-        sel => 1,
-        // missing default branch
+cell Status<WITH_ALARM: bool>(
+    busy: in Bit, failed: in Bit, flags: out UInt<2>,
+) {
+    signal alarm: Bit
+    if WITH_ALARM {
+        alarm := failed
     }
+    flags[0] := busy
+    flags[1] := alarm
 }
 ```
 
-Ensure `select` or `match` covers all cases.
+`WITH_ALARM` is a `bool` parameter. The declaration of `alarm` and the assignment that reads it are outside the conditional. Both exist for either value of the parameter. The drive `alarm := failed` exists only when `WITH_ALARM` is true.
 
-### Unbound Module Return Value
+The compiler reports two errors in this order.
+
+- `E_MIDDLE_UNDRIVEN_READ` highlights `flags[1] := alarm` at line 9, column 5. The consumer needs a value even in the configuration that omits the producer.
+- `E_MIDDLE_UNDRIVEN_SIGNAL` highlights `signal alarm: Bit` at line 4, column 5. This ordinary local signal requires a driver wherever it is declared. Even an unused declaration of this kind can trigger the diagnostic.
+
+Both output positions appear on the left of an assignment. Follow the right-hand side of the high-bit assignment one step further to find the missing drive. Deleting the read would leave `flags[1]` uncovered. An unconditional `alarm := 0` alongside the existing conditional drive would introduce a conflict in the enabled configuration.
+
+## Complete both configurations
+
+Put the zero assignment in the branch where the alarm path is absent.
 
 ```syl
-cell Top -> result: UInt<8> {
-    // Error: result is not assigned
+cell Status<WITH_ALARM: bool>(
+    busy: in Bit, failed: in Bit, flags: out UInt<2>,
+) {
+    signal alarm: Bit
+    if WITH_ALARM {
+        alarm := failed
+    } else {
+        alarm := 0
+    }
+    flags[0] := busy
+    flags[1] := alarm
 }
 ```
+
+Checking exits with status `0`. The two branches are mutually exclusive. In a build with `WITH_ALARM=true`, the high bit follows `failed`. With `WITH_ALARM=false`, the high bit stays low. In both configurations `busy` controls the low bit.
+
+For a concrete comparison, replace `input.json` with `[{"drive":{"busy":1,"failed":1}}]`. Run `sylc --diagnostics-format json sim example.syl --top Status --param WITH_ALARM=false --stimulus input.json`. The output includes `flags=01`. Repeat with `--param WITH_ALARM=true` to get `flags=11`. The parameter belongs on the command line because it selects the circuit before the simulator applies the input values.
+
+The wording “read before it is fully driven” can suggest a statement-order problem. Try moving the two assignments to `flags` just below the declaration of `alarm`, ahead of the complete `if` and `else`. The check still passes. The declaration remains in scope and every path supplies a producer. Reordering the earlier incomplete version would leave the false branch uncovered.
+
+## Follow the diagnostic in the compiler
+
+For a short explanation at the terminal, run `sylc explain E_MIDDLE_UNDRIVEN_OUT` or `sylc explain E_MIDDLE_UNDRIVEN_READ`. The compiler separates the checks by the part of the design they inspect.
+
+- `crates/syl_elab/src/driver/drc/coverage.rs` checks output ranges and the coverage required by reads. It skips output completeness for `extern` cell bodies.
+- `crates/syl_elab/src/driver/drc/activity.rs` checks required local signals under the conditions where their declarations exist.
+- `crates/syl_sema/src/tir/check/expr.rs` checks for a default arm in hardware selectors.
+- `crates/sylc/tests/driver_overlap_test.rs` includes tests for partial and complete packed outputs.
+
+For related cases, see [Aggregate Completeness](/docs/explanation/aggregate-completeness) for structured values and [Diagnostics](/docs/reference/diagnostics) for the format of compiler reports.

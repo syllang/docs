@@ -1,81 +1,134 @@
 ---
 title: 多驱动冲突
-description: Syl 编译器对多驱动冲突的检测规则。
+description: 查找父单元输出和打包数据上相互冲突的驱动，并用原生仿真检查唯一选择器的分支条件。
 ---
 
 # 多驱动冲突
 
-Syl 编译器检测同一个信号被多个来源驱动的情况。多驱动是硬件设计中的常见错误。
+假设一个输出平时传递子单元提供的值，收到请求后要切换到备用数据源。如果把两个数据源直接接到同一个输出，电路就缺少了选择数据源的逻辑。即使两个数据源碰巧给出相同的值，编译器也能发现这种接线冲突。
 
----
+看到 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 时，先从驱动目标入手。每条赋值、每个子单元输出分别驱动了哪些位？其中有没有一位可能同时受到两个来源驱动？诊断会附上关联位置，方便对照发生冲突的两处代码。
 
-## 检查规则
+改用一个选择器驱动输出后，还要考虑选择器的两个分支条件能否同时成立。最后一个示例用 `select unique` 演示如何在仿真中触发这种情况，以及如何让仿真器把相应警告作为错误处理。
 
-每个信号只能被一个连续的驱动源驱动。
+## 运行示例
 
-```syl
-signal s: Bit
-s := a
-# s := b    // 错误：s 已经被驱动
-```
+本页示例使用修订版 `4efc96d`。将每个代码块单独保存为空目录下的 `example.syl`。同一代码块里的两个单元定义需要放在一起。切换示例时替换整个文件。
 
-## 条件赋值的处理
+运行 `sylc check example.syl` 查看标出的源码位置。若要获取结构化诊断，运行 `sylc --diagnostics-format json check example.syl`，编译器会向标准错误流写入一份 JSON 文档。行号和列号均从 1 开始。第 1 和第 3 个示例各产生一条多驱动冲突错误，退出码为 `1`。其余三个示例通过静态检查，退出码为 `0`，没有诊断。
 
-需要多条件赋值时，使用 `select`：
+## 追踪子单元输出的去向
+
+在 `Route` 里，子单元把 `normal` 的值传给自己的输出。试着找出父单元里接到 `y` 的两个来源。
 
 ```syl
-signal s: Bit := select {
-    a => 1,
-    b => 0,
-    default => s,
+cell Source(d: in Bit, y: out Bit) {
+    y := d
+}
+
+cell Route(normal: in Bit, backup: in Bit, y: out Bit) {
+    place Source(d: normal, y: y)
+    y := backup
 }
 ```
 
-`select` 的所有分支共享一个驱动源。
+编译器在第 7 行第 5 列报告 `duplicate hardware driver for y`。展开这条 JSON 诊断的 `related` 字段。标为 `previous driver claim` 的条目指向第 6 行第 5 列的 `place` 语句，标为 `conflicting driver claim` 的条目指向第 7 行第 5 列的 `y := backup`。第二处关联位置和主诊断位置相同，这里一共有两个驱动。
 
-## 模块实例化
+第 7 行的赋值很容易看到。要找到另一个驱动，可以对照 `Source` 的端口声明来读 `y: y`。左边的 `y` 是子单元的 `out` 端口，右边的 `y` 是父单元里的目标。虽然父单元里只有一条显式写给 `y` 的赋值，端口绑定已经把子单元的输出接到了这个目标上。
 
-实例化其他模块时，如果外部模块驱动了某个信号，编译器将外部模块视为驱动源：
+如果误接了备用数据源，移除这条连接即可。如果两个值都要用，就需要给出选择规则。把两处表达式改成相同的值仍然会留下两个驱动。在同一个单元里无条件地写两次 `y := low`，同样会触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。
+
+## 用一个选择器切换数据源
+
+让子单元的输出先接到局部信号 `primary`，再由新增的输入 `use_backup` 决定将哪个值送到 `y`。
 
 ```syl
-extern cell Driver(y: out Bit)
+cell Source(d: in Bit, y: out Bit) {
+    y := d
+}
 
-cell Top(ext_sig: out Bit) {
-    let d = place Driver(y: ext_sig)
-    // ext_sig := 1    // 错误：已经被 Driver 驱动
+cell Route(normal: in Bit, backup: in Bit, use_backup: in Bit, y: out Bit) {
+    signal primary: Bit
+    place Source(d: normal, y: primary)
+    y := select priority {
+        use_backup => backup,
+        default => primary,
+    }
 }
 ```
 
-## 重叠驱动检测
+现在检查通过。`Source` 的输出驱动 `primary`，含有 `select priority` 的赋值驱动 `y`。各个分支给同一个表达式提供候选值，增加分支不会给目标增加驱动。
 
-在 `select unique` 模式中，编译器检查条件是否重叠：
+假设 `normal` 为高电平、`backup` 为低电平。`use_backup` 为低电平时，默认分支把 `primary` 的高电平传给输出。`use_backup` 为高电平时，输出为零。测试时给两个数据输入设置不同的值，就能看出选择条件是否写反了。如果两个值相同，单看输出就无法判断选中了哪一路。
+
+## 对照每条赋值覆盖的位
+
+两条赋值即使写的是不同目标，也可能覆盖同一位。这里希望 `Pack` 输出一个两位的字，高位恒为零，低位跟随输入。
 
 ```syl
-signal s: Bit := select unique {
-    a => 1,
-    b => 1,
-    default => 0,
+cell Pack(low: in Bit, word: out UInt<2>) {
+    word := 0
+    word[0] := low
 }
 ```
 
-如果 `a` 和 `b` 在 `unique` 模式下可能同时为真，编译器报告重叠驱动错误。
+第 3 行第 5 列的诊断为 `duplicate hardware driver for idx(word,0)`，两个关联位置分别从第 2 行第 5 列和第 3 行第 5 列开始。这里的 `idx(word,0)` 表示源码里的 `word[0]`。
 
-## 常见错误
+逐行列出驱动范围。`word := 0` 驱动这个两位字的全部位，`word[0] := low` 又驱动了第 `0` 位。整字赋值依然有效，后面的单个位赋值不会覆盖先前的驱动。
 
-### 同一个信号多个赋值
+可以交换两行的顺序再试一次。错误码保持不变，但消息里显示的目标变成了 `word`，因为现在整字赋值排在后面。主诊断中写出的目标范围可能比实际重叠的范围更大，需要对照两处位置找出共有的位。
 
-```syl
-signal s: Bit
-s := cond1
-s := cond2    // 错误
-```
+## 让两条赋值分别驱动不同的位
 
-### select 中分支冲突
+把常量赋值的范围缩小到需要保持低电平的那一位。
 
 ```syl
-signal s: Bit := select unique {
-    a => 1,
-    a => 0,    // 错误：重复条件
-    default => 0,
+cell Pack(low: in Bit, word: out UInt<2>) {
+    word[1] := 0
+    word[0] := low
 }
 ```
+
+两条赋值的驱动范围互不重叠，检查通过。`low` 为零时，`word` 是 `00`。`low` 为一时，`word` 是 `01`。每一位都有且仅有一个来源。
+
+直接删除其中任意一条赋值也能消除重叠，但会漏掉一位输出，触发 `E_MIDDLE_UNDRIVEN_OUT`。因此修复冲突后还要确认所有需要驱动的位都已接好。详见[缺失驱动](/zh/docs/explanation/missing-drivers)。
+
+## 检查唯一选择器的分支条件
+
+即使只有一条赋值，也可能对分支条件提出额外要求。这里约定两个请求 `a` 和 `b` 互斥。
+
+```syl
+cell Grant(a: in Bit, b: in Bit) -> winner: UInt<2> {
+    winner := select unique {
+        a => 1,
+        b => 2,
+        default => 0,
+    }
+}
+```
+
+运行 `sylc check example.syl`，检查通过。`winner` 只有一个驱动。即使把第二个条件 `b` 改成另一个 `a`，这项静态检查也能通过。下面的仿真使用原始代码。
+
+当输入都取零或一时，两个请求都无效会得到 `00`，仅有 `a` 时得到 `01`，仅有 `b` 时得到 `10`。剩下的一种组合正好可以检验违反互斥约定时的行为。将 `[{"drive":{"a":1,"b":1}}]` 保存到 `example.syl` 同目录下的 `input.json`。
+
+运行 `sylc --diagnostics-format json sim example.syl --top Grant --stimulus input.json`。原生仿真器返回退出码 `0`，在标准输出中打印 `winner=01`，本次仿真选中了第一个条件成立的分支。标准错误流中的 `W_SIM_UNIQUE` 指向第 2 行第 5 列，提示在周期 `0` 有多个条件同时成立。这个单元是组合逻辑，无需时钟边沿就能观察到警告。
+
+如果希望同一组输入导致仿真失败，运行 `sylc --diagnostics-format json sim example.syl --top Grant --stimulus input.json --strict-unique`。命令返回退出码 `1`，在相同的源码位置和周期报告 `E_SIM`。消息中会指出 `Grant.winner` 的多个分支条件同时成立。
+
+如果允许同时请求，而且应当优先响应 `a`，可以把 `select unique` 换成 `select priority`。这时即使启用严格检查，也会得到 `winner=01`，没有条件重叠警告。如果同时请求违反协议，就保留唯一选择器，在测试中覆盖这组输入。更多激励选项见[原生仿真](/zh/docs/how-to/native-simulation)。
+
+在四态仿真中，重叠检查统计确定为真的条件。将 `input.json` 改为 `[{"drive":{"a":"x","b":1}}]`，对原始的唯一选择器重复第一次仿真命令。输出为 `winner=xx`，没有唯一性警告。只有 `b` 确定为高电平，而两个可能的结果 `01` 和 `10` 在两位上都不同。仅凭没有警告，无法断定输出值已知。
+
+## 根据功能选择默认值
+
+组合逻辑选择器的默认值取决于电路功能。`Route` 默认传递 `primary`，`Grant` 在没有请求时返回零。如果想用 `default => s` 让组合信号 `s` 保持上一次的值，就会引入另一个问题。
+
+在 `s` 声明的初始化表达式里引用它自身，会得到 `E_MIDDLE_UNRESOLVED_NAME`。先单独声明 `s`，再在后面的组合赋值中引用自身，会得到 `E_MIDDLE_COMBINATIONAL_CYCLE`。如果需要跨时钟边沿保留一个值，可以使用寄存器。假设已声明一位寄存器 `q` 和一位输入 `en`、`d`，那么 `next q := select priority { en => d, default => q, }` 会在使能无效时沿用寄存器的当前值。详见[时序逻辑](/zh/docs/reference/sequential-logic)。
+
+## 判断两路驱动能否同时生效
+
+前面的冲突都来自无条件驱动。如果用布尔参数作为展开条件，`if` 和 `else` 两个分支在每种配置中只会保留一个。两个分支可以分别驱动同一输出。把 `else` 里的赋值移到条件语句外面会使它变成无条件驱动，可能再次引起冲突。
+
+三态驱动还要看各自的使能条件。假设一个 `inout Bit` 引脚接了两个驱动，两者的默认值都是 `z<Bit>()`。在这个简单例子中，使用互补的使能条件 `en` 和 `not en` 时，检查器可以判定两者互斥。如果都使用 `en`，两个驱动就可能同时生效，检查器会报告多驱动冲突。
+
+实现中，`crates/syl_elab/src/driver/drc/checker.rs` 检查驱动对及其展开条件，`crates/syl_elab/src/driver/place/overlap.rs` 比较位范围，`crates/syl_elab/src/driver/drc/tristate.rs` 分析三态驱动的使能条件。原生仿真器在 `crates/syl_sim/src/runtime/expr.rs` 检查分支条件，命令行工具通过 `crates/sylc/src/sim.rs` 报告结果。运行 `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 或 `sylc explain W_SIM_UNIQUE` 可以查阅对应的说明。报告格式见[诊断参考](/zh/docs/reference/diagnostics)。

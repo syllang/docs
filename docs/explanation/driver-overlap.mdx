@@ -1,81 +1,134 @@
 ---
 title: Driver Overlap
-description: How the Syl compiler detects multiple-driver and overlapping-driver conflicts.
+description: Find competing drivers on a parent output or a packed word, and test the guards of a unique selector in native simulation.
 ---
 
 # Driver Overlap
 
-The Syl compiler detects when the same signal is driven by multiple sources. Multiple drivers are a common source of hardware bugs.
+Suppose an output normally carries a value from a child cell, but a backup source must take over on request. Connecting both sources directly to the output leaves the circuit without a way to choose between them. The compiler can flag that wiring problem even when both sources happen to produce the same value.
 
----
+To diagnose `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`, start with the destination. Which bits does each assignment or child output drive? Can both drivers be active on any of those bits together? The diagnostic includes related locations so you can examine both ends of a conflict.
 
-## Checking Rules
+A different question arises once you have a selector driving the output. Can two of its input conditions be true at once? The last example shows how to exercise that case with `select unique` and how to turn a simulation warning into an error.
 
-Each signal may have only one continuous driver.
+## Run the examples
 
-```syl
-signal s: Bit
-s := a
-# s := b    // Error: s is already driven
-```
+These examples use revision `4efc96d`. Save each block separately as `example.syl` in a clean directory. When a block contains two cells, keep both definitions together. Replace the whole file before moving on.
 
-## Handling Conditional Assignments
+Run `sylc check example.syl` to see highlighted source locations, or `sylc --diagnostics-format json check example.syl` for a JSON document on standard error. Line and column numbers start at one. The first and third examples each produce one duplicate-driver error and exit with status `1`. The other three pass static checking with status `0` and no diagnostics.
 
-When you need conditional assignment, use `select`:
+## Follow a child output to its destination
+
+In `Route`, the child cell passes `normal` through to its output. Look for both connections to the parent's `y`.
 
 ```syl
-signal s: Bit := select {
-    a => 1,
-    b => 0,
-    default => s,
+cell Source(d: in Bit, y: out Bit) {
+    y := d
+}
+
+cell Route(normal: in Bit, backup: in Bit, y: out Bit) {
+    place Source(d: normal, y: y)
+    y := backup
 }
 ```
 
-All branches of a `select` expression share a single driver.
+The compiler reports `duplicate hardware driver for y` at line 7, column 5. In the JSON output, expand `related` on that diagnostic. The entry labeled `previous driver claim` starts at line 6, column 5, on the `place` statement. The entry labeled `conflicting driver claim` starts at line 7, column 5, on `y := backup`. The second location repeats the primary location. There are two drivers here.
 
-## Module Instantiation
+The assignment on line 7 is easy to spot. To see the other driver, read `y: y` using the port declaration of `Source`. The left name denotes the child's `out` port. The right name denotes the parent's destination. That binding already connects a producer to the parent's `y`, even though there is only one explicit assignment to `y` in the parent body.
 
-When instantiating another module, if the submodule drives a signal, the compiler treats that submodule as a driver:
+If the backup connection is accidental, remove it. If the two values are both needed, the design needs a rule for choosing one. Merely making their expressions identical will still leave two drives. Two unconditional copies of `y := low` in the same cell also produce `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`.
+
+## Route both values through one selector
+
+Give the child a local destination named `primary`. The new input `use_backup` determines which value reaches `y`.
 
 ```syl
-extern cell Driver(y: out Bit)
+cell Source(d: in Bit, y: out Bit) {
+    y := d
+}
 
-cell Top(ext_sig: out Bit) {
-    let d = place Driver(y: ext_sig)
-    // ext_sig := 1    // Error: already driven by Driver
+cell Route(normal: in Bit, backup: in Bit, use_backup: in Bit, y: out Bit) {
+    signal primary: Bit
+    place Source(d: normal, y: primary)
+    y := select priority {
+        use_backup => backup,
+        default => primary,
+    }
 }
 ```
 
-## Overlapping Driver Detection
+The check passes. The output of `Source` drives `primary`. The assignment containing `select priority` drives `y`. Each arm supplies a possible value to the same expression, so adding an arm does not add another driver to the destination.
 
-In `select unique` mode, the compiler checks whether conditions can overlap:
+Trace the case where `normal` is high and `backup` is low. With `use_backup` low, the default arm forwards the high value from `primary`. With `use_backup` high, the selected value is zero. Choosing unequal data inputs makes a reversed selector easy to detect. If both data inputs are the same, the output alone cannot tell you which path was selected.
+
+## Compare the bits each drive covers
+
+Two assignments can overlap even when their targets look different. In `Pack`, the intended result is a word whose high bit is zero and whose low bit tracks the input.
 
 ```syl
-signal s: Bit := select unique {
-    a => 1,
-    b => 1,
-    default => 0,
+cell Pack(low: in Bit, word: out UInt<2>) {
+    word := 0
+    word[0] := low
 }
 ```
 
-If `a` and `b` can both be true at the same time under `unique` mode, the compiler reports an overlapping-driver error.
+The diagnostic reads `duplicate hardware driver for idx(word,0)` at line 3, column 5. The related locations start at line 2, column 5 and line 3, column 5. Here `idx(word,0)` is how the diagnostic displays `word[0]`.
 
-## Common Mistakes
+Write down the destinations covered by each line. The assignment `word := 0` drives both positions of the two-bit word. The assignment `word[0] := low` drives position `0` again. A whole-word drive stays active alongside a later bit assignment. There is no last-write override.
 
-### Multiple Assignments to the Same Signal
+Try swapping the two lines. The error remains, but its message now names `word` because the whole-word assignment is the later target. Use both locations to find the shared bit. The name in the primary diagnostic alone can be broader than the overlap.
 
-```syl
-signal s: Bit
-s := cond1
-s := cond2    // Error
-```
+## Drive disjoint bits
 
-### Conflicting Branches in select
+Narrow the constant assignment to the one position that should stay low.
 
 ```syl
-signal s: Bit := select unique {
-    a => 1,
-    a => 0,    // Error: duplicate condition
-    default => 0,
+cell Pack(low: in Bit, word: out UInt<2>) {
+    word[1] := 0
+    word[0] := low
 }
 ```
+
+The two drives now cover disjoint positions and the check passes. With `low` equal to zero, `word` is `00`. With `low` equal to one, `word` is `01`. Each bit has exactly one producer.
+
+Removing either assignment also eliminates any chance of overlap, but it leaves part of the output uncovered and triggers `E_MIDDLE_UNDRIVEN_OUT`. When fixing a conflict, verify both the absence of competing drivers and the presence of a producer for every required bit. See [Missing Drivers](/docs/explanation/missing-drivers).
+
+## Exercise a unique selector
+
+A single assignment can carry a promise about its guards. Here the two requests `a` and `b` are supposed to be mutually exclusive.
+
+```syl
+cell Grant(a: in Bit, b: in Bit) -> winner: UInt<2> {
+    winner := select unique {
+        a => 1,
+        b => 2,
+        default => 0,
+    }
+}
+```
+
+`sylc check example.syl` accepts this cell. There is one driver for `winner`. Even replacing the second guard `b` with another `a` passes this static check. Use the original example for the simulation below.
+
+For binary inputs, no request gives `00`, `a` alone gives `01` and `b` alone gives `10`. The remaining combination tests what happens when the promise is violated. Save `[{"drive":{"a":1,"b":1}}]` as `input.json` beside `example.syl`.
+
+Run `sylc --diagnostics-format json sim example.syl --top Grant --stimulus input.json`. The native simulator exits with status `0` and prints `winner=01` on standard output. It selects the first true arm in this run. Standard error contains `W_SIM_UNIQUE` at line 2, column 5, reporting overlapping guards at cycle `0`. This is a combinational cell. No clock edge is needed to observe the warning.
+
+To make the same input fail the run, use `sylc --diagnostics-format json sim example.syl --top Grant --stimulus input.json --strict-unique`. The command exits with status `1` and reports `E_SIM` at the same location and cycle. The diagnostic message identifies `Grant.winner` and the overlapping guards.
+
+If simultaneous requests are legal and `a` should win, change `select unique` to `select priority`. The strict run then returns `winner=01` without an overlap warning. If simultaneous requests indicate a protocol violation, keep the unique selector and exercise the offending combination in a test. See [Native Simulation](/docs/how-to/native-simulation) for more stimulus options.
+
+In four-state simulation the overlap check counts guards known to be true. Change `input.json` to `[{"drive":{"a":"x","b":1}}]` and run the original unique selector in ordinary mode. The output is `winner=xx` with no uniqueness warning. Only `b` is definitely high, and the possible results `01` and `10` disagree in both positions. A clean warning list alone cannot establish that the result is known.
+
+## Choose a meaningful fallback
+
+A combinational selector needs a fallback appropriate to its function. `Route` forwards `primary`, while `Grant` returns zero when no request is active. Trying to make a combinational signal `s` hold its previous value with `default => s` introduces a different problem.
+
+In an initializer on the declaration of `s`, that self-reference gives `E_MIDDLE_UNRESOLVED_NAME`. Declaring `s` separately and using the self-reference in its subsequent combinational assignment produces `E_MIDDLE_COMBINATIONAL_CYCLE`. If the design needs to retain a value across clock edges, use a register. For a declared bit register `q` and bit inputs `en` and `d`, `next q := select priority { en => d, default => q, }` uses the current stored value when disabled. See [Sequential Logic](/docs/reference/sequential-logic).
+
+## Check whether both drivers can exist together
+
+The earlier conflicts involved unconditional drives. When a boolean parameter selects opposite branches of the same elaboration-time `if` and `else`, only one branch exists in a given configuration. Each branch can drive the same output. Moving the drive from the `else` branch outside the conditional makes it unconditional and can reintroduce the conflict.
+
+Tri-state drivers also require attention to when each drive is active. Suppose two drives of an `inout Bit` pin use `z<Bit>()` as their fallback. With complementary enables `en` and `not en` the checker can establish mutual exclusion in this simple case. Giving both drives the same enable `en` allows simultaneous activity and triggers the duplicate-driver diagnostic.
+
+For the implementation, see `crates/syl_elab/src/driver/drc/checker.rs` for driver pairs and elaboration guards, `crates/syl_elab/src/driver/place/overlap.rs` for bit ranges, and `crates/syl_elab/src/driver/drc/tristate.rs` for active enables. The native guard check is in `crates/syl_sim/src/runtime/expr.rs`. The CLI reports it through `crates/sylc/src/sim.rs`. Run `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` or `sylc explain W_SIM_UNIQUE` for a focused explanation, or consult [Diagnostics](/docs/reference/diagnostics) for the report format.

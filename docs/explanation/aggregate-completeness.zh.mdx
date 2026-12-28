@@ -1,89 +1,141 @@
 ---
 title: 聚合完整性
-description: Syl 编译器对 bundle 字段和 interface 视图的完整性检查。
+description: 以双输入选择器为例，排查 bundle 构造时缺少字段、视图未提供字段、枚举匹配遗漏分支和输出端口缺少驱动等问题。
 ---
 
 # 聚合完整性
 
-Syl 编译器检查 `bundle` 构造、`interface` 字段和 `match` 表达式的完整性。
+编译器提示缺少 `right` 时，先看它标出了哪段代码。若标出的是整个 `Pair` 构造表达式，就去找右侧那一位的数据来源。若标出的是 `link.right`，就要看接口视图向当前单元开放了哪些字段。这两处错误都有相同的诊断码 `E_MIDDLE_MISSING_AGGREGATE_FIELD`，修复方法却不同。
 
----
+一个双输入选择器就能说明两种错误的区别。它接收两个比特，可以输出左边的一位、右边的一位，或者两位的逻辑或。把选择器接到父单元时，还得核对两件事。选择器是否处理了每一种选择？结果从选择器输出后，最终接到了哪里？
 
-## bundle 构造完整性
+## 如何检查示例
 
-构造 bundle 时必须提供所有字段：
+每段代码都单独放在一个空目录中，保存为 `example.syl`，然后在该目录运行 `sylc check example.syl`。几个示例定义了同名单元，分开检查可以一次只处理一个问题。在预览版 `4efc96d` 中，前四个示例各报告一条错误，退出码均为 `1`。最后一个示例通过检查，退出码为 `0`，没有诊断信息。
+
+行号和列号从 1 开始。要比较两次缺少字段的错误，可以在相应目录下分别运行 `sylc --diagnostics-format json check example.syl`。标准错误流中的 JSON 包含诊断码 `code`、消息 `message` 和位置 `location`。先看消息里提到的类型，再根据 `location.start_line` 和 `location.start_column` 找到被标出的表达式。
+
+## 构造 bundle 时提供两个字段
+
+`Pair` 声明了两个 `Bit` 字段。输出声明 `p: out Pair` 规定了 `Build` 要产生哪种类型的值。每个字段的值还需要在构造时给出。
 
 ```syl
 bundle Pair { left: Bit, right: Bit }
 
-signal p: Pair := Pair { left: 1, right: 0 }    // 正确
-# signal q: Pair := Pair { left: 1 }             // 错误：缺少 right
-```
-
-## interface 视图完整性
-
-interface 的所有字段必须被视图包含：
-
-```syl
-interface Bad {
-    a: Bit
-    b: Bit
-    view v { out a }
-    // 错误：b 没有被 view v 包含
+cell Build(a: in Bit, p: out Pair) {
+    p := Pair { left: a }
 }
 ```
 
-每个视图应该包含或排除所有接口字段。
+编译器从第 4 行第 10 列开始，标出整个构造表达式 `Pair { left: a }`。`E_MIDDLE_MISSING_AGGREGATE_FIELD` 的消息指出类型为 `Pair`，缺少字段 `right`。表达式中只写了 `left` 的值，因此编译器只能标出需要补全的构造表达式。
 
-## match 完整性
+如果这两位应当互为反相，可以写成 `Pair { left: a, right: not a }`。这样就能通过检查。如果右边的一位来自另一路输入，就要接入相应的信号。应根据这位数据在电路中的含义选择表达式，类型声明本身不会补上默认值。
 
-`match` 表达式必须覆盖所有枚举变体：
+构造时每个字段写一次，拼写要与 `bundle Pair` 的声明一致。例如，在两个合法字段之外再加上 `middle: 0`，就会触发 `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD`。`crates/syl_sema/src/tir/check/expr.rs` 中的构造检查会对照 bundle 声明核对字段名和值的类型。
+
+## 通过端口选定的视图读取字段
+
+`PairLink` 声明了两位数据，`probe` 视图只把 `left` 作为输入提供给使用者。查看端口类型 `link: in PairLink.probe` 时，别漏掉最后的视图名。
 
 ```syl
-enum State { Idle, Run, Done }
+interface PairLink {
+    left: Bit
+    right: Bit
+    view probe { in left }
+}
 
-signal next: State := match state {
-    State.Idle => State.Run,
-    State.Run => State.Done,
-    // 错误：缺少 State.Done 分支
+cell Probe(link: in PairLink.probe, y: out Bit) {
+    y := link.right
 }
 ```
 
-## 实例化连接完整性
+这一次，`E_MIDDLE_MISSING_AGGREGATE_FIELD` 指向第 8 行第 10 列的 `link.right`，消息中提到的类型是 `PairLink.probe`。接口中有 `right` 字段，但通过这个视图接入接口的单元无法访问它。一个视图可以只提供接口中的部分字段。
 
-实例化时所有端口必须连接：
+如果 `Probe` 的任务是观察左侧输入，把赋值改为 `y := link.left` 即可，接口定义可以保持原样。如果单元确实要从接口读取两位数据，就在 `view probe` 中加上 `in right`。两种修改都能通过检查。后一种改法会改变所有使用该视图的单元所见的接口，记得一起核对它们的接线。
+
+还要区分字段是否可见和字段允许哪些操作。试着在视图中加上 `out right`，保留 `y := link.right`。此时单元能看到这个字段，但读取它会报 `E_MIDDLE_NOT_READABLE`。编译器先通过 `crates/syl_sema/src/capability/field_schema.rs` 检查字段是否属于选定视图，随后再检查访问权限。
+
+## 在 match 中覆盖每种选择
+
+选择器通过 `p` 接收完整的 `Pair`。控制输入 `side` 的类型为 `Side`，既可以选择其中一位，也可以要求合并两位。
 
 ```syl
-cell Sub(a: in Bit, b: out Bit)
-cell Top(y: out Bit) {
-    let s = place Sub(a: y)
-    // 错误：Sub 的 b 端口未连接
+bundle Pair { left: Bit, right: Bit }
+enum Side { Left, Right, Both }
+
+cell Choose(side: in Side, p: in Pair, y: out Bit) {
+    y := match side {
+        .Left => p.left,
+        .Right => p.right,
+    }
 }
 ```
 
-## 常见错误
+诊断 `E_MIDDLE_INVALID_MATCH` 指向第 5 行第 16 列的匹配目标 `side`，消息里明确指出遗漏了 `.Both`。现有两个分支分别处理左侧和右侧输入。在 `match` 的右花括号前加上 `.Both => p.left or p.right,`，就补齐了第三种选择。
 
-### bundle 字段缺少
+在末尾加上通配分支 `_ => p.left or p.right,` 也可以通过检查。将来修改 `Side` 时，两种写法的区别就会显现。试着分别修复后，再给枚举加上第四个变体 `Neither`。如果三个分支都写明了变体名，编译器会提示缺少 `.Neither`。如果最后一个分支用了通配符，新变体也会沿用逻辑或的结果。每种选择的含义都不同时，逐个写出变体名有助于今后发现遗漏。
+
+通配符应放在 `match` 的最后一个分支。`select` 表达式用 `default` 指定默认分支。`crates/syl_sema/src/tir/check/pattern.rs` 中的模式检查会记录已覆盖的变体，并报告通配分支之后无法到达的分支。
+
+## 沿子单元输出追踪接线
+
+即使子单元的端口都已接线，父单元的输出仍可能没有驱动。下面两个单元各自声明了一个叫 `y` 的端口，需要分清每个名称属于哪个单元。
 
 ```syl
-bundle Wide { a: Bit, b: Bit, c: Bit }
-signal w: Wide := Wide { a: 1, b: 0 }    // 错误：缺少 c
-```
+cell Copy(a: in Bit, y: out Bit) {
+    y := a
+}
 
-### match 分支缺少
-
-```syl
-enum State { A, B, C }
-signal next: State := match state {
-    State.A => State.B,
-    State.B => State.C,
-    // 错误：缺少 State.C
+cell Top(x: in Bit, y: out Bit) {
+    signal spare: Bit
+    place Copy(a: x, y: spare)
 }
 ```
 
-### 实例化端口缺少
+在 `place Copy(a: x, y: spare)` 中，冒号左边的名字指向 `Copy` 的端口，右边的表达式属于 `Top`。子单元的 `a` 接收 `x`，子单元的 `y` 驱动 `spare`，信号到这里就没有继续往外传了。诊断 `E_MIDDLE_UNDRIVEN_OUT` 标出第 5 行第 21 列的父单元端口声明 `y: out Bit`。
+
+如果 `Top` 内还有其他逻辑要读取这个结果，就保留 `spare`，再加上 `y := spare` 把结果送到输出端口。如果结果只需送到父单元的输出，直接删除本地信号，写成 `place Copy(a: x, y: y)` 即可。两种改法任选其一。如果既直接连接又保留转发赋值，父单元的同一个输出就有了两个驱动源。
+
+检查实例时，先对照子单元的端口声明核对具名连接，再逐个追踪输出是否到达预期位置。`crates/syl_sema/src/binding/actual_formal.rs` 负责解析参数名，`crates/syl_elab/src/driver/drc/coverage.rs` 则在展开后检查输出的驱动情况。
+
+## 检查完整的双输入选择器
+
+`Top` 从 `link.left` 获取左侧输入，右侧输入来自独立端口 `b`，因此可以保留只提供左侧输入的 `probe` 视图。本地信号 `p` 把两位数据一起送到 `Choose`，再通过 `y: y` 将结果直接接到父单元的输出。
 
 ```syl
-cell Inst(x: in Bit, y: out Bit, z: in Bit)
-let i = place Inst(x: 1, y: out_sig)    // 错误：z 未连接
+bundle Pair { left: Bit, right: Bit }
+enum Side { Left, Right, Both }
+
+interface PairLink {
+    left: Bit
+    right: Bit
+    view probe { in left }
+}
+
+cell Choose(side: in Side, p: in Pair, y: out Bit) {
+    y := match side {
+        .Left => p.left,
+        .Right => p.right,
+        .Both => p.left or p.right,
+    }
+}
+
+cell Top(link: in PairLink.probe, b: in Bit, side: in Side, y: out Bit) {
+    signal p: Pair := Pair { left: link.left, right: b }
+    place Choose(side: side, p: p, y: y)
+}
 ```
+
+这个文件可以通过 `sylc check example.syl`。验证功能时，先把 `link.left` 设为 `1`，把 `b` 设为 `0`。选择 `.Left` 时应输出 `1`，选择 `.Right` 时应输出 `0`，选择 `.Both` 时应输出 `1`。如果在构造表达式中把两个字段的值接反，静态检查仍会通过，但前两项结果会对调。
+
+接着把两路输入都设为 `1`。`.Both` 分支仍应输出 `1`。这组输入可以发现把逻辑或误写成异或的问题，因为异或会给出 `0`。两种表达式的类型都是 `Bit`。要测完这个小电路的所有组合，可以对每一种选择分别试遍四种输入组合。
+
+更大的实例可以参考 `examples/std_user/custom_stage.syl` 中的 bundle 构造表达式，以及 `examples/minimal_features.syl` 中的枚举匹配。
+
+## 相关文档
+
+- [缺失驱动](/zh/docs/explanation/missing-drivers) 介绍只有部分位或字段得到驱动时如何排查。
+- [能力违规](/zh/docs/explanation/capability-violations) 介绍如何检查视图两端的读取与驱动权限。
+- [复合类型](/zh/docs/reference/composite-types) 介绍 bundle 与枚举的声明方式。
+- [接口与视图](/zh/docs/reference/interfaces-and-views) 介绍如何为不同端点选择可用字段。
+- [诊断索引](/zh/docs/explanation/diagnostic-index) 按类别汇总相关错误。要查看哪些诊断码有内置解释，可以在 `sylc capabilities --json` 的输出中查找 `diagnostics.explainable_codes`。例如，运行 `sylc explain E_MIDDLE_UNDRIVEN_OUT` 可查看缺失输出驱动的示例。

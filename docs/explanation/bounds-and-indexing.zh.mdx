@@ -1,72 +1,110 @@
 ---
 title: 边界与索引
-description: Syl 编译器对数组索引和位选择的边界检查。
+description: 在 Syl 硬件设计中诊断并修复数组、单比特与位切片的越界错误。
 ---
 
 # 边界与索引
 
-Syl 编译器检查数组索引和位选择的范围是否合法。
+一个数组有四个字节。每个字节里都有第 4 位，为什么访问 `words[4]` 却会出错？因为 `words` 的下标按数组元素计数，而字节的下标按位计数。先看清下标作用于哪个对象，就能算出最大合法索引和读取结果的类型。
 
----
+以下五个例子逐步构建一个四通道字节选择器。请逐例单独检查。在空目录中将当前例子单独保存为 `example.syl`，运行 `sylc check example.syl`。切换到下一个例子时替换整个文件。使用提交 `4efc96d` 对应的 `sylc` 时，前四次检查各报告一条错误，退出码为 1。最后一次检查退出码为 0，且无输出。行号和列号都从 1 开始。
 
-## 数组索引检查
+## 选择数组元素
 
-### 在范围内
-
-```syl
-signal arr: [4] UInt<8>
-signal x: UInt<8> := arr[0]    // 正确
-signal y: UInt<8> := arr[3]    // 正确
-signal z: UInt<8> := arr[4]    // 错误：索引 4 超出范围 0-3
-```
-
-### 编译期索引
-
-编译期可确定的索引在编译期检查。运行时索引（由硬件信号提供）无法在编译期完全检查。
+从外到内阅读端口类型。`[4] UInt<8>` 中的哪个数字决定这个下标有多少种合法取值？
 
 ```syl
-const IDX: Nat = 2
-signal a: UInt<8> := arr[IDX]     // 正确：编译期已知
-signal sel: UInt<8>
-signal b: UInt<8> := arr[sel]     // 运行时选择，不在编译期检查
+cell Pick(words: in [4] UInt<8>, y: out UInt<8>) {
+    y := words[4]
+}
 ```
 
-## 位选择检查
+外层维度给出了字的个数，这里是四个。编号从零开始，所以 `words[0]` 是第一个通道，`words[3]` 是最后一个通道。每次读出一个 `UInt<8>`。数字 8 描述单个通道的位宽。要读取 `words[4]`，数组中得有第五个通道。增加每个字的位宽并不能增加通道数。
+
+检查器在 `example.syl:2:5` 报告 `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`，标记覆盖整条赋值 `y := words[4]`。消息中的 `part(words,4,8)` 依次给出三个信息。数组名是 `words`，请求的元素索引是 `4`，每个元素占 `8` 位。即使标记从输出端开始，也能借助这些信息定位出错的读取操作。
+
+如果电路需要最后一个字节，将赋值改为 `y := words[3]`，重新运行 `sylc check example.syl` 即可通过。若电路确实需要五个字节，改索引会选中另一个字节。修改接口前，请一并检查连接两端的数组声明。
+
+## 判断硬件选择器的取值范围
+
+动态输入也有声明的位宽。即使第一次测试时只输入零，也要考虑第二个例子中的选择器能编码的最大值。
 
 ```syl
-signal value: UInt<8>
-signal low: Bit := value[0]        // 正确
-signal high: Bit := value[7]       // 正确
-# signal out_of_range: Bit := value[8]  // 错误：位 8 超出 UInt<8> 范围
+cell Pick(words: in [4] UInt<8>, sel: in UInt<3>, y: out UInt<8>) {
+    y := words[sel]
+}
 ```
 
-## 范围选择检查
+检查器再次从 `example.syl:2:5` 开始标记 `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`。这次消息中包含 `part(words,sel,8)`。选择器 `sel` 的类型为 `UInt<3>`，八种二进制模式可表示 0 到 7。值 4 到 7 超出数组范围，而端口类型允许这些值。检查器只看声明就能发现问题。
+
+四个通道时，将端口改为 `UInt<2>` 即可通过检查。它能表示的最大值为 3。直接用宽度为 `k` 的无符号字作选择器时，最大索引是 `2^k - 1`。将它与数组长度减一比较。两位选择器用于 `[3] UInt<8>` 仍会失败，因为它可能给出索引 3。用于 `[5] UInt<8>` 时可以通过检查，却永远选不到编号为 4 的通道。索引不越界和能选到所有通道是两项不同的要求。
+
+索引类型也会影响检查。若将选择器类型改为 `SInt<2>`，本例会在第 2 行第 16 列的 `sel` 处报告 `E_MIDDLE_TYPE_MISMATCH`。对于这里的数组，检查器允许用无符号字、`Bit` 或编译期 `nat` 作索引。选定类型后还需核对范围。
+
+如果上游接口需要三位，而且设计规定按四取模，可保留 `UInt<3>`，改读 `words[sel[1:0]]`。内层切片保留低两位，外层索引因此落在合法范围内。现在输入 0 和 4 选择同一通道，1 和 5、2 和 6、3 和 7 也分别选择同一通道。这种写法能通过静态检查。若协议把高四种编码定义为无效请求，应在使用选出的数据前显式处理这种情况。
+
+## 读取一位
+
+下一个单元只输入一个字。这里的下标表示字节内的位号。
 
 ```syl
-signal value: UInt<8>
-signal nibble: UInt<4> := value[0..4]    // 正确
-# signal bad: UInt<4> := value[4..9]     // 错误：结束索引 9 超出范围
+cell High(word: in UInt<8>, y: out Bit) {
+    y := word[8]
+}
 ```
 
-## 常见错误
+用单个索引读取 `UInt<8>`，结果的类型为 `Bit`。编号 0 表示最低位，编号 7 表示最高位。编号 8 指向第九位。检查器在 `example.syl:2:5` 报告 `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`，消息中的 `idx(word,8)` 表示单比特读取。可以和数组例子中的 `part(words,4,8)` 对照。
 
-### 数组越界
+尽管 `word[8]` 是赋值右侧的读取，诊断码中仍有 `DRIVER`。编译器检查单元内连接时，也会检查读取操作。要用最高位驱动输出，可改为 `word[7]`。也可以试试 `word[0]`。两者都能通过检查，但读取的是输入的不同位置。输入字节为 `10000000` 时，两个结果分别是 1 和 0。
+
+## 位切片包含两个端点
+
+要取出四位结果，需要四个连续的位置。除了字段宽度，还要检查两个端点。
 
 ```syl
-signal arr: [4] UInt<8>
-signal x: UInt<8> := arr[4]    // 错误
+cell Nibble(word: in UInt<8>, y: out UInt<4>) {
+    y := word[8:5]
+}
 ```
 
-### 位选择越界
+诊断码变为 `E_MIDDLE_FORMAT`，在 `example.syl:2:15` 标出 `8:5`。切片语法为 `[high:low]`。对于这里的字，两个端点必须是满足 `0 <= low <= high < width` 的常量。因为包含两端，结果共有 `high - low + 1` 位。示例中选取的长度确实是四位，但上端点超出了字节范围。
+
+用 `word[7:4]` 取高四位，用 `word[3:0]` 取低四位。两者都符合 `y: out UInt<4>`。如果只修改错误示例的高端点，就会得到 `word[7:5]`。它的端点都合法，但只有三位，因此输出赋值会改报 `E_MIDDLE_TYPE_MISMATCH`。
+
+两个端点可以相等。`word[4:4]` 这样的切片得到类型为 `UInt<1>` 的一位字，尝试时请将输出改为这个类型。单索引 `word[4]` 取出同一个位置的位，类型为 `Bit`。两者的类型有区别。
+
+将端点反过来写成 `[0:3]` 会违反 `low <= high`。若检查器同时报告类型错误，先修正切片范围。写成 `[0..4]` 会触发 `E_SYNTAX_PARSE`。双点号可用在 `for i in 0..4` 这样的循环范围里。循环依次取 0、1、2、3，在 4 之前停止。
+
+## 检查完整的选择器
+
+将最后一个例子单独保存为 `example.syl`。先预测一下，保持数组不变、只切换通道时，哪个输出会保持不变？然后运行 `sylc check example.syl`。
 
 ```syl
-signal value: UInt<8>
-signal b: Bit := value[8]      // 错误：只有 0-7
+const IDX: nat = 2
+
+cell Pick(
+    words: in [4] UInt<8>, sel: in UInt<2>,
+    fixed: out UInt<8>, nibble: out UInt<4>, msb: out Bit,
+) {
+    signal word: UInt<8> := words[sel]
+    fixed := words[IDX]
+    nibble := word[3:0]
+    msb := word[7]
+}
 ```
 
-### 范围顺序错误
+检查通过。常量 `IDX` 的类型为 `nat`，值为 `2`。赋值 `fixed := words[IDX]` 始终读取编号为 2 的通道。该通道上的数据仍可改变。运行 `sylc inspect example.syl --top Pick --signal Pick.fixed` 可查看这条连接。在打包表示中，其驱动源为 `Pick.words[23:16]`。把 `IDX` 改为 `4` 会在第 8 行第 5 列的赋值处触发 `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`。请先恢复为 `2` 再继续。
 
-```syl
-signal value: UInt<8>
-# signal x: UInt<4> := value[4..0]  // 错误：[start..end] 中 start < end
-```
+另外两个输出随 `sel` 选择的字节而变。`word[3:0]` 驱动 `nibble`，`word[7]` 驱动 `msb`。要试一组具体输入，将 `[{"drive":{"words":"10001001010101100011010000010010","sel":3},"expect":{"fixed":86,"nibble":9,"msb":1}}]` 保存为 `probe.json`，运行 `sylc sim example.syl --top Pick --stimulus probe.json`。
+
+从右向左每八位一组读取输入字符串。通道 0 的值为 `00010010`。通道 2 的值为 `01010110`，即 86。通道 3 的值为 `10001001`。仿真报告 `fixed=01010110`、`nibble=1001` 和 `msb=1`。将 `sel` 改为 1，将低四位的预期值改为 4，将最高位的预期值改为 0，再次运行命令。只有来自所选字节的两个输出发生变化。
+
+## 解读边界诊断
+
+在编译器源码中，`crates/syl_sema/src/tir/check/expr.rs` 检查数组索引类型和常量切片端点。展开期间，`crates/syl_elab/src/driver/drc/bounds.rs` 为支持的索引表达式计算上界。有时边界报错意味着编译器无法确定表达式始终落在合法范围内。上面的检查针对数组和字的选择操作。存储器地址或更复杂的索引表达式需要单独分析。
+
+运行 `sylc explain E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` 可查看另一个触发该诊断的例子。`sylc capabilities --json` 的 `diagnostics.explainable_codes` 字段列出带有内置说明的诊断码。编译器仓库中，`examples/benchmarks/wide_alu_array.syl` 用 `for lane in 0..N` 连接各通道，`examples/std/uart.syl` 中可以看到 `reload[15:0]` 切片。
+
+## 下一步
+
+若选择操作合法但赋值报错，请参阅[类型与宽度不匹配](/zh/docs/explanation/width-and-type-mismatches)。数组形状和字宽见[复合类型](/zh/docs/reference/composite-types)与[数值字类型](/zh/docs/reference/numeric-word-types)。编译器检查与诊断码见[展开与 EIR](/zh/docs/explanation/elab-and-eir)和[诊断索引](/zh/docs/explanation/diagnostic-index)。

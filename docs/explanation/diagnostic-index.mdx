@@ -1,99 +1,164 @@
 ---
 title: Diagnostic Index
-description: Authoritative list of Syl compiler diagnostic codes across all compilation stages.
+description: Look up common Syl diagnostic codes by compiler stage and trace a failing check to the source that needs to change.
 ---
 
 # Diagnostic Index
 
-Core diagnostic codes emitted by the Syl compiler, each corresponding directly to definitions in the compiler crates (`syl_syntax`, `syl_session`, `syl_sema`, `sylc`, `syl_hw`, `syl_emit`).
+Start with the code in the `sylc` message, then read the corresponding trigger below. The tables cover common errors and warnings from source files, project configuration, hardware checks, and simulation. The [Diagnostics reference](/docs/reference/diagnostics) explains source locations, related notes, JSON output, and exit status. For command options, see the [CLI reference](/docs/reference/cli).
 
----
+Run `sylc capabilities --json` and look for your code in `diagnostics.explainable_codes`. This list covers just the diagnostics for which your installed compiler has a built-in explanation. For example, in preview `4efc96d`, the compiler can diagnose `E_MIDDLE_RECURSIVE_BUNDLE` but has no guide for it. On that build, `sylc --diagnostics-format json explain E_MIDDLE_RECURSIVE_BUNDLE --json` exits with status `1`, writes `E_EXPLAIN` to stderr, and leaves stdout empty. Keep the original diagnostic and source location. The failed lookup tells you only that a guide is unavailable.
 
-## Lexer & Parser (`syl_syntax`)
+## Five checks on Relay
 
-| Code | Severity | Description |
-|------|----------|-------------|
-| `E_SYNTAX_UNEXPECTED_CHARACTER` | error | Lexer encountered an unrecognized character |
-| `E_SYNTAX_UNTERMINATED_STRING` | error | Unterminated string literal |
-| `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE` | error | Unsupported escape sequence in string literal |
-| `E_SYNTAX_PARSE` | error | Syntax parse error (unexpected token or structure) |
-| `E_SYNTAX_DOC_COMMENT` | error | Malformed or misplaced doc comment |
+Each version of `Relay` has the same job. It should copy the low bit of a two-bit input to a one-bit output. Save each block separately as `example.syl` in an empty directory and run `sylc --diagnostics-format json check example.syl` there. Each of the first four files produces one error and exit status `1`. The coordinates below give the line and column, both starting at one.
 
-## Session, Imports & Module Paths (`syl_session`)
+The parser reports `E_SYNTAX_PARSE` at `3:1`. It reached the closing brace while expecting `RParen`. The reported position marks where parsing failed. The missing `)` belongs after `x[0]` on the preceding line.
 
-| Code | Severity | Description |
-|------|----------|-------------|
-| `E_IMPORT_RESOLVE` | error | Failed to resolve file path for `use` import |
-| `E_INVALID_MODULE_PATH` | error | Invalid module path format |
-| `E_DUPLICATE_MODULE_FILE` | error | Multiple file URIs map to the same canonical `module_path` |
+```syl
+cell Relay(x: in UInt<2>, y: out Bit) {
+    y := (x[0]
+}
+```
 
-## HIR & Name Resolution (`syl_sema`)
+The declaration names the input `x`, but the assignment reads `data[0]`. The compiler reports `E_MIDDLE_UNRESOLVED_NAME` at `2:10`, the start of `data`. Change the name to `x` and keep the index.
 
-| Code | Severity | Description |
-|------|----------|-------------|
-| `E_MIDDLE_UNKNOWN_IMPORT` | error | Imported symbol does not exist in target module |
-| `E_MIDDLE_UNRESOLVED_NAME` | error | Identifier cannot be resolved to any declaration |
+```syl
+cell Relay(x: in UInt<2>, y: out Bit) {
+    y := data[0]
+}
+```
 
-## Type, Const, CDC & Semantic Checking (`syl_sema`)
+Both names resolve. The whole input `x` has type `UInt<2>`, while `y` expects `Bit`. The compiler reports `E_MIDDLE_TYPE_MISMATCH` at `2:10`. Select the bit required by the design. See [Width and type mismatches](/docs/explanation/width-and-type-mismatches) for related cases.
 
-| Code | Severity | Description |
-|------|----------|-------------|
-| `E_MIDDLE_TYPE_MISMATCH` | error | Type or bit-width mismatch in assignment, expression, or port |
-| `E_MIDDLE_RETURN_TYPE_MISMATCH` | error | Function return type does not match signature |
-| `E_MIDDLE_MISSING_RETURN` | error | Non-unit function is missing a `return` statement |
-| `E_MIDDLE_IMMUTABLE_ASSIGNMENT` | error | Attempted assignment to an immutable binding |
-| `E_MIDDLE_HARDWARE_STMT_IN_FN` | error | Hardware statement used inside a pure `fn` |
-| `E_MIDDLE_CONST_CYCLE` | error | Cyclic dependency in `const` evaluation |
-| `E_MIDDLE_CONST_STEP_LIMIT` | error | Compile-time constant evaluation exceeded 10,000 steps |
-| `E_MIDDLE_REQUIRES_NAT` | error | Expected a `Nat` constant expression |
-| `E_MIDDLE_RECURSIVE_STRUCT` | error | Recursive `struct` definition detected |
-| `E_MIDDLE_RECURSIVE_BUNDLE` | error | Recursive `bundle` definition detected |
-| `E_MIDDLE_DUPLICATE_ENUM_DISCRIMINANT` | error | Duplicate enum discriminant value |
-| `E_MIDDLE_ENUM_DISCRIMINANT_OUT_OF_RANGE` | error | Enum discriminant exceeds declared bit width |
-| `E_MIDDLE_ENUM_DISCRIMINANT_NOT_ONEHOT` | error | Discriminant violates `@layout(onehot)` / `@layout(flags)` |
-| `E_MIDDLE_MISSING_AGGREGATE_FIELD` | error | Missing required field in aggregate literal |
-| `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` | error | Unknown field in aggregate literal or access |
-| `E_MIDDLE_UNKNOWN_METHOD` | error | Method not found on target type |
-| `E_MIDDLE_AMBIGUOUS_METHOD` | error | Ambiguous method call |
-| `E_MIDDLE_INVALID_CDC_ATTR` | error | Invalid `@cdc_sync` attribute; requires `(input_port, output_port, input_clock)` |
-| `E_MIDDLE_INVALID_RESET_QUALIFIER` | error | Invalid `Reset<...>` type or `reset(...)` qualifier |
+```syl
+cell Relay(x: in UInt<2>, y: out Bit) {
+    y := x
+}
+```
 
-## Elaboration & Design Rule Checks (`syl_sema` / `syl_elab`)
+Deleting the assignment removes the type mismatch but leaves `y` without a driver. The compiler reports `E_MIDDLE_UNDRIVEN_OUT` at `1:27`, on the output declaration. See [Missing drivers](/docs/explanation/missing-drivers) for checks on outputs and internal signals.
 
-| Code | Severity | Description |
-|------|----------|-------------|
-| `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` | error | Multiple drivers on the same signal |
-| `E_MIDDLE_CDC_VIOLATION` | error | Unsynchronized cross-clock-domain signal sampling |
-| `E_MIDDLE_INPLACE_ON_CDC_SYNC` | error | `inplace` is forbidden on `@cdc_sync` modules |
-| `E_MIDDLE_INPLACE_ON_EXTERN_CELL` | error | `inplace` is forbidden on `extern cell` |
-| `E_MIDDLE_RESET_DOMAIN_MISMATCH` | error | `Reset<D>` domain does not match `Clock<C>` domain |
-| `E_MIDDLE_RESET_CONFIG_CONFLICT` | error | Register `reset(...)` mode/polarity conflicts with `Reset<...>` type |
-| `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE` | error | `mem` declaration requires an array type |
-| `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY` | error | `mem_write` / `mem_read_sync` must be called as statements |
-| `E_MIDDLE_MEMORY_TARGET_NOT_MEM` | error | Memory operation target is not a `mem` declaration |
-| `E_MIDDLE_DIRECT_DRIVE_TO_MEM` | error | Direct or `next` assignment to a `mem` variable is forbidden |
-| `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` | error | Non-mutually-exclusive write ports on the same memory |
-| `E_MIDDLE_ASSERT_STATEMENT_ONLY` | error | `assert` must be used as a statement |
-| `E_MIDDLE_ERROR_STATEMENT_ONLY` | error | `error` must be used as a statement |
-| `E_MIDDLE_ASSERT_REQUIRES_CONDITION` | error | `assert` is missing a condition expression |
-| `E_MIDDLE_ERROR_REQUIRES_MESSAGE` | error | `error` is missing a message argument |
-| `E_MIDDLE_ASSERT_CONDITION_MUST_BE_BIT` | error | `assert` condition must have type `Bit` |
-| `E_MIDDLE_ASSERT_REQUIRES_CLOCK` | error | Sequential `assert` requires a valid clock context |
-| `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` | error | Unsupported hardware value expression (including recursive `map`) |
+```syl
+cell Relay(x: in UInt<2>, y: out Bit) {
+}
+```
 
-## CLI & Manifests (`sylc`)
+Here `x[0]` supplies one bit and `y` has a single driver. The command exits with status `0` and the `diagnostics` array is empty. Selecting `x[1]` would also satisfy the width requirement. A test with different values in the two bit positions can distinguish those designs.
 
-| Code | Severity | Description |
-|------|----------|-------------|
-| `E_CLI` | error | CLI argument error or output filename collision (e.g., `filelist.f` vs module file) |
-| `E_IO` | error | File I/O error |
-| `E_EMIT` | error | SystemVerilog emission error |
-| `E_MANIFEST_PARSE` | error | Failed to parse project manifest |
-| `E_MANIFEST_INVALID` | error | Invalid project manifest configuration |
-| `E_OPAQUE_SUMMARY_PARSE` | error | Failed to parse opaque summary file |
-| `E_OPAQUE_SUMMARY_INVALID` | error | Invalid opaque summary content |
-| `E_PROJECT` | error | Project-level configuration or dependency error |
+```syl
+cell Relay(x: in UInt<2>, y: out Bit) {
+    y := x[0]
+}
+```
 
-## Backend Validation (`syl_hw` / `syl_emit`)
+## Lexing and parsing checks
 
-The backend uses structured diagnostic types (`HwValidationDiagnostic` and `VerilogError`) to validate netlist and SV syntax integrity, including `DuplicateModule`, `DuplicateBinding`, `DuplicateInstanceBinding`, `UnknownInstanceTarget`, `UnknownInstanceParam`, `UnknownInstancePort`, `UnknownReference`, `InvalidIdentifier`, `InvalidWidth`, as well as SV text checks (`ModuleWithoutName`, `UnmatchedEndModule`, `UnmatchedDelimiter`, `UnclosedModule`, `UnsupportedFunctionCall`).
+Fix malformed tokens and delimiters before following up on errors farther down the file. The lexer and parser live in `crates/syl_syntax/src/lexer/scanner.rs`, `crates/syl_syntax/src/parser.rs`, and the `parser/` submodules.
+
+| Code | Trigger |
+| --- | --- |
+| `E_SYNTAX_UNEXPECTED_CHARACTER` | Unrecognized source character |
+| `E_SYNTAX_UNTERMINATED_STRING` | String literal missing closing quote |
+| `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE` | Unknown escape sequence in string |
+| `E_SYNTAX_PARSE` | Unexpected token or syntax |
+| `E_SYNTAX_DOC_COMMENT` | Misplaced or malformed documentation comment |
+| `E_SYNTAX_INTEGER_LITERAL` | Invalid integer literal |
+| `E_SYNTAX_FORMAT` | Internal format parser label. A malformed specifier in `log` can surface as `E_MIDDLE_FORMAT` during semantic checking. |
+
+## Module paths and imports
+
+For a failed `use` declaration, first check that the file is reachable from the configured roots. Then check that the package exposes the module and that the module declares the requested symbol. `crates/syl_session/src/resolver.rs` handles paths and visibility. `crates/syl_session/src/query/lower.rs` checks for duplicate module identities.
+
+| Code | Trigger |
+| --- | --- |
+| `E_IMPORT_RESOLVE` | Missing source module for import path |
+| `E_IMPORT_VISIBILITY` | Package visibility violation |
+| `E_INVALID_MODULE_PATH` | Invalid segment in module path |
+| `E_DUPLICATE_MODULE_FILE` | Distinct files resolve to the same canonical module path. The related note identifies the first file. |
+
+## Semantic and design-rule checks
+
+`crates/syl_sema/src/diagnostic/error.rs` maps semantic errors to diagnostic codes. Hardware checks in `crates/syl_elab/src/driver/drc/` also use these codes. For a wiring error, follow the related locations to the other assignments or ports involved. For worked examples, see [Driver overlap](/docs/explanation/driver-overlap), [CDC and reset domains](/docs/explanation/cdc-and-reset-domains), [Cycles and name disambiguation](/docs/explanation/cycles-and-disambiguation), and [Pipelines](/docs/explanation/pipeline).
+
+| Code | Trigger |
+| --- | --- |
+| `E_MIDDLE_UNKNOWN_IMPORT` | Module found, but the requested symbol is missing |
+| `E_MIDDLE_UNRESOLVED_NAME` | Unresolved identifier in scope |
+| `E_MIDDLE_UNKNOWN_TYPE` | Undefined type name |
+| `E_MIDDLE_TYPE_MISMATCH` | Incompatible types or bit widths |
+| `E_MIDDLE_RETURN_TYPE_MISMATCH` | Function result conflicts with signature |
+| `E_MIDDLE_MISSING_RETURN` | Function can finish without returning |
+| `E_MIDDLE_IMMUTABLE_ASSIGNMENT` | Assignment to immutable binding |
+| `E_MIDDLE_HARDWARE_STMT_IN_FN` | Hardware statement inside `fn` |
+| `E_MIDDLE_CONST_CYCLE` | Cyclic constant dependency |
+| `E_MIDDLE_CONST_STEP_LIMIT` | Constant evaluation exceeded the limit of 10,000 evaluator steps |
+| `E_MIDDLE_REQUIRES_NAT` | An expression of type `nat` is required |
+| `E_MIDDLE_RECURSIVE_STRUCT` | Recursive struct field |
+| `E_MIDDLE_RECURSIVE_BUNDLE` | Recursive bundle field |
+| `E_MIDDLE_DUPLICATE_ENUM_DISCRIMINANT` | Repeated enum encoding |
+| `E_MIDDLE_ENUM_DISCRIMINANT_OUT_OF_RANGE` | Enum encoding exceeds width |
+| `E_MIDDLE_ENUM_DISCRIMINANT_NOT_ONEHOT` | `onehot` requires a power of two and `flags` also permits zero |
+| `E_MIDDLE_MISSING_AGGREGATE_FIELD` | Omitted aggregate field |
+| `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` | Nonexistent aggregate field |
+| `E_MIDDLE_UNKNOWN_METHOD` | No matching method on receiver |
+| `E_MIDDLE_AMBIGUOUS_METHOD` | Multiple candidate methods match |
+| `E_MIDDLE_INVALID_CDC_ATTR` | Invalid `@cdc_sync` arguments. Check the source input, destination output, and clock input in that order. |
+| `E_MIDDLE_INVALID_RESET_QUALIFIER` | Malformed reset qualifier |
+| `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` | Multiple drivers claim overlapping bits of the same target |
+| `E_MIDDLE_CDC_VIOLATION` | Unsafe clock domain crossing |
+| `E_MIDDLE_INPLACE_ON_CDC_SYNC` | Synchronizer boundary requires `place` |
+| `E_MIDDLE_INPLACE_ON_EXTERN_CELL` | `extern` body unavailable for `inplace` |
+| `E_MIDDLE_RESET_DOMAIN_MISMATCH` | Reset and clock domains differ |
+| `E_MIDDLE_RESET_CONFIG_CONFLICT` | Inconsistent reset configuration |
+| `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE` | `mem` requires an array type |
+| `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY` | `mem_write` or `mem_read_sync` used as a value |
+| `E_MIDDLE_MEMORY_TARGET_NOT_MEM` | Expected `mem` target |
+| `E_MIDDLE_DIRECT_DRIVE_TO_MEM` | Direct or `next` assignment to memory |
+| `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` | The checker cannot establish that the memory write ports are structurally mutually exclusive |
+| `E_MIDDLE_ASSERT_STATEMENT_ONLY` | `assert` used as a value |
+| `E_MIDDLE_ERROR_STATEMENT_ONLY` | `error` used as a value |
+| `E_MIDDLE_ASSERT_REQUIRES_CONDITION` | Missing positional condition in `assert` |
+| `E_MIDDLE_ERROR_REQUIRES_MESSAGE` | Expected one positional message in `error` |
+| `E_MIDDLE_ASSERT_CONDITION_MUST_BE_BIT` | `assert` condition requires `Bit` |
+| `E_MIDDLE_ASSERT_REQUIRES_CLOCK` | `assert` needs an unambiguous clock or an explicit `clk:` argument |
+| `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` | Expression cannot be lowered to a hardware value, as with recursive `map` calls |
+| `E_MIDDLE_COMBINATIONAL_CYCLE` | Combinational feedback without a storage boundary |
+| `E_MIDDLE_FSM_MISSING_TRANSITION` | Missing state arm in finite state machine |
+| `E_MIDDLE_FSM_UNREACHABLE_STATE` | State has no structural path from reset |
+| `E_MIDDLE_PIPELINE_LATENCY_MISMATCH` | Declared and traced stage counts differ |
+| `E_MIDDLE_PIPELINE_FLOW_MISMATCH` | Payload and valid signals follow different pipeline controls |
+| `E_MIDDLE_DYNAMIC_INOUT_CONNECTION` | An instance connects an `inout` port through a run-time index |
+| `E_MIDDLE_HIDDEN_INOUT_ENABLE` | An intermediate signal or instance hides the enable for an indexed tri-state drive |
+| `E_MIDDLE_INOUT_DECODE_LIMIT` | Dynamic `inout` lane count exceeds the reported limit |
+
+## Commands, projects, and execution
+
+The same design can pass `check` and still fail when a command selects a top cell, opens a file, or runs a simulator. For example, with the last `Relay` file, `sylc --diagnostics-format json emit example.syl --top Missing` exits with status `1` and reports `E_EMIT_TOP`. There is no source span to edit. Use `Relay` as the top cell. For `E_TRACE_MISMATCH`, inspect the compared recordings. The trace command can compare existing waveforms without running the design again.
+
+| Code | Trigger |
+| --- | --- |
+| `E_CLI` | Invalid option combination after parsing, or conflicting output paths |
+| `E_IO` | Input or output failure |
+| `E_EMIT` | Backend emission failure |
+| `E_EMIT_TOP` | Top cell selection error |
+| `E_MANIFEST_PARSE` | Manifest syntax error |
+| `E_MANIFEST_INVALID` | Manifest validation failure |
+| `E_OPAQUE_SUMMARY_PARSE` | Opaque summary syntax error |
+| `E_OPAQUE_SUMMARY_INVALID` | Opaque summary validation failure |
+| `E_PROJECT` | Other project or workspace errors |
+| `E_DEPENDENCY_LOCK` | Package lock verification failure |
+| `E_CSR_ALIGNMENT` | Misaligned register address |
+| `E_TEST_EXPECT` | Test plan output mismatch |
+| `E_SIM` | Simulator setup, backend selection, or execution failed |
+| `W_SIM_UNIQUE` | Multiple `select unique` guards matched at runtime. The default is a warning. With `--strict-unique` the code is `E_SIM`. |
+| `E_TRACE_MISMATCH` | First trace comparison difference |
+| `E_FORMAL_TOOL` | Required formal tool unavailable |
+
+## Rust backend errors and CLI codes
+
+The Rust API provides more detail about backend failures. In `crates/sylc/src/emit.rs`, the `emit` command maps `syl_emit::CompileError::Top` to `E_EMIT_TOP` and the other `CompileError` variants to `E_EMIT`. Earlier source diagnostics and file I/O errors keep their own codes.
+
+`HwValidationDiagnostic` in `crates/syl_hw/src/validate/diagnostic.rs` covers `DuplicateModule`, `DuplicateBinding`, `DuplicateInstanceBinding`, `UnknownInstanceTarget`, `UnknownInstanceParam`, `UnknownInstancePort`, `UnknownReference`, `InvalidIdentifier`, and `InvalidWidth`. `VerilogError` in `crates/syl_emit/src/lib.rs` includes `ModuleWithoutName`, `UnmatchedEndModule`, `UnmatchedDelimiter`, `UnclosedModule`, and `UnsupportedFunctionCall`.
+
+When processing CLI output, read the diagnostic’s `code` field. For example, the Rust variant `DuplicateModule` has the test alias `E_HW_DUPLICATE_MODULE`. That alias is used by conformance fixtures. See the [Diagnostics reference](/docs/reference/diagnostics) for the full mapping and an example of reading related source locations.
