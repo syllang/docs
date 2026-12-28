@@ -1,317 +1,150 @@
 ---
 title: Sequential Logic
-description: Register declarations (reg), next-state assignments (next), Reset polarity, and synthesizable memory (mem).
+description: Trace register updates, synchronous and asynchronous resets, clocked assertions, memory reads and writes, and enum state transitions in Syl.
 ---
 
 # Sequential Logic
 
-Syl uses `reg` to declare registers, `next` to define next-state transitions, and `mem` / `mem_write` / `mem_read_sync` for synthesizable memories.
+When a counter wraps, its log can show `15` on the very edge that produces `0` on its output. A clocked log samples the old state. A simulation step checks its expected outputs after the new state has taken effect. This distinction also determines which value passes through a shift register or comes back from a synchronous memory read.
 
----
+The examples use preview revision `4efc96d`. Save each block separately as `example.syl` in a clean directory. Run `sylc check example.syl` or use `sylc --diagnostics-format json check example.syl` for source locations. The first `Capture` definition deliberately conflicts with its reset type. All other blocks pass the check. Use `sylc emit example.syl` on those files to inspect the generated SystemVerilog.
 
-## Register Declarations
-
-### Basic Declaration
+## Register values at a rising edge
 
 ```syl
-reg count: UInt<8>
-```
-
-Declares an 8-bit register `count` that samples its input on each clock edge.
-
-### Declaration with Reset
-
-```syl
-reg count: UInt<8> reset(rst, 0)
-```
-
-`reset(rst, 0)` specifies the reset signal `rst` and reset value `0`. The reset value must be a compile-time constant or expression:
-
-```syl
-const INIT: UInt<8> = 42
-reg value: UInt<8> reset(rst, INIT)
-```
-
-### Reset Types
-
-The reset signal `rst` must have type `Reset<D>`, where `D` matches the module's clock domain:
-
-```syl
-cell Top<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
+cell ReloadCounter(
+    clk: in Clock, rst: in Reset, seed: in UInt<4>,
+    reload: in Bit, en: in Bit, value: out UInt<4>, previous: out UInt<4>,
 ) {
-    reg count: UInt<8> reset(rst, 0)
-}
-```
-
-### Reset Sync Mode and Polarity
-
-`Reset` accepts optional sync/async and polarity parameters: `Reset<D, Sync|Async, ActiveHigh|ActiveLow>` (defaulting to `Sync, ActiveHigh`). You can also specify reset modifiers in `reg`:
-
-```syl
-cell AsyncActiveLow<D: Domain>(
-    clk: in Clock<D>,
-    rst_n: in Reset<D, Async, ActiveLow>,
-    d: in UInt<8>,
-    q: out UInt<8>,
-) {
-    reg r: UInt<8> reset(rst_n, 0, async, active_low)
-    next r := d
-    q := r
-}
-```
-
-If the `reg` reset modifiers conflict with the `Reset` port type, the compiler reports `E_MIDDLE_RESET_CONFIG_CONFLICT`.
-
-## Synthesizable Memory (`mem` / `mem_write` / `mem_read_sync`)
-
-Syl provides primitive synthesizable memory support for block RAMs (BRAM) and register files:
-
-- `mem name: [DEPTH] T`: Declares a memory of depth `DEPTH` and element type `T` (must be an array type, otherwise `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`).
-- `mem_write(m, addr, data, en)`: Writes `data` to `m[addr]` on the clock edge when `en` is asserted. Duplicate write ports on the same memory trigger `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`.
-- `mem_read_sync(m, addr, en)`: Synchronously reads `m[addr]` on the clock edge.
-
-`mem_write` and `mem_read_sync` are statement-only (`E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`), and `mem` cannot be driven directly with `:=` (`E_MIDDLE_DIRECT_DRIVE_TO_MEM`).
-
-## next Assignment
-
-`next` defines the register's value on the next clock cycle.
-
-### Basic Usage
-
-```syl
-reg count: UInt<8> reset(rst, 0)
-next count := count + 1
-```
-
-### Conditional next
-
-```syl
-reg count: UInt<8> reset(rst, 0)
-next count := select {
-    clear => 0,
-    enable => count + 1,
-    default => count,
-}
-```
-
-### next vs. :=
-
-- `next` assigns to a register on the clock edge (like non-blocking assignment in SystemVerilog `always_ff`).
-- `:=` is continuous combinational assignment (like `assign`).
-
-```syl
-signal s: UInt<8>
-reg r: UInt<8> reset(rst, 0)
-
-s := count + 1              // s updates immediately
-next r := count + 1         // r updates on the next clock edge
-```
-
-## Sampling the rising edge
-
-`log` and `assert` read settled inputs and old register values on their selected rising edge, before `next` assignments or synchronous RAM updates commit. Statement order relative to `next` does not change the sampled value.
-
-```syl
-cell Watch(clk: in Clock, rst: in Reset, d: in UInt<8>) {
-    reg q: UInt<8> reset(rst, 0)
-    next q := d
-    log("q={q} d={d}")
-    assert(q eq 0, "previous sample was {q}")
-}
-```
-
-After a reset edge, driving `d=9` with reset released prints `q=0 d=9`. The assertion passes and the register takes 9. With `d=4` at the next edge, the trace prints `q=9 d=4` and reports `previous sample was 9`. [Clock and reset binding and message formats](/docs/reference/builtins)
-
-## Sequential Patterns
-
-### Shift Register
-
-```syl
-cell ShiftReg<W: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    data_in: in Bit,
-    data_out: out Bit,
-) {
-    reg r0: Bit reset(rst, 0)
-    reg r1: Bit reset(rst, 0)
-    reg r2: Bit reset(rst, 0)
-
-    next r0 := data_in
-    next r1 := r0
-    next r2 := r1
-    data_out := r2
-}
-```
-
-### Accumulator
-
-```syl
-cell Accumulator<W: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    din: in UInt<W>,
-    dout: out UInt<W>,
-) {
-    reg acc: UInt<W> reset(rst, 0)
-
-    next acc := acc + din
-    dout := acc
-}
-```
-
-### Finite State Machine
-
-```syl
-enum State { Idle, Busy, Done }
-
-cell FSM<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    start: in Bit,
-    done: out Bit,
-) {
-    reg state: State
-
-    signal next_state: State := match state {
-        State.Idle => select { start => State.Busy, default => State.Idle },
-        State.Busy => State.Done,
-        State.Done => State.Idle,
-    }
-
-    next state := next_state
-    done := state == State.Done
-}
-```
-
-### Enabled Counter
-
-```syl
-cell Counter<W: Nat, D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    enable: in Bit,
-    clear: in Bit,
-) -> value: UInt<W> {
-    reg count: UInt<W> reset(rst, 0)
-
+    reg saved: UInt<4> reset(rst, seed)
+    reg count: UInt<4> reset(rst, seed)
+    reg last: UInt<4> reset(rst, 0)
     next count := select priority {
-        clear => 0,
-        enable => count + 1,
+        reload => saved,
+        en => count + 1,
         default => count,
     }
+    next last := count
     value := count
+    previous := last
+    log("count={count} last={last}")
 }
 ```
 
-## Register Initialization
+The three registers have distinct roles. `saved` remembers a value loaded during reset, `count` holds the current count and `last` delays the count by one clock. The continuous drives `value := count` and `previous := last` expose their current values without adding another stage.
 
-### Explicit reset
+At a rising edge of `clk`, each register with an active reset samples its reset value. Otherwise its `next` expression determines the update. All three sample the same pre-edge state. The updates take effect together, then combinational outputs settle. Moving `next last := count` above `next count` leaves the timing unchanged. On every non-reset edge `last` takes the old count, even when `count` reloads or wraps.
 
-`reset(rst, value)` sets the register to `value` when `rst` is active.
+There are two ways to hold a value here. The `default => count` arm explicitly feeds the current count back when neither control is active. The ordinary register `saved` has no `next` statement at all. The emitted process loads `seed` on rising edges with `rst=1` and executes `saved <= saved` otherwise. The reset value can be a compatible input such as `seed`. Reads across clock domains still undergo crossing checks.
 
-### Without a reset
+A direct drive `last := count` gives `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`. Adding a second update such as `next last := saved` alongside the existing update gives `E_MIDDLE_DUPLICATE_NEXT_DRIVER`. To choose between sources, put the selection on the right of one `next` statement.
+
+The same rule gives two useful variations. Add `reg older: UInt<4> reset(rst, 0)` and `next older := last` for another delay stage. For an enabled accumulator, replace `count + 1` with `count + seed`. With four bits, adding `5` to `14` leaves `3`. For a configurable width use a parameter such as `W: nat` and a type such as `UInt<W>`.
+
+## Follow five clock edges
+
+Save this array as `stimulus.json` next to the original `ReloadCounter` file.
+
+`[{"drive":{"rst":1,"seed":14,"reload":0,"en":1},"clocks":["clk"]},{"drive":{"rst":0,"seed":5},"clocks":["clk"]},{"clocks":["clk"]},{"drive":{"reload":1},"clocks":["clk"]},{"drive":{"reload":0,"en":0},"clocks":["clk"]}]`
+
+Run `sylc sim example.syl --top ReloadCounter --stimulus stimulus.json`. Each step drives the listed inputs before pulsing `clk`. Omitted inputs keep their previous values. Read each pair below as `(value, previous)` after the edge.
+
+- Edge 1 gives `(14, 0)`. Synchronous reset wins over `en`. Both `saved` and `count` sample `seed=14`, while `last` takes `0`.
+- Edge 2 gives `(15, 14)`. The step releases reset and changes `seed` to `5`. The saved value stays `14` and `en` is still high.
+- Edge 3 gives `(0, 15)`. The four-bit count wraps. The delay stage captures `15`.
+- Edge 4 gives `(14, 0)`. Both `reload` and `en` are high. The first true guard wins, so the counter reloads `saved`.
+- Edge 5 gives `(14, 14)`. Both controls are low. The counter holds while the delay stage catches up.
+
+The simulator prints the final outputs in binary as `value=1110` and `previous=1110`. To check the wrap in the same run, replace the third object with `{"clocks":["clk"],"expect":{"value":0,"previous":15}}`. See [Native Simulation](/docs/how-to/native-simulation).
+
+## Logs and assertions before the update
+
+The inferred reset masks the first edge for `log` and `assert` in this cell. The first log on cycle 2 reads `count=14 last=0`. These are the values just before the registers take `15` and `14`. A clocked message can also use inputs that have settled for the current edge.
+
+Insert `assert(not (count eq 15), "wrap at {count}")` immediately before the log and repeat the run. Cycle 3 prints `count=15 last=14` and reports `E_SIM` with `wrap at 15`. Native simulation aborts that edge before committing the register or synchronous memory updates. The post-edge check for the wrapped value is never reached.
+
+An enabled assertion normally fails on a known false condition. Use `--fail-on-x` to reject an unknown assertion reset or an unknown enabled condition at a sampling edge. The flag also rejects `X` or `Z` on top-level outputs after a step. For explicit `clk:` and `rst:` arguments and message formatting, see [Builtins](/docs/reference/builtins).
+
+## Reset type, polarity and timing
 
 ```syl
-reg count: UInt<8>
-```
-
-The initial hardware value is undefined. Synthesis infers a flip-flop without a reset input.
-
-## Multiple Registers
-
-A module can contain any number of registers, each with its own `next` assignment:
-
-```syl
-cell DualCounter<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-) {
-    reg cnt1: UInt<8> reset(rst, 0)
-    reg cnt2: UInt<8> reset(rst, 0)
-
-    next cnt1 := cnt1 + 1
-    next cnt2 := cnt2 + 2
+cell Capture(clk: in Clock, rst_n: in Reset<Async, ActiveLow>, d: in Bit) -> y: Bit {
+    reg q: Bit reset(rst_n, 0, sync)
+    next q := d
+    y := q
 }
 ```
 
-## Mixing Sequential and Combinational Logic
+Bare `Reset` and `Reset<D>` default to `Sync` and `ActiveHigh`. Naming a port `rst_n` has no effect on its polarity. If the type includes a domain, put it first, as in `Reset<D, Async, ActiveLow>`. A modifier on a register must agree with the type, including its defaults. Here `sync` contradicts `Async`. The checker reports `E_MIDDLE_RESET_CONFIG_CONFLICT` at line 2, column 16.
+
+Remove the conflicting modifier to inherit both settings from the port.
 
 ```syl
-cell MixedExample<D: Domain>(
-    clk: in Clock<D>,
-    rst: in Reset<D>,
-    inc: in Bit,
-    dec: in Bit,
-    value: out UInt<8>,
-) {
-    reg count: UInt<8> reset(rst, 0)
+cell Capture(clk: in Clock, rst_n: in Reset<Async, ActiveLow>, d: in Bit) -> y: Bit {
+    reg q: Bit reset(rst_n, 0)
+    next q := d
+    y := q
+}
+```
 
-    // Combinational: compute next state
-    signal next_count: UInt<8> := select {
-        inc => count + 1,
-        dec => count - 1,
-        default => count,
+The explicit form `reset(rst_n, 0, async, active_low)` also agrees with the type. The emitted process runs on `posedge clk` or `negedge rst_n`. With `d=1`, pull `rst_n` low without pulsing the clock. The output clears to `0`. Release reset and the output remains `0`. A rising clock edge now captures `1`. Pulling `rst_n` low again immediately clears the output.
+
+For a synchronous reset, assertion between clock edges changes no register until the next rising clock edge. Every rising edge while reset is active samples the reset expression again. In `ReloadCounter`, holding `rst=1` across two rising edges while changing `seed` from `3` to `6` loads `3` and then `6`. A pulse entirely between the edges has no effect on these registers.
+
+An asynchronous reset samples its value on assertion and again at rising clock edges while active. Changing the reset value expression alone does not trigger another update. In four-state simulation, a transition from inactive to `X` or `Z` on the asynchronous reset can trigger the process and sample the normal next value. A transition from unknown to active samples the reset value. Drive a known reset level in the test and check physical support for the chosen reset circuit.
+
+## Initial state and clock choice
+
+Native four-state registers start at `X`, including those with a reset clause. The clause specifies what happens on a qualifying event and gives no power-up guarantee. An ordinary register with neither reset nor `next` holds its unknown state. A register with `next` and no reset clause can capture data even when another register in the same cell is resetting.
+
+For ordinary registers, provide one unambiguous `Clock` or use a `Reset<D>` that selects a unique `Clock<D>` in a multi-clock cell. Missing or ambiguous clock selection gives `E_MIDDLE_REGISTER_REQUIRES_CLOCK`. With only `Clock<A>` available, using `Reset<B>` for a different domain gives `E_MIDDLE_RESET_DOMAIN_MISMATCH`. Asynchronous assertion across domains requires a separately checked reset synchronizer with a safe release path. See [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) and [CDC and Async Reset](/docs/how-to/cdc-and-async-reset).
+
+## Memory ports and same-address reads
+
+```syl
+cell WordStore(
+    clk: in Clock, we: in Bit, re: in Bit,
+    addr: in UInt<2>, data: in UInt<8>,
+    sampled: out UInt<8>, live: out UInt<8>,
+) {
+    mem words: [4] UInt<8> = [10, 20, 30, 40]
+    mem_write(words, clk, we, addr, data)
+    mem_read_sync(words, clk, re, addr, sampled)
+    live := mem_read_comb(words, addr)
+}
+```
+
+A `mem` declaration needs an array type. Declaring just `mem words: UInt<8>` gives `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`. The initializer above supplies one word for each address from `0` through `3`. Memory has no implicit reset. Without initialization, words start unknown in native four-state simulation.
+
+`mem_write(words, clk, we, addr, data)` and `mem_read_sync(words, clk, re, addr, sampled)` are statements with five positional arguments. Both specify the memory, clock, enable and address. The last argument supplies write data or names the synchronous read destination. This port already drives `sampled`, so adding `sampled := data` creates a driver conflict. For a combinational read, use the expression `mem_read_comb(words, addr)` or `words[addr]`.
+
+Hold `addr=1`. Before the first edge, `live=20` and `sampled` is unknown. Drive `re=1`, `we=1` and `data=99` before the edge. The synchronous read samples the old word, so `sampled=20`. Once the write commits and the circuit settles, `live=99`. Clear both enables for one edge and `sampled` holds `20`. Re-enable only the read and the next edge captures `99`.
+
+Writing `words[addr] := data` directly gives `E_MIDDLE_DIRECT_DRIVE_TO_MEM`. Two write ports present in the same circuit give `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` even with complementary runtime enables. Combine the requests into one port, selecting the enable, address and data together. Mutually exclusive branches of a compile-time `if` can each declare a port because only one survives elaboration.
+
+Check that the target RAM and its read-during-write mode preserve the required behavior. See [Synthesizable RAM and FIFO](/docs/how-to/synthesizable-ram-fifo).
+
+## Enum state transitions
+
+```syl
+enum Phase { Idle, Busy, Done }
+
+cell Job<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, start: in Bit,
+) -> done: Bit {
+    reg state: Phase reset(rst, Phase.Idle)
+    next state := match state {
+        .Idle => select priority { start => Phase.Busy, default => state, },
+        .Busy => Phase.Done,
+        .Done => Phase.Idle,
+        _ => Phase.Idle,
     }
-
-    // Sequential: update register
-    next count := next_count
-
-    // Combinational: output
-    value := count
+    done := state eq Phase.Done
 }
 ```
 
-## Registers and Clock Domains
+Pulse `clk` once with `rst=1`. Release reset and assert `start` for one rising edge. Clear `start` for the next two. Including the reset edge, the states are `Phase.Idle`, `Phase.Busy`, `Phase.Done` and `Phase.Idle`. The settled `done` values are `0`, `0`, `1` and `0`.
 
-Registers bind to the `Clock<D>` port of their domain:
+Use `.Idle` as a pattern and `Phase.Idle` as a value. The wildcard sends the unused two-bit encoding `11` back to idle. Unknown bits in simulation can still propagate through comparisons, so initialize the state with reset.
 
-```syl
-cell DualDomain(
-    clk_a: in Clock<A>,
-    rst_a: in Reset<A>,
-    clk_b: in Clock<B>,
-    rst_b: in Reset<B>,
-    data: in UInt<8>,
-    result: out UInt<8>,
-) {
-    reg reg_a: UInt<8> reset(rst_a, 0)
-    reg reg_b: UInt<8> reset(rst_b, 0)
-
-    next reg_a := data
-    next reg_b := reg_a
-    result := reg_b
-}
-```
-
-Direct cross-domain connections without `@cdc_sync` are rejected by DRC.
-
-## Common Errors
-
-### Missing next
-
-```syl
-reg count: UInt<8> reset(rst, 0)
-// Missing next count := ...
-```
-
-Every register must have a `next` assignment.
-
-### Using := on a reg
-
-```syl
-reg count: UInt<8> reset(rst, 0)
-# count := count + 1    // Use next count := count + 1
-```
-
-### Reset Type Mismatch
-
-```syl
-cell Top(clk: in Bit) {
-    reg count: UInt<8> reset(clk, 0)    // Error: clk is not Reset<D>
-}
-```
-
-The reset signal must have type `Reset<D>`.
+Adding `@fsm(state)` above `cell Job` enables extra checks. The named register needs an enum reset state and one unconditional `next` whose expression resolves to a match on the current state. Removing the update in this annotated version gives `E_MIDDLE_INVALID_FSM`. The ordinary hold rule still applies to unannotated registers. See [State Machines](/docs/how-to/state-machines) for controller patterns and [Hardware Semantics](/docs/reference/hardware-semantics) for selection and driver checks.

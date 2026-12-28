@@ -179,3 +179,35 @@ circuitGuide('reference/composite-types', [
   [at('E_MIDDLE_INVALID_MATCH', 'phase')],
   [at('E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS', 'data := x[4]')],
 ]);
+
+circuitGuide('reference/hardware-semantics', [
+  [at('E_MIDDLE_NOT_READABLE', 'code')],
+  [at('E_MIDDLE_DUPLICATE_HARDWARE_DRIVER', 'code[1] := a')],
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('reference/sequential-logic', [
+  ok,
+  [at('E_MIDDLE_RESET_CONFIG_CONFLICT', 'reset(rst_n, 0, sync)')],
+  ok,
+  ok,
+  ok,
+]);
+
+circuitGuide('reference/structural-constructs', [
+  ok,
+  [at('E_MIDDLE_UNKNOWN_AGGREGATE_FIELD', 'first.sum')],
+  ok,
+  ok,
+  [at('E_MIDDLE_UNKNOWN_PARAMETER', 'x')],
+]);
+
+circuitGuide('reference/interfaces-and-views', [
+  ok,
+  ok,
+  [at('E_MIDDLE_MISSING_AGGREGATE_FIELD', 'bus.code')],
+  ok,
+  ok,
+]);
