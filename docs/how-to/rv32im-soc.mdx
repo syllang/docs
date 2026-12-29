@@ -29,7 +29,7 @@ Read those counts within their exact scope. They hold for this single source rev
 
 The emitted `target/syl-lab/rv32.sv` file contains exactly `12` SystemVerilog module declarations. `Rv32Soc` connects `Rv32Core` and `Rv32Bus`, while `Rv32Bus` integrates ROM, SRAM, and `Rv32Mmio`, which instantiates `UartTx`. Inside `Rv32Core`, `Rv32Fetch` and `Rv32Registers` supply instructions and register operands, `Rv32Decode` and `Rv32Execute` handle control and ALU operations, `Rv32MulDiv` executes multi-cycle M-extension arithmetic, and `Rv32Load` and `Rv32Store` align sub-word memory transfers.
 
-The Syl declaration in `Rv32Bus` uses `@mem_init_file("firmware.hex")`. In `target/syl-lab/rv32.sv` this becomes a SystemVerilog `$readmemh("firmware.hex", rom)` call. The emitted design contains a reference to the file. Build the ROM image separately before running the system, as the full hardware check does below.
+The Syl declaration in `Rv32Bus` uses `@mem_init_file("firmware.hex")`. In `target/syl-lab/rv32.sv` this becomes a SystemVerilog `$readmemh("firmware.hex", rom)` call. `sylc emit` writes that reference without reading the image, whereas packaging with `sylc build` verifies and copies the image (failing with `E_BUILD` and `cannot read memory image "firmware.hex"` when no image is present or bound). Build the ROM image separately before packaging or running the system, as the full hardware check does below.
 
 ## Memory map, access widths, and firmware paths
 
@@ -47,7 +47,7 @@ The Syl declaration in `Rv32Bus` uses `@mem_init_file("firmware.hex")`. In `targ
 
 Instruction fetches outside ROM or on misaligned byte addresses assert `i_fault`. Unmapped MMIO addresses, unsupported write strobes, reads of write-only registers, and writes to read-only registers assert `d_fault`.
 
-The `firmware.hex` path convention directly determines which instructions boot. Because `Rv32Bus` uses a bare relative filename in `@mem_init_file("firmware.hex")`, both emitted RTL simulators and `sylc sim` load `firmware.hex` from the current working directory of the running process. Launching a simulator inside a directory holding an older `firmware.hex` silently boots the stale image, leading to wrong UART text, unexpected `gpio` bits, or a mismatched retirement count. Keep each built `firmware.hex` in its own directory and run simulation or synthesis from that directory.
+Image resolution depends on whether you run bare source files or bind resources explicitly. Because `Rv32Bus` writes `@mem_init_file("firmware.hex")`, unconfigured bare-file invocations of `sylc sim`, `sylc build`, and standalone RTL simulators resolve `firmware.hex` relative to the current working directory of the running process. Launching an unbound run in a directory holding an older `firmware.hex` silently boots the stale image, leading to wrong UART text, unexpected `gpio` bits, or a mismatched retirement count. To decouple the ROM from the caller's working directory and enforce byte identity, declare `[resources."firmware.hex"]` in a `schema_version = 1` `syl.toml` with a manifest-relative `path` and `sha256` digest (recorded in `sylc instance` outputs and verified across `sim`, `test`, `replay`, `trace`, `build`, and `synth` with `E_RESOURCE` on mismatch), or pass `--resource firmware.hex=<PATH>` (resolved relative to the current working directory while still checking any manifest `sha256` pin). For bare runs without resource bindings, keep each built `firmware.hex` in its own directory and run from there.
 
 ## Trace one boot from assembly to UART and exit
 
@@ -90,7 +90,7 @@ python3 scripts/hardware_gate.py --group rv32
 First compare the serial text `Syl RV32IM 00587354`, `gpio` value `0x54` and `passed` on `Rv32Pins`. Use the observed count of `597` retirements only as a clue when reproducing the same build and UART settings.
 
 1. Re-run `sylc check` and inspect `target/syl-lab/rv32.json` to rule out static type, width, or hierarchy regressions.
-2. Confirm the process working directory contains a fresh `firmware.hex` from `examples/rv32/firmware/build.py` and verify `CLKS_PER_BIT` stays between `1` and `65536`.
+2. Confirm the active ROM image matches `examples/rv32/firmware/build.py` (in the process working directory for bare runs, or verified via `[resources."firmware.hex"]`, `--resource`, and `--instance` digests) and verify `CLKS_PER_BIT` stays between `1` and `65536`.
 3. Inspect the passive `Rv32Soc` probes (`retire_pc`, `retire_insn`, `retire_trap`, `retire_cause`, `d_addr`, `d_wstrb`, and `d_fault`) to separate a stale ROM image or firmware error from a bus fault or pipeline defect.
 4. In `tests/rv32/rv32_differential_test.py`, select the core workload with `--case`, `--seed` and `--schedule`. Request native replay with `--native` and waveforms with `--waves`. A Verilator mismatch against the sequential interpreter stops the run before native replay, so only the first trace may be available. The firmware case always uses seed `0` and the eager schedule.
 
