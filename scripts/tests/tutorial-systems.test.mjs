@@ -40,6 +40,10 @@ function system({ slug, group, design, top, inputs, extra, counts, modules, veri
     const text = read(join(cwd, rtl));
     const declarations = [...text.matchAll(/^module (\w+)/gm)].map((m) => m[1]);
     assert.deepEqual(declarations, modules);
+    // Check the figures readers see as well as the compiler snapshots.
+    for (const token of ['hierarchy', 'signals', 'cdc_edges', ...counts, declarations.length]) {
+      assert.ok(page.inline.has(String(token)), `${page.file} missing system summary value ${token}`);
+    }
     const results = extra.map((args) => sylc(cwd, args));
     verify({ cwd, data, text, results, target });
   });
