@@ -57,7 +57,7 @@ function discovery(cwd, binary, page) {
   const { commands, diagnostics } = report;
   const summary = [report.schema_version, commands.length, diagnostics.stream,
     diagnostics.explainable_codes.length];
-  assert.deepEqual(summary, [1, 20, 'stderr', 89]);
+  assert.deepEqual(summary, [1, 22, 'stderr', 94]);
   assert.ok(page.inline.has(summary.join(' ')), `${page.file} must show ${summary.join(' ')}`);
   assert.deepEqual(report.exit_codes, { success: 0, failure: 1, usage_error: 2 });
   assert.equal(diagnostics.unsupported_explanation, 'E_EXPLAIN');

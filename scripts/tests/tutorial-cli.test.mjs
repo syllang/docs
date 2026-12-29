@@ -41,7 +41,7 @@ tour('reference/cli', [['sylc --help', show(discover)]], (cwd, page) => {
   const help = sylcHelp(cwd);
   const caps = JSON.parse(sylc(cwd, discover));
   const commands = caps.commands.map((command) => command.name);
-  assert.deepEqual([caps.schema_version, caps.default_command, commands.length], [1, 'emit', 20]);
+  assert.deepEqual([caps.schema_version, caps.default_command, commands.length], [1, 'emit', 22]);
   assert.deepEqual(page.rows.map((row) => row[0]).sort(), commands.sort());
   for (const [name, example] of page.rows) assert.equal(example.split(' ', 2).join(' '), 'sylc ' + name, example);
   for (const name of commands) assert.match(help, new RegExp(`^  ${name}\\s`, 'm'));
