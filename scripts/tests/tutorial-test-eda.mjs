@@ -66,6 +66,10 @@ export function eda(cwd, program, args, options) {
   return run(cwd, program, args, 0, options).stdout;
 }
 
+export function edaFailure(cwd, program, args) {
+  return run(cwd, program, args, 1).stderr;
+}
+
 // Clap handles --help before the compiler initializes structured diagnostics.
 export function sylcHelp(cwd, command) {
   return run(cwd, compiler, command ? [command, '--help'] : ['--help'], 0).stdout;
