@@ -40,6 +40,10 @@ function system({ slug, group, design, top, inputs, extra, counts, modules, veri
     const text = read(join(cwd, rtl));
     const declarations = [...text.matchAll(/^module (\w+)/gm)].map((m) => m[1]);
     assert.deepEqual(declarations, modules);
+    // Check the figures readers see as well as the compiler snapshots.
+    for (const token of ['hierarchy', 'signals', 'cdc_edges', ...counts, declarations.length]) {
+      assert.ok(page.inline.has(String(token)), `${page.file} missing system summary value ${token}`);
+    }
     const results = extra.map((args) => sylc(cwd, args));
     verify({ cwd, data, text, results, target });
   });
@@ -50,7 +54,7 @@ system({
   design: 'examples/boards/icebreaker/logger.syl',
   inputs: ['examples/boards/icebreaker/logger.syl', 'examples/soc/serial_logger.syl'],
   extra: [['check', 'examples/std/spi.syl'], ['check', 'examples/std/i2c.syl']],
-  counts: [26, 225, 2],
+  counts: [26, 223, 2],
   modules: [
     'Sync2FFAsyncLow', 'IcebreakerReset', 'LoggerReadback', 'LoggerSources', 'ByteLane',
     'MergeBytes', 'ByteMaskedRam', 'WireBit', 'GrantReady', 'GrantedLane', 'GrantedLanes',
@@ -75,10 +79,12 @@ system({
     [...csr, '--check'],
     ['sim', '--top', 'AxiDma', 'examples/dma/axi_dma.syl', '--cycles', '4', '--fail-on-x'],
   ],
-  counts: [16, 492, 0],
+  counts: [29, 669, 0],
   modules: [
-    'AxiLiteTarget', 'Axi4LiteMasterRules', 'Axi4LiteSlaveRules', 'Axi4LitePins', 'CheckedAxi4Lite',
-    'DmaCsr', 'AdjustPixel', 'AdjustPixels', 'BurstStore', 'PlanBurst', 'ValidateTransfer', 'DmaEngine', 'AxiDma',
+    'AxiLiteTarget', 'Axi4LiteMasterRules', 'Axi4LiteSlaveRules', 'Axi4LitePins', 'Axi4LiteContract',
+    'CheckedAxi4Lite', 'DmaCsr', 'AdjustPixel', 'ElasticDelay', 'map_stage', 'RegisteredStageMap',
+    'stage_from_stream', 'stage_to_stream', 'RegisteredMap', 'AdjustPixels', 'BurstStore',
+    'PlanBurst', 'ValidateTransfer', 'DmaEngine', 'AxiDma',
   ],
   verify({ cwd, results: [, simulation] }) {
     // Idle cycles only. No descriptor is programmed or transferred here.
@@ -107,6 +113,6 @@ system({
     assert.ok(text.includes('$readmemh("firmware.hex", rom)'));
     // Successful RTL emission does not supply the boot image.
     const build = ['build', ...target, '--out-dir', 'target/soc'];
-    assert.match(sylc(cwd, build, 'E_BUILD'), /expected a memory image file at firmware\.hex/);
+    assert.match(sylc(cwd, build, 'E_BUILD'), /cannot read memory image "firmware\.hex"/);
   },
 });

@@ -1,0 +1,216 @@
+---
+title: 在背压下调试一拍流式变换
+description: 跟踪加法结果在停顿前后的变化，核对交付数据，并比较两种监测 AXI4-Lite 写地址的接线方法。
+---
+
+# 在背压下调试一拍流式变换
+
+波形里刚出现计算结果 `259`，输入端的 `ready` 就变成了低电平。加法器到底有没有接收这笔输入？先搭一个只能存放一笔结果的加法器，跟踪两侧的握手。再用同一条握手规则，定位 AXI4-Lite 写入等待期间的地址变化。
+
+新建一个空目录，确保 `PATH` 中的 `sylc` 对应预览版本 `3785867`。示例使用内置的 `std` 标准库，只有可选的综合步骤需要 Yosys。每条命令都指定一个 `.syl` 文件。两个 AXI4-Lite 示例都定义了 `AddressProbe`，指定文件名即可选中要运行的设计。
+
+## 构建单周期变换模块
+
+将下面的设计保存为 `offset_test.syl`。
+
+```syl
+use std.stream.Stream
+use std.pipeline.RegisteredMap
+use std.contract.StreamContract
+
+cell AddOffset<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, offset: in UInt<8>,
+    up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<9>>.source {
+    let slot = place RegisteredMap<UInt<8>, UInt<9>, D>(
+        clk: clk, rst: rst, up: up,
+        mapped_payload: zext<9>(up.payload) + zext<9>(offset),
+    )
+    down.valid := slot.valid
+    down.payload := slot.payload
+    slot.ready := down.ready
+    place StreamContract<UInt<8>, D>(clk: clk, rst: rst, stream: up)
+    place StreamContract<UInt<9>, D>(clk: clk, rst: rst, stream: slot)
+}
+```
+
+`AddOffset` 将外部无符号字节 `offset` 与 `up` 的输入字节相加。先对**两个操作数**分别做 `zext<9>` 零扩展，和的最大值才能达到 `510`。调用方在时钟域 `D` 内用组合逻辑计算 `mapped_payload`。输入握手时，`RegisteredMap<A, B, D>` 把结果存入唯一的槽位。在第 `n` 个上升沿接收输入后，结果就会出现在输出端，最早可在第 `n + 1` 个上升沿交付。空槽也没有直通旁路。`rst` 高电平有效，屏蔽两侧握手和断言，并在上升沿清空槽位。
+
+每个 `Stream` 接口上，发送端驱动 `valid` 和 `payload`，接收端反向驱动 `ready`。`down` 是发送端口，因此 `down.ready` 是 `AddOffset` 的输入。`slot.ready := down.ready` 将背压传回槽位。对每一侧分别判断，只有该侧的 `valid` 和 `ready` 在上升沿前同时为高，才发生一次传输。停顿后，如果没有复位，发送端必须保持 `valid` 为高、`payload` 不变，直到接收边沿采样。
+
+两个 `StreamContract` 实例通过只读的 `.tap` 视图观察已经接好的 `up` 和 `slot`。它们检查停顿期间的稳定性，不驱动总线，也不核对加法结果。输入端的观察器只能看到 `valid`、`ready` 和 `payload`。本例中的独立信号 `offset` 在输入被接收前可以变化。如果偏移量必须从首次送出时就跟随这笔数据，请把它放入需要保持稳定的输入 `payload`。
+
+## 分十步追踪背压与传输过程
+
+将下面的激励序列保存为 `beats_test.json`。
+
+```json
+[
+  {"drive":{"rst":1,"up_valid":0,"up_payload":0,"offset":0,"down_ready":0},
+   "clocks":["clk"],"expect":{"up_ready":0,"down_valid":0}},
+  {"drive":{"rst":0,"up_valid":1,"up_payload":250,"offset":9},
+   "clocks":["clk"],"expect":{"up_ready":0,"down_valid":1,"down_payload":259}},
+  {"drive":{"up_payload":7,"offset":1},
+   "clocks":["clk"],"expect":{"up_ready":0,"down_valid":1,"down_payload":259}},
+  {"drive":{"offset":3,"down_ready":1},
+   "clocks":[],"expect":{"up_ready":1,"down_valid":1,"down_payload":259}},
+  {"drive":{},"clocks":["clk"],"expect":{"up_ready":1,"down_valid":1,"down_payload":10}},
+  {"drive":{"up_payload":255,"offset":255},
+   "clocks":["clk"],"expect":{"up_ready":1,"down_valid":1,"down_payload":510}},
+  {"drive":{"up_valid":0},"clocks":["clk"],"expect":{"up_ready":1,"down_valid":0}},
+  {"drive":{"up_valid":1,"up_payload":19,"offset":2,"down_ready":0},
+   "clocks":["clk"],"expect":{"up_ready":0,"down_valid":1,"down_payload":21}},
+  {"drive":{"rst":1},"clocks":["clk"],"expect":{"up_ready":0,"down_valid":0}},
+  {"drive":{"rst":0,"up_valid":0,"down_ready":1},
+   "clocks":["clk"],"expect":{"up_ready":1,"down_valid":0}}
+]
+```
+
+对 `offset_test.syl` 依次执行静态检查、SystemVerilog 生成和参考仿真。
+
+```bash
+sylc check offset_test.syl
+sylc emit offset_test.syl --top AddOffset --out offset_test.sv
+sylc sim offset_test.syl --top AddOffset --backend cpu-ref --stimulus beats_test.json --fail-on-x --vcd offset_test.vcd
+```
+
+仿真应报告 `AddOffset cycles=9`。十个 JSON 对象一共触发九个上升沿。仿真器更新 `drive` 中列出的输入，其余输入保持原值。组合逻辑稳定后，仿真器按 `clocks` 列表产生时钟脉冲，最后用 `expect` 核对稳定后的输出。下表从 1 开始给对象编号，输出无效时省略载荷。
+
+| 对象 | 上升沿 | 边界动作 | 步末输出 |
+| --- | --- | --- | --- |
+| 1 | 1 | 复位清空槽位 | `up_ready` 为 `0`，`down_valid` 为 `0` |
+| 2 | 2 | 空槽接收 `250 + 9` | `up_ready` 为 `0`，`down_valid` 为 `1`，`down_payload` 为 `259` |
+| 3 | 3 | 输入 `7` 等待，输出保持 `259` | `up_ready` 为 `0`，`down_valid` 为 `1`，`down_payload` 为 `259` |
+| 4 | 无 | 解除背压，尚无传输 | `up_ready` 为 `1`，`down_valid` 为 `1`，`down_payload` 为 `259` |
+| 5 | 4 | 交付 `259`，接收 `7 + 3` | `up_ready` 为 `1`，`down_valid` 为 `1`，`down_payload` 为 `10` |
+| 6 | 5 | 交付 `10`，接收 `255 + 255` | `up_ready` 为 `1`，`down_valid` 为 `1`，`down_payload` 为 `510` |
+| 7 | 6 | 交付 `510`，没有新输入 | `up_ready` 为 `1`，`down_valid` 为 `0` |
+| 8 | 7 | 下游未就绪，存入 `21` | `up_ready` 为 `0`，`down_valid` 为 `1`，`down_payload` 为 `21` |
+| 9 | 8 | 复位丢弃受阻的结果 `21` | `up_ready` 为 `0`，`down_valid` 为 `0` |
+| 10 | 9 | 确认 `21` 没有重新出现 | `up_ready` 为 `1`，`down_valid` 为 `0` |
+
+打开 `offset_test.vcd`，对照第 2 个上升沿前后的 `up.ready`。边沿前槽位为空，即使 `down_ready=0`，输入侧仍然就绪。加法器在这个边沿接收了数据。**边沿后的低电平表示槽位已经装满。** 第 4 个对象用 `"clocks":[]` 单独检查反向链路，内部状态保持不变。拉高 `down_ready` 会使 `up_ready` 也升高，输出仍为 `259`。
+
+第 4 个上升沿交付 `259`。输入在停顿期间保持 `7`，但偏移量从 `1` 变成了 `3`，所以新结果为 `10`。第 4、5 个上升沿都同时送出旧结果并接收新输入。整段激励接收了四笔输入（`250`、`7`、`255`、`19`），其中三笔交付了结果（`259`、`10`、`510`），还有一笔（`21`）在复位时丢弃。即使同一个值连续显示多步，也只按握手次数计数。
+
+## 注入协议与算术故障
+
+每次只在副本上改动一处。复现故障时省略 `--vcd offset_test.vcd`，保留正常波形以便对照。
+
+将 `beats_test.json` 复制为 `bad_beats_test.json`，在第 4 个对象的 `drive` 中加入 `"up_payload":8`。用 `--stimulus bad_beats_test.json` 重跑 `sylc sim`。这个对象没有时钟脉冲，因此断言会在**下一个**上升沿，即第 4 拍，才采样到这次变化。输入端的 `StreamStable` 断言报告 `E_SIM`，消息为 `Stream payload changed during stall (0x07 -> 0x08, ready=1)`。此时接收端准备接收的是第 3 拍没能接走的数据，发送端仍须保持 `7` 直到第 4 拍采样。
+
+在同一个对象中把 `"up_payload":8` 换成 `"up_valid":0`，再次仿真。提前撤回受阻的输入也会在第 4 拍触发 `E_SIM`，报告 `Stream valid dropped during stall`。
+
+切回正常的 `beats_test.json`，把 `offset_test.syl` 中的 `mapped_payload` 表达式换成 `zero<UInt<9>>()`，再运行仿真。首先失败的是 `expect` 核对。诊断里的 `step 1` 从零开始计数，对应第 2 个 JSON 对象，期望值为 `259`，实际为 `0`。错误的常量也可以始终稳定，因此要同时检查协议与计算结果。
+
+恢复原表达式后，试着改为 `up.payload + offset`，执行 `sylc check offset_test.syl`。加法结果类型为 `UInt<8>`，触发 `E_MIDDLE_TYPE_MISMATCH`，因为槽位需要 `UInt<9>`。恢复两个 `zext<9>` 调用，再删除 `slot.ready := down.ready` 并运行同一条检查命令。此时没有接收端驱动 `slot.ready`，观察器无法读取它。恢复原来的反向连接即可。
+
+## 测量资源，权衡延迟与吞吐率
+
+恢复 `offset_test.syl`。若已安装 Yosys，可运行通用综合，将结果写入新目录。
+
+```bash
+sylc synth offset_test.syl --top AddOffset --target generic --out-dir area_test
+```
+
+在 Yosys `0.66` 的通用四输入 LUT 映射下，报告显示 `10` 个触发器和 `21` 个 LUT。九位用于保存结果，一位保存有效标志。若要比较这次综合中观察器的成本，请在副本里仅删除两行 `place StreamContract`，对副本执行同一条命令，输出改用 `--out-dir bare_area_test`。去掉观察器后的结果仍为 `10` 个触发器和 `21` 个 LUT，这次综合优化掉了监测状态。换用其他器件或综合设置时，资源数可能变化。
+
+正向加一级寄存器可存放一笔结果，最小延迟为一拍。上游连续供数且下游持续就绪时，每个上升沿都能传输一笔。背压会延长等待时间。第 4 个对象也说明，正向寄存器没有切断反向的组合 `ready` 路径。多级串联可能拉长这条路径，选择时钟频率前还要在目标器件上检查布局布线后的时序。
+
+需要显式控制时，可用带 `Stage` 端口的 `std.pipeline.RegisteredStageMap`。`stall` 阻止接收新输入，已有输出仍可交付或取消。即使 `ready` 为低，下游的 `cancel` 也能丢弃当前输出，且只影响这一笔。若允许接收新输入，同一边沿就能补入下一笔。复位或 `flush` 会屏蔽两侧握手并清空槽位。普通 `Stream` 版本没有这些停顿、取消或清空端口。
+
+## 用旁路观察器定位写地址停顿问题
+
+把同一条保持规则应用到 AXI4-Lite 写地址通道。将下面的模块保存为 `address_test.syl`。
+
+```syl
+use std.axi.AxiLiteTarget
+use std.bus.Axi4Lite
+use std.contract.axi.Axi4LiteContract
+
+cell AddressProbe<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, ctrl: in Axi4Lite<8, 32>.slave,
+) {
+    let bus = place AxiLiteTarget<8, 32, D>(clk: clk, rst: rst, ctrl: ctrl)
+    bus.req_ready := 0
+    bus.rsp_valid := 0
+    bus.rdata := 0
+    bus.err := 0
+    place Axi4LiteContract<8, 32, 1, D>(clk: clk, rst: rst, bus: ctrl)
+}
+```
+
+将对应激励保存为 `address_test.json`。
+
+```json
+[
+  {"drive":{"rst":1,"ctrl_awaddr":0,"ctrl_awprot":0,"ctrl_awvalid":0,
+            "ctrl_wdata":0,"ctrl_wstrb":0,"ctrl_wvalid":0,"ctrl_bready":0,
+            "ctrl_araddr":0,"ctrl_arprot":0,"ctrl_arvalid":0,"ctrl_rready":0},
+   "clocks":["clk"],"expect":{"ctrl_awready":0}},
+  {"drive":{"rst":0,"ctrl_awvalid":1,"ctrl_awaddr":8},
+   "clocks":["clk"],"expect":{"ctrl_awready":0,"ctrl_wready":1}},
+  {"drive":{"ctrl_awaddr":12},"clocks":["clk"],"expect":{"ctrl_awready":0}},
+  {"drive":{"ctrl_awaddr":12},"clocks":["clk"],"expect":{"ctrl_awready":0}}
+]
+```
+
+按文件名对 `address_test.syl` 运行检查与仿真。
+
+```bash
+sylc check address_test.syl
+sylc sim address_test.syl --top AddressProbe --backend cpu-ref --stimulus address_test.json --fail-on-x
+```
+
+桥接单元 `AxiLiteTarget` 为写地址 `AW` 和写数据 `W` 分别提供槽位。这组激励只发送地址，不发送写数据。桥接单元能接收首个地址，此后地址槽一直被占用。这里特意将 `SimpleBus` 返回引脚接低，无需真正的外设就能测试受阻的地址通道。该接法无法完成写事务。
+
+仿真应报告 `AddressProbe cycles=4`。第 1 个对象完成复位，第 2 个对象传输地址 `8`，步末看到 `ctrl_awready=0` 和 `ctrl_wready=1`。第 3 个对象提出地址 `12` 并停顿，第 4 个对象继续保持 `12`。整段激励只有一笔地址被接收。
+
+`Axi4LiteContract` 通过只读视图观察已连接的 `ctrl` 接口上的双向信号，默认同时检查主从两侧。第三个参数将 `COUNT_W` 设为 `1`，表示监测器对 `AW`、`W` 和 `AR` 三个通道各能跟踪一笔已接收、尚未完成的请求。停顿中的请求不会新增计数。这是监测器的容量限制，协议本身可以允许更多未完成请求。
+
+将 `address_test.json` 复制为 `bad_address_test.json`，只把最后一个 `12` 改为 `16`。用 `--stimulus bad_address_test.json` 重跑仿真。在第 4 拍，`Axi4LiteMasterRules` 触发 `E_SIM`，报告 `AXI4-Lite AWADDR changed during stall`。主端驱动 `AWADDR`，必须保持 `12` 直到接收边沿。等待接收本身是合法的。该契约检查可观察的协议安全规则，没有要求响应必须在某个期限内到达。
+
+## 在链路中串接检查器
+
+把另一种接法保存为 `checked_test.syl`。现在桥接单元连接的是返回的端点 `link`。
+
+```syl
+use std.axi.AxiLiteTarget
+use std.bus.Axi4Lite
+use std.contract.axi.CheckedAxi4Lite
+
+cell AddressProbe<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, ctrl: in Axi4Lite<8, 32>.slave,
+) {
+    let link = place CheckedAxi4Lite<8, 32, 1, D>(clk: clk, rst: rst, up: ctrl)
+    let bus = place AxiLiteTarget<8, 32, D>(clk: clk, rst: rst, ctrl: link)
+    bus.req_ready := 0
+    bus.rsp_valid := 0
+    bus.rdata := 0
+    bus.err := 0
+}
+```
+
+对这个文件执行检查，再回放原来的地址激励。
+
+```bash
+sylc check checked_test.syl
+sylc sim checked_test.syl --top AddressProbe --backend cpu-ref --stimulus address_test.json --fail-on-x
+```
+
+`CheckedAxi4Lite` 按各自方向透传全部 19 个字段，不缓冲数据。适配器内部由 `Axi4LiteContract` 观察该连接。正常激励仍以 `cycles=4` 通过。再用 `--stimulus bad_address_test.json` 运行仿真，第 4 拍仍会触发同一条 `Axi4LiteMasterRules` 违规。
+
+比较两次失败的实例路径。旁路观察时前缀为 `AddressProbe.Axi4LiteContract_0`。串接带名称的适配器后，路径多了一层，前缀变成 `AddressProbe.link.Axi4LiteContract_0`。先找到触发的规则，再根据实例路径和时钟边沿，定位具体端口和负责保持信号稳定的驱动方。
+
+## 选择接法并排查故障
+
+保留现有接线时，可旁接 `StreamContract` 或 `Axi4LiteContract`。若希望连接两个端点时就带上检查，可以串接 `CheckedAxi4Lite`。两种接法都不会缓存待传输的事务，也不会强制接收方继续接收。关于多级数据通路与完整标准库表，请参阅[流与握手](/zh/docs/how-to/stream)、[流水线](/zh/docs/how-to/pipeline)与[标准库参考](/zh/docs/reference/standard-library)。
+
+| 现象 | 本例的检查方法 |
+| --- | --- |
+| `Stream payload changed during stall` 或 `Stream valid dropped during stall` | 回看前一个上升沿受阻的输入。保持 `valid` 为高、`payload` 稳定直到接收。 |
+| `AXI4-Lite AWADDR changed during stall` | 保持 `AWADDR` 不变直到地址握手完成。 |
+| 功能核对 `expect` 最先失败 | 检查 `mapped_payload` 的结果，并确认期望值对应步末稳定输出。 |
+| 求和时出现 `E_MIDDLE_TYPE_MISMATCH` | 恢复两处 `zext<9>` 调用。 |
+| 观察器无法读取 `slot.ready` | 恢复 `slot.ready := down.ready`。 |
+| 顶层模块 `AddressProbe` 有歧义 | 两个文件放在同一目录可以通过检查。仿真或生成 RTL 时指定单个文件，或按歧义诊断列出的完整路径设置 `--top`。路径前缀取决于源码根目录。 |

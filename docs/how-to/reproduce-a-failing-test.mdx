@@ -1,0 +1,245 @@
+---
+title: Reproduce a failing test from a saved case
+description: Share a concrete Syl failure, verify its first failing edge, compare a repair and preserve the selected ROM image.
+---
+
+# Reproduce a failing test from a saved case
+
+A teammate runs your four recorded clock pulses and sees a passing simulation. You see an assertion failure on the fourth pulse. Both results can be right if one of you selected the default hardware parameters. In this lab you will capture the binding with the failure, reproduce it from two files and test a repair. A second lab adds a ROM image to the handoff.
+
+Use `sylc` from preview revision `3785867` on `PATH`, Bash, Python 3 and `cmp`. Start each lab in its own empty directory outside an existing Syl project. Run the commands individually in an interactive shell with `errexit` disabled. Several commands deliberately exit `1`. Check the exit code immediately with `echo $?` if needed.
+
+## Prepare a failing design and bind an instance
+
+Work in the sender directory. Save this design as `backpressure_test.syl`. Keep both initial comment lines so the assertion stays on line `26`. Preserve the original bytes when sharing the source.
+
+```syl
+// INJECT deliberately advances the payload while the sink is stalled.
+// The corresponding plan enables the fault to demonstrate replay reduction.
+cell BackpressureProbe<INJECT: bool = false, D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    active: in Bit, ready: in Bit, valid: out Bit, payload: out UInt<8>,
+) {
+    reg data: UInt<8> reset(rst, 0)
+    reg previous: UInt<8> reset(rst, 0)
+    reg stalled: Bit reset(rst, 0)
+
+    signal advance: Bit
+    if INJECT {
+        advance := active
+    } else {
+        advance := active and ready
+    }
+    next data := select priority {
+        advance => data + 1,
+        default => data,
+    }
+    next previous := data
+    next stalled := active and not ready
+    valid := active
+    payload := data
+
+    assert(not stalled or (active and (data eq previous)), "payload changed under backpressure")
+}
+```
+
+With `INJECT=false`, the default, `BackpressureProbe` increments the 8-bit `data` counter when `active` and `ready` are both high. With `INJECT=true`, it also increments during a stall. The outputs `valid` and `payload` follow `active` and `data`.
+
+On a rising edge, `stalled` and `previous` still describe the preceding cycle. If that cycle stalled, the assertion requires `active` to stay high and `data` to equal `previous`. It runs before the new register values take effect. Select the faulty top once and reuse that choice for checking, inspection and RTL generation.
+
+```bash
+sylc instance backpressure_test.syl --top BackpressureProbe --param INJECT=true --out selected_test.json
+sylc check backpressure_test.syl --instance selected_test.json
+sylc inspect backpressure_test.syl --instance selected_test.json --json > inspect_test.json
+sylc emit backpressure_test.syl --instance selected_test.json --out bound_test.sv
+```
+
+All four commands exit `0`. Open `selected_test.json`. The `top` field holds the canonical path `backpressure_test.BackpressureProbe` and `module` holds `BackpressureProbe`. The concrete instance has `mode` set to `concrete`, `parameters.INJECT` set to the boolean `true` and an empty `defaulted` list. Here the plan must preserve that explicit choice. The `port_widths.payload` field gives the width `8`, and `inputs` records the source digest. Continue to supply the source file. Use `--instance` alone for selection in the last three commands.
+
+Check that `hierarchy[0].parameters.INJECT` is `true` in `inspect_test.json` and that `bound_test.sv` contains `localparam INJECT = 1'b1`. The static checks and RTL emission have yet to exercise a stall.
+
+## Capture and minimize the failing test case
+
+Save the following as `plan_test.json`. Here the short name `BackpressureProbe` identifies the same top. At this revision, `sylc test --plan` takes `top` and `params` from the plan. Adding `--instance selected_test.json` to the test command produces `E_CLI` and exit `1`, even when the settings agree. Later you will compare the entire instance recorded by the test against the saved selection.
+
+```json
+{
+  "schema_version": 1,
+  "top": "BackpressureProbe",
+  "params": { "INJECT": true },
+  "seed": 7,
+  "clocks": { "clk": { "period": 1 } },
+  "resets": { "rst": { "ticks": 1 } },
+  "steps": [
+    { "drive": { "active": false, "ready": true }, "ticks": 16 },
+    {
+      "drive": { "active": true },
+      "random": { "ready": { "min": 0, "max": 1 } },
+      "ticks": 200
+    }
+  ],
+  "coverage": {
+    "stalled": {
+      "clock": "clk",
+      "when": { "valid": true, "ready": false }
+    }
+  }
+}
+```
+
+The clock pulses once per tick. The plan asserts `rst` for the first tick and releases it before the second pulse. The first `16` ticks include reset and keep `active` low and `ready` high. Next the plan holds `active` high and draws `ready` from `0` and `1` for up to `200` ticks with seed `7`. The coverage bin `stalled` counts samples with `valid` high and `ready` low just before the rising edge.
+
+Capture both a case and a separate stimulus array. The report goes to the redirected standard output.
+
+```bash
+sylc test backpressure_test.syl --plan plan_test.json --case-out case_test.json --replay steps_test.json --minimize --json > report_test.json
+```
+
+Expect exit `1` and `E_TEST_ASSERT` on standard error at line `26`, column `5`, with the message `payload changed under backpressure`. Check for that diagnostic before interpreting the files. A failure to parse the plan would also give a nonzero exit code.
+
+Open `report_test.json`. The `FAIL` result shows `ticks=19` and `cycles=18`. The run reached zero-based `failure.tick=18`, attempted `failure.cycle=19` in the `rising` phase and stopped before the register update. The first `18` cycles completed. The bounded `--minimize` search kept the same first failing assertion in `4` steps instead of `19`. It does not establish that this is the shortest possible sequence.
+
+## Check which hardware the steps exercise
+
+From the sender directory, run this Python 3 comparison as a single shell command. If an assertion in this script fails, check that all the files came from the same design and plan run.
+
+```bash
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+
+def read(name):
+    return json.loads(Path(name).read_text())
+
+selected = read("selected_test.json")
+case = read("case_test.json")
+report = read("report_test.json")
+assert case["instance"] == selected
+assert case["stimulus"] == read("steps_test.json")
+assert case["seed"] == 7
+assert case["expected"]["cycle"] == report["failure"]["cycle"] == 19
+assert case["replay_cycle"] == report["replay"]["cycle"] == 4
+print(case["kind"], case["expected"]["path"], case["expected"]["phase"])
+PYTHON
+```
+
+The script exits `0` and prints `assertion BackpressureProbe.assert[0] rising`. Keep the four records distinct.
+
+- `selected_test.json` gives you a concrete instance against which to check the test.
+- `report_test.json` describes the original run and the reduction.
+- `steps_test.json` gives the simulator the reduced input sequence. The array carries no parameter selection.
+- `case_test.json` contains the instance, reduced steps, seed, original failure, reduced cycle and a digest of the plan in `plan_sha256`. This assertion case omits `plan_json`. Keep the original plan separately for a full rerun.
+
+Read the four entries in `steps_test.json`. The first pulse resets the registers. The second releases reset. The last two have `active=1` and `ready=0`. On the third edge, faulty `data` increments while `previous` stays `0`. The fourth attempted edge compares `data=1` with `previous=0` and fails. Try the same steps with two choices of hardware.
+
+```bash
+sylc sim backpressure_test.syl --top BackpressureProbe --stimulus steps_test.json
+sylc sim backpressure_test.syl --instance selected_test.json --stimulus steps_test.json
+```
+
+The first command takes the default `INJECT=false` and exits `0` after four cycles with `payload=00000000`. The second uses the saved `INJECT=true` instance and exits `1` with `E_SIM` on cycle `4`, line `26`, column `5`. Its assertion path starts with the canonical top `backpressure_test.BackpressureProbe`. The parameter choice alone accounts for the difference.
+
+## Hand off and replay in a clean receiver directory
+
+Model handoff in a fresh `receiver` subdirectory containing only `backpressure_test.syl` and `case_test.json`. Run the block from the sender directory, keeping replay inside the subshell so you remain in the sender directory afterward.
+
+```bash
+mkdir receiver
+cp backpressure_test.syl case_test.json receiver/
+(cd receiver && sylc replay backpressure_test.syl --case case_test.json --stimulus-out returned_test.json --json > replay_test.json)
+cmp steps_test.json receiver/returned_test.json
+cat receiver/replay_test.json
+```
+
+Expect `sylc replay` to exit `0` with `status` set to `reproduced`. The saved case supplies the binding. Replay checks the input identities and compares the first failure it actually observes with the expected path, location, message, phase and reduced cycle. A silent `cmp` with exit `0` independently confirms that the two files of steps are identical.
+
+In `receiver/replay_test.json`, `original_cycle=19` identifies the original failure and `replay_cycle=4` gives the reduced target. Check the actual result under `observed`. Its zero-based `step` is `3`, `cycle` is `4`, `phase` is `rising` and `path` is `BackpressureProbe.assert[0]`. The `location` object points to line `26`, column `5`.
+
+On `replay --case`, an explicit `--param` checks a recorded value. In the sender directory run `sylc replay backpressure_test.syl --case case_test.json --param INJECT=false --json`. Expect `input_mismatch`, `E_REPLAY_MISMATCH` and exit `1`. The case already selects an instance, so `--instance` is incompatible with `--case`.
+
+## Test source edits and replay boundaries
+
+Edit only `receiver/backpressure_test.syl` and leave the sender original untouched. In the `if INJECT` branch, replace the entire line `advance := active` with `advance := active and ready`, preserving indentation. Run these two commands individually from the sender directory.
+
+```bash
+(cd receiver && sylc replay backpressure_test.syl --case case_test.json --json)
+(cd receiver && sylc replay backpressure_test.syl --case case_test.json --compare-source --json)
+```
+
+Strict replay reports `input_mismatch` because the source digest changed. It stops before simulating the edited design. The second command permits a source comparison and reports `passed` for these four steps. Both exit `1` because the recorded failure was absent or could not be checked. Only `reproduced` counts as a successful replay.
+
+While the repair is in place, run `sylc test receiver/backpressure_test.syl --plan plan_test.json --json` in the sender directory. Expect `PASS` and exit `0` after all `216` ticks. This exercises the rest of the seeded schedule.
+
+To see `different_failure`, run `cp backpressure_test.syl receiver/backpressure_test.syl` to restore the source. Change only the receiver's assertion message to `payload moved under backpressure`. Repeat the second command above. It exits `1` because the message changed, even though the edge and assertion path agree. If an edit leaves the same failure intact, comparison still reports `input_mismatch` for the changed source.
+
+## Decide when to rerun the plan
+
+A passing case has no expected failure to reproduce. In a `plan_only` case, a check such as a missing scoreboard transaction needs the original observer. Replay reports `unreplayable`. Save the decoded `plan_json` string as a file and run `sylc test` with `--plan`, the recorded `--seed` and the same project and resource options. Playing the steps alone skips the missing-transaction check.
+
+If you pass `steps_test.json` to `--case`, expect `invalid`, `E_REPLAY_INPUT` and exit `1`. Use `sim --stimulus` for an array. Recover the original case file if its checksum fails.
+
+## Capture a failing case that loads a ROM image
+
+Start a second lab in a new, separate empty directory outside any Syl project. Save `rom_test.syl` below.
+
+```syl
+cell Rom(clk: in Clock) -> q: UInt<8> {
+    @mem_init_file("fw_test.hex")
+    mem words: [2] UInt<8>
+    q := mem_read_comb(words, 0)
+}
+```
+
+Save `rom_plan_test.json` next. The ROM reads address `0`. After one pulse, the plan expects `q` to equal `0`. The replacement image will deliberately violate this expectation.
+
+```json
+{
+  "schema_version": 1,
+  "top": "Rom",
+  "clocks": { "clk": { "period": 1 } },
+  "steps": [{ "expect": { "q": 0 } }]
+}
+```
+
+Create two hex files. In `--resource fw_test.hex=images/main_test.hex`, the left side is the exact name in the declaration and the right side is relative to the working directory. A project can instead define `path` under `[resources."fw_test.hex"]` relative to its manifest. An explicit replacement must still satisfy any SHA-256 pin set there. This lab needs no manifest.
+
+```bash
+mkdir images
+printf '00\n00\n' > fw_test.hex
+printf '5a\n01\n' > images/main_test.hex
+sylc instance rom_test.syl --top Rom --resource fw_test.hex=images/main_test.hex --out rom_binding_test.json
+sylc sim rom_test.syl --instance rom_binding_test.json --resource fw_test.hex=images/main_test.hex --cycles 1
+```
+
+Both `sylc` commands exit `0`. In `rom_binding_test.json`, `resources[0]` records `declared=fw_test.hex`, `source=override`, `path=images/main_test.hex` and the file's `sha256` digest. The output `q=01011010` equals hexadecimal `5a`.
+
+Try the simulation again without `--resource fw_test.hex=images/main_test.hex`. It exits `1` with `E_RESOURCE`. A recorded path describes the input used by the sender. The caller must explicitly select the replacement again. Include the override when capturing this test.
+
+```bash
+sylc test rom_test.syl --plan rom_plan_test.json --resource fw_test.hex=images/main_test.hex --case-out rom_case_test.json --json > rom_report_test.json
+```
+
+Expect `E_TEST_EXPECT` and exit `1`. Check `rom_report_test.json` for the mismatch on `Rom.q` after the pulse at cycle `1`. The expected value is `00000000` and the observed value is `01011010`.
+
+## Replay with resource overrides and check image digests
+
+Share `rom_test.syl`, `rom_case_test.json` and `images/main_test.hex` with the same relative layout. For this comparison, stay in the ROM lab directory and leave `fw_test.hex` in place. Run each command separately.
+
+```bash
+sylc replay rom_test.syl --case rom_case_test.json --json
+sylc replay rom_test.syl --case rom_case_test.json --resource fw_test.hex=images/main_test.hex --json
+```
+
+The first command omits `--resource`. It exits `1` with `input_mismatch` and `E_REPLAY_MISMATCH` pointing to the declaration on line `2`. Having a file named `fw_test.hex` nearby cannot satisfy the saved override. The second command exits `0` with `status` set to `reproduced`, `kind` set to `mismatch`, `observed.phase` set to `post` and `observed.cycle` equal to `1`.
+
+For a negative control, edit only the second line of `images/main_test.hex` from `01` to `02`. Even though `Rom` reads only word `0`, the second replay now fails with `input_mismatch` and exit `1` because the recorded file digest changed. Restore the exact bytes with `printf '5a\n01\n' > images/main_test.hex`, then retry the second replay to get `reproduced` and exit `0`.
+
+The case also records a digest of the loaded memory contents. An unconfigured image declaration can lack a raw file hash. In either situation, the recipient still needs the image bytes and the design source.
+
+## Handoff checklist
+
+- Share the original source and case. Keep the full plan for testing repairs.
+- Check that the recipient has the same `sylc` revision on `PATH`.
+- For a concrete failure, establish the baseline with `reproduced` before comparing a change.
+- Supply the required images in the recorded layout and repeat each explicit `--resource` choice.
+- Rerun the full plan after a fix to cover the checks and steps beyond the reduced case. See [Test plans](/docs/how-to/test-plans) and [CLI Reference](/docs/reference/cli) for plan syntax and flag details.

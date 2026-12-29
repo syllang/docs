@@ -1,0 +1,244 @@
+---
+title: Carry a signed DMA pixel bias from firmware to a Syl register bank
+description: Generate signed field helpers, check all byte values in C and Rust, and simulate byte writes and signed port values in Syl.
+---
+
+# Carry a signed DMA pixel bias from firmware to a Syl register bank
+
+To program a pixel bias of `-128`, what should you write to the DMA control register? The 8-bit two's complement value is `0x80`. If `bias` occupies bits `15:8`, its contribution to the 32-bit word is `0x00008000`. Writing `0x80` directly places the set bit in the low byte used for gain.
+
+Generate both sides of this interface from one map. Use the table to trace four values through C, Rust and Syl. The third column shows only the positioned field. The last column shows the bits a wider signed datapath should receive.
+
+| Signed bias | Raw port byte | Field in a 32-bit word | Sign extension to 16 bits |
+| --- | --- | --- | --- |
+| `-128` | `0x80` | `0x00008000` | `0xff80` |
+| `-1` | `0xff` | `0x0000ff00` | `0xffff` |
+| `0` | `0x00` | `0x00000000` | `0x0000` |
+| `127` | `0x7f` | `0x00007f00` | `0x007f` |
+
+## Prerequisites and workspace
+
+Create a fresh empty directory and run every command in this lab from it. Put the preview `sylc` at revision `3785867` on `PATH` and make sure it can find its matching standard library, including `std.bus.SimpleBus`. You also need a POSIX shell, a C11 compiler available as `cc`, and `rustc` with Rust 2024 edition support. The lab runs without a Git checkout or a board. An empty folder keeps stale generated files from hiding build or import mistakes.
+
+## Define the register map
+
+Save the specification below as `registers.toml`. It defines `PixelCsr`, a small register bank with `command`, `status`, and `transform`. Syl's full DMA example in `examples/dma/registers.toml` uses `DmaCsr` and resets `bias` to `0`. This lab sets the reset value to `-1` so the sign bit is visible as soon as the circuit resets.
+
+Both maps share the `transform` layout at byte offset `0x14` (`20`). Bits `7:0` hold `gain`, where `128` represents unity in unsigned `Q1.7`. Bits `15:8` hold signed `bias`, and bit `16` stores `irq_enable`. The example exposes the control signals. It has no transfer engine, pixel arithmetic or interrupt generator.
+
+```toml
+schema_version = 1
+name = "PixelCsr"
+address_width = 8
+data_width = 32
+
+[[registers]]
+name = "command"
+offset = 0x00
+fields = [
+    { name = "start", lsb = 0, width = 1, access = "pulse" },
+]
+
+[[registers]]
+name = "status"
+offset = 0x04
+fields = [
+    { name = "busy", lsb = 0, width = 1, access = "ro" },
+    { name = "done", lsb = 1, width = 1, access = "w1c", reset = 0 },
+]
+
+[[registers]]
+name = "transform"
+offset = 0x14
+fields = [
+    { name = "gain", lsb = 0, width = 8, access = "rw", reset = 128 },
+    { name = "bias", lsb = 8, width = 8, access = "rw", signed = true, reset = -1 },
+    { name = "irq_enable", lsb = 16, width = 1, access = "rw", reset = 0 },
+]
+```
+
+## Generate the files and check signed resets
+
+Validate `registers.toml`, generate the register bank and its wiring template, then type-check the template.
+
+```bash
+sylc csr registers.toml --check
+sylc csr registers.toml --out-dir generated --wiring
+sylc check --package-root generated generated/PixelCsrWiring.syl
+```
+
+`--check` validates the map without writing files. `--out-dir generated` produces `PixelCsr.syl`, `PixelCsr.h`, `PixelCsr.rs`, and `PixelCsr.md`. Adding `--wiring` emits `PixelCsrWiring.syl` and leaves the contents of the original four files unchanged. `--wiring` requires `--out-dir`. Combining `--check` with `--wiring` fails with exit code `2`. The last command makes `generated` a package root so the compiler can resolve the template's import of the flat cell.
+
+Open `generated/PixelCsr.md` and locate `transform`. Its stored reset word is `0x0000ff80`. The `bias` mask is `0x0000ff00` and its reset value is `0xff` (`-1`). The low byte `0x80` comes from `gain`.
+
+With `signed = true`, an integer reset must fit the signed field. For this byte the range is `-128` through `127`. Try these edits to `registers.toml` one at a time, restoring the original line between trials. After each edit run `sylc csr registers.toml --check`.
+
+- Set the `bias` reset to `255` or unquoted `0xff`. Both spellings are integers with value `255`. The command exits `1` with `E_CSR_RESET`.
+- Set `reset = "0xff"`. Quoting the hex string supplies the raw field bits. Validation succeeds, and regeneration produces the same files as `-1`.
+- Remove `signed = true,` and keep `reset = -1`. Fields default to unsigned, so the check fails with `E_CSR_RESET`.
+
+Run `sylc explain E_CSR_RESET` for the rule. Stored `rw` and `w1c` fields require `reset`. Live `ro` inputs and `pulse` outputs omit it. Restore the original map. Repeat the three commands above to keep all five files in sync after any change.
+
+## Verify C and Rust encoding across all byte values
+
+Test both sets of generated helpers over all `256` byte values. In C, `syl_pixelcsr_transform_bias_encode` takes `int8_t` and returns a `uint32_t` with the field in position and all other bits clear. Pass the entire `uint32_t` register to `syl_pixelcsr_transform_bias_decode` to recover an `int8_t`. Rust declares the matching helpers as `const fn` and uses `i8` and `u32`.
+
+Save the C harness as `bias_test.c`.
+
+```c
+#include <assert.h>
+#include "PixelCsr.h"
+
+int main(void) {
+    uint32_t word = SYL_PIXELCSR_TRANSFORM_RESET | SYL_PIXELCSR_TRANSFORM_IRQ_ENABLE_MASK;
+    assert(syl_pixelcsr_transform_bias_decode(word) == -1);
+    for (int v = -128; v <= 127; ++v) {
+        uint32_t field = syl_pixelcsr_transform_bias_encode((int8_t)v);
+        assert(field == (((uint32_t)v & 255u) << 8));
+        word = (word & ~SYL_PIXELCSR_TRANSFORM_BIAS_MASK) | field;
+        assert((word & ~SYL_PIXELCSR_TRANSFORM_BIAS_MASK) == 0x10080u);
+        assert(syl_pixelcsr_transform_bias_decode(word) == v);
+    }
+    return 0;
+}
+```
+
+Save the Rust harness as `bias_test.rs`.
+
+```rust
+include!("generated/PixelCsr.rs");
+
+fn main() {
+    let mut word = SYL_PIXELCSR_TRANSFORM_RESET | SYL_PIXELCSR_TRANSFORM_IRQ_ENABLE_MASK;
+    assert_eq!(syl_pixelcsr_transform_bias_decode(word), -1);
+    for v in i8::MIN..=i8::MAX {
+        let field = syl_pixelcsr_transform_bias_encode(v);
+        assert_eq!(field, u32::from(v.to_ne_bytes()[0]) << 8);
+        word = (word & !SYL_PIXELCSR_TRANSFORM_BIAS_MASK) | field;
+        assert_eq!(word & !SYL_PIXELCSR_TRANSFORM_BIAS_MASK, 0x10080);
+        assert_eq!(syl_pixelcsr_transform_bias_decode(word), v);
+    }
+}
+```
+
+Compile and execute both harnesses from your working directory.
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror -Igenerated bias_test.c -o bias_c
+./bias_c
+rustc --edition=2024 -Dwarnings bias_test.rs -o bias_rs
+./bias_rs
+```
+
+Both programs exit `0` silently with assertions enabled. Each takes `SYL_PIXELCSR_TRANSFORM_RESET`, sets bit `16` with `SYL_PIXELCSR_TRANSFORM_IRQ_ENABLE_MASK`, and verifies that the initial bias still decodes to `-1`. The loops cover `-128` through `127`. Each compares the encoder's result with a byte shifted left by eight bits. Checking the positioned value separately catches a layout error even if a decoder makes the matching mistake.
+
+To replace the bias, clear the old bits with the complement of `SYL_PIXELCSR_TRANSFORM_BIAS_MASK`, then OR in the encoded field. Skipping the clear leaves the old `0xff` bits set. Shifting the encoder output again moves the field out of its lane. Every iteration checks that the bits outside the field remain `0x10080`, with `gain` at `128` and `irq_enable` at `1`.
+
+These tests manipulate local words. They perform no MMIO. Check the range of a wider input before narrowing it to eight bits. The encoder only sees the narrowed value. Use a read-modify-write operation only when the register permits it. Writing a `status` snapshot back can clear a pending `done` flag because that field uses write-one-to-clear (`w1c`) semantics.
+
+## Connect the generated Syl wiring
+
+Save the wrapper below as `top.syl`. If you instantiate the flat `PixelCsr` cell, its `rw_transform_bias` output stays `UInt<8>`. Call `syl_pixelcsr_transform_bias_decode` on that byte when you need an `SInt<8>`. Here `PixelCsrWiring` already calls the decoder and exposes `rw_transform_bias` in `PixelCsrOutputs` as `SInt<8>`. Use it directly. Decoding that member again gives `E_MIDDLE_TYPE_MISMATCH` because the decoder expects `UInt<8>`.
+
+The reverse Syl helper `syl_pixelcsr_transform_bias_encode` supplies the unshifted `UInt<8>` byte on `raw`. Only the software helpers position or extract the field in a 32-bit word. For the wider output, `sext<16>(bias)` copies the sign bit into the upper byte. Then `as_uint` exposes the result on `extended` as `UInt<16>`.
+
+The template groups the hardware connections by direction. `PixelCsrInputs` carries live `busy` to `ro_status_busy` and the one-bit hardware set mask `done_set` to `set_status_done`. `PixelCsrOutputs` carries the stored controls, the sticky `w1c_status_done` flag and the `pulse_command_start` command. The template passes the clock, reset and `SimpleBus<8, 32>.slave` interface through to the flat cell. It adds no storage or command scheduling.
+
+```syl
+use std.bus.SimpleBus
+use PixelCsr.syl_pixelcsr_transform_bias_encode
+use PixelCsrWiring.PixelCsrInputs
+use PixelCsrWiring.PixelCsrOutputs
+use PixelCsrWiring.PixelCsrWiring
+
+cell Top<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    bus: in SimpleBus<8, 32>.slave,
+    busy: in Bit, done_set: in Bit,
+    start: out Bit, done: out Bit, enabled: out Bit,
+    gain: out UInt<8>, raw: out UInt<8>, extended: out UInt<16>,
+) {
+    signal pins: PixelCsrInputs := PixelCsrInputs {
+        ro_status_busy: busy, set_status_done: done_set,
+    }
+    signal regs: PixelCsrOutputs
+    place PixelCsrWiring<D>(
+        clk: clk, rst: rst, bus: bus,
+        inputs: pins, outputs: regs,
+    )
+    signal bias: SInt<8> := regs.rw_transform_bias
+    raw := syl_pixelcsr_transform_bias_encode(bias)
+    extended := as_uint(sext<16>(bias))
+    gain := regs.rw_transform_gain
+    enabled := regs.rw_transform_irq_enable
+    start := regs.pulse_command_start
+    done := regs.w1c_status_done
+}
+```
+
+## Simulate eleven clock edges and emit RTL
+
+Save the stimulus below as `steps.json`. The numbers are decimal. Signals omitted from a `drive` object retain their previous values. Each step checks `expect` after one rising edge of `clk`.
+
+```json
+[
+  {"drive":{"rst":1, "bus_req_valid":1, "bus_rsp_ready":1, "bus_addr":20,
+            "bus_write":0, "bus_wdata":0, "bus_wstrb":15, "busy":0, "done_set":0},
+   "clocks":["clk"], "expect":{"bus_req_ready":0, "raw":255, "extended":65535,
+                               "gain":128, "enabled":0, "start":0, "done":0}},
+  {"drive":{"rst":0}, "clocks":["clk"],
+   "expect":{"bus_rsp_valid":1, "bus_err":0, "bus_rdata":65408}},
+  {"drive":{"bus_write":1, "bus_wdata":65664}, "clocks":["clk"],
+   "expect":{"raw":0, "extended":0, "gain":128, "enabled":1}},
+  {"drive":{"bus_wstrb":2, "bus_wdata":32768}, "clocks":["clk"],
+   "expect":{"raw":128, "extended":65408, "gain":128, "enabled":1}},
+  {"drive":{"bus_write":0}, "clocks":["clk"], "expect":{"bus_rdata":98432}},
+  {"drive":{"bus_write":1, "bus_wdata":32512}, "clocks":["clk"],
+   "expect":{"raw":127, "extended":127, "gain":128, "enabled":1}},
+  {"drive":{"bus_addr":4, "bus_wstrb":1, "bus_wdata":2, "done_set":1},
+   "clocks":["clk"], "expect":{"done":1}},
+  {"drive":{"bus_write":0, "busy":1, "done_set":0}, "clocks":["clk"],
+   "expect":{"bus_rdata":3}},
+  {"drive":{"bus_write":1}, "clocks":["clk"], "expect":{"done":0}},
+  {"drive":{"bus_addr":0, "bus_wdata":1}, "clocks":["clk"], "expect":{"start":1}},
+  {"drive":{"bus_write":0}, "clocks":["clk"], "expect":{"start":0, "bus_rdata":0}}
+]
+```
+
+Run type checking, simulation, and RTL emission from the same directory.
+
+```bash
+sylc check --package-root generated top.syl
+sylc sim --package-root generated top.syl --top Top --stimulus steps.json --fail-on-x
+sylc emit --package-root generated top.syl --top Top --out top.sv
+```
+
+Successful simulation prints `Top cycles=11` and final outputs `raw=01111111`, `extended=0000000001111111`, `start=0`, `done=0`, `enabled=1`, and `gain=10000000`. Emission writes `top.sv`.
+
+Use zero-based step numbers to follow the trace. The `SimpleBus` addresses are byte offsets. A rising edge accepts a request when `bus_req_valid` and `bus_req_ready` are high. Keeping `bus_rsp_ready` high lets a registered response retire on the same edge that accepts the next request. A read samples the pre-edge state.
+
+Watch for the number `65408` in two places. At step `1` it is the whole 32-bit reset word `0x0000ff80`. At step `3` it is the 16-bit sign extension `0xff80` of `-128`.
+
+- Steps `0` and `1` test reset and readback. High `rst` holds `bus_req_ready` at `0`. The raw bias resets to `255`, its extended value to `65535`, and `gain` to `128`. Releasing reset allows the read at address `20` to complete.
+- Step `2` writes the full word `65664` (`0x00010080`). The strobe is still `15`, so all four lanes are selected. The write sets `bias` to `0`, raises `enabled` and keeps `gain` at `128`.
+- Steps `3` and `4` write `32768` (`0x8000`) and read the result. A `bus_wstrb` value of `2` selects just bits `15:8`. The new bias is `-128`, and the register reads `98432` (`0x00018080`). Its neighboring controls survived the write.
+- Step `5` writes `32512` (`0x7f00`) with the same strobe, loading `127` into `bias`.
+- Steps `6` through `8` exercise the status register at address `4`. Writing `2` with strobe `1` tries to clear `done`. The hardware set on that same edge takes priority, so `done` goes high. With `busy` also high, the next read returns `3`. Repeating the write with `done_set` low clears `done`.
+- Steps `9` and `10` write `1` to address `0` and then read it. The write asserts `start` for one cycle. The read returns `0` and `start` is low again.
+
+## Diagnose a missing bias write
+
+Try two separate changes to step `3`, the fourth edge in `steps.json`. For each experiment run `sylc sim --package-root generated top.syl --top Top --stimulus steps.json --fail-on-x`. Restore the original stimulus between trials.
+
+- Change only `bus_wstrb` from `2` to `1`. This selects the low byte of `32768`, which is zero. The write overwrites `gain` with `0` and leaves `bias` at `0`.
+- Keep `bus_wstrb` at `2` and change only `bus_wdata` from `32768` to `128`. The correct byte is selected, but it contains zero because the value was never shifted. The `bias` field stays at `0` and `gain` stays at `128`.
+
+Both runs exit `1` with `E_SIM` at step `3`. Check `gain` to distinguish the two faults. To see all outputs at that edge, temporarily keep only the first four steps in the JSON array (remove the trailing comma) and set the fourth step's expected `raw` and `extended` to `0` and its expected `gain` to the value predicted above. After the experiment, restore the complete original `steps.json` and rerun the simulation. It should exit `0`.
+
+If the compiler fails before simulation, try `sylc check top.syl`. In this directory layout it reports `E_IMPORT_RESOLVE` because the generated files live in a subdirectory. Check for `generated/PixelCsrWiring.syl`, regenerate it with `--wiring` if missing, and include `--package-root generated` in the `check`, `sim` and `emit` commands.
+
+## Apply the same layout to the full DMA
+
+The full example uses the same field layout with a different prefix. In `examples/dma/driver.rs`, `syl_dmacsr_transform_bias_encode` positions the bias in the register word. In `examples/dma/axi_dma.syl`, `syl_dmacsr_transform_bias_decode` converts the flat port byte to a signed descriptor field.
+
+The host tests cover every bias byte. The Syl simulation checks four representative values and selected bus interactions, including hardware set priority over a software clear. The emit command produces `top.sv`. Executing that SystemVerilog or validating an entire DMA transfer requires separate tests. See [Register maps](/docs/how-to/register-maps) and [AXI DMA with Channel Stalls](/docs/how-to/axi-dma) for the baseline generator workflow and full dual-plane DMA design.

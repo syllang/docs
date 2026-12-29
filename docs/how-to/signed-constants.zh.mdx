@@ -1,0 +1,209 @@
+---
+title: 计算校准中点时如何选择有符号常量的位宽
+description: 计算两个 64 位有符号码的平均值时避免溢出，并逐位核对原生仿真与生成的 SystemVerilog 的输出。
+---
+
+# 计算校准中点时如何选择有符号常量的位宽
+
+假设要往校准寄存器中写入两个 64 位有符号码的中点。两个码值采用相同的刻度，而且都是负数。中点本身能用 64 位表示，但如果只用 64 位做加法，算出的中点却可能是正数。
+
+本实验给两数之和多留一位，再考虑中点落在两个码值之间时该如何舍入。我们还会保留原来会溢出的算法作为对照。把完整的和与三种中点计算结果放在一起，就能区分符号出错和舍入造成的一个码值之差。
+
+## 准备两个示例
+
+请确保能从 `PATH` 调用预览版本 `3785867` 对应的 `sylc`，并能用 `python3` 运行 Python 3.8 或更高版本。最后一项 SystemVerilog 验证可选，需要 Icarus Verilog 提供的 `iverilog` 和 `vvp`。
+
+准备两个空目录。第一个用于检查常量的取值范围，第二个用于保存中点设计和独立的整数参考脚本。两个校准码都是常量，设计无需输入端口、时钟、复位或激励文件。两个示例都不需要创建包或导入库。
+
+## 复现并修复常量越界错误
+
+在第一个目录中，将下面这份有意保留错误的设计保存为 `bounds.syl`。
+
+```syl
+const SUM: SInt<64> = -(1 << 63) - 3
+
+cell CheckSum() -> total: SInt<65> {
+    total := sext<65>(SUM)
+}
+```
+
+在该目录中分别运行这两条命令。
+
+```bash
+sylc check bounds.syl
+sylc emit bounds.syl --top CheckSum --out bounds.sv
+```
+
+两条命令的退出码都是 `1`，均在 `bounds.syl:1:23` 处报 `E_MIDDLE_LITERAL_OUT_OF_RANGE`。生成 RTL 的命令失败后，这个新目录中不会出现 `bounds.sv`。运行 `sylc explain E_MIDDLE_LITERAL_OUT_OF_RANGE` 可查看诊断说明。
+
+报错位置指向表达式 `-(1 << 63) - 3`。其中的整数没有固定的硬件位宽。Syl 先精确算出 `-9223372036854775811`，再检查这个值是否在 `SUM` 声明的类型范围内。结果比 `SInt<64>` 的最小值还小 3。在输出端调用 `sext<65>(SUM)` 已经来不及了，它无法改变对常量声明的检查结果。
+
+只把第 1 行 `SUM` 的类型改为 `SInt<65>`，再次执行上面两条命令。这时两条命令都会成功，第二条会写出 `bounds.sv`。接着运行 `sylc sim bounds.syl --top CheckSum`。原有的 `sext<65>` 会保留全部 65 位。输出 `total` 的二进制串以 `10` 开头、以 `1101` 结尾。下一个示例将逐位核对这个和。
+
+任意两个 64 位有符号码相加，多留一位就够了。下文用 `2^63` 表示 2 的 63 次幂，在源代码中写作 `1 << 63`。
+
+- 每个码的取值范围是 `-2^63` 到 `2^63 - 1`。
+- 分别将两个最小值和两个最大值相加，可以得到和的范围为 `-2^64` 到 `2^64 - 2`。整个区间都在 `SInt<65>` 的表示范围内。
+- 两端各除以二，范围回到 `-2^63` 至 `2^63 - 1`。中间任意一个值除以二后，无论向下取整还是向零截断，结果都能用 `SInt<64>` 表示。
+
+用 `nat` 表示位宽与计数，用 `SInt` 表示有符号数据。关于位宽转换前后的位模式，详见[数值字类型](/zh/docs/reference/numeric-word-types)。
+
+## 计算有符号码的中点
+
+进入第二个空目录，将完整设计保存为 `midpoint.syl`。输出端口 `total` 用来观察两数之和。其余三个 64 位端口用来对比两种舍入策略，以及扩位太晚时的结果。
+
+```syl
+fn select_sum(enabled: bool, sample: SInt<65>) -> SInt<65> {
+    if enabled {
+        return sample
+    }
+    return 0
+}
+
+const A: SInt<64> = -(1 << 63)
+const B: SInt<64> = -3
+const SUM: SInt<65> = sext<65>(A) + sext<65>(B)
+const CHOSEN = select_sum(true, SUM)
+const FLOOR: SInt<65> = CHOSEN >> 1
+const QUOTIENT: SInt<65> = CHOSEN / 2
+const LATE: SInt<65> = sext<65>(A + B)
+
+cell Midpoint(
+    total: out SInt<65>,
+    floor_code: out SInt<64>,
+    zero_code: out SInt<64>,
+    late_code: out SInt<64>,
+) {
+    total := CHOSEN
+    floor_code := truncate<64>(FLOOR)
+    zero_code := truncate<64>(QUOTIENT)
+    late_code := truncate<64>(LATE >> 1)
+}
+```
+
+先检查设计，再将原生仿真的输出写入 `native.txt`，最后生成 SystemVerilog 文件 `midpoint.sv`。
+
+```bash
+sylc check midpoint.syl
+sylc sim midpoint.syl --top Midpoint > native.txt
+sylc emit midpoint.syl --top Midpoint --out midpoint.sv
+```
+
+三条命令都会成功。`native.txt` 的第一行是 `Midpoint cycles=0`，后面每个输出端口各占一行，格式为 `name=bits`，最高位在前。
+
+先看 `SUM`。符号扩展会把符号位复制到新增的高位。分别对 `A` 和 `B` 调用 `sext<65>`，既保留了两个负数的原值，又让加法的两个操作数都达到 65 位。编译期函数 `select_sum` 接收 `bool` 类型的开关 `enabled` 和 65 位的 `sample`。传入 `true` 时，`CHOSEN` 得到 `SUM` 的全部 65 位。传入 `false` 时，函数返回 `0`。
+
+两种有效的中点算法都先将 `CHOSEN` 除以二，再缩小位宽。
+
+- `CHOSEN >> 1` 将符号位复制到右移后空出的最高位。这里两数之和是负奇数，`FLOOR` 取相邻两个码值中更小的一个。
+- `CHOSEN / 2` 使用有符号除法。`QUOTIENT` 向零截断，在本例中比前一个结果大一个码值。
+
+每次调用 `truncate<64>` 都只保留低 64 位。对于这两种算法，上文的取值范围推导表明，丢弃的那一位和保留下来的符号位相同。仅凭截断操作本身无法保证这一点。
+
+再看 `LATE`。`A + B` 的两个操作数都是 `SInt<64>`，因此在调用 `sext<65>` 之前，加法结果就已经按 64 位回绕成 `+9223372036854775805`。接着执行 `LATE >> 1`，得到的便是正数 `4611686018427387902`。
+
+为什么 `sylc check` 接受了这个写法？在 `bounds.syl` 里，检查器拿精确的整数结果与 `SUM` 的类型范围比较。这里的定宽加法已经产生了一个合法的 64 位结果，后续扩位保留的是回绕后的值。
+
+## 用独立的整数计算核对输出
+
+将以下脚本保存为 `compare.py`，与 `midpoint.syl` 放在同一目录中。
+
+```python
+import sys
+from pathlib import Path
+
+a = -(1 << 63)
+b = -3
+total = a + b
+wrapped = (total + (1 << 63)) % (1 << 64) - (1 << 63)
+toward_zero = total // 2 if total >= 0 else -((-total) // 2)
+expected = {
+    "total": (total, 65),
+    "floor_code": (total // 2, 64),
+    "zero_code": (toward_zero, 64),
+    "late_code": (wrapped // 2, 64),
+}
+
+lines = Path(sys.argv[1]).read_text().splitlines()
+for name, (value, width) in expected.items():
+    raw = value % (1 << width)
+    bits = format(raw, f"0{width}b")
+    found = [line for line in lines if line.startswith(name + "=")]
+    if found != [f"{name}={bits}"]:
+        raise SystemExit(f"{name} expected {bits}, got {found}")
+    print(name, value, hex(raw))
+```
+
+用脚本检查 `native.txt`。
+
+```bash
+python3 compare.py native.txt
+```
+
+Python 整数可以完整保存两数之和。转为浮点数可能丢失决定舍入结果的最低位，因此脚本全程使用整数。Python 的 `//` 向下取整。计算负数的 `toward_zero` 时，先对绝对值做整除，再恢复负号。只有 `late_code` 使用 `wrapped`，先把和映射到 64 位有符号整数的范围内。
+
+表达式 `value % (1 << width)` 将有符号结果转换成指定位宽的补码。脚本把二进制串补足到 `width` 位。对 `expected` 中的每个端口，脚本要求恰好有一行 `name=bits` 与预期完全匹配。这样能发现缺行、重复行、前导位丢失、未知位和错误值。`Midpoint cycles=0` 这行标题不参与比较。
+
+检查通过后，脚本输出端口名、有符号十进制值和十六进制编码。表中还列出了每个端口的核对位宽。
+
+| 端口 | 位宽 | 有符号十进制值 | 十六进制编码 |
+| --- | --- | --- | --- |
+| `total` | `65` | `-9223372036854775811` | `0x17ffffffffffffffd` |
+| `floor_code` | `64` | `-4611686018427387906` | `0xbffffffffffffffe` |
+| `zero_code` | `64` | `-4611686018427387905` | `0xbfffffffffffffff` |
+| `late_code` | `64` | `4611686018427387902` | `0x3ffffffffffffffe` |
+
+`0x17ffffffffffffffd` 共有 17 个十六进制数字。从第 0 位开始编号，开头的 `1` 只对应第 64 位。丢掉这一位后，剩下的 `0x7ffffffffffffffd` 正好是回绕后的正数 `+9223372036854775805`。`late_code` 通过检查说明实验复现了溢出，这个输出只用于对照。
+
+## 可选的 SystemVerilog 验证
+
+若要用 Icarus Verilog 检查生成的 `midpoint.sv`，在同一目录中将下面的测试平台保存为 `midpoint_tb.sv`。
+
+```verilog
+module midpoint_tb;
+    Midpoint dut();
+    initial begin
+        #1;
+        $display("total=%b", dut.total);
+        $display("floor_code=%b", dut.floor_code);
+        $display("zero_code=%b", dut.zero_code);
+        $display("late_code=%b", dut.late_code);
+    end
+endmodule
+```
+
+测试平台将 `Midpoint` 实例化为 `dut`。`#1` 让仿真前进一个时间单位，等组合输出稳定下来。每个端口都按 `name=bits` 的格式输出二进制值，因此可以复用 `compare.py`。用 `-s midpoint_tb` 指定测试平台为顶层，将仿真输出写入 `rtl.txt`。
+
+```bash
+iverilog -g2012 -s midpoint_tb -o midpoint.vvp midpoint.sv midpoint_tb.sv
+vvp midpoint.vvp > rtl.txt
+python3 compare.py rtl.txt
+```
+
+预期能看到同样的四行结果。原生仿真和 SystemVerilog 生成共用编译器前端，前端的一处错误可能让两边算出相同的错误值。把两份日志分别与独立的整数计算结果比较，就能单独核对算术结果和位宽。
+
+如果检查失败，先看 `total`。确认 `A` 和 `B` 与脚本中的 `a` 和 `b` 一致，再检查每个操作数的位宽和扩展方式。如果和正确，而中点相差一个码值，就检查哪个端口用了 `>> 1`，哪个用了 `/ 2`。修改设计后，先重新生成 `native.txt` 和 `midpoint.sv`，避免误读上次运行的结果。
+
+## 用不同输入排查错误
+
+以下每项实验都从原始的 `midpoint.syl` 和 `compare.py` 开始。每次修改后，重新执行检查、仿真和生成命令，再运行 `python3 compare.py native.txt`。如果还要检查 RTL，就重新编译 `midpoint.vvp`、生成 `rtl.txt` 并运行 `python3 compare.py rtl.txt`。
+
+### 让两数之和变成偶数
+
+将 `midpoint.syl` 中的 `B` 与 `compare.py` 中的 `b` 都改为 `-4`。此时 `floor_code` 和 `zero_code` 均为 `-4611686018427387906`。只有当两数之和为负奇数时，这两种舍入策略的结果才有差异。若和为正奇数，较小的相邻码值也是更接近零的那一个。
+
+### 用异号输入发现零扩展错误
+
+把 `B` 和 `b` 恢复为 `-3`，只将 `SUM` 这一行中的两处 `sext` 替换为 `zext`。检查仍然通过。对每个负数使用零扩展，数值都会增加 `2^64`。两个负数一起改，和就增加 `2^65`，在 65 位加法中恰好回绕到原值。这组负数输入掩盖了两处扩展错误。
+
+保留这两处 `zext`，将 `B` 和 `b` 改为 `3`。这次脚本会指出 `total` 不匹配。零扩展给负数 `A` 增加了 `2^64`，正数 `B` 却保持原值，所以结果变成 `+9223372036854775811`。把 `SUM` 里的两处调用恢复为 `sext`，仍让 `B` 和 `b` 为 `3`。此时正确的和为 `-9223372036854775805`，四个端口都能通过检查。
+
+### 关闭编译期选择开关
+
+恢复两个原始文件，再把 `select_sum` 调用中的 `true` 改成 `false`。参考脚本仍按启用时的情况计算，因此会报 `total` 不匹配。查看 `native.txt` 即可看到，当 `enabled` 为 `false` 时，`total`、`floor_code` 和 `zero_code` 都是 `0`。`LATE` 独立计算，所以 `late_code` 保持不变。
+
+## 选择实际使用的校准输出
+
+重新启用校准计算。若规格要求取较小的相邻码值，就保留 `floor_code`。若要求向零截断，就保留 `zero_code`。删除未采用的舍入分支和用来复现错误的 `LATE`、`late_code`。如果接口只需要中点，也可以移除 `total`。根据保留的端口同步更新参考脚本和测试平台。
+
+本例的校准值在编译期就能确定。如果码值要在电路运行时输入，上面的取值范围推导仍然适用，还需验证结果在哪个周期有效。带时钟的数据通路示例见[定点算术与 FIR 流水线](/zh/docs/how-to/fixed-point)。

@@ -7,7 +7,7 @@ description: 使用 Verilator 执行静态 lint，使用 Yosys 检查网表，�
 
 生成语法正确的 SystemVerilog 只是硬件验证流程中的一个检查点。工程团队还需要独立的静态 lint、网表展开检查、可复现的 RTL 交付包，以及不同参数配置之间的定量综合对比，同时严格区分纯逻辑综合估算与物理布局布线结果。
 
-本文基于 `syllang/syl` 公开源码修订版 `d41e51b`，完整演示 `sylc emit`、`sylc build`、`sylc synth` 与 `sylc report` 的外部工具工作流。所有命令均可从空白工作目录复现。关于源码映射、命名消歧与 `place` 层级细节，请参阅[SystemVerilog 发射](/zh/docs/how-to/systemverilog-emission)。关于使用 `--binding` 链接外部 SystemVerilog 模块，请参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)。
+本文基于 `syllang/syl` 公开源码修订版 `3785867`，完整演示 `sylc emit`、`sylc build`、`sylc synth` 与 `sylc report` 的外部工具工作流。所有命令均可从空白工作目录复现。关于源码映射、命名消歧与 `place` 层级细节，请参阅[SystemVerilog 发射](/zh/docs/how-to/systemverilog-emission)。关于使用 `--binding` 链接外部 SystemVerilog 模块，请参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)。
 
 ## 必需的已安装工具
 
@@ -111,7 +111,7 @@ CounterPair.sv
 sylc build counter.syl --top CounterPair --out-dir build
 ```
 
-`sylc build` 在正式写出前会对所有产物执行预检，拒绝覆盖非常规文件并保护输入源码。发布的 `build` 目录包含 `Counter.sv`、`CounterPair.sv`、`filelist.f`、`interface.md` 与 `report.json`。追加 `--json` 可将 `report.json` 直接输出到标准输出，追加 `--source-map PATH` 与 `--source-comments` 可附带源码回溯信息，追加一个或多个 `--binding PATH` 可链接可达的 `extern cell` 模块（详见[外部单元与 IP](/zh/docs/how-to/extern-and-ip)）。由于 `sylc build` 仅生成 RTL 且不调用 Yosys，其文本摘要会明确提示 `Synthesis and timing unavailable for an RTL-only build.`。
+`sylc build` 在正式写出前会对所有产物执行预检，拒绝覆盖非常规文件并保护输入源码。发布的 `build` 目录包含 `Counter.sv`、`CounterPair.sv`、`filelist.f`、`interface.md` 与 `report.json`。未绑定具体 `--instance` 时，常规 `sylc build --top CounterPair` 会打包可复用的参数化模板（`build/report.json` 中 `mode` 为 `"template"`、`parameters` 为 `{}`，`build/CounterPair.sv` 保留 `parameter W = 16`）。追加 `--json` 可将 `report.json` 直接输出到标准输出，追加 `--source-map PATH` 与 `--source-comments` 可附带源码回溯信息，追加一个或多个 `--binding PATH` 可链接可达的 `extern cell` 模块（详见[外部单元与 IP](/zh/docs/how-to/extern-and-ip)）。由于 `sylc build` 仅生成 RTL 且不调用 Yosys，其文本摘要会明确提示 `Synthesis and timing unavailable for an RTL-only build.`。
 
 当设计包含基于文件的存储器初始化镜像时，`sylc build` 会将这些镜像文件复制到输出产物包中并在 `report.json` 的 `memory_images` 字段中登记，为空时则省略 `memory_images`。在 `sylc synth` 阶段，编译器在启动 Yosys 前仅对活跃的特化存储器镜像进行规范化处理。`filelist.f` 与生成的 `synth.ys` 均采用产物目录内部的相对路径，即使输出目录路径包含空格或标点符号，整个构建包也能在不同工作目录之间可移植地复现。`CounterPair` 不包含任何 RTL 存储器阵列，存储器比特数为 `0`。
 
@@ -133,7 +133,7 @@ sylc synth counter.syl --top CounterPair --param W=16 --target generic --out-dir
 sylc report width16 --compare width8 --json
 ```
 
-在 `width8` 与 `width16` 目录中，`sylc synth` 会写出 `Counter.sv`、`CounterPair.sv`、`filelist.f`、`interface.md`、`synth.ys`、`rtl.json`、`rtl-path.txt`、`netlist.json`、`yosys.log` 与 `report.json`。在调用 Yosys 前，`sylc synth` 会先运行 Syl 原生特化器，确保非法参数覆写在启动外部工具前即被拦截。生成的 `synth.ys` 依次执行 `read_verilog -sv`、将所有 `--param` 覆写合并为单条带多个 `-set` 参数对的 `chparam`、`hierarchy -check -simcheck -top CounterPair`、`proc`、`flatten`、`tribuf -logic`、`opt`、通过 `select -assert-none t:$dlatch t:$adlatch t:$dlatchsr` 断言零锁存器、`check -assert`、写出映射前网表 `rtl.json` 与 `rtl-path.txt`（`ltp -noff`），再运行所选目标的工艺映射、再次执行 `check -assert` 并写出 `netlist.json`。随后 `sylc` 核对映射前 `rtl.json` 中的端口位宽与原生特化结果一致，再发布 `report.json`。
+在 `width8` 与 `width16` 目录中，`sylc synth` 会写出 `Counter.sv`、`CounterPair.sv`、`filelist.f`、`interface.md`、`synth.ys`、`rtl.json`、`rtl-path.txt`、`netlist.json`、`yosys.log` 与 `report.json`。在调用 Yosys 前，`sylc synth` 会先运行 Syl 原生特化器，确保非法参数覆写在启动外部工具前即被拦截，并在生成的 `CounterPair.sv` 内直接写出 `localparam W = 8` 或 `localparam W = 16`。由于打包的 RTL 已直接绑定 `W`，生成的 `synth.ys` 按依赖顺序执行 `read_verilog -sv -defer Counter.sv` 与 `read_verilog -sv -defer CounterPair.sv`（无需再调用 `chparam` 覆写参数），随后依次执行 `hierarchy -check -simcheck -top CounterPair`、`proc`、`flatten`、`tribuf -logic`、`opt`、通过 `select -assert-none t:$dlatch t:$adlatch t:$dlatchsr` 断言零锁存器、`check -assert`、写出映射前网表 `rtl.json` 与 `rtl-path.txt`（`ltp -noff`），再运行所选目标的工艺映射、再次执行 `check -assert` 并写出 `netlist.json`。随后 `sylc` 核对映射前 `rtl.json` 中的端口位宽与原生特化结果一致，再发布 `report.json`；报告中 `mode` 为 `"concrete"`，顶层 `parameters.W` 为字符串（`"8"` 或 `"16"`），而 `synthesis.parameters.W`、`synthesis.port_widths.sum` 以及 `interface.ports` 中 `sum.effective_width`（`width_expr` 为 `"W"`）均为数字（`8` 或 `16`）。
 
 `sylc report` 将已保存的报告视作纯数据读取。读取 `width16` 或 `width16/report.json` 不会重新加载 `counter.syl`、不会启动外部工具，也不会访问报告中记录的任何路径。它会校验版本 `1` 结构并验证 `resources` 汇总与 `cells` 计数一致。使用 `--compare` 时，`sylc report` 会针对具有相同顶层、规范路径、综合目标与板级映射器的两份综合报告，计算带符号的资源差值（当前报告减去先前报告），其 JSON 输出会平铺当前报告字段，并附加包含这些差值以及先前报告参数与版本的 `delta` 对象。
 

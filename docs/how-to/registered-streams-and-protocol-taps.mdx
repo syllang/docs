@@ -1,0 +1,216 @@
+---
+title: Build and debug a one-cycle transform under backpressure
+description: Trace a registered addition across stalls, check the result, and compare two ways to monitor an AXI4-Lite write address.
+---
+
+# Build and debug a one-cycle transform under backpressure
+
+A waveform shows the sum `259` just as the input's `ready` signal falls. Did the adder accept the word? Build a one-slot adder and trace both sides of the slot to find out. Then use the same handshake rule to locate a changing AXI4-Lite address while a write is waiting.
+
+Create a fresh directory and put `sylc` from preview revision `3785867` on your `PATH`. The examples use the bundled `std` library. Only the optional synthesis step needs Yosys. Pass one `.syl` file by name in each command. The two AXI4-Lite examples both define `AddressProbe`, so naming the file selects the intended design.
+
+## Build the one-cycle transform
+
+Save the transform module as `offset_test.syl`.
+
+```syl
+use std.stream.Stream
+use std.pipeline.RegisteredMap
+use std.contract.StreamContract
+
+cell AddOffset<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, offset: in UInt<8>,
+    up: in Stream<UInt<8>>.sink,
+) -> down: Stream<UInt<9>>.source {
+    let slot = place RegisteredMap<UInt<8>, UInt<9>, D>(
+        clk: clk, rst: rst, up: up,
+        mapped_payload: zext<9>(up.payload) + zext<9>(offset),
+    )
+    down.valid := slot.valid
+    down.payload := slot.payload
+    slot.ready := down.ready
+    place StreamContract<UInt<8>, D>(clk: clk, rst: rst, stream: up)
+    place StreamContract<UInt<9>, D>(clk: clk, rst: rst, stream: slot)
+}
+```
+
+`AddOffset` adds an external unsigned byte `offset` to the byte arriving on `up`. Extend **both** operands with `zext<9>` before adding so the sum can reach `510`. The caller computes `mapped_payload` combinationally in clock domain `D`. At an input handshake, `RegisteredMap<A, B, D>` samples that value into its single slot. A result accepted at edge `n` becomes visible just after that edge and can transfer downstream at edge `n + 1` at the earliest. There is no bypass when empty. Active-high `rst` masks both handshakes and the assertions, and clears the slot on a rising edge.
+
+On each `Stream` boundary the source drives `valid` and `payload`. The sink drives `ready` back to the source. Since `down` is a source port, `down.ready` enters `AddOffset` as an input. The assignment `slot.ready := down.ready` carries backpressure to the slot. Count a transfer only when `valid` and `ready` on that particular boundary are both high just before the rising edge. After a stall the source must hold `valid` high and keep `payload` stable through the acceptance edge unless reset intervenes.
+
+The two `StreamContract` instances observe the connected `up` and `slot` endpoints through read-only `.tap` views. They check stability without driving the link or validating the sum. The input tap sees only `valid`, `ready`, and `payload`. Here the separate `offset` may change up to the accepting edge. If the offset must stay with a word from the first offer, include it in the held input `payload`.
+
+## Trace backpressure across ten steps
+
+Save the stimulus file as `beats_test.json`.
+
+```json
+[
+  {"drive":{"rst":1,"up_valid":0,"up_payload":0,"offset":0,"down_ready":0},
+   "clocks":["clk"],"expect":{"up_ready":0,"down_valid":0}},
+  {"drive":{"rst":0,"up_valid":1,"up_payload":250,"offset":9},
+   "clocks":["clk"],"expect":{"up_ready":0,"down_valid":1,"down_payload":259}},
+  {"drive":{"up_payload":7,"offset":1},
+   "clocks":["clk"],"expect":{"up_ready":0,"down_valid":1,"down_payload":259}},
+  {"drive":{"offset":3,"down_ready":1},
+   "clocks":[],"expect":{"up_ready":1,"down_valid":1,"down_payload":259}},
+  {"drive":{},"clocks":["clk"],"expect":{"up_ready":1,"down_valid":1,"down_payload":10}},
+  {"drive":{"up_payload":255,"offset":255},
+   "clocks":["clk"],"expect":{"up_ready":1,"down_valid":1,"down_payload":510}},
+  {"drive":{"up_valid":0},"clocks":["clk"],"expect":{"up_ready":1,"down_valid":0}},
+  {"drive":{"up_valid":1,"up_payload":19,"offset":2,"down_ready":0},
+   "clocks":["clk"],"expect":{"up_ready":0,"down_valid":1,"down_payload":21}},
+  {"drive":{"rst":1},"clocks":["clk"],"expect":{"up_ready":0,"down_valid":0}},
+  {"drive":{"rst":0,"up_valid":0,"down_ready":1},
+   "clocks":["clk"],"expect":{"up_ready":1,"down_valid":0}}
+]
+```
+
+Run type checking, SystemVerilog emission, and reference simulation on `offset_test.syl`.
+
+```bash
+sylc check offset_test.syl
+sylc emit offset_test.syl --top AddOffset --out offset_test.sv
+sylc sim offset_test.syl --top AddOffset --backend cpu-ref --stimulus beats_test.json --fail-on-x --vcd offset_test.vcd
+```
+
+Expect `AddOffset cycles=9`. There are ten JSON objects and nine rising edges. The simulator updates the inputs named in `drive`, keeps previous values on the other inputs, lets the logic settle, pulses the clocks listed in `clocks`, then compares settled outputs with `expect`. The table numbers objects from one. It omits the payload whenever the output is invalid.
+
+| Object | Rising edge | Boundary activity | Settled outputs |
+| --- | --- | --- | --- |
+| 1 | 1 | Reset clears the slot | `up_ready` `0`, `down_valid` `0` |
+| 2 | 2 | Accept `250 + 9` into the empty slot | `up_ready` `0`, `down_valid` `1`, `down_payload` `259` |
+| 3 | 3 | Stall input `7` and hold output `259` | `up_ready` `0`, `down_valid` `1`, `down_payload` `259` |
+| 4 | None | Release backpressure without transferring | `up_ready` `1`, `down_valid` `1`, `down_payload` `259` |
+| 5 | 4 | Deliver `259` and accept `7 + 3` | `up_ready` `1`, `down_valid` `1`, `down_payload` `10` |
+| 6 | 5 | Deliver `10` and accept `255 + 255` | `up_ready` `1`, `down_valid` `1`, `down_payload` `510` |
+| 7 | 6 | Deliver `510` without replacement | `up_ready` `1`, `down_valid` `0` |
+| 8 | 7 | Store `21` while the receiver waits | `up_ready` `0`, `down_valid` `1`, `down_payload` `21` |
+| 9 | 8 | Reset discards the blocked result `21` | `up_ready` `0`, `down_valid` `0` |
+| 10 | 9 | Confirm `21` does not return | `up_ready` `1`, `down_valid` `0` |
+
+Open `offset_test.vcd` and compare `up.ready` immediately before and after edge 2. Just before the edge it is high because the slot is empty, even though `down_ready=0`. The adder accepts the word. **The low level after the edge means the slot has just filled.** In object 4, `"clocks":[]` lets you inspect the reverse path without advancing state. Raising `down_ready` raises `up_ready`, but the output still holds `259`.
+
+On edge 4 the receiver takes `259`. The input held `7` through the stall. The side input changed from `1` to `3`, so the new result is `10`. Edges 4 and 5 each deliver one result and accept a replacement. Over the entire trace, four accepted inputs (`250`, `7`, `255`, `19`) account for three deliveries (`259`, `10`, `510`) and the one result (`21`) discarded at reset. Count handshakes, even if the same value is visible for several steps.
+
+## Inject protocol and arithmetic faults
+
+Start each experiment from a clean copy. For the fault runs, omit `--vcd offset_test.vcd` so the successful waveform remains available for comparison.
+
+Copy `beats_test.json` to `bad_beats_test.json`. In the fourth object, add `"up_payload":8` to `drive`. Rerun `sylc sim` with `--stimulus bad_beats_test.json`. There is no clock pulse in this object, so the assertion samples the change on the **next** rising edge, cycle 4. The input `StreamStable` assertion reports `E_SIM` with `Stream payload changed during stall (0x07 -> 0x08, ready=1)`. The receiver is now ready to accept the word it saw stalled at edge 3. The source must keep `7` stable through edge 4.
+
+Replace `"up_payload":8` with `"up_valid":0` in that same object and rerun. Withdrawing a stalled offer also fails at cycle 4 with `E_SIM` and `Stream valid dropped during stall`.
+
+Return to `beats_test.json`. Replace the expression for `mapped_payload` in `offset_test.syl` with `zero<UInt<9>>()` and rerun. The first failure comes from `expect`. It reports `step 1`, the second JSON object under zero-based indexing, with expected `259` and observed `0`. A constant result can remain perfectly stable. Keep functional expectations alongside the protocol checks.
+
+To try adding at the input width, set the expression to `up.payload + offset` and run `sylc check offset_test.syl`. The sum has type `UInt<8>`, triggering `E_MIDDLE_TYPE_MISMATCH` because the slot requires `UInt<9>`. Restore both `zext<9>` calls. Then delete `slot.ready := down.ready` and run the same check. The tap cannot read `slot.ready` with no receiver driving it. Restore the single reverse connection.
+
+## Measure the slot and weigh the timing tradeoff
+
+Restore `offset_test.syl`. If you have Yosys, run generic synthesis into a fresh directory.
+
+```bash
+sylc synth offset_test.syl --top AddOffset --target generic --out-dir area_test
+```
+
+The generic four-input LUT mapping with Yosys `0.66` reported `10` flip-flops and `21` LUTs. Nine bits hold the result and one holds the valid flag. To measure the cost of monitoring here, remove just the two `place StreamContract` lines in a copy and repeat the command with that file and `--out-dir bare_area_test`. The same run without the observers also gave `10` flip-flops and `21` LUTs. This synthesis flow optimized away the monitor state. Other targets and synthesis settings can produce different counts.
+
+One forward register stage adds a storage slot and a minimum latency of one cycle. With a continuous supply of words and a ready receiver it can sustain one transfer per edge. Backpressure extends the wait. The register leaves the reverse combinational `ready` path intact, as object 4 showed. Chaining slots can lengthen that path. Check timing after placement and routing on the target device before choosing a clock frequency.
+
+For explicit control, `std.pipeline.RegisteredStageMap` uses `Stage` ports. Its `stall` blocks new admissions while a pending output can still transfer or be cancelled. A downstream `cancel` discards only the current output even if `ready` is low. A replacement can enter on that same edge when admission is enabled. Reset or `flush` masks both handshakes and clears the slot. The plain `Stream` version has no such stall, cancel or flush ports.
+
+## Locate a stalled write address with a passive tap
+
+Now apply the same hold rule to the AXI4-Lite write address channel. Save the following as `address_test.syl`.
+
+```syl
+use std.axi.AxiLiteTarget
+use std.bus.Axi4Lite
+use std.contract.axi.Axi4LiteContract
+
+cell AddressProbe<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, ctrl: in Axi4Lite<8, 32>.slave,
+) {
+    let bus = place AxiLiteTarget<8, 32, D>(clk: clk, rst: rst, ctrl: ctrl)
+    bus.req_ready := 0
+    bus.rsp_valid := 0
+    bus.rdata := 0
+    bus.err := 0
+    place Axi4LiteContract<8, 32, 1, D>(clk: clk, rst: rst, bus: ctrl)
+}
+```
+
+Save the stimulus trace as `address_test.json`.
+
+```json
+[
+  {"drive":{"rst":1,"ctrl_awaddr":0,"ctrl_awprot":0,"ctrl_awvalid":0,
+            "ctrl_wdata":0,"ctrl_wstrb":0,"ctrl_wvalid":0,"ctrl_bready":0,
+            "ctrl_araddr":0,"ctrl_arprot":0,"ctrl_arvalid":0,"ctrl_rready":0},
+   "clocks":["clk"],"expect":{"ctrl_awready":0}},
+  {"drive":{"rst":0,"ctrl_awvalid":1,"ctrl_awaddr":8},
+   "clocks":["clk"],"expect":{"ctrl_awready":0,"ctrl_wready":1}},
+  {"drive":{"ctrl_awaddr":12},"clocks":["clk"],"expect":{"ctrl_awready":0}},
+  {"drive":{"ctrl_awaddr":12},"clocks":["clk"],"expect":{"ctrl_awready":0}}
+]
+```
+
+Check and simulate `address_test.syl` by filename.
+
+```bash
+sylc check address_test.syl
+sylc sim address_test.syl --top AddressProbe --backend cpu-ref --stimulus address_test.json --fail-on-x
+```
+
+The bridge `AxiLiteTarget` has separate slots for write address `AW` and write data `W`. The trace offers an address and never sends write data. The bridge can take the first address, then its address slot stays occupied. The `SimpleBus` return pins are tied low deliberately. This fixture can test a blocked channel without a working peripheral. It cannot complete a write.
+
+Expect `AddressProbe cycles=4`. After the reset in object 1, object 2 transfers address `8`. The settled outputs are `ctrl_awready=0` and `ctrl_wready=1`. Object 3 offers `12`, which stalls. Object 4 holds `12`. Only one address has been accepted.
+
+`Axi4LiteContract` observes both directions of the connected `ctrl` endpoint through a read-only tap. It checks both roles by default. Its third argument sets `COUNT_W` to `1`, so the monitor can track one outstanding acceptance each on `AW`, `W` and `AR`. A stalled offer consumes no new tracking capacity. This bound sizes the monitor, and the protocol itself can allow more outstanding requests.
+
+Copy `address_test.json` to `bad_address_test.json` and change only the last `12` to `16`. Rerun the simulation with `--stimulus bad_address_test.json`. Cycle 4 fails with `E_SIM` in `Axi4LiteMasterRules`, reporting `AXI4-Lite AWADDR changed during stall`. The master drives `AWADDR` and must hold `12` through acceptance. The address can legally wait for the receiver. The contract checks observable safety rules without requiring a response by a deadline.
+
+## Put the checker in the link
+
+Save this alternative in `checked_test.syl`. The bridge now connects to the returned endpoint `link`.
+
+```syl
+use std.axi.AxiLiteTarget
+use std.bus.Axi4Lite
+use std.contract.axi.CheckedAxi4Lite
+
+cell AddressProbe<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>, ctrl: in Axi4Lite<8, 32>.slave,
+) {
+    let link = place CheckedAxi4Lite<8, 32, 1, D>(clk: clk, rst: rst, up: ctrl)
+    let bus = place AxiLiteTarget<8, 32, D>(clk: clk, rst: rst, ctrl: link)
+    bus.req_ready := 0
+    bus.rsp_valid := 0
+    bus.rdata := 0
+    bus.err := 0
+}
+```
+
+Check this file and replay the original address trace.
+
+```bash
+sylc check checked_test.syl
+sylc sim checked_test.syl --top AddressProbe --backend cpu-ref --stimulus address_test.json --fail-on-x
+```
+
+`CheckedAxi4Lite` forwards all 19 fields in their respective directions with no buffering. Inside the adapter, `Axi4LiteContract` observes the connection. The good trace passes again with `cycles=4`. Repeat the simulation using `--stimulus bad_address_test.json`. The same `Axi4LiteMasterRules` violation occurs on cycle 4.
+
+Compare the instance paths in the two failures. Direct observation gives the prefix `AddressProbe.Axi4LiteContract_0`. The named adapter adds a level, giving `AddressProbe.link.Axi4LiteContract_0`. Find the rule, then use the path and edge to identify the particular port and the driver responsible for holding its value.
+
+## Choose the connection and diagnose failures
+
+To keep existing wiring, attach `StreamContract` or `Axi4LiteContract` as a passive observer. To connect two endpoints with checks included, insert `CheckedAxi4Lite`. Neither option buffers a pending transaction or forces the receiver to make progress. For multi-stage datapaths and full module tables, see [Stream and Handshake](/docs/how-to/stream), [Pipeline](/docs/how-to/pipeline), and [Standard Library](/docs/reference/standard-library).
+
+| Symptom | What to check in this lab |
+| --- | --- |
+| `Stream payload changed during stall` or `Stream valid dropped during stall` | Inspect the stalled offer one edge earlier. Keep `valid` high and `payload` stable through acceptance. |
+| `AXI4-Lite AWADDR changed during stall` | Hold `AWADDR` until the address handshake. |
+| Functional `expect` fails first | Check the result of `mapped_payload` and whether the expectation uses the settled value. |
+| `E_MIDDLE_TYPE_MISMATCH` on the sum | Restore both `zext<9>` calls. |
+| The tap cannot read `slot.ready` | Restore `slot.ready := down.ready`. |
+| Ambiguous top module `AddressProbe` | Directory checking can pass with both files. For simulation or emission, select one file or use a full `--top` path shown in the ambiguity diagnostic. The prefix depends on the source root. |

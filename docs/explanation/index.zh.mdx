@@ -5,7 +5,7 @@ description: 面向工程任务的 Syl 静态检查、信号溯源、编译器�
 
 # 原理解析总览
 
-Syl 如何定位重复驱动？波形中的信号对应哪一处源码声明？修改文件后，语言服务器可以复用哪些分析结果？本页以 `syllang/syl` 公开预览修订 `d41e51b` 为准，沿着这三个问题介绍编译流程。该 Cargo 工作区采用 Rust 2024 edition，最低要求为 Rust 1.88。语言和公开 Rust API 仍在演进。
+Syl 如何定位重复驱动？波形中的信号对应哪一处源码声明？修改文件后，语言服务器可以复用哪些分析结果？本页以 `syllang/syl` 公开预览修订 `3785867` 为准，沿着这三个问题介绍编译流程。该 Cargo 工作区采用 Rust 2024 edition，最低要求为 Rust 1.88。语言和公开 Rust API 仍在演进。
 
 如果你希望直接动手操作，可以先阅读[第一个 Cell](/zh/docs/tutorials/first-cell)、[CLI 使用指南](/zh/docs/how-to/sylc)或[参考总览](/zh/docs/reference)。当你需要排查报错原因、将波形信号追踪回源码声明，或确认某个规则归属的编译阶段时，可以从本页进入对应专题。
 
@@ -66,7 +66,7 @@ target/debug/sylc inspect examples/std/skid.syl --top SkidBuffer --param T_WIDTH
 
 计划在七个上升沿内核对了两个数据值，导出十步激励。VCD 中 `SkidBuffer.down.payload` 在时间戳 `#4` 变为 `00010001`，在 `#15` 变为 `00100010`。这两个时间戳记录数值变化。判断是否发生传输，还要检查采样沿上 `valid` 和 `ready` 是否同时为高。
 
-追踪结果把信号路径关联到 `examples/std/skid.syl` 中的 `down` 声明，以及 `skid.sv` 中的 `down_payload`。仿真、波形追踪和硬件检查均使用 `T_WIDTH=8`。生成的 SystemVerilog 保留符号参数 `T_WIDTH`，默认值为 `1`。若要在下游复现此次运行，实例化时将其设为 `8`。
+追踪结果把信号路径关联到 `examples/std/skid.syl` 中的 `down` 声明，以及 `skid.sv` 中的 `down_payload`。仿真、波形追踪和硬件检查均使用 `T_WIDTH=8`。未绑定具体实例的 `--top` 模板发射保留符号参数 `T_WIDTH`，默认值为 `1`，在下游实例化该模板时需将其设为 `8`（或绑定具体 `--instance` 直接写出 `localparam` 位宽，此时保存的实例波形作用域为 `std.skid.SkidBuffer`）。
 
 发射器返回带有 `syl_hw::HwOrigin` 来源信息的 `SvModuleMap` 和 `SvSymbol`。命令行工具将其转换为带版本号的 `syl.sourceMap` 文档。符号记录包含 generate 作用域、生成位置以及可用时的源码位置。`start_byte` 和 `end_byte` 是相应文件精确文本上的 UTF-8 半开字节区间，配套位置采用从零开始的 UTF-16 坐标。启用 `--source-comments` 可能移动生成标识符的位置。`trace` 在内存中重新生成 RTL 并核对映射。在使用偏移量跳转前，还需将报告中的摘要与磁盘上的实际文件核对。
 
@@ -112,7 +112,7 @@ target/debug/sylc inspect examples/std/skid.syl --top SkidBuffer --param T_WIDTH
 
 在 `syl.toml` 中列出依赖项、被动 IP 文件 `ip.files` 或设置 `project.exports` 时，应在顶层写明 `schema_version = 1`。即使导出列表为空也需要版本号。常规加载会离线核对 `syl.lock` 中记录的依赖版本和 SHA-256 摘要。`sylc deps fetch` 获取已锁定但本地缺失的 Git 快照。`sylc deps update` 可以更新锁定内容并写入锁文件。受信任的不透明摘要文件自行声明 `schema_version = 1`，可由 `AnalysisHost::load_manifest_opaque_summaries()` 合并。详见[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)。
 
-项目加载、编译、仿真或发射出错时，`sylc` 通常以状态码 `1` 退出。检查成功且只有警告时返回 `0`。Clap 参数用法错误会在命令分发前输出纯文本并返回 `2`。项目与依赖错误包括 `E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_DEPENDENCY_LOCK`、`E_DEPENDENCY_CONFLICT`、`E_DEPENDENCY_CYCLE` 和 `E_OPAQUE_SUMMARY_INVALID`，来源标记为 `syl_session`。
+项目加载、编译、仿真或发射出错时，`sylc` 通常以状态码 `1` 退出。检查成功且只有警告时返回 `0`。Clap 参数用法错误会在命令分发前返回 `2`，默认模式下输出纯文本，启用 `--machine` 时则输出带 `E_USAGE` 的结构化状态 JSON。项目与依赖错误包括 `E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_DEPENDENCY_LOCK`、`E_DEPENDENCY_CONFLICT`、`E_DEPENDENCY_CYCLE` 和 `E_OPAQUE_SUMMARY_INVALID`，来源标记为 `syl_session`。
 
 发射 RTL 时，`syl_hw::HwNormalizer::normalize` 先检查传入的完整 HWIR，再执行 `select_top`。只要某个模块包含在这份输入中，即使它位于所选层次之外，也可能触发 `CompileError::InvalidHwir`。后端还区分 `CompileError::Top`、`CompileError::UnsupportedHwir` 和 `CompileError::Verilog`。
 

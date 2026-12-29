@@ -50,13 +50,15 @@ const blocks = [
   ],
 ].map((lines) => ['bash', lines.join('\n')]);
 
-function discovery(cwd, binary) {
+function discovery(cwd, binary, page) {
   const file = join(cwd, 'capabilities.json');
   writeFileSync(file, eda(cwd, binary, discover));
   const report = JSON.parse(read(file));
   const { commands, diagnostics } = report;
-  assert.deepEqual([report.schema_version, commands.length, diagnostics.stream,
-    diagnostics.explainable_codes.length], [1, 20, 'stderr', 89]);
+  const summary = [report.schema_version, commands.length, diagnostics.stream,
+    diagnostics.explainable_codes.length];
+  assert.deepEqual(summary, [1, 22, 'stderr', 94]);
+  assert.ok(page.inline.has(summary.join(' ')), `${page.file} must show ${summary.join(' ')}`);
   assert.deepEqual(report.exit_codes, { success: 0, failure: 1, usage_error: 2 });
   assert.equal(diagnostics.unsupported_explanation, 'E_EXPLAIN');
   assert.equal(diagnostics.stdout_may_accompany_failure, true);
@@ -79,7 +81,7 @@ replayGuide('ai-prompt', blocks, (t, page, source, cwd) => {
   const binary = join(source, 'target/debug/sylc');
   const version = eda(source, binary, ['--version']);
   const agent = eda(source, 'python3', python, options);
-  assert.equal(version, `sylc ${discovery(cwd, binary)}\n`);
+  assert.equal(version, `sylc ${discovery(cwd, binary, page)}\n`);
   const run = (args, error) => sylcResult(cwd, args, error, { binary });
 
   const file = join(cwd, 'invert.syl');
@@ -99,7 +101,9 @@ replayGuide('ai-prompt', blocks, (t, page, source, cwd) => {
   assert.equal(run(explain('E_UNKNOWN'), 'E_EXPLAIN').stdout, '');
   assert.deepEqual(readFileSync(file), bytes);
   assert.deepEqual(agent.trimEnd().split('\n'), [
-    code + ' on line 4', advice.suggestion, 'TestInvert passed in 5 cycles',
+    code + ' on line 4', advice.suggestion,
+    'Verified both inputs on the compiler overlay before replacing the fixture',
+    'TestInvert passed in 5 cycles',
     'Replayed both input values and verified Invert.y in Syl and RTL',
     'Emitted 134 bytes of SystemVerilog',
   ]);

@@ -1,0 +1,244 @@
+---
+title: 将带符号 DMA 像素偏置从固件传递到 Syl 寄存器组
+description: 从一份寄存器映射生成有符号字段的编解码函数，用 C 和 Rust 遍历全部字节值，再用 Syl 仿真验证按字节写入和符号扩展。
+---
+
+# 将带符号 DMA 像素偏置从固件传递到 Syl 寄存器组
+
+要把 DMA 的像素偏置设为 `-128`，该往控制寄存器写什么？它的 8 位补码是 `0x80`。如果 `bias` 占第 `15:8` 位，这个字段在 32 位寄存器字中的编码就是 `0x00008000`。如果直接把 `0x80` 放到写数据总线上，置一的位就落在增益使用的低字节里。
+
+下面从同一份映射生成固件和硬件接口。用表中的四组数值核对 C、Rust 和 Syl 的结果。第三列只列出偏置字段移位后的编码，其他位均为零。最后一列表示把该偏置用于更宽的有符号运算时应得到的位模式。
+
+| 有符号偏置 | 端口原始字节 | 32 位字中的字段编码 | 符号扩展至 16 位 |
+| --- | --- | --- | --- |
+| `-128` | `0x80` | `0x00008000` | `0xff80` |
+| `-1` | `0xff` | `0x0000ff00` | `0xffff` |
+| `0` | `0x00` | `0x00000000` | `0x0000` |
+| `127` | `0x7f` | `0x00007f00` | `0x007f` |
+
+## 环境前提与工作目录
+
+新建一个空目录，以下命令都在这个目录中执行。将预览版 `3785867` 的 `sylc` 放到 `PATH` 中，并确认编译器能找到配套标准库中的 `std.bus.SimpleBus`。还需准备 POSIX shell、支持 C11 的 `cc` 和支持 Rust 2024 版次的 `rustc`。无需克隆仓库或连接开发板。使用空目录可以避免旧文件掩盖生成或导入错误。
+
+## 定义寄存器映射
+
+把下方内容保存为 `registers.toml`。这份精简的 `PixelCsr` 映射只包含 `command`、`status` 和 `transform` 三个寄存器。Syl 仓库中的完整示例 `examples/dma/registers.toml` 使用 `DmaCsr`，其中 `bias` 复位为 `0`。本例特意把复位值设为 `-1`，方便在复位后立即观察符号位。
+
+两个示例中的 `transform` 寄存器都位于字节偏移 `0x14`（`20`），布局也相同。第 `7:0` 位是 `gain`，采用无符号 `Q1.7` 格式，`128` 表示单位增益。第 `15:8` 位是有符号的 `bias`，第 `16` 位存储 `irq_enable`。本例只引出控制信号，没有传输引擎、像素运算单元或中断生成逻辑。
+
+```toml
+schema_version = 1
+name = "PixelCsr"
+address_width = 8
+data_width = 32
+
+[[registers]]
+name = "command"
+offset = 0x00
+fields = [
+    { name = "start", lsb = 0, width = 1, access = "pulse" },
+]
+
+[[registers]]
+name = "status"
+offset = 0x04
+fields = [
+    { name = "busy", lsb = 0, width = 1, access = "ro" },
+    { name = "done", lsb = 1, width = 1, access = "w1c", reset = 0 },
+]
+
+[[registers]]
+name = "transform"
+offset = 0x14
+fields = [
+    { name = "gain", lsb = 0, width = 8, access = "rw", reset = 128 },
+    { name = "bias", lsb = 8, width = 8, access = "rw", signed = true, reset = -1 },
+    { name = "irq_enable", lsb = 16, width = 1, access = "rw", reset = 0 },
+]
+```
+
+## 生成文件并检查有符号复位值
+
+依次校验 `registers.toml`、生成寄存器组和接线模板，再对模板做类型检查。
+
+```bash
+sylc csr registers.toml --check
+sylc csr registers.toml --out-dir generated --wiring
+sylc check --package-root generated generated/PixelCsrWiring.syl
+```
+
+`--check` 只做校验，不写文件。`--out-dir generated` 会生成 `PixelCsr.syl`、`PixelCsr.h`、`PixelCsr.rs` 和 `PixelCsr.md`。加上 `--wiring` 后会多生成 `PixelCsrWiring.syl`，前四个文件的内容保持不变。`--wiring` 需与 `--out-dir` 配合使用。将 `--wiring` 和 `--check` 同时使用会以退出码 `2` 失败。最后一条命令将 `generated` 设为包根目录，编译器就能解析模板导入的扁平接口单元。
+
+打开 `generated/PixelCsr.md`，找到 `transform`。整个寄存器的复位值是 `0x0000ff80`。其中 `bias` 的掩码为 `0x0000ff00`，字段复位值为 `0xff`（`-1`）。低字节 `0x80` 来自 `gain`。
+
+设置 `signed = true` 后，整数复位值必须在该字段的有符号取值范围内。本例的范围是 `-128` 到 `127`。在 `registers.toml` 中依次尝试以下修改。每次只改一处，运行 `sylc csr registers.toml --check`，再恢复原来的那一行。
+
+- 将 `bias` 的复位值改为 `255` 或不加引号的 `0xff`。两种写法都表示整数 `255`，命令会以退出码 `1` 失败并报告 `E_CSR_RESET`。
+- 改为 `reset = "0xff"`。带引号的十六进制字符串直接指定字段的原始位模式。校验通过，重新生成的文件也与使用 `-1` 时相同。
+- 删除 `signed = true,`，保留 `reset = -1`。字段默认为无符号，校验会报告 `E_CSR_RESET`。
+
+运行 `sylc explain E_CSR_RESET` 可查看具体规则。需要存储状态的 `rw` 和 `w1c` 字段必须指定 `reset`。实时输入 `ro` 和脉冲输出 `pulse` 要省略它。恢复原始映射后，重新执行前面三条命令。以后每次修改映射也照此操作，保持五个文件同步。
+
+## 在 C 和 Rust 中遍历全部偏置值
+
+用全部 `256` 个字节值检查两套编解码函数。C 中的 `syl_pixelcsr_transform_bias_encode` 接收 `int8_t`，返回的 `uint32_t` 已把偏置移到对应位置，其余位均为零。将完整的 `uint32_t` 寄存器字传给 `syl_pixelcsr_transform_bias_decode`，即可得到 `int8_t`。Rust 的同名函数声明为 `const fn`，使用 `i8` 和 `u32`。
+
+将以下 C 程序保存为 `bias_test.c`。
+
+```c
+#include <assert.h>
+#include "PixelCsr.h"
+
+int main(void) {
+    uint32_t word = SYL_PIXELCSR_TRANSFORM_RESET | SYL_PIXELCSR_TRANSFORM_IRQ_ENABLE_MASK;
+    assert(syl_pixelcsr_transform_bias_decode(word) == -1);
+    for (int v = -128; v <= 127; ++v) {
+        uint32_t field = syl_pixelcsr_transform_bias_encode((int8_t)v);
+        assert(field == (((uint32_t)v & 255u) << 8));
+        word = (word & ~SYL_PIXELCSR_TRANSFORM_BIAS_MASK) | field;
+        assert((word & ~SYL_PIXELCSR_TRANSFORM_BIAS_MASK) == 0x10080u);
+        assert(syl_pixelcsr_transform_bias_decode(word) == v);
+    }
+    return 0;
+}
+```
+
+将以下 Rust 程序保存为 `bias_test.rs`。
+
+```rust
+include!("generated/PixelCsr.rs");
+
+fn main() {
+    let mut word = SYL_PIXELCSR_TRANSFORM_RESET | SYL_PIXELCSR_TRANSFORM_IRQ_ENABLE_MASK;
+    assert_eq!(syl_pixelcsr_transform_bias_decode(word), -1);
+    for v in i8::MIN..=i8::MAX {
+        let field = syl_pixelcsr_transform_bias_encode(v);
+        assert_eq!(field, u32::from(v.to_ne_bytes()[0]) << 8);
+        word = (word & !SYL_PIXELCSR_TRANSFORM_BIAS_MASK) | field;
+        assert_eq!(word & !SYL_PIXELCSR_TRANSFORM_BIAS_MASK, 0x10080);
+        assert_eq!(syl_pixelcsr_transform_bias_decode(word), v);
+    }
+}
+```
+
+在同一工作目录下编译并运行这两个测试程序。
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror -Igenerated bias_test.c -o bias_c
+./bias_c
+rustc --edition=2024 -Dwarnings bias_test.rs -o bias_rs
+./bias_rs
+```
+
+启用断言时，两个程序都应无输出并以 `0` 退出。程序从 `SYL_PIXELCSR_TRANSFORM_RESET` 开始，用 `SYL_PIXELCSR_TRANSFORM_IRQ_ENABLE_MASK` 将第 `16` 位置一，确认初始偏置仍解码为 `-1`。循环遍历 `-128` 到 `127`，把编码结果与原始字节左移八位的结果比较。即使编解码函数恰好把字段位置弄错到同一处，这项独立检查也能发现问题。
+
+替换偏置时，先将 `SYL_PIXELCSR_TRANSFORM_BIAS_MASK` 按位取反，与原字按位与以清除旧偏置，再按位或合入新字段。省去清除操作会留下原有的 `0xff`。对编码结果再次移位又会把偏置移出目标字节。每次循环都检查偏置以外的位仍为 `0x10080`，也就是 `gain` 为 `128`、`irq_enable` 为 `1`。
+
+这些程序只在本地计算寄存器字，没有执行 MMIO。若输入比八位宽，要先检查范围再转换类型，编码器只能看到转换后的值。只有寄存器允许时，才能按上述方式读改写。例如，`status` 中的 `done` 字段采用写一清零（`w1c`）语义，直接写回读出的状态可能清除尚未处理的完成标志。
+
+## 连接生成的 Syl 接线模板
+
+将下面的封装保存为 `top.syl`。直接例化扁平接口单元 `PixelCsr` 时，`rw_transform_bias` 输出仍为 `UInt<8>`。需要 `SInt<8>` 时，可将这个字节传给 `syl_pixelcsr_transform_bias_decode`。本例中的 `PixelCsrWiring` 已经调用了解码函数，所以 `PixelCsrOutputs` 的 `rw_transform_bias` 成员就是 `SInt<8>`，可以直接使用。再次解码会触发 `E_MIDDLE_TYPE_MISMATCH`，因为解码函数期望的输入是 `UInt<8>`。
+
+反向转换函数 `syl_pixelcsr_transform_bias_encode` 在 Syl 中返回未移位的 `UInt<8>`，本例将它接到 `raw`。只有软件端的同名编解码函数才需要在 32 位寄存器字中定位字段。对于更宽的输出，`sext<16>(bias)` 将符号位复制到高字节，随后 `as_uint` 把结果按 `UInt<16>` 输出到 `extended`。
+
+模板按硬件信号的方向分组。`PixelCsrInputs` 把实时状态 `busy` 接到 `ro_status_busy`，把一位硬件置位掩码 `done_set` 接到 `set_status_done`。`PixelCsrOutputs` 引出存储的控制值、保持置位的 `w1c_status_done` 完成标志和 `pulse_command_start` 命令脉冲。模板将时钟、复位和 `SimpleBus<8, 32>.slave` 接口直接连接到扁平接口单元，没有增加存储或命令调度逻辑。
+
+```syl
+use std.bus.SimpleBus
+use PixelCsr.syl_pixelcsr_transform_bias_encode
+use PixelCsrWiring.PixelCsrInputs
+use PixelCsrWiring.PixelCsrOutputs
+use PixelCsrWiring.PixelCsrWiring
+
+cell Top<D: Domain>(
+    clk: in Clock<D>, rst: in Reset<D>,
+    bus: in SimpleBus<8, 32>.slave,
+    busy: in Bit, done_set: in Bit,
+    start: out Bit, done: out Bit, enabled: out Bit,
+    gain: out UInt<8>, raw: out UInt<8>, extended: out UInt<16>,
+) {
+    signal pins: PixelCsrInputs := PixelCsrInputs {
+        ro_status_busy: busy, set_status_done: done_set,
+    }
+    signal regs: PixelCsrOutputs
+    place PixelCsrWiring<D>(
+        clk: clk, rst: rst, bus: bus,
+        inputs: pins, outputs: regs,
+    )
+    signal bias: SInt<8> := regs.rw_transform_bias
+    raw := syl_pixelcsr_transform_bias_encode(bias)
+    extended := as_uint(sext<16>(bias))
+    gain := regs.rw_transform_gain
+    enabled := regs.rw_transform_irq_enable
+    start := regs.pulse_command_start
+    done := regs.w1c_status_done
+}
+```
+
+## 仿真十一个时钟上升沿并生成 RTL
+
+把下面的激励保存为 `steps.json`。数值均为十进制。`drive` 中省略的信号保持上一步的值。每一步都在 `clk` 的一个上升沿后检查 `expect`。
+
+```json
+[
+  {"drive":{"rst":1, "bus_req_valid":1, "bus_rsp_ready":1, "bus_addr":20,
+            "bus_write":0, "bus_wdata":0, "bus_wstrb":15, "busy":0, "done_set":0},
+   "clocks":["clk"], "expect":{"bus_req_ready":0, "raw":255, "extended":65535,
+                               "gain":128, "enabled":0, "start":0, "done":0}},
+  {"drive":{"rst":0}, "clocks":["clk"],
+   "expect":{"bus_rsp_valid":1, "bus_err":0, "bus_rdata":65408}},
+  {"drive":{"bus_write":1, "bus_wdata":65664}, "clocks":["clk"],
+   "expect":{"raw":0, "extended":0, "gain":128, "enabled":1}},
+  {"drive":{"bus_wstrb":2, "bus_wdata":32768}, "clocks":["clk"],
+   "expect":{"raw":128, "extended":65408, "gain":128, "enabled":1}},
+  {"drive":{"bus_write":0}, "clocks":["clk"], "expect":{"bus_rdata":98432}},
+  {"drive":{"bus_write":1, "bus_wdata":32512}, "clocks":["clk"],
+   "expect":{"raw":127, "extended":127, "gain":128, "enabled":1}},
+  {"drive":{"bus_addr":4, "bus_wstrb":1, "bus_wdata":2, "done_set":1},
+   "clocks":["clk"], "expect":{"done":1}},
+  {"drive":{"bus_write":0, "busy":1, "done_set":0}, "clocks":["clk"],
+   "expect":{"bus_rdata":3}},
+  {"drive":{"bus_write":1}, "clocks":["clk"], "expect":{"done":0}},
+  {"drive":{"bus_addr":0, "bus_wdata":1}, "clocks":["clk"], "expect":{"start":1}},
+  {"drive":{"bus_write":0}, "clocks":["clk"], "expect":{"start":0, "bus_rdata":0}}
+]
+```
+
+在同一目录下运行类型检查、仿真与 SystemVerilog 生成命令。
+
+```bash
+sylc check --package-root generated top.syl
+sylc sim --package-root generated top.syl --top Top --stimulus steps.json --fail-on-x
+sylc emit --package-root generated top.syl --top Top --out top.sv
+```
+
+仿真通过后会报告 `Top cycles=11`，并输出最终状态 `raw=01111111`、`extended=0000000001111111`、`start=0`、`done=0`、`enabled=1` 与 `gain=10000000`。第三条命令会在当前目录写出 `top.sv`。
+
+以下步骤从零开始编号。`SimpleBus` 地址按字节计数。`bus_req_valid` 与 `bus_req_ready` 同时为高时，寄存器组在时钟上升沿接收请求。保持 `bus_rsp_ready` 为高，可以在同一个上升沿完成上一笔响应的握手并接收下一笔请求。读操作采样上升沿前的状态。
+
+留意出现了两次的 `65408`。第 `1` 步读到的是完整的 32 位复位字 `0x0000ff80`。第 `3` 步看到的是偏置 `-128` 符号扩展后的 16 位结果 `0xff80`。
+
+- 第 `0` 和 `1` 步检查复位与读回。`rst` 为高时，`bus_req_ready` 保持 `0`。偏置的原始字节为 `255`，符号扩展后为 `65535`，`gain` 为 `128`。复位释放后，地址 `20` 的读请求得到响应。
+- 第 `2` 步写入整字 `65664`（`0x00010080`）。字节选通值沿用 `15`，四个字节都被选中。这次写入把 `bias` 设为 `0`，拉高 `enabled`，同时保留 `gain` 为 `128`。
+- 第 `3` 和 `4` 步先写入 `32768`（`0x8000`），再读回结果。`bus_wstrb` 为 `2` 时只选中第 `15:8` 位。新偏置为 `-128`，整个寄存器读回 `98432`（`0x00018080`），相邻的控制字段都保留了原值。
+- 第 `5` 步沿用相同的字节选通，写入 `32512`（`0x7f00`），将 `bias` 更新为 `127`。
+- 第 `6` 到 `8` 步检查地址 `4` 的状态寄存器。字节选通为 `1` 时写入 `2`，软件请求清除 `done`。同拍的硬件置位优先，因此 `done` 置一。随后 `busy` 也为高，读回值为 `3`。保持 `done_set` 为低并再次写入，`done` 才会清零。
+- 第 `9` 和 `10` 步向地址 `0` 写入 `1`，然后读回。写入使 `start` 拉高一个周期。下一拍读回 `0`，`start` 也已恢复为低。
+
+## 排查偏置写入未生效的原因
+
+在 `steps.json` 的第 `3` 步，也就是第四个上升沿，分别尝试两种修改。每次修改后运行 `sylc sim --package-root generated top.syl --top Top --stimulus steps.json --fail-on-x`。两次实验之间先恢复原始激励。
+
+- 只把 `bus_wstrb` 从 `2` 改为 `1`。此时选中的是 `32768` 的低字节，值为零。结果 `gain` 被写成 `0`，`bias` 也停留在 `0`。
+- 保持 `bus_wstrb` 为 `2`，只把 `bus_wdata` 从 `32768` 改为 `128`。这次选对了字节，但数据没有左移，选中的字节仍为零。结果 `bias` 保持 `0`，`gain` 保持 `128`。
+
+两次仿真都会在第 `3` 步报告 `E_SIM`，退出码为 `1`。观察 `gain` 可以区分这两种故障。要查看该上升沿后的所有输出，可暂时只保留数组的前四步，删掉第四步后的逗号，将第四步期望的 `raw`、`extended` 改为 `0`，并将 `gain` 的期望值改为上面预测的结果。实验结束后恢复完整的原版 `steps.json`，再次仿真，退出码应为 `0`。
+
+如果还没进入仿真就出现导入错误，可以用 `sylc check top.syl` 复现。在本例目录布局下，生成文件位于子目录中，这条命令会报告 `E_IMPORT_RESOLVE`。先确认 `generated/PixelCsrWiring.syl` 存在，缺失时使用 `--wiring` 重新生成，再为 `check`、`sim` 和 `emit` 命令补上 `--package-root generated`。
+
+## 在完整 DMA 中使用相同的字段布局
+
+完整示例沿用相同的字段布局，辅助函数的前缀随寄存器组名称变化。`examples/dma/driver.rs` 中的 `syl_dmacsr_transform_bias_encode` 把偏置放到寄存器字的相应位置。`examples/dma/axi_dma.syl` 中的 `syl_dmacsr_transform_bias_decode` 将扁平接口上的原始字节解码为描述符中的有符号偏置。
+
+本页的主机程序覆盖全部偏置字节。Syl 仿真检查四个代表值和若干总线交互，包括硬件置位优先于软件清零。生成命令会写出 `top.sv`。运行这份 SystemVerilog 或验证完整的 DMA 传输还需要单独测试。关于基础寄存器生成流程与完整的双平面 DMA 设计，请参阅[寄存器映射](/zh/docs/how-to/register-maps)与[应对通道停顿的 AXI DMA](/zh/docs/how-to/axi-dma)。

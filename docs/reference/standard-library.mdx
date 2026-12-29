@@ -5,7 +5,7 @@ description: Look up generic streams, pipelines, arbiters and bus components in 
 
 # Standard Library
 
-The `std.*` library at revision `d41e51b` uses the same source language as the rest of your circuit. The [declaration index](/docs/how-to/standard-library) lists all 24 modules. Start here for streams, stages, arbiters, and buses.
+The `std.*` library at revision `3785867` uses the same source language as the rest of your circuit. The [declaration index](/docs/how-to/standard-library) lists all 24 modules. Start here for streams, stages, arbiters, and buses.
 
 ## Imports, Discovery, and Generic Payloads
 
@@ -24,7 +24,7 @@ use std.skid.SkidBuffer
 | `std.stream` | Ready/valid `Stream<T>` interface, combinational connect, and single-slot `FallThroughBuffer` |
 | `std.skid` | Two-slot registered `SkidBuffer<T, D>` for breaking combinational backpressure |
 | `std.stage` | Cancellable `Stage<T>` pipeline interface, predicates, and `Stream<T>` adapters |
-| `std.pipeline` | Combinational and registered links between `Stage<T>` endpoints |
+| `std.pipeline` | Combinational and registered links, delays, and one-slot payload transforms across `Stage<T>` and `Stream<T>` endpoints |
 | `std.bundle` | `ReadyValid<T>` snapshot bundle and `Maybe<T>` option bundle with constructors |
 | `std.arbiter` | Priority and round-robin arbiters (raw and `Stream<T>`), plus typed `OneHotMux` |
 | `std.bus` | `Axi4Lite` and `SimpleBus` interfaces and single-outstanding `SimpleBusDecoder` |
@@ -136,6 +136,8 @@ Combinational and registered links connecting `Stage<T>` endpoints.
 - **`cell stage_link<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<T>.sink) -> down: Stage<T>.source`**: Registered pipeline stage boundary.
 - **`cell halt_link<T>(up: in Stage<T>.sink, halt: in Bit) -> down: Stage<T>.source`**: Gates transfer progress when `halt` is high (`down.valid := up.valid and not halt`, `up.ready := down.ready and not halt`; forwards `payload` and `cancel`).
 - **`cell drop_link<T>(up: in Stage<T>.sink, drop: in Bit) -> down: Stage<T>.source`**: Discards upstream transfers when `drop` is high (`down.valid := up.valid and not drop`, `up.ready := down.ready or drop`, `up.cancel := down.cancel or drop`; forwards `payload`).
+- **`cell RegisteredStageMap<A, B, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<A>.sink, mapped_payload: in B, stall: in Bit, flush: in Bit) -> down: Stage<B>.source`**: Samples combinational `mapped_payload` into a single `ElasticDelay<B, 1, D>` slot on an input handshake.
+- **`cell RegisteredMap<A, B, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<A>.sink, mapped_payload: in B) -> down: Stream<B>.source`**: `Stream` wrapper over `RegisteredStageMap` with `stall` and `flush` tied low.
 
 ### Contract & Limits
 
@@ -146,6 +148,7 @@ Combinational and registered links connecting `Stage<T>` endpoints.
 - The forward path through `stage_link` is registered. Its `up.ready` and `up.cancel` can still respond combinationally to downstream control. `direct_link`, `map_stage`, `halt_link` and `drop_link` are combinational.
 - `DelayStage` is one registered step. `Delay<T, LATENCY, D>` composes these steps and counts advancing edges. A flush invalidates pending data even during a stall. Only sample on an advancing edge without a flush.
 - `ElasticDelay<T, LATENCY, D>` accepts and retires words through two `Stage<T>` endpoints. A word accepted at edge `n` can transfer at `n + LATENCY` or later. A stall freezes admission and internal motion. A pending output can still be accepted or cancelled. Both delay variants require `LATENCY >= 1` and default to one.
+- `RegisteredStageMap` and `RegisteredMap` compute `mapped_payload` combinationally in domain `D` from the current `up.payload` and any side inputs, latch it on an input handshake, and expose it starting at edge `n + 1` with no empty-slot bypass. In `RegisteredStageMap`, `stall` blocks new admissions while allowing output retirement or `cancel` (which can coincide with a replacement when unstalled), and `rst` or `flush` suppresses both handshakes and clears the slot.
 
 ### Example
 
@@ -241,7 +244,7 @@ Memory-mapped bus interfaces and a single-outstanding `SimpleBus` address decode
 
 ### Declarations
 
-- **`interface Axi4Lite<ADDR_W: nat, DATA_W: nat>`**: Five-channel AXI4-Lite interface with `master` and `slave` views:
+- **`interface Axi4Lite<ADDR_W: nat, DATA_W: nat>`**: Five-channel AXI4-Lite interface with `master`, `slave`, and read-only `tap` views (`tap` observes all 19 signals as inputs for passive monitors such as `Axi4LiteContract`):
   - Write address: `awaddr: UInt<ADDR_W>`, `awprot: UInt<3>`, `awvalid: Bit`, `awready: Bit`
   - Write data: `wdata: UInt<DATA_W>`, `wstrb: [DATA_W / 8] Bit`, `wvalid: Bit`, `wready: Bit`
   - Write response: `bresp: UInt<2>`, `bvalid: Bit`, `bready: Bit`

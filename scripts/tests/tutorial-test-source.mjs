@@ -64,14 +64,33 @@ export function sourceGuide(name, inventory, commands, exercise) {
   }, exercise);
 }
 
+function verifyBlocks(page, blocks) {
+  for (const [i, [, expected]] of blocks.entries()) {
+    assert.equal(page.blocks[i].source, expected, page.blocks[i].where);
+  }
+}
+
 // Keep full command blocks and foreign code identical to reviewed test
 // fixtures, even on machines where the build will skip.
 export function replayGuide(name, blocks, exercise) {
-  checkoutGuide(name, blocks.map(([language]) => language), (page) => {
-    for (const [i, [, expected]] of blocks.entries()) {
-      assert.equal(page.blocks[i].source, expected, page.blocks[i].where);
+  const languages = blocks.map(([language]) => language);
+  checkoutGuide(name, languages, (page) => verifyBlocks(page, blocks), exercise);
+}
+
+// Self-contained guides can run with an installed compiler. Check both
+// translations before running the first exercise with reviewed inputs.
+export function standaloneGuide(name, blocks, exercise) {
+  test('how-to/' + name, async (t) => {
+    const pages = guidePages(name, blocks.map(([language]) => language));
+    const revision = tutorialCommit().slice(0, 7);
+    for (const page of pages) {
+      assert.ok(page.inline.has(revision), page.file + ' has a stale revision');
+      verifyBlocks(page, blocks);
     }
-  }, exercise);
+    for (const page of pages) {
+      await t.test(page.file, (sub) => exercise(sub, page));
+    }
+  });
 }
 
 // Preserve repository-relative paths in the isolated lab. Run the page's data

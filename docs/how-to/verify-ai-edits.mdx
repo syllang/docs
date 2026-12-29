@@ -1,0 +1,209 @@
+---
+title: Review an AI-assisted fix for a duplicate drive
+description: Verify a proposed Syl edit against both input values of an inverter, reject stale results, then apply and undo the change in VS Code.
+---
+
+# Review an AI-assisted fix for a duplicate drive
+
+An AI client suggests deleting a line that drives an output twice. How do you decide whether to accept it? For this one-bit inverter you can check both input values, try a deliberately wrong expectation, and see what happens when another file changes. You will preview the exact deletion before changing a single byte of the source.
+
+The compiler supplies the candidate. A small Python script demonstrates how a client can review it locally. You can run the entire exercise without a model. At the end, choose either a VS Code quick fix with an explicit confirmation or a manual edit.
+
+Start in an empty, writable local folder outside any Syl project. Make sure no ancestor contains `syl.toml` and use ordinary files without symbolic or hard links. All paths below are relative to this folder. You need `sylc` on `PATH` at preview revision `3785867` and Python 3.11 or later available as `python3`.
+
+Use an interactive Bash shell with `errexit` disabled. Run each command separately and check its exit status before continuing. Several commands deliberately exit with status 1. Shell redirection creates or truncates its destination before the command runs, so keep output filenames separate from all sources and plans.
+
+## Create a one-bit inverter
+
+Save the following file as `invert.syl` in UTF-8 without a byte order mark. Use LF line endings, include the final newline, and keep the em dash in the comment so the byte offsets below match. The circuit has no clock. Both assignments drive `y` concurrently. The second drive conflicts with the first even though both specify the same expression.
+
+```syl
+// Inverter — check both input values.
+cell Invert(x: in Bit, y: out Bit) {
+    y := not x
+    y := not x
+}
+```
+
+## Diagnose the duplicate drive and generate a proposal
+
+Run these three commands separately in Bash to record the diagnostic, read the error guidance, and capture a candidate edit.
+
+```bash
+sylc check . --diagnostics-format=json 2>diagnostic.json
+sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json
+sylc fix . --json > candidate.json
+```
+
+The first command exits 1. Its standard output is empty. The shell captures one JSON document from standard error in `diagnostic.json`. Find `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` from `syl_sema::driver`. The primary location points to the second assignment at line 4, column 5. A related location identifies the previous drive on line 3. The diagnostic counts lines and columns from one.
+
+The second command exits 0 and explains the error code. Use this guidance to decide what the circuit should do. Two different drives might mean the designer needs to select between values. An explanation alone cannot tell you which drive to discard.
+
+The third command exits 0 despite the unresolved check. It produced a proposal. Leave `invert.syl` untouched. To discover which diagnostics can have proposals, find the `fix` command in `sylc capabilities --json` and look for `supported_diagnostics` in its JSON output description. The compiler still has to find an eligible edit in this particular source.
+
+In `candidate.json`, check that `schema_version` is `1`, `status` is `candidate` and `verification` is `null`. Read the nested `candidate` object before proceeding.
+
+- Match `code` and `uri` to the diagnostic and the saved file. Verify that `kind` is `remove_duplicate_output_drive` and `output` is `y`.
+- Compare `primary` and `previous` with the two assignments. The actual edit replaces `expected_text` at `remove` with an empty `new_text`.
+- Review the applicability conditions in `requires`. A client should stop if it cannot enforce one of them. For disk input, `document_version` is `0`. The editor checks its own document version separately.
+- Keep `source_sha256` for the original bytes, `edited_sha256` for the proposed bytes and `workspace_sha256` for the loaded project snapshot.
+
+For this exact file, `candidate.primary.byte_start` is `97` and `byte_end` is `107`. These zero-based offsets select `y := not x`, excluding the end byte. The corresponding `primary.range.start` uses zero-based line 3 and UTF-16 character offset 4.
+
+The deletion is larger. `candidate.remove` spans bytes `[93,108)`, including the four leading spaces and LF. Its range starts at line 3, character 0 and ends at line 4, character 0. The em dash occupies three UTF-8 bytes. Changing line endings to CRLF would also change the offsets and digests.
+
+This rule requires a single diagnostic and two consecutive, byte-identical lines driving the same whole output directly in a cell. The expression must be simple and neither drive line may contain comments. Part selects, nested branches and internal signals fall outside the rule.
+
+For an optional counterexample, put the same file in a **separate empty folder** and change the second assignment to `y := x`. In that folder, `sylc fix . --json --diagnostics-format=json` exits 1 with empty standard output. The original diagnostic and `E_FIX_UNAVAILABLE` appear on standard error. The two drives now imply different circuits. Return to the original folder before continuing.
+
+## Verify the proposal against an independent test plan
+
+Save the following as `plan.json` next to `invert.syl`. Derive the expected values from the circuit requirement. A low input must produce a high output and a high input must produce a low output.
+
+```json
+{
+  "schema_version": 1,
+  "top": "Invert",
+  "steps": [
+    {"drive": {"x": 0}, "expect": {"y": 1}},
+    {"drive": {"x": 1}, "expect": {"y": 0}}
+  ]
+}
+```
+
+Pass the complete original preview report `candidate.json` to the verifier. A nested edit object or an earlier verification result cannot substitute for that report.
+
+```bash
+sylc fix . --json --verify candidate.json --plan plan.json > verified.json
+```
+
+The command exits 0. The compiler derives the proposal again, checks an isolated in-memory copy with the proposed edit, runs the native test plan, replays the concrete steps and reloads the project. `sylc fix` leaves the source untouched. The shell writes the report to `verified.json`.
+
+The outer `status` is now `verified` and the `candidate` is unchanged. In `verification`, expect `status` to be `PASS`, `top` to be `Invert` and `replay` to be the string `pass`. Both `checks` and `observations` are `2`. The plan makes two samples, so `ticks` is `2`. There are no clock edges, so `cycles` is `0`. Keep `plan_sha256` to identify the exact bytes of the plan.
+
+The plan must target the edited module, pass and check at least one concrete binary value of the edited output. Checking only another output or accepting only unknown values does not qualify. Here the two steps exercise both possible values of the single input. A passing plan covers only the checks you ran for the selected top and parameters.
+
+The preview report supplied to `--verify` may be at most 128 KiB and the plan at most 4 MiB. Designs with memories initialized from external files are outside this verifier’s scope.
+
+## Try a wrong expectation and a stale proposal
+
+Copy `plan.json` to `wrong.json` and change only the first expected `y` value from `1` to `0`, keeping `plan.json` unchanged. Run the negative control below.
+
+```bash
+sylc fix . --json --verify candidate.json --plan wrong.json --diagnostics-format=json 2>mismatch.json
+```
+
+The command exits 1 with empty standard output. In `mismatch.json`, `E_TEST_EXPECT` identifies step 0, tick 0. The plan expected `0` and observed `1`. For `x=0` the inverter should produce `1`. The test has caught the deliberately wrong expectation. Leave the original source untouched and use the original `plan.json` for the remaining steps.
+
+Now change the set of source files without touching the inverter.
+
+```bash
+printf 'cell Helper() {}\n' > helper.syl
+sylc fix . --json --verify candidate.json --plan plan.json --diagnostics-format=json 2>stale.json
+sylc fix . --json > current.json
+```
+
+The first command creates `helper.syl`. Because `.` includes the new source in the analysis, the second command rejects `candidate.json` with `E_FIX_STALE`. It exits 1 with empty standard output. Read `stale.json` for the diagnostic.
+
+The third command obtains a new report in `current.json`. Compare the two candidates. The `source_sha256` and deletion span still match, but `workspace_sha256` has changed. Regenerate the proposal whenever this happens. Patching the digest would bypass your own review of the new inputs. Keep `helper.syl` for the rest of the exercise.
+
+## Preview the proposed bytes in a client
+
+Save this local review script as `review.py`. It sends the complete `current.json` through standard input using `--verify -`, stops on a nonzero exit, checks the returned proposal and verdict, then prints just the proposed source.
+
+```python
+import json
+import subprocess
+import sys
+from hashlib import sha256
+from pathlib import Path
+
+claim = Path("current.json").read_bytes()
+run = subprocess.run(
+    ["sylc", "fix", ".", "--json", "--verify", "-", "--plan", "plan.json"],
+    input=claim,
+    stdout=subprocess.PIPE,
+)
+if run.returncode:
+    raise SystemExit(run.returncode)
+
+report = json.loads(run.stdout)
+edit = report["candidate"]
+proof = report["verification"]
+source = Path("invert.syl").read_bytes()
+plan = Path("plan.json").read_bytes()
+start = edit["remove"]["byte_start"]
+end = edit["remove"]["byte_end"]
+if not (
+    report["schema_version"] == 1
+    and report["status"] == "verified"
+    and edit == json.loads(claim)["candidate"]
+    and edit["kind"] == "remove_duplicate_output_drive"
+    and edit["document_version"] == 0
+    and edit["output"] == "y"
+    and sha256(source).hexdigest() == edit["source_sha256"]
+    and 0 <= start < end <= len(source)
+    and source[start:end] == edit["expected_text"].encode() == b"    y := not x\n"
+    and edit["new_text"] == ""
+    and proof["status"] == "PASS"
+    and proof["top"] == "Invert"
+    and proof["observations"] == proof["checks"] == 2
+    and proof["replay"] == "pass"
+    and sha256(plan).hexdigest() == proof["plan_sha256"]
+):
+    raise SystemExit("Review required")
+
+proposed = source[:start] + source[end:]
+if sha256(proposed).hexdigest() != edit["edited_sha256"]:
+    raise SystemExit("Edited source mismatch")
+sys.stdout.buffer.write(proposed)
+```
+
+The script reads the fixed files `invert.syl` and `plan.json`. It never opens a path suggested by a model or writes a source file. It has no workspace lock. If the inputs change after this preview, get a fresh report and run the checks again.
+
+Notice the byte slice `source[:start] + source[end:]`. The offsets count UTF-8 bytes. Treating the em dash on line 1 as one Python character would move the cut by two bytes. The final digest check confirms that the proposed bytes match `edited_sha256`.
+
+Run the preview now. Never redirect its output to `invert.syl`, because shell redirection truncates `invert.syl` before verification reads it.
+
+```bash
+python3 -B review.py
+```
+
+`stdout` shows the comment and a single `y := not x` drive, while `invert.syl` on disk still contains both drives.
+
+## Apply one edit and try undo
+
+Choose one of the following paths and keep exactly one drive.
+
+### Use the VS Code quick fix
+
+Use the matching Syl extension, `syl_lsp` and `sylc` from this preview. Open the folder as a trusted local VS Code workspace. Save your project documents and test plan. Turn off Auto Save for the undo exercise.
+
+1. Open `invert.syl` and wait for the diagnostic on the second assignment. Choose the Quick Fix `Preview removal of duplicate drive to y and verify with a test plan`.
+2. The extension compares the editor snapshot with a fresh CLI proposal. Inspect the read-only proposal in the diff. The comment and the first drive should remain.
+3. Click `Choose test plan`, select the local `plan.json` and click `Verify`. The recheck, simulation and replay must pass before you can choose `Apply to buffer`.
+4. Confirm the deletion. The extension recomputes the proposal, checks the plan bytes, source and editor version again, then changes the original buffer in one edit. It does not request a save.
+
+Cancelling the confirmation or selecting `wrong.json` prevents the extension from applying the edit. If you change project inputs while reviewing or encounter an unsupported condition, stop and request a fresh preview after resolving the problem.
+
+Undo once in the original buffer. Both drives return. The earlier action is stale because the editor’s document version changed, even though the source bytes match again. Request a fresh Quick Fix, verify with `plan.json` again, apply the change and save `invert.syl`.
+
+### Edit manually after CLI verification
+
+If you use only the CLI, compare the printed preview with the saved `invert.syl`. Confirm the inputs are still current, remove exactly the second `y := not x` line by hand and save. The CLI reads the saved files.
+
+## Check, test, and replay the saved circuit
+
+After saving `invert.syl` with exactly one drive, run these three commands from the same folder.
+
+```bash
+sylc check .
+sylc test . --plan plan.json --replay steps.json --json
+sylc sim invert.syl --top Invert --stimulus steps.json
+```
+
+All three commands exit 0. `sylc check .` passes cleanly. The test report has `status` set to `PASS`, with two checks, two ticks and zero cycles. Look for `replay.kind` equal to `pass`. In the earlier `sylc fix` report, `verification.replay` was itself a string.
+
+Here `--replay` **writes** `steps.json`, an array of concrete stimuli and expected outputs. Pass this file to `sylc sim`. The plan and the verification report have different formats. The simulator prints `Invert cycles=0` and `y=0`. That last value belongs to the second sample, when `x=1`. Both samples ran without clock edges.
+
+Keep `plan.json`. Replaying concrete steps alone cannot reconstruct a plan’s monitors, coverage goals or scoreboard criteria. Rerun the plan after subsequent edits. For the broader capability discovery loop and prompt rules, see [AI-Assisted Workflows with Compiler Evidence](/docs/how-to/ai-prompt) and [Test plans](/docs/how-to/test-plans).

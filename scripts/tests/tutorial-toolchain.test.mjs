@@ -99,6 +99,16 @@ function widths(cwd, example) {
     const dir = join(cwd, output);
     const data = report(dir, 'CounterPair', counterFiles);
     assert.deepEqual(JSON.parse(stdout), data);
+    // The packaged RTL already binds W. Yosys must see that same width
+    // without a second parameter override in the synthesis script.
+    assert.deepEqual([data.mode, data.parameters], ['concrete', { W: String(width) }]);
+    const sum = data.interface.ports.find((p) => p.name === 'sum');
+    assert.deepEqual([sum.width_expr, sum.effective_width], ['W', width]);
+    const rtl = read(join(dir, 'CounterPair.sv'));
+    assert.equal(rtl.match(/^\s*localparam W = (\d+)$/m)?.[1], String(width));
+    const script = read(join(dir, 'synth.ys'));
+    assert.doesNotMatch(script, /^\s*chparam\b/m);
+    assert.deepEqual(script.match(/^read_verilog .*$/gm), counterFiles.map((f) => 'read_verilog -sv -defer ' + f));
     const { synthesis } = data;
     assert.equal(synthesis.target, 'generic');
     assert.deepEqual(synthesis.parameters, { W: width });
@@ -138,6 +148,8 @@ async function verification(t, cwd, blocks, example) {
   filelist(rtl, counterFiles);
   example(['build', 'counter.syl', '--top', 'CounterPair', '--out-dir', 'build']);
   const bundle = report(join(cwd, 'build'), 'CounterPair', counterFiles);
+  assert.deepEqual([bundle.mode, bundle.parameters], ['template', {}]);
+  assert.match(read(join(cwd, 'build', 'CounterPair.sv')), /^\s*parameter W = 16$/m);
   assert.equal(bundle.synthesis, null);
   await t.test('Verilator lint', (subtest) => {
     if (requireTools(subtest, 'verilator')) lint(rtl, 'CounterPair');

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { checkPair, readExamples } from './tutorial-test-reader.mjs';
+import { tutorialCommit } from './tutorial-test-source.mjs';
 import { stimulus } from './tutorial-test-stimulus.mjs';
 
 // CI builds the pinned checkout. Set SYLC to a local build to run pnpm check:tutorials.
@@ -79,7 +80,7 @@ function sylc(cwd, args, errors = []) {
 }
 
 test('both tutorial indexes cover the tested lessons and starter workflow', () => {
-  const revision = process.env.SYL_TUTORIAL_COMMIT?.slice(0, 7) ?? 'd41e51b';
+  const revision = tutorialCommit().slice(0, 7);
   for (const locale of ['', '.zh']) {
     const pages = JSON.parse(read(`docs/tutorials/meta${locale}.json`)).pages;
     assert.deepEqual(pages, ['index', ...Object.keys(lessons)]);
