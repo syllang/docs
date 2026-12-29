@@ -50,13 +50,15 @@ const blocks = [
   ],
 ].map((lines) => ['bash', lines.join('\n')]);
 
-function discovery(cwd, binary) {
+function discovery(cwd, binary, page) {
   const file = join(cwd, 'capabilities.json');
   writeFileSync(file, eda(cwd, binary, discover));
   const report = JSON.parse(read(file));
   const { commands, diagnostics } = report;
-  assert.deepEqual([report.schema_version, commands.length, diagnostics.stream,
-    diagnostics.explainable_codes.length], [1, 20, 'stderr', 89]);
+  const summary = [report.schema_version, commands.length, diagnostics.stream,
+    diagnostics.explainable_codes.length];
+  assert.deepEqual(summary, [1, 20, 'stderr', 89]);
+  assert.ok(page.inline.has(summary.join(' ')), `${page.file} must show ${summary.join(' ')}`);
   assert.deepEqual(report.exit_codes, { success: 0, failure: 1, usage_error: 2 });
   assert.equal(diagnostics.unsupported_explanation, 'E_EXPLAIN');
   assert.equal(diagnostics.stdout_may_accompany_failure, true);
@@ -79,7 +81,7 @@ replayGuide('ai-prompt', blocks, (t, page, source, cwd) => {
   const binary = join(source, 'target/debug/sylc');
   const version = eda(source, binary, ['--version']);
   const agent = eda(source, 'python3', python, options);
-  assert.equal(version, `sylc ${discovery(cwd, binary)}\n`);
+  assert.equal(version, `sylc ${discovery(cwd, binary, page)}\n`);
   const run = (args, error) => sylcResult(cwd, args, error, { binary });
 
   const file = join(cwd, 'invert.syl');
