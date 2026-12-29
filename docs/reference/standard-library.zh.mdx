@@ -24,7 +24,7 @@ use std.skid.SkidBuffer
 | `std.stream` | Ready/Valid `Stream<T>` 接口、组合直连与单槽 `FallThroughBuffer` |
 | `std.skid` | 带寄存反压的两槽 `SkidBuffer<T, D>` |
 | `std.stage` | 可取消流水线 `Stage<T>` 接口、传输谓词与 `Stream<T>` 适配器 |
-| `std.pipeline` | `Stage<T>` 端点间的组合与寄存连接原语 |
+| `std.pipeline` | `Stage<T>` 与 `Stream<T>` 端点间的组合/寄存连接、延迟线及单槽负载变换原语 |
 | `std.bundle` | `ReadyValid<T>` 快照包与 `Maybe<T>` 可选值包及构造函数 |
 | `std.arbiter` | 固定优先级与轮询仲裁器（原始与 `Stream<T>` 版本）及带类型 `OneHotMux` |
 | `std.bus` | `Axi4Lite` 与 `SimpleBus` 接口，以及单未决事务 `SimpleBusDecoder` |
@@ -136,6 +136,8 @@ cell ByteSkid<D: Domain>(
 - **`cell stage_link<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<T>.sink) -> down: Stage<T>.source`**：带寄存器的流水线级边界。
 - **`cell halt_link<T>(up: in Stage<T>.sink, halt: in Bit) -> down: Stage<T>.source`**：当 `halt` 为高时暂停传输（`down.valid := up.valid and not halt`、`up.ready := down.ready and not halt`，透传 `payload` 与 `cancel`）。
 - **`cell drop_link<T>(up: in Stage<T>.sink, drop: in Bit) -> down: Stage<T>.source`**：当 `drop` 为高时丢弃上游传输（`down.valid := up.valid and not drop`、`up.ready := down.ready or drop`、`up.cancel := down.cancel or drop`，透传 `payload`）。
+- **`cell RegisteredStageMap<A, B, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<A>.sink, mapped_payload: in B, stall: in Bit, flush: in Bit) -> down: Stage<B>.source`**：在输入握手时将组合计算的 `mapped_payload` 采样存入单个 `ElasticDelay<B, 1, D>` 槽位。
+- **`cell RegisteredMap<A, B, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<A>.sink, mapped_payload: in B) -> down: Stream<B>.source`**：对 `RegisteredStageMap` 的 `Stream` 封装，`stall` 与 `flush` 固定接零。
 
 ### 契约与限制
 
@@ -146,6 +148,7 @@ cell ByteSkid<D: Domain>(
 - `stage_link` 的前向路径经过寄存，`up.ready` 与 `up.cancel` 仍可能通过组合逻辑响应下游控制。`direct_link`、`map_stage`、`halt_link` 和 `drop_link` 均为组合单元。
 - `DelayStage` 实现一拍寄存。`Delay<T, LATENCY, D>` 将这些单元串联，按实际推进的边沿数计时。即使处于停顿，清空也会使待传输数据失效。仅在未清空且流水线推进的边沿采样。
 - `ElasticDelay<T, LATENCY, D>` 通过两端的 `Stage<T>` 接收和送出数据。第 `n` 个边沿接收的数据最早在第 `n + LATENCY` 个边沿传出。停顿会冻结入口和内部推进，已在出口等待的数据仍可被接收或取消。两种延迟单元都要求 `LATENCY >= 1`，默认值为一。
+- `RegisteredStageMap` 与 `RegisteredMap` 在时钟域 `D` 中由当前 `up.payload` 及侧边输入组合计算 `mapped_payload`，在输入握手时锁存结果，并最早从第 `n + 1` 个边沿起对外交付，空槽无直通旁路。在 `RegisteredStageMap` 中，`stall` 阻止接收新输入但允许已有输出交付或被 `cancel` 取消（未停顿时同一边沿可补入替换项），`rst` 或 `flush` 会屏蔽两侧握手并清空槽位。
 
 ### 示例
 
@@ -241,7 +244,7 @@ cell TwoWayMux<D: Domain>(
 
 ### 声明
 
-- **`interface Axi4Lite<ADDR_W: nat, DATA_W: nat>`**：五通道 AXI4-Lite 接口，提供 `master` 与 `slave` 视图：
+- **`interface Axi4Lite<ADDR_W: nat, DATA_W: nat>`**：五通道 AXI4-Lite 接口，提供 `master`、`slave` 与只读 `tap` 视图（`tap` 将全部 19 个信号作为只读输入供 `Axi4LiteContract` 等旁路监测器观察）：
   - 写地址通道：`awaddr: UInt<ADDR_W>`、`awprot: UInt<3>`、`awvalid: Bit`、`awready: Bit`
   - 写数据通道：`wdata: UInt<DATA_W>`、`wstrb: [DATA_W / 8] Bit`、`wvalid: Bit`、`wready: Bit`
   - 写响应通道：`bresp: UInt<2>`、`bvalid: Bit`、`bready: Bit`
