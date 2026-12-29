@@ -33,6 +33,7 @@ const check = ['check'];
 const init = ['init'];
 const format = ['fmt', '--check'];
 const usage = ['check', '--out', 'bad.sv'];
+const machineUsage = ['--machine', ...usage];
 const deps = ['deps', 'check', '--offline', '--json'];
 const split = ['emit', '--out-dir', 'build', '--source-map', 'build/map.json'];
 
@@ -45,7 +46,7 @@ tour('reference/cli', [['sylc --help', show(discover)]], (cwd, page) => {
   for (const [name, example] of page.rows) assert.equal(example.split(' ', 2).join(' '), 'sylc ' + name, example);
   for (const name of commands) assert.match(help, new RegExp(`^  ${name}\\s`, 'm'));
 
-  for (const args of [[...check, '--diagnostics-format', 'json'], init, check, usage, deps, split]) {
+  for (const args of [[...check, '--diagnostics-format', 'json'], init, check, usage, machineUsage, deps, split]) {
     assert.ok(page.inline.has(show(args)), show(args));
   }
   assert.equal(sylcResult(cwd, check, 'E_CLI').stdout, '');
@@ -56,6 +57,10 @@ tour('reference/cli', [['sylc --help', show(discover)]], (cwd, page) => {
   assert.match(stdout, /^module TestCounter /m);
   assert.equal(sylc(cwd, []), stdout);
   assert.match(sylcUsageError(cwd, usage), /unexpected argument '--out'/);
+  const error = JSON.parse(sylcUsageError(cwd, machineUsage));
+  assert.deepEqual([error.schema_version, error.status, error.exit_code], [1, 'usage_error', 2]);
+  assert.deepEqual([error.usage.kind, error.usage.arguments], ['unknown_argument', ['--out']]);
+  assert.deepEqual(error.diagnostics.map((d) => [d.severity, d.code]), [['error', 'E_USAGE']]);
   sylc(cwd, ['--out', 'bad.sv', 'check'], 'E_CLI');
   assert.ok(!existsSync(join(cwd, 'bad.sv')));
   assert.deepEqual(JSON.parse(sylc(cwd, deps)), {
