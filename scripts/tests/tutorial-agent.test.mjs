@@ -101,7 +101,9 @@ replayGuide('ai-prompt', blocks, (t, page, source, cwd) => {
   assert.equal(run(explain('E_UNKNOWN'), 'E_EXPLAIN').stdout, '');
   assert.deepEqual(readFileSync(file), bytes);
   assert.deepEqual(agent.trimEnd().split('\n'), [
-    code + ' on line 4', advice.suggestion, 'TestInvert passed in 5 cycles',
+    code + ' on line 4', advice.suggestion,
+    'Verified both inputs on the compiler overlay before replacing the fixture',
+    'TestInvert passed in 5 cycles',
     'Replayed both input values and verified Invert.y in Syl and RTL',
     'Emitted 134 bytes of SystemVerilog',
   ]);

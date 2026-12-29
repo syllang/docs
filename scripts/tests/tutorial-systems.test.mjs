@@ -113,6 +113,6 @@ system({
     assert.ok(text.includes('$readmemh("firmware.hex", rom)'));
     // Successful RTL emission does not supply the boot image.
     const build = ['build', ...target, '--out-dir', 'target/soc'];
-    assert.match(sylc(cwd, build, 'E_BUILD'), /expected a memory image file at firmware\.hex/);
+    assert.match(sylc(cwd, build, 'E_BUILD'), /cannot read memory image "firmware\.hex"/);
   },
 });
