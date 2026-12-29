@@ -1,0 +1,184 @@
+---
+title: 分页检查生成的寄存器组
+description: 从终端或 VS Code 定位一条通道的寄存器，统计 1024 条时钟连接，并在游标失效后重新查询。
+---
+
+# 分页检查生成的寄存器组
+
+哪个寄存器采样 `d[1]`？有多少条通道共用这个时钟？源文件里的一条 `place` 语句可以生成数百个实例，光靠搜索源码很难看出电路中到底有多少条连接。用 `sylc inspect` 按实例路径找到寄存器，再分页读取时钟连接。你也可以在 VS Code 中查看同一份设计，或把查询接入自己的 LSP 客户端。
+
+新建一个用完可以删除的空目录，进入该目录。确认预览版 `d41e51b` 对应的 `sylc` 在 `PATH` 上，并准备好 Bash 和 `jq`。请在同一个 Bash 会话中依次运行终端示例。后续命令会复用前面定义的变量，在当前目录写入 JSON 文件，并向示例源码末尾追加一行注释。
+
+将下面的内容原样保存为 `lanes_test.syl`。保留空行，以便文末 LSP 示例中的坐标能准确指向寄存器。按默认值 `N=4` 展开时，`0..N` 对应编号从零到三的四条通道。每个 `Stage` 实例都有独立的一位寄存器 `held`，采样本通道的输入 `d` 并驱动输出 `q`。四个实例共用同一个时钟，在源码中也对应同一处 `held` 声明和同一条 `place` 语句。
+
+```syl
+cell Stage<D: Domain>(clk: in Clock<D>, d: in Bit, q: out Bit) {
+    reg held: Bit
+    next held := d
+    q := held
+}
+
+cell Bank<N: nat = 4, D: Domain>(
+    clk: in Clock<D>, d: in [N] Bit, q: out [N] Bit,
+) {
+    let lanes = for lane in 0..N {
+        place Stage<D>(clk: clk, d: d[lane], q: q[lane])
+    }
+}
+```
+
+## 找到下标为一的通道寄存器
+
+先选中相对顶层的信号路径 `lanes[1].held`。完整路径为 `Bank.lanes[1].held`。在 Bash 中用单引号包住路径，防止方括号被当作文件名通配符。对同一个信号执行两次查询，比较加上 `--focus` 前后的结果。
+
+第 1 版报告在指定 `--signal` 时返回所选信号及其路径，同时列出完整的实例层次与全部跨时钟域连接（CDC）。加上 `--focus` 会将 JSON 报告切换到第 2 版。使用这个选项时必须同时指定 `--signal`。
+
+```bash
+sylc inspect lanes_test.syl --no-std --top Bank --signal 'lanes[1].held' --json > full.json
+sylc inspect lanes_test.syl --no-std --top Bank --signal 'lanes[1].held' --focus --json > held.json
+jq '{schema_version, selected, instances: [.hierarchy[].id]}' full.json held.json
+jq '.hierarchy_total, .signals[0].latency, .signals[0].clocks' held.json
+```
+
+先核对两份结果中的 `selected`，都应为 `Bank.lanes[1].held`。在 `full.json` 中，`schema_version` 为 `1`，`hierarchy` 列出五个实例 ID。在 `held.json` 中，`schema_version` 为 `2`，只列出从顶层 `Bank` 到声明该信号的实例 `Bank.lanes[1]` 这条路径。第二条 `jq` 命令显示 `hierarchy_total` 仍为 `5`。该寄存器的延迟为一个周期，`reason` 为 `null`，时钟列表里有 `Bank.clk`。
+
+打开 `held.json` 查看直接连接。该通道的时钟与数据输入都是寄存器的驱动端，两个记录在源码中都指向 `next held := d`。保留每条连接的角色和源码位置，才能区分这两条记录。寄存器的使用端是同一通道的输出 `q`。
+
+聚焦报告只列出所选信号作为数据端点或时钟参与的跨时钟域连接。查看 `cdc_edges_total` 就能知道整个设计的跨时钟域连接总数，本例为零。如果想查看所有信号、实例与跨时钟域连接，请去掉 `--signal`、`--focus` 和分页选项。聚焦查询减少了返回的上下文，设计展开时的限制依然有效。
+
+## 分页查看顶层时钟连接
+
+接下来查看 `Bank.clk`。聚焦查询默认一次返回所有直接连接。要分页读取，给 `--focus` 配上 `--page-size`，取值范围为 `1` 到 `256`。它限制每页的连接条数。响应的字节数还会受到路径数量和源码位置信息的影响。续页时要在 `--cursor` 之外继续提供原来的 `--page-size`。
+
+所有直接驱动端排在前面，所有直接使用端排在后面。两类连接可以出现在同一页。数组 `signals[0].drivers` 和 `signals[0].consumers` 只包含当前页的条目，`page.drivers` 和 `page.consumers` 则分别统计整次查询中的两类连接数，`page.total` 是两者之和。
+
+```bash
+clock=(sylc inspect lanes_test.syl --no-std --top Bank --signal clk
+       --focus --json --max-depth 1 --max-paths 1)
+"${clock[@]}" --page-size 2 > one.json
+cursor=$(jq -er '.page.next' one.json)
+"${clock[@]}" --page-size 2 --cursor "$cursor" > two.json
+jq '{page, truncated, peers: [.signals[0].consumers[].signal]}' one.json two.json
+```
+
+核对两份文件里的 `page.snapshot`，它们应当相同。两页从零开始的偏移量 `page.offset` 分别为 `0` 和 `2`。全部连接中有零个驱动端和四个使用端。第一页列出 `Bank.lanes[0].clk` 和 `Bank.lanes[1].clk`，第二页列出通道二和通道三的时钟输入。这四个输入分别为各自 `Stage` 内的寄存器提供时钟。顶层时钟本身的 `latency.cycles` 为 `null`，`reason` 为 `control`，不能把它算作延迟为零的数据路径。
+
+判断还有哪些内容需要读取时，分别查看两个字段。
+
+- 第一页的 `page.next` 是一个不透明字符串。将它原样传给 `--cursor`。最后一页的值为 JSON 的 `null`，此时应停止翻页。把字符串 `null` 传给命令会导致游标无效。
+- **两页**的 `truncated` 均为 `true`。示例中较小的 `--max-depth` 和 `--max-paths` 限制了路径搜索。不同页可能出现相同的路径。若要查看更多路径，应提高路径上限并重新开始查询。
+
+## 通过源码修改使游标失效
+
+保留第一页的游标，向 `lanes_test.syl` 末尾追加一行注释。电路行为没变，源码的字节内容却变了。先试着继续原来的查询，然后再发起一次新查询。
+
+```bash
+printf '\n// New revision\n' >> lanes_test.syl
+"${clock[@]}" --page-size 2 --cursor "$cursor" > rejected.json || printf 'exit %s\n' "$?"
+"${clock[@]}" --page-size 2 > fresh.json
+jq -s '.[0].page.snapshot != .[1].page.snapshot' one.json fresh.json
+```
+
+续页命令向 `stderr` 报告 `E_INSPECT`，退出码为 `1`。Bash 打印 `exit 1`，`rejected.json` 为空。去掉 `--cursor` 后，命令从新快照的第一页开始。最后一条 `jq` 命令会打印 `true`，表明 `fresh.json` 与 `one.json` 的快照标识已经不同。
+
+此时要把旧页面和旧游标一起丢弃。在同一次遍历中保持顶层、参数绑定、信号选择器、输入源文件、路径上限和每页条数不变。游标格式错误也可能触发 `E_INSPECT`。重试前先检查传入游标的方式，并限制重试次数。每页条数设为 `0` 等非法值会触发 `E_INSPECT_LIMIT`。
+
+## 统计 1024 条通道的时钟连接
+
+用 `--param N=1024` 覆盖通道数。继续使用 `clock` 数组，但先清空 `next` 数组，使第一次请求不带游标。把整段代码放在子 Shell 中运行，可以把 `set -e` 的作用范围限定在这次循环和汇总操作中。每次请求都按顺序把文件名追加到 `pages`，汇总时就不会混入之前运行留下的文件。
+
+```bash
+(
+  set -e
+  pages=()
+  next=()
+  while true; do
+    file="page-${#pages[@]}.json"
+    "${clock[@]}" --param N=1024 --page-size 64 "${next[@]}" > "$file"
+    pages+=("$file")
+    jq -e '.page | has("next")' "$file" > /dev/null
+    cursor=$(jq -r '.page.next // empty' "$file")
+    [[ -n "$cursor" ]] || break
+    next=(--cursor "$cursor")
+  done
+  jq -s '{pages: length, snapshots: (map(.page.snapshot) | unique | length),
+          consumers: (map(.signals[0].consumers | length) | add)}' "${pages[@]}"
+)
+```
+
+预期得到 `16` 页、`1` 个快照和 `1024` 个使用端。这个例子里每页都有 `64` 个使用端。上面的循环只汇总正常遍历的结果。正式脚本还应逐页检查数据，再决定能否采用汇总值。
+
+1. 确认选中的信号、`page.snapshot` 和 `page.total` 保持不变。
+2. 预期偏移量从零开始。每读一页，就把这页实际返回的驱动端和使用端条数加到预期偏移量上，再与下一页的 `page.offset` 核对。
+3. 确认末页的 `page.next` 为 `null`，且累计条数与 `page.total` 一致。遇到命令失败或数据不一致时，立即停止并丢弃未完成的汇总结果。
+
+## 在脚本中处理命令结果
+
+先查看 `sylc capabilities --json` 中的 `machine` 字段。把 `--machine` 放在子命令之前，每次调用就会向 `stderr` 写入一份 JSON 状态文档。检查报告仍然写到 `stdout`。若希望报告本身也采用 JSON 格式，请保留 `--json`。
+
+状态文档有独立的 `schema_version`，值为 `1`。下方示例先执行一次常规的第 1 版查询，再故意制造两种错误。每次调用失败后，Bash 都会打印该进程的退出码。
+
+```bash
+sylc capabilities --json | jq '.machine | {stream, status_exit_codes}'
+probe=(sylc --machine inspect lanes_test.syl --no-std --top Bank --json)
+"${probe[@]}" --signal clk > ok.json 2> ok-status.json
+"${probe[@]}" --signal missing > failed.json 2> failed-status.json || printf 'exit %s\n' "$?"
+"${probe[@]}" --signall clk > usage.json 2> usage-status.json || printf 'exit %s\n' "$?"
+jq '{status, exit_code, codes: [.diagnostics[].code], kind: .usage.kind}' \
+  ok-status.json failed-status.json usage-status.json
+```
+
+- `ok.json` 包含 `Bank.clk` 的报告。`ok-status.json` 中的状态为 `success`，退出码为 `0`，本例的 `diagnostics` 为空。命令成功时也可能带有警告。
+- 查询不存在的信号 `missing`，得到 `failure`、退出码 `1` 和 `E_INSPECT_SIGNAL`。此时应修正信号选择器。
+- 把选项拼成 `--signall`，得到 `usage_error`、退出码 `2` 和 `E_USAGE`。`usage.kind` 为 `unknown_argument`。将选项改回 `--signal` 即可。
+
+分别捕获两路输出。先把进程的实际退出码与完整状态文档中的 `exit_code` 和 `status` 核对。遇到状态缺失、格式损坏或字段冲突时，应停止解析报告。这里两次失败的 `stdout` 都为空。参数解析错误总会留下空的 `stdout`，其他命令失败时仍可能输出报告。
+
+## 在 VS Code 中检查扩展后的寄存器组
+
+安装配套的 Syl 扩展，将 `syl_lsp` 加入 `PATH`。在 VS Code 中以受信任文件夹方式打开示例目录，把下面的工作区设置保存到 `.vscode/settings.json`，再打开 `lanes_test.syl`。命令行参数只在当次调用中生效，这里需要重新指定 `N`。自然数参数用十进制字符串表示。
+
+```json
+{
+  "syl.hardware.top": "Bank",
+  "syl.hardware.parameters": { "N": "1024" },
+  "syl.hardware.maxDepth": 1,
+  "syl.hardware.maxPaths": 1
+}
+```
+
+将光标置于 `Stage` 中的 `held` 声明上，在命令面板执行 `Syl: Inspect Signal`。使用本版服务器时，实例选择器每页显示 `64` 项。输入文字只能筛选当前页的候选项。使用 `Next instances` 和 `Previous instances` 翻页，选中一个完整的实例 ID 即可查看该通道的寄存器。
+
+接着对 `Bank` 端口列表里的 `clk` 执行同一命令。在硬件树视图中使用 `Next connections` 和 `Previous connections` 遍历全部 `16` 页连接。执行 `Syl: Refresh Hardware View` 可以回到所选信号的第一页。
+
+把光标放在同一时钟上，执行 `Syl: Find Consumers`。这个命令收集各页中的源码位置，去重后定位到唯一的 `place` 语句。树中仍然有 `1024` 条连接。同样，对 `held` 执行 `Syl: Go to Driver`，两个驱动端会定位到同一条 `next` 语句。若想查看完整的 `1025` 个实例，执行 `Syl: Show Instance Hierarchy`。修改源码后若视图已失效，对当前信号重新执行 `Syl: Inspect Signal`。
+
+## 在 LSP 客户端中请求分页数据
+
+读取初始化结果中的 `capabilities.experimental.sylInspectFocus`，确认方法为 `syl/inspect` 且版本为 `2` 后再发送 `focus`。仅当服务器声明了 `maxPageSize` 时才传入 `pageSize`，且不能超过该上限，本版服务器的上限为 `256`。如果服务器只在 `capabilities.experimental.sylInspect` 中声明了第 `1` 版 `syl/inspect`，请省略 `focus`、`pageSize` 和 `cursor`。
+
+在完成初始化并发送 `textDocument/didOpen` 后，按下面的 JSON-RPC 请求体发起查询。将实际文档的 URI 和当前版本号填入 `textDocument`，每次请求使用不同的 `id`。这个独立示例重新选择四条通道，每页两项。行号与字符偏移量都从零开始。第 `1` 行的 UTF-16 字符偏移量 `8` 正好指向 `held`。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "syl/inspect",
+  "params": {
+    "textDocument": { "uri": "file:///lab/lanes_test.syl", "version": 1 },
+    "top": "Bank",
+    "parameters": { "N": "4" },
+    "position": { "line": 1, "character": 8 },
+    "focus": true,
+    "pageSize": 2
+  }
+}
+```
+
+首次响应中，`result.kind` 为 `chooseSignal`。`result.candidates` 包含 `Bank.lanes[0].held` 和 `Bank.lanes[1].held`，`result.page.total` 为 `4`。在原来的 `params` 中加入 `cursor`，值取自 `result.page.next`，即可请求通道二和通道三的候选实例。
+
+选中 `Bank.lanes[2].held`。移除 `position` 和候选列表的 `cursor`，将 `signal` 设为这个完整 ID，其余参数保持不变。
+
+这次返回的 `result.kind` 为 `inspection`。查看 `result.inspection.page`，快照与候选列表相同，偏移量为 `0`，连接总数为 `3`。第一页包含两个驱动端。将 `cursor` 设为 `result.inspection.page.next`，再按精确 ID 查询一次，就能获取剩下的一个使用端。
+
+混用两类游标、复用过期游标或提交过期文档版本都会得到 `-32801`。丢弃受影响的页面，获取当前文档版本，再从头查询。游标格式错误会得到代表无效参数的 `-32602`。先修正请求，再重试。关于波形溯源与完整的编辑器命令列表，请参阅[对比两份波形](/zh/docs/how-to/hardware-debugging)与[在 VS Code 中浏览硬件](/zh/docs/how-to/lsp-and-editors)。

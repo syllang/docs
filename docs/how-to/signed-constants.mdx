@@ -1,0 +1,209 @@
+---
+title: Size signed constants for a calibration midpoint
+description: Prevent overflow when averaging two signed 64-bit codes and check every output bit in native simulation and generated SystemVerilog.
+---
+
+# Size signed constants for a calibration midpoint
+
+Suppose a calibration register holds the midpoint of two signed 64-bit codes measured on the same scale. Both codes are negative. The midpoint fits in the register, yet a design that adds the two codes in 64 bits can produce a positive result.
+
+In this lab, you will give the sum one extra bit and decide how to round a midpoint that lies between codes. You will also keep the original overflow as a test case. Comparing the full sum with the three candidate midpoint outputs helps you tell a sign error from a difference of one code due to rounding.
+
+## Prepare two examples
+
+Use `sylc` from preview revision `d41e51b` on your `PATH` and Python 3.8 or later as `python3`. The optional SystemVerilog check uses `iverilog` and `vvp` from Icarus Verilog.
+
+Start with two empty directories. The first holds a small range check. The second holds the midpoint design and an independent integer reference. All calibration values are constants, so the design needs no input ports, clock, reset or stimulus file. Both examples work without creating a package or importing a library.
+
+## Reproduce and fix a constant range error
+
+In the first directory, save this deliberately invalid design as `bounds.syl`.
+
+```syl
+const SUM: SInt<64> = -(1 << 63) - 3
+
+cell CheckSum() -> total: SInt<65> {
+    total := sext<65>(SUM)
+}
+```
+
+Run the two commands independently from that directory.
+
+```bash
+sylc check bounds.syl
+sylc emit bounds.syl --top CheckSum --out bounds.sv
+```
+
+Both commands exit with status `1` and report `E_MIDDLE_LITERAL_OUT_OF_RANGE` at `bounds.syl:1:23`. The failed emission leaves no `bounds.sv` in this fresh directory. Run `sylc explain E_MIDDLE_LITERAL_OUT_OF_RANGE` for help with the diagnostic.
+
+The location points to the expression `-(1 << 63) - 3`. Its integer operands have no fixed hardware width. Syl computes the exact result `-9223372036854775811` and then checks whether it fits the declared type of `SUM`. This result falls three below the minimum of `SInt<64>`. The call `sext<65>(SUM)` at the output comes too late to affect that check.
+
+Change only the type of `SUM` on line 1 to `SInt<65>`. Repeat both commands. They now succeed and the second writes `bounds.sv`. Run `sylc sim bounds.syl --top CheckSum`. The existing `sext<65>` preserves all 65 bits. In the binary output, `total` starts with `10` and ends with `1101`. The next example checks every bit of this same sum.
+
+One extra bit suffices for every pair of signed 64-bit codes. In the ranges below, `2^63` means two to the power of 63, written `1 << 63` in the source.
+
+- Each code ranges from `-2^63` to `2^63 - 1`.
+- Adding the two minima or the two maxima gives the sum range `-2^64` to `2^64 - 2`. It fits `SInt<65>`.
+- Halving the endpoints takes you back to `-2^63` through `2^63 - 1`. Rounding any intermediate midpoint down or toward zero also stays inside `SInt<64>`.
+
+Use `nat` for widths and counts and `SInt` for signed data. See [Numeric Word Types](/docs/reference/numeric-word-types) for the bit patterns used by these conversions.
+
+## Build the signed midpoint design
+
+In the second directory, save the complete design as `midpoint.syl`. The output `total` exposes the intermediate sum. Use the three 64-bit ports to compare the two rounding policies and the effect of widening too late.
+
+```syl
+fn select_sum(enabled: bool, sample: SInt<65>) -> SInt<65> {
+    if enabled {
+        return sample
+    }
+    return 0
+}
+
+const A: SInt<64> = -(1 << 63)
+const B: SInt<64> = -3
+const SUM: SInt<65> = sext<65>(A) + sext<65>(B)
+const CHOSEN = select_sum(true, SUM)
+const FLOOR: SInt<65> = CHOSEN >> 1
+const QUOTIENT: SInt<65> = CHOSEN / 2
+const LATE: SInt<65> = sext<65>(A + B)
+
+cell Midpoint(
+    total: out SInt<65>,
+    floor_code: out SInt<64>,
+    zero_code: out SInt<64>,
+    late_code: out SInt<64>,
+) {
+    total := CHOSEN
+    floor_code := truncate<64>(FLOOR)
+    zero_code := truncate<64>(QUOTIENT)
+    late_code := truncate<64>(LATE >> 1)
+}
+```
+
+Check the design, simulate natively into `native.txt`, and emit SystemVerilog into `midpoint.sv`.
+
+```bash
+sylc check midpoint.syl
+sylc sim midpoint.syl --top Midpoint > native.txt
+sylc emit midpoint.syl --top Midpoint --out midpoint.sv
+```
+
+All three commands succeed. In `native.txt`, the simulator prints `Midpoint cycles=0` followed by one `name=bits` line per output port, most significant bit first.
+
+Start with `SUM`. Sign extension copies the sign bit into each new high position. Applying `sext<65>` to `A` and `B` separately preserves both negative values and gives the addition two 65-bit operands. The compile-time function `select_sum` takes a `bool` named `enabled` and a 65-bit `sample`. Passing `true` gives `CHOSEN` all 65 bits of `SUM`. Passing `false` returns `0`.
+
+The two valid midpoint paths halve `CHOSEN` before narrowing the result.
+
+- `CHOSEN >> 1` copies the sign bit into the vacated position. For this negative odd sum, `FLOOR` takes the lower of the two neighboring codes.
+- `CHOSEN / 2` uses signed division. `QUOTIENT` rounds toward zero, one code higher in this case.
+
+Each `truncate<64>` keeps the low 64 bits. On the two valid paths, the range calculation above shows that the discarded bit matches the remaining sign bit. Truncation alone gives no such guarantee.
+
+Now follow `LATE`. The operands of `A + B` are both `SInt<64>`, so the addition wraps at 64 bits to `+9223372036854775805` before `sext<65>` runs. Shifting `LATE >> 1` produces a positive result, `4611686018427387902`.
+
+Why did `sylc check` accept this? In `bounds.syl` the checker had an exact integer result to test against the range of `SUM`. Here the typed addition already produced a valid 64-bit pattern. Widening that pattern preserves the wrapped value.
+
+## Verify outputs against an independent integer reference
+
+Save this script as `compare.py` beside `midpoint.syl`.
+
+```python
+import sys
+from pathlib import Path
+
+a = -(1 << 63)
+b = -3
+total = a + b
+wrapped = (total + (1 << 63)) % (1 << 64) - (1 << 63)
+toward_zero = total // 2 if total >= 0 else -((-total) // 2)
+expected = {
+    "total": (total, 65),
+    "floor_code": (total // 2, 64),
+    "zero_code": (toward_zero, 64),
+    "late_code": (wrapped // 2, 64),
+}
+
+lines = Path(sys.argv[1]).read_text().splitlines()
+for name, (value, width) in expected.items():
+    raw = value % (1 << width)
+    bits = format(raw, f"0{width}b")
+    found = [line for line in lines if line.startswith(name + "=")]
+    if found != [f"{name}={bits}"]:
+        raise SystemExit(f"{name} expected {bits}, got {found}")
+    print(name, value, hex(raw))
+```
+
+Run the reference script on `native.txt`.
+
+```bash
+python3 compare.py native.txt
+```
+
+Python integers hold the full sum without a rounding step. Keep these calculations in integers because floating-point conversion can lose the low bit that decides the rounding case. Python's `//` rounds down. To compute `toward_zero` for a negative sum, divide its magnitude and restore the sign. Only `late_code` uses `wrapped`, which first maps the sum into the signed 64-bit range.
+
+The expression `value % (1 << width)` encodes a signed result in two's complement at the chosen width. The script pads each binary string to `width` bits. For each port in `expected`, it requires exactly one matching `name=bits` line. That catches missing or duplicate lines, dropped leading bits, unknown bits and incorrect values. It ignores the `Midpoint cycles=0` header.
+
+The script prints the port, signed decimal value and hexadecimal encoding. The table also shows the width it checked.
+
+| Port | Width | Signed decimal | Raw hex |
+| --- | --- | --- | --- |
+| `total` | `65` | `-9223372036854775811` | `0x17ffffffffffffffd` |
+| `floor_code` | `64` | `-4611686018427387906` | `0xbffffffffffffffe` |
+| `zero_code` | `64` | `-4611686018427387905` | `0xbfffffffffffffff` |
+| `late_code` | `64` | `4611686018427387902` | `0x3ffffffffffffffe` |
+
+The leading `1` of the 17 hex digits in `0x17ffffffffffffffd` represents just bit 64, counting from zero. Drop that bit and the remaining `0x7ffffffffffffffd` is exactly the positive wrapped sum `+9223372036854775805`. A passing comparison for `late_code` shows that you reproduced the overflow. Keep that output strictly for the experiment.
+
+## Run the optional SystemVerilog check
+
+To check the generated `midpoint.sv` with Icarus Verilog, save this testbench as `midpoint_tb.sv` in the same directory.
+
+```verilog
+module midpoint_tb;
+    Midpoint dut();
+    initial begin
+        #1;
+        $display("total=%b", dut.total);
+        $display("floor_code=%b", dut.floor_code);
+        $display("zero_code=%b", dut.zero_code);
+        $display("late_code=%b", dut.late_code);
+    end
+endmodule
+```
+
+The testbench instantiates `Midpoint` as `dut`. The delay `#1` gives the combinational outputs one simulation time unit to settle. Each display prints a binary `name=bits` line, so you can reuse `compare.py`. Select the testbench as the top with `-s midpoint_tb` and capture its output in `rtl.txt`.
+
+```bash
+iverilog -g2012 -s midpoint_tb -o midpoint.vvp midpoint.sv midpoint_tb.sv
+vvp midpoint.vvp > rtl.txt
+python3 compare.py rtl.txt
+```
+
+Expect the same four results. Native simulation and SystemVerilog generation share a compiler front end. A mistake there could give identical results in both runs. Comparing each log with the independent integer calculation checks the arithmetic and width separately.
+
+If a check fails, inspect `total` first. Verify that `A` and `B` agree with `a` and `b`, then check the width and extension of each operand. If the sum is right but the halves differ by one code, check which port uses `>> 1` and which uses `/ 2`. After changing the design, regenerate `native.txt` and `midpoint.sv` before trusting any saved results.
+
+## Try inputs that expose different mistakes
+
+Start each experiment below with the original `midpoint.syl` and `compare.py`. After each edit, repeat the check, simulation and emission commands, then run `python3 compare.py native.txt`. For the optional RTL check, rebuild `midpoint.vvp`, regenerate `rtl.txt` and run `python3 compare.py rtl.txt`.
+
+### Try an even sum
+
+Set `B` in `midpoint.syl` and `b` in `compare.py` to `-4`. Now `floor_code` and `zero_code` both equal `-4611686018427387906`. The two rounding policies differ only when the sum is negative and odd. For a positive odd sum, the lower neighbor is also the one closer to zero.
+
+### Detect zero extension with mixed signs
+
+Restore the original values of `-3` for `B` and `b`. On the `SUM` line only, replace both `sext` calls with `zext`. The check still passes. Zero extension increases each negative operand by `2^64`. Changing both adds `2^65`, which disappears when the addition wraps at 65 bits. This pair of negative inputs hides the two mistakes.
+
+Leave both `zext` calls in place and set `B` and `b` to `3`. The comparison now fails on `total`. Zero extension adds `2^64` to negative `A` and leaves positive `B` unchanged, giving `+9223372036854775811`. Restore both `sext` calls in `SUM` and keep `B` and `b` at `3`. The correct sum is `-9223372036854775805` and all four comparisons pass.
+
+### Disable the selector
+
+Restore both original files and change `true` to `false` in the `select_sum` call. The reference still expects enabled operation, so it reports a mismatch on `total`. Inspect `native.txt`. With `enabled` set to `false`, `total`, `floor_code` and `zero_code` all read `0`. The independent `LATE` calculation leaves `late_code` unchanged.
+
+## Choose the calibration output
+
+Restore the enabled configuration. Keep `floor_code` if the specification calls for the lower neighboring code, or `zero_code` if it calls for truncation toward zero. Remove the unused rounding path and the deliberately incorrect `LATE` and `late_code`. You can also remove `total` once the interface needs only the midpoint. Update the reference and testbench to match the ports you retain.
+
+This design calculates a constant calibration setting. If your codes arrive while the circuit is running, the range argument still applies. You will also need to verify when the result becomes available. See [Fixed-Point Arithmetic and FIR Pipelines](/docs/how-to/fixed-point) for an example with clocked data.

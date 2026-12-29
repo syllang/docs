@@ -1,0 +1,112 @@
+---
+title: 在生成 RTL 前检查参数化硬件
+description: 使用 Syl 在生成 RTL 前验证参数化索引边界、有界分析限制和按字段输出覆盖。
+---
+
+# 在生成 RTL 前检查参数化硬件
+
+参数化单元会把位宽不匹配与缺少驱动的问题藏在默认参数后面，直到具体例化展开电路才暴露。本实验说明在 Syl 中应当如何编写参数化设计、如何在生成 RTL 前运行 `sylc`，以及如何根据诊断定位出错实例与驱动语句。
+
+以下操作假定预览版 `sylc` 已在 `PATH` 中并处于修订版 `d41e51b`。每个设计都在全新的空目录中进行。两个设计各有独立的 `Top` 单元，均不导入包或标准库。使用独立目录可避免文件冲突，保持每组实验自包含。
+
+## 在参数化实例中定位越界驱动
+
+新建一个空目录，并将以下源码保存为 `bounds.syl`。
+
+```syl
+cell Drive<K: nat = 3, C: nat = 2>(q: inout [pow2(K)] Bit, d: in Bit) {
+    for i in 0..C {
+        if i * 2 == 2048 { q[7] := d }
+    }
+}
+cell Top(q: inout [4] Bit, d: in Bit) {
+    place Drive<2, 2002>(q: q, d: d)
+}
+```
+
+在 `bounds.syl` 中，`Drive` 声明了默认参数 `K=3` 与 `C=2`、位宽为 `[pow2(K)] Bit` 的 `inout` 端口 `q` 以及输入 `d`。在 `for i in 0..C` 循环内，当 `i * 2 == 2048` 成立时执行 `q[7] := d`。`Top` 将 `q` 收窄为 `[4] Bit`，并例化 `place Drive<2, 2002>(q: q, d: d)`。
+
+在该目录中运行检查与生成命令。
+
+```bash
+sylc check bounds.syl
+sylc emit bounds.syl --top Top --out bounds.sv
+```
+
+两条命令都会独立以状态码 `1` 退出，并报告 `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`。两条命令均不写出新的 RTL，也不会生成 `bounds.sv`。先运行 `sylc check bounds.syl` 可在生成前捕获缺陷，而 `sylc emit bounds.syl --top Top --out bounds.sv` 在输出前同样执行检查。
+
+阅读诊断字段以锁定出错实例。报告指明实际实例为 `Top.Drive_0`，实参为 `K=2`、`C=2002`，循环索引为 `i=1024`。主位置指向 `Top` 中的 `place` 语句，标明收窄位宽与扩大循环上界的调用点。关联位置指向 `Drive` 中的 `q[7]`，标明超出实际端口范围的驱动目标。编辑前应同时核对两处位置。只改 `Drive` 而不检查 `place` 调用点容易破坏更宽的实例，只改 `Top` 而不查看 `q[7]` 则会遗漏写死的位索引。
+
+## 理解默认位宽、半开区间与展开期循环
+
+三条规则解释了为什么 `bounds.syl` 在 `Drive` 定义处看似合法，却在 `Top.Drive_0` 处失败。
+
+第一，对比默认位宽与实际例化位宽。默认 `K=3` 使 `pow2(K)` 等于 `8`，合法索引为 `0` 到 `7`，`q[7]` 落在范围内。在 `Top.Drive_0` 中，`K=2` 使 `pow2(K)` 等于 `4`，合法索引缩为 `0` 到 `3`，`q[7]` 由此越界。同时，默认 `C=2` 仅遍历 `0` 和 `1`，`i * 2 == 2048` 永远不会触发。只用默认参数检查会漏掉这一错误。
+
+第二，`0..C` 是半开区间。循环索引 `i` 取 `0` 到 `C - 1` 的全部整数，不含 `C`。
+
+第三，`for i in 0..C` 在展开期运行并生成静态硬件连接。条件成立的每次迭代都会在展开电路中产生硬件驱动。这种循环从不按时钟周期随时间步进。
+
+相邻边界 `C=1024` 与 `C=1025` 展示了 `0..C` 与 `i * 2 == 2048` 的交互方式。当 `C=1024` 时，`0..1024` 止于 `1023`，最大乘积为 `2046`，`i=1024` 不会执行，`q[7] := d` 保持未激活。上界加一改为 `C=1025` 后，`0..1025` 包含 `i=1024`，满足 `1024 * 2 == 2048`，从而在四位端口上触发 `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`。验证相邻边界有助于区分差一参数错误与目标索引错误。
+
+## 修复目标位并验证相邻对照
+
+应根据预期电路决定修复方式。如果意图是驱动这个四位端口的最高可用位，就在 `bounds.syl` 中将 `q[7]` 替换为 `q[3]`，然后重复运行 `sylc check bounds.syl` 与 `sylc emit bounds.syl --top Top --out bounds.sv`。两条命令均会成功并写出 `bounds.sv`。
+
+接受修改前应核对电气后果。仅驱动 `q[3]` 会让另外三个引脚（`q[0]`、`q[1]` 和 `q[2]`）处于悬空状态，因为 `q` 是 `inout` 端口且这三位没有驱动源。请确认三个悬空引脚符合预期电路。如果实际电路需要八位端口和 `K=3`，把 `q[7]` 改成 `q[3]` 会掩盖 `Top` 中的位宽错误。
+
+接下来执行相邻负向对照。保留 `bounds.syl` 中的 `q[7]`，仅把 `2048` 改为 `2049`，使条件变为 `i * 2 == 2049`。运行 `sylc check bounds.syl` 与 `sylc emit bounds.syl --top Top --out bounds.sv`。由于 `i * 2` 恒为偶数，`0..2002` 中没有任何 `i` 能达到 `2049`。两条命令均会成功且不报 `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`，同时 `q` 的四个引脚全部悬空。
+
+这项对照说明了实际风险。让条件不可达虽然会消除越界诊断，却会静默移除原本需要的硬件驱动，使全部四个引脚悬空。
+
+## 处理有界分析限制
+
+使用压力用例测试分析边界。先恢复 `bounds.syl` 的原始源码（`q[7]`、`2048` 和 `2002`），再做两项修改。把条件表达式 `i * 2 == 2048` 改为 `i % 50021 == 1024`，并把 `Top` 中的实参 `2002` 改为 `50000`。
+
+运行 `sylc check bounds.syl` 与 `sylc emit bounds.syl --top Top --out bounds.sv`。有界分析会报告 `E_MIDDLE_BOUNDS_UNRESOLVED`，且不写出新的 RTL。运行 `sylc explain E_MIDDLE_BOUNDS_UNRESOLVED` 可查看该诊断说明。
+
+这项报错体现了编译器的明确边界。`sylc` 采用有界分析，不对可达性作猜测，也不使用通用求解器。当迭代区间和取模条件超出有界分析能力时，`sylc` 拒绝生成 RTL，防止可能越界的驱动进入输出文件。
+
+修复 `E_MIDDLE_BOUNDS_UNRESOLVED` 应以预期电路为准。简化条件表达式、把 `C` 限制在所需硬件范围内、让索引留在 `[pow2(K)] Bit` 之内，或在需要八位硬件时加宽 `Top` 的端口。保持诊断开启，直接修正设计结构。
+
+## 检查生成通道中的按字段输出覆盖
+
+新建第二个相互独立的空目录，使它的 `Top` 单元与前一个实验完全隔离。将以下源码保存为 `pair.syl`。
+
+```syl
+bundle Pair {
+    x: Bit
+    y: Bit
+}
+cell Top<N: nat = 4>(d: in Bit, q: out [N] Pair) {
+    for i in 0..N {
+        q[i].x := d
+        q[i].y := not d
+    }
+}
+```
+
+在第二个目录中运行检查与生成命令。
+
+```bash
+sylc check pair.syl
+sylc emit pair.syl --top Top --out pair.sv
+```
+
+两条命令均会成功并生成 `pair.sv`。在默认 `N=4` 下，展开后生成索引为 `0` 到 `3` 的四个 `Pair` 通道，每个通道包含 `Bit` 字段 `x` 与 `y`。
+
+索引边界检查与按字段覆盖检查拦截不同类型的硬件错误。索引边界检查确认每个 `q[i]` 都在 `0..N` 之内。按字段覆盖检查确认 `out` 端口每个通道中每个字段的每一位都恰好有一个硬件驱动。在 `for i in 0..N` 内，`q[i].x := d` 与 `q[i].y := not d` 分别驱动同一通道 `q[i]` 中互不重叠的两个字段，两者无冲突共存并共同覆盖整个 `Pair`。
+
+连接后续逻辑前应确认默认 `N=4` 下的打包位序。在每个 `Pair` 中，`x` 是高位，`y` 是低位。在 `[4] Pair` 中，第 `0` 号通道占据低位，四个通道的值相等。当 `d=1` 时，每个通道为 `10`（`x=1` 且 `y=0`），整体输出为 `10101010`。当 `d=0` 时，每个通道为 `01`（`x=0` 且 `y=1`），整体输出为 `01010101`。
+
+## 诊断未驱动输出、重复驱动与重叠规则
+
+对 `pair.syl` 执行两次受控修改，查看 `sylc` 如何报告缺失驱动与驱动冲突。
+
+首先，删除 `q[i].y := not d` 一行，运行 `sylc check pair.syl` 与 `sylc emit pair.syl --top Top --out pair.sv`。检查失败并报 `E_MIDDLE_UNDRIVEN_OUT`，指出 `q[*].y`，同时中止 RTL 生成。尽管每个通道都驱动了 `x`，但 `q` 是 `out` 端口，每个生成通道的每个字段都必须有驱动。与 `bounds.syl` 中允许部分引脚悬空的 `inout` 端口不同，`out` 端口缺少 `y` 驱动必然失败。
+
+其次，恢复该行并把目标从 `q[i].y` 改为 `q[i].x`，使循环体包含 `q[i].x := d` 与 `q[i].x := not d`。再次运行 `sylc check pair.syl` 与 `sylc emit pair.syl --top Top --out pair.sv`。此时 `sylc` 同时报告 `q[*].x` 上的 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 与 `q[*].y` 上的 `E_MIDDLE_UNDRIVEN_OUT`，且不写出新的 RTL。
+
+综合解读两条诊断即可准确恢复 `pair.syl`。`q[*].x` 上的 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 表示所有生成通道的 `x` 字段同时连接了两个并发硬件驱动。`q[*].y` 上的 `E_MIDDLE_UNDRIVEN_OUT` 表示相邻字段 `y` 没有任何驱动。两条诊断并存说明 `for i in 0..N` 中的反相驱动写错了目标字段。将第二条语句的目标从 `q[i].x` 改回 `q[i].y` 使其恢复为 `q[i].y := not d`，保存 `pair.syl` 后重新运行 `sylc check pair.syl` 与 `sylc emit pair.syl --top Top --out pair.sv`，确认两条诊断全部消除并正常生成 `pair.sv`。
+
+按位跟踪覆盖还决定另外两条规则。同时写入整个字和该字中的某个字段会产生冲突，因为整字赋值已经驱动了字内包括该字段在内的全部位。此外，只驱动一个数组元素无法填充其他生成通道，因为 `0..N` 中的每个索引都对应 `[N] Pair` 中独立的物理连线。最后，记住静态检查的适用边界。通过 `sylc check pair.syl` 验证了展开结构上的索引边界与按字段驱动覆盖，不会证明任意逻辑等价关系。仍需按设计意图核对实际逻辑值，例如 `d=1` 对应 `10101010`、`d=0` 对应 `01010101`。关于参数声明语法与诊断条目说明，请参阅[参数化设计](/zh/docs/how-to/parameterization)与[诊断代码](/zh/docs/reference/diagnostics)。
