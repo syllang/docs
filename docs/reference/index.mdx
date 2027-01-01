@@ -1,104 +1,113 @@
 ---
 title: Reference Manual
-description: Technical reference index for the Syl language specification, syntax, builtins, standard library, manifests, CLI, diagnostics, LSP, and project policies.
+description: Authoritative technical specification index for the Syl language, static type and capability system, grammar, builtins, standard library, project manifests, CLI, diagnostics, and LSP server.
 ---
 
 # Reference Manual
 
-This manual documents the implemented specification for the Syl hardware description language, the `sylc` compiler CLI, the `std.*` standard library, `syl.toml` manifests, `syl.lock` dependency locks, opaque summary schemas, diagnostic codes, and the `syl_lsp` language server. Each page states concrete rules, syntax forms, schemas, and tool behavior.
+A hardware description language earns an engineering team's trust when its static semantics, code generation rules, and CLI contracts are completely predictable. Whenever you need to know the exact width-promotion rule for signed subtraction, the precise precedence order for resolving `std.*` modules, the JSON schema of an opaque black-box summary, or the exit code contract of `sylc`, this manual provides the authoritative specification corresponding to `syllang/syl` revision `58b6424`.
 
-All specifications in this manual describe the public preview checkout of `syllang/syl` at revision `58b6424`. Because the language, standard library, and public APIs are still evolving, this preview revision carries no release or long-term stability promises. Confirm command inventories and diagnostic explanations directly against the binary built from the matching checkout using `sylc capabilities --json`, `sylc explain CODE`, and `conformance/README.md`.
+Where [Tutorials](/docs/tutorials) build intuition incrementally, [How-To Guides](/docs/how-to) solve end-to-end engineering tasks, and [Explanation](/docs/explanation) explores internal compiler representations, every page in the Reference Manual states exact rules, formal grammar productions, type judgements, schema fields, and command behaviors. You can also query your locally compiled toolchain directly at any time: `sylc capabilities --json` prints a machine-readable schema v1 manifest of subcommands, flags, and explainable diagnostics, `sylc explain CODE` renders offline diagnostic documentation with verified fix examples, and `conformance/README.md` in the repository defines the executable language conformance suite. To return to the top-level documentation map or review the end-to-end `SkidBuffer` tour, visit [Syl Documentation](/docs) or [Examples Guide](/docs/how-to/examples).
 
-Use this reference alongside task-driven [How-To Guides](/docs/how-to), step-by-step [Tutorials](/docs/tutorials), and architecture-focused [Explanation](/docs/explanation) pages. To start from the top-level documentation hub or follow the two-word `SkidBuffer` walkthrough, return to [Syl Documentation](/docs) or [Examples Guide](/docs/how-to/examples).
+## Architectural Overview of the Syl Type and Capability System
 
-## Type System and Core Constructs
+Syl eliminates entire classes of RTL bugs before simulation or synthesis by encoding structural, temporal, and directional hardware properties directly inside its static type system. During compilation, every declaration passes through lexical/syntactic validation (`syl_syntax`), name resolution and typed capability checking (`syl_sema`), and full hierarchical elaboration with hardware design rule checks (`syl_elab`) prior to SystemVerilog emission (`syl_emit`) or native simulation (`syl_sim`).
 
-Syl records bit width, port direction, clock domain, reset polarity, and read or drive capability directly in its type system. Static analysis checks these properties across parsing, semantic analysis, and elaboration before SystemVerilog emission or native simulation.
+The type system partitions compile-time elaboration values cleanly from synthesized hardware signals and tracks four orthogonal hardware invariants on every expression and port:
 
-**Basic and compile-time types.** `Bit` represents a single hardware bit. `nat` and `bool` represent compile-time natural numbers and booleans used for widths, array lengths, static loop bounds, and conditional elaboration.
+| Type / Construct Family | Syntax Forms | Value Space | Statically Enforced Invariants |
+| --- | --- | --- | --- |
+| Compile-Time Scalars | `nat`, `bool` | Elaboration time (`const`, `fn`, static `if`/`for`) | Terminating pure evaluation, static array/slice bounds, non-negative widths, and cycle-free constant folding |
+| Elementary & Word Signals | `Bit`, `UInt<W>`, `SInt<W>`, `UFixed<W, F>`, `SFixed<W, F>` | Synthesized hardware (`W` bits) | Zero implicit truncation or sign-coercion; `Bit` (`1`-bit logic wire) remains distinct from `UInt<1>` (`1`-bit numeric word) and compile-time `bool` |
+| Aggregates & Directional Buses | `[N] T`, `bundle`, `enum`, `interface`, `view` | Synthesized composite wires & grouped ports | Deterministic MSB-to-LSB bit packing, exhaustive field/arm coverage, and per-field read/drive capability enforcement across `in`, `out`, `inout`, and `view` bindings |
+| Domains & Sequential State | `Domain`, `Clock<D>`, `Reset<D>`, `reg`, `next`, `mem`, `@cdc_sync` | Clocked storage & synchronization boundaries | Explicit binding of registers and memories to domain `D`, static reset polarity consistency, and compile-time rejection of unsynchronized cross-domain reads |
+| Structural & Combinational Units | `map`, `cell`, `extern cell`, `place` | Pure logic cones & hierarchical netlists | Pure combinational `map` bodies (no hidden state), exhaustive single-driver ownership across hierarchy, and validated opaque IP summaries |
 
-**Numeric word types.** `UInt<W>` and `SInt<W>` represent `W`-bit unsigned and signed hardware words where `W` is a compile-time `nat`. Packed fixed-point bundles `UFixed<W, F>` and `SFixed<W, F>` wrap these word types in `std.fixed`.
+## Problem-Oriented Specification Lookup
 
-**Composite and interface types.** Fixed-length arrays `[N] T`, packed `bundle` records, `enum` declarations, and directional `interface` and `view` definitions organize related signals with checked directions.
+When investigating a subtle language rule, compiler error, or manifest field, jump directly to the governing specification page alongside its companion deep-dive:
 
-**Hardware and elaboration constructs.** Pure combinational `map` functions, sequential `reg`, `next`, and synthesizable `mem` declarations bound to `Clock<D>` and `Reset<D>`, structural `cell`, `extern cell`, and `place` instantiations, and compile-time `const`, `fn`, `if`, and `for` constructs form the core language surface.
+- **Arithmetic bit widths, signedness, fixed-point scaling, and `bool` vs `Bit`**: Consult [Numeric Word Types](/docs/reference/numeric-word-types) for `UInt<W>` and `SInt<W>` operator result widths and casts, [Basic Types](/docs/reference/basic-types) for the compile-time `nat`/`bool` versus hardware `Bit` boundary, and [Standard Library Storage](/docs/reference/standard-library-storage) for `std.fixed` rescaling modes (`ROUND_NEAREST_EVEN`, `ROUND_TOWARD_ZERO`, `SATURATE_OVERFLOW`, `WRAP_OVERFLOW`). Pair with [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) and [bool vs Bit](/docs/how-to/bool-vs-bit).
+- **Single-driver rules, missing drivers, port capabilities, and clock/reset domains**: Consult [Hardware Semantics](/docs/reference/hardware-semantics) for continuous assignment (`:=`), `select priority` / `select unique`, single-driver ownership, and cross-domain rules; [Sequential Logic](/docs/reference/sequential-logic) for `reg`, `next`, `Clock<D>`, `Reset<D>` polarity, and `mem` ports; and [Attributes](/docs/reference/attributes) for `@cdc_sync` contracts. Companion deep dives cover [Missing Drivers](/docs/explanation/missing-drivers), [Driver Overlap](/docs/explanation/driver-overlap), [Aggregate Completeness](/docs/explanation/aggregate-completeness), [Bounds and Indexing](/docs/explanation/bounds-and-indexing), [Capability Violations](/docs/explanation/capability-violations), [Cycles and Disambiguation](/docs/explanation/cycles-and-disambiguation), and [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains).
+- **External Verilog/SystemVerilog black boxes, `syl.toml` manifests, and offline `syl.lock` verification**: Consult [Structural Constructs](/docs/reference/structural-constructs) for `cell`, `extern cell`, and `place` instantiation rules; [Packages and Imports](/docs/reference/packages-and-imports) for lexical module paths, `use` visibility, and root discovery; and [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) for `syl.toml` (`schema_version = 1`), `ip.files`, `syl.lock` SHA-256 pinning, and JSON/TOML opaque boundary summaries (`driven_fields`, `latency_class`, `trust_boundary`). For practical workflows, see [Extern and IP Integration](/docs/how-to/extern-and-ip) and [Packages and IP](/docs/how-to/packages-and-ip).
+- **Standard library (`std.*`) modules, FIFOs, memories, and bus/serial protocols**: Consult [Standard Library](/docs/reference/standard-library) for `std.*` resolution order and combinational utilities; [Standard Library Storage](/docs/reference/standard-library-storage) for `std.fifo`, `std.mem`, `std.cdc`, and `std.fixed`; and [Standard Library Protocols](/docs/reference/standard-library-protocols) for `std.stream`, `std.skid`, `std.stage`, `std.pipeline`, `std.bus`, `std.axi`, `std.uart`, `std.spi`, `std.i2c`, and `std.contract` protocol monitors.
+- **CLI subcommands, batch/interactive simulation flags, diagnostics, and LSP queries**: Consult [CLI (`sylc`)](/docs/reference/cli) for every command, flag, exit code, test-plan schema, and JSON output mode; [Diagnostics](/docs/reference/diagnostics) for the complete `E_*` catalog; and [LSP (`syl_lsp`)](/docs/reference/lsp) for stdio protocol methods and workspace hardware queries.
+- **Implemented scope, schema compatibility, roadmap, and support**: Consult [Project Status](/docs/reference/project-status), [Versioning and Compatibility](/docs/reference/versioning-and-compatibility), [Release Policy](/docs/reference/release-policy), [Roadmap](/docs/reference/roadmap), [Changelog](/docs/reference/changelog), [FAQ](/docs/reference/faq), and [Support](/docs/reference/support).
 
-## Finding the Right Reference Page
-
-Start from the concrete engineering question you need to answer and jump directly to the relevant specification and companion explanation pages.
-
-**Width truncation, signedness, and `bool` vs `Bit` rules.** Check [Numeric Word Types](/docs/reference/numeric-word-types) for `UInt<W>` and `SInt<W>` arithmetic and width checks, [Basic Types](/docs/reference/basic-types) for `Bit`, `nat`, and `bool` separation, and [Standard Library Storage](/docs/reference/standard-library-storage) for `std.fixed` rescaling modes (`ROUND_NEAREST_EVEN`, `ROUND_TOWARD_ZERO`, `SATURATE_OVERFLOW`, `WRAP_OVERFLOW`). For deeper analysis of related compiler errors, consult [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) and [bool vs Bit](/docs/how-to/bool-vs-bit).
-
-**Missing drivers, duplicate drivers, aggregates, and clock or reset domains.** Consult [Hardware Semantics](/docs/reference/hardware-semantics) for continuous assignment, single-driver enforcement, and domain tracking, [Sequential Logic](/docs/reference/sequential-logic) for `reg`, `next`, reset polarity, and `mem` rules, and [Attributes](/docs/reference/attributes) for `@cdc_sync`. Companion explanations cover [Missing Drivers](/docs/explanation/missing-drivers), [Driver Overlap](/docs/explanation/driver-overlap), [Aggregate Completeness](/docs/explanation/aggregate-completeness), [Bounds and Indexing](/docs/explanation/bounds-and-indexing), [Capability Violations](/docs/explanation/capability-violations), [Cycles and Disambiguation](/docs/explanation/cycles-and-disambiguation), and [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains).
-
-**External IP, vendor black boxes, manifests, and offline locks.** Consult [Structural Constructs](/docs/reference/structural-constructs) for `extern cell` syntax, [Packages and Imports](/docs/reference/packages-and-imports) for package metadata, `use`, and workspace root discovery, and [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) for `syl.toml`, `schema_version = 1`, `ip.files`, `syl.lock`, and JSON or TOML opaque summaries (`driven_fields`, `latency_class`, `trust_boundary`). For applied workflows, see [Extern and IP Integration](/docs/how-to/extern-and-ip) and [Packages and IP](/docs/how-to/packages-and-ip).
-
-**Standard library lookup, storage cores, and bus or serial protocols.** Check [Standard Library](/docs/reference/standard-library) for `std.*` search order and core combinational helpers, [Standard Library Storage](/docs/reference/standard-library-storage) for `std.fifo`, `std.mem`, `std.cdc`, and `std.fixed`, and [Standard Library Protocols](/docs/reference/standard-library-protocols) for `std.stream`, `std.skid`, `std.stage`, `std.pipeline`, `std.bus`, `std.axi`, `std.uart`, `std.spi`, `std.i2c`, and `std.contract`.
-
-**Compiler CLI, simulation, formal checks, and editor integration.** Check [CLI (`sylc`)](/docs/reference/cli) for all subcommands, exit statuses, simulation and batch flags, test plans, and JSON diagnostics. Check [LSP (`syl_lsp`)](/docs/reference/lsp) for stdio server capabilities, workspace queries, and editor behavior.
-
-**Compatibility, implemented limits, and support.** Check [Project Status](/docs/reference/project-status) for implemented scope, [Versioning and Compatibility](/docs/reference/versioning-and-compatibility) and [Release Policy](/docs/reference/release-policy) for compatibility boundaries, [Roadmap](/docs/reference/roadmap) and [Changelog](/docs/reference/changelog) for direction and history, and [FAQ](/docs/reference/faq) and [Support](/docs/reference/support) for questions and reporting channels.
-
-## Reference Directory
+## Complete Reference Directory
 
 ### Language Specification
 
-| Page | Coverage |
+| Specification Page | Normative Coverage |
 | --- | --- |
-| [Basic Types](/docs/reference/basic-types) | `Bit`, `nat`, `bool`, and compile-time vs hardware usage rules |
-| [Numeric Word Types](/docs/reference/numeric-word-types) | `UInt<W>` and `SInt<W>` declarations, arithmetic, and width rules |
-| [Composite Types](/docs/reference/composite-types) | `bundle`, `enum`, fixed arrays `[N] T`, and aggregate rules |
-| [Interfaces and Views](/docs/reference/interfaces-and-views) | `interface`, `view`, port grouping, and directional access |
-| [Hardware Semantics](/docs/reference/hardware-semantics) | Continuous assignment, single-driver rules, CDC domains, and `@cdc_sync` |
-| [Sequential Logic](/docs/reference/sequential-logic) | `reg`, `next`, `Clock<D>`, `Reset<D>` polarity, and synthesizable `mem` |
-| [Compile-Time Constructs](/docs/reference/compile-time-constructs) | `const`, `fn`, static `if` and `for`, and cycle checks |
-| [Structural Constructs](/docs/reference/structural-constructs) | `cell`, `extern cell`, ports, parameters, and `place` instantiation |
-| [Packages and Imports](/docs/reference/packages-and-imports) | package metadata, `use`, `syl.toml` root discovery, and export visibility |
+| [Basic Types](/docs/reference/basic-types) | Hardware `Bit` vs compile-time `nat` and `bool`, literal typing, and phase separation |
+| [Numeric Word Types](/docs/reference/numeric-word-types) | `UInt<W>` and `SInt<W>` parameterization, arithmetic/bitwise operators, slicing, and explicit casts |
+| [Composite Types](/docs/reference/composite-types) | Packed `bundle` records, typed `enum` encodings, fixed-length arrays `[N] T`, and aggregate construction |
+| [Interfaces and Views](/docs/reference/interfaces-and-views) | Directional `interface` declarations, complementary `view` projections, and hierarchical port wiring |
+| [Hardware Semantics](/docs/reference/hardware-semantics) | Continuous assignment (`:=`), `select priority` / `select unique`, single-driver ownership, and CDC domain rules |
+| [Sequential Logic](/docs/reference/sequential-logic) | `Clock<D>` and `Reset<D>` domains, synchronous/asynchronous reset polarity, `reg`/`next`, and synthesizable `mem` |
+| [Compile-Time Constructs](/docs/reference/compile-time-constructs) | Pure `const` and `fn` evaluation, static `if` and `for` elaboration, and recursion/cycle rejection |
+| [Structural Constructs](/docs/reference/structural-constructs) | `cell` and `extern cell` signatures, generic parameters with defaults, `map` units, and `place` instantiation |
+| [Packages and Imports](/docs/reference/packages-and-imports) | File-to-module path mapping, `use` resolution, export visibility, and `syl.toml` workspace discovery |
 
-### Syntax and Builtins
+### Lexical Syntax, Grammar, and Builtins
 
-| Page | Coverage |
+| Specification Page | Normative Coverage |
 | --- | --- |
-| [Lexical Syntax](/docs/reference/lexical-syntax) | Identifiers, keywords, literals, comments, and operators |
-| [Grammar](/docs/reference/grammar) | Formal grammar for declarations, statements, and expressions |
-| [Attributes](/docs/reference/attributes) | `@cdc_sync` and attribute syntax and validation rules |
-| [Builtins](/docs/reference/builtins) | Built-in functions, memory primitives, and width or type helpers |
+| [Lexical Syntax](/docs/reference/lexical-syntax) | UTF-8 source encoding, identifiers, reserved keywords, sized/unsized numeric literals, comments, and punctuation |
+| [Grammar](/docs/reference/grammar) | Complete EBNF grammar productions for items, types, port lists, statements, patterns, and operator precedence |
+| [Attributes](/docs/reference/attributes) | Attribute placement syntax, `@cdc_sync` synchronizer annotations, and compile-time attribute validation |
+| [Builtins](/docs/reference/builtins) | Intrinsic width/cast helpers, `mem_write` / `mem_read_sync` / `mem_read_async` primitives, and assertion intrinsics |
 
-### Standard Library
+### Standard Library (`std.*`)
 
-| Page | Coverage |
+| Specification Page | Normative Coverage |
 | --- | --- |
-| [Standard Library](/docs/reference/standard-library) | Overview of `std.*` modules, discovery precedence, bundles, and combinational helpers |
-| [Standard Library Storage](/docs/reference/standard-library-storage) | `std.fifo`, `std.mem`, `std.cdc`, `std.fixed`, and `inplace` parameter guards |
+| [Standard Library](/docs/reference/standard-library) | `std.*` search precedence, `Maybe<T>` / `Valid<T>` bundles, multiplexing, bitwise/reduction helpers, and arbiters |
+| [Standard Library Storage](/docs/reference/standard-library-storage) | `std.fifo` (`SyncFifo`, `AsyncFifo`), `std.mem` RAM wrappers, `std.cdc` synchronizers, `std.fixed`, and `inplace` parameter assertions |
 | [Standard Library Protocols](/docs/reference/standard-library-protocols) | `std.stream`, `std.skid`, `std.stage`, `std.pipeline`, `std.bus`, `std.axi`, `std.uart`, `std.spi`, `std.i2c`, and `std.contract` |
 
 ### Tooling, Schemas, and Diagnostics
 
-| Page | Coverage |
+| Specification Page | Normative Coverage |
 | --- | --- |
-| [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) | `syl.toml`, `syl.lock`, `ip.files`, and `schema_version = 1` opaque summaries |
-| [CLI (`sylc`)](/docs/reference/cli) | Subcommands, shared flags, simulation, verification, CSR, deps, and exit codes |
-| [Diagnostics](/docs/reference/diagnostics) | Index of compiler, session, dependency, and runtime `E_*` error codes |
-| [LSP (`syl_lsp`)](/docs/reference/lsp) | Stdio language server capabilities, diagnostics, and hardware queries |
+| [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) | `syl.toml` fields, `syl.lock` integrity pins, `ip.files`, and `schema_version = 1` opaque black-box summaries |
+| [CLI (`sylc`)](/docs/reference/cli) | All subcommands, global options, simulation backends, formal verification, CSR generation, dependency commands, and exit codes |
+| [Diagnostics](/docs/reference/diagnostics) | Complete reference of syntax, semantic, elaboration, session, dependency, and runtime `E_*` diagnostic codes |
+| [LSP (`syl_lsp`)](/docs/reference/lsp) | Stdio JSON-RPC capabilities, incremental UTF-16 document synchronization, background DRC, and custom hardware graph queries |
 
-### Project Status and Support
+### Project Governance, Compatibility, and Support
 
-| Page | Coverage |
+| Specification Page | Normative Coverage |
 | --- | --- |
-| [Project Status](/docs/reference/project-status) | Implemented compiler, simulator, standard library, and EDA scope |
-| [FAQ](/docs/reference/faq) | Common questions on Syl, Salsa, CDC, memories, and `syl_lsp` |
-| [Support](/docs/reference/support) | Finding help, filing reproducible issues, and community channels |
-| [Roadmap](/docs/reference/roadmap) | Completed milestones and planned engineering direction |
-| [Release Policy](/docs/reference/release-policy) | Policy governing preview snapshots and future releases |
-| [Versioning and Compatibility](/docs/reference/versioning-and-compatibility) | Compatibility expectations for manifests, schemas, and language changes |
-| [Changelog](/docs/reference/changelog) | Recorded repository changes and feature additions |
+| [Project Status](/docs/reference/project-status) | Implemented feature matrix across the compiler, native/AOT simulators, `syltest` SDKs, `std.*`, and EDA integrations |
+| [FAQ](/docs/reference/faq) | Concise technical answers covering language design choices, Salsa incremental caching, CDC rules, RAM inference, and `syl_lsp` |
+| [Support](/docs/reference/support) | Issue reporting guidelines, minimal reproducible hardware test cases, and community channels |
+| [Roadmap](/docs/reference/roadmap) | Delivered engineering milestones and upcoming compiler, simulation, and verification capabilities |
+| [Release Policy](/docs/reference/release-policy) | Snapshot pinning, quality-gate criteria, and release engineering workflow |
+| [Versioning and Compatibility](/docs/reference/versioning-and-compatibility) | Schema versioning (`schema_version = 1`), edition rules, and wire-protocol compatibility contracts |
+| [Changelog](/docs/reference/changelog) | Chronological record of language, standard library, simulator, and CLI enhancements |
 
-## Verifying Behavior and Diagnosing Failures
+## Deterministic Toolchain Contracts: Discovery, Exit Codes, and Diagnostics
 
-When you need to confirm an exact flag or diagnostic against your local build, query `sylc` directly. Running `sylc capabilities --json` prints a schema v1 inventory of commands, flags, outputs, and `diagnostics.explainable_codes` to stdout without loading a project. Running `sylc explain CODE` prints an offline explanation and checked correction example for any listed code, or returns `E_EXPLAIN` for unsupported codes.
+Automated build systems, CI pipelines, and host-language integrations rely on three deterministic operational invariants across `sylc`:
 
-Separate project configuration failures from hardware diagnostics early. Passing `--diagnostics-format json` causes every command after CLI parsing to write one schema v1 JSON diagnostic document to stderr, keeping stdout clean for emitted SystemVerilog, test summaries, inspection output, or reports. Project and dependency failures carry source `syl_session` with codes including `E_MANIFEST_PARSE`, `E_MANIFEST_INVALID`, `E_OPAQUE_SUMMARY_PARSE`, `E_OPAQUE_SUMMARY_INVALID`, `E_PROJECT`, `E_DEPENDENCY`, `E_DEPENDENCY_LOCK`, `E_DEPENDENCY_CONFLICT`, `E_DEPENDENCY_CYCLE`, and `E_DEPENDENCY_FETCH`. Runtime and CLI failures report `E_CLI`, `E_EXPLAIN`, `E_EMIT`, `E_SIM`, and `E_IO`, while argument parsing errors print plain text and exit with status `2`.
+### Standard Library and Dependency Resolution Precedence
 
-The compiler searches explicit `--std-root` directories before `[paths].std_roots` in `syl.toml`. Any explicit root or `--no-std` disables implicit discovery. With discovery enabled, a nonempty `SYL_STD_ROOT` takes precedence. Otherwise the compiler searches workspace and executable ancestors for `share/syl/std` or `examples/std`, falling back to the embedded snapshot. Project compilation verifies locked inputs offline. Only `sylc deps fetch` and `sylc deps update` can acquire Git dependencies.
+1. **Explicit CLI and Manifest Roots**: `sylc` searches `--std-root` directories first, followed by `[paths].std_roots` entries in `syl.toml`. Providing any explicit root—or passing `--no-std`—disables implicit filesystem discovery completely.
+2. **Implicit Discovery and Embedded Fallback**: When no explicit roots are supplied and `--no-std` is absent, a non-empty `SYL_STD_ROOT` environment variable takes first priority. Otherwise, `sylc` walks ancestor directories of the workspace root and the compiler executable looking for `share/syl/std` or `examples/std`, falling back deterministically to the `std` snapshot compiled into the `sylc` binary.
+3. **Offline-By-Default Dependency Verification**: Normal compilation and checking validate managed packages and `ip.files` strictly offline against SHA-256 digests recorded in `syl.lock`. Network Git operations occur exclusively when a user runs `sylc deps fetch` (to populate pinned lockfile commits) or `sylc deps update` (to advance pins and rewrite `syl.lock`).
 
-For circuit-level debugging, combine `sylc check`, `sylc inspect`, `sylc sim` (including `--fail-on-x` and `--strict-unique` during four-state runs), `sylc trace`, and `sylc emit` with `--source-map`. Applied walkthroughs for these workflows appear in [Using `sylc`](/docs/how-to/sylc), [Configure `syl.toml`](/docs/how-to/configure-syl-toml), [Hardware Debugging](/docs/how-to/hardware-debugging), and [Diagnostic Index](/docs/explanation/diagnostic-index).
+### Exit Statuses and Diagnostic Stream Separation
+
+Passing `--diagnostics-format json` guarantees that every dispatched command writes exactly one schema v1 JSON diagnostic report to `stderr`, keeping `stdout` strictly reserved for requested command payloads (emitted SystemVerilog, `sylc inspect --json` graphs, `sylc capabilities --json` manifests, or simulation summaries):
+
+| Exit Code | Diagnostic Origin (`source`) | Representative `E_*` Codes | Operational Meaning |
+| --- | --- | --- | --- |
+| `0` | Any compiler stage | Zero errors (warnings permitted) | Command succeeded; requested artifacts or JSON payloads on `stdout` are complete and valid |
+| `1` | `syl_syntax`, `syl_sema`, `syl_elab` | `E_PARSE_*`, `E_MIDDLE_TYPE_MISMATCH`, `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`, `E_MIDDLE_CDC_VIOLATION` | Source file or elaborated hardware violated a language syntax, type, capability, driver, or domain rule |
+| `1` | `syl_session` | `E_MANIFEST_PARSE`, `E_MANIFEST_INVALID`, `E_OPAQUE_SUMMARY_PARSE`, `E_OPAQUE_SUMMARY_INVALID`, `E_PROJECT`, `E_DEPENDENCY`, `E_DEPENDENCY_LOCK`, `E_DEPENDENCY_CONFLICT`, `E_DEPENDENCY_CYCLE`, `E_DEPENDENCY_FETCH` | Workspace manifest, opaque IP summary, or offline lockfile check failed prior to hardware compilation |
+| `1` | CLI / runtime engines | `E_CLI`, `E_EXPLAIN`, `E_EMIT`, `E_SIM`, `E_TRACE_MISMATCH`, `E_IO` | Command execution failed (for example, unknown `--top`, unsupported `sylc explain` code, simulation assertion/X failure, or VCD trace mismatch) |
+| `2` | CLI argument parser | `E_USAGE` (when `--machine` is set; plain text otherwise) | Invalid command-line flag or missing required argument caught before command dispatch |
+
+For hands-on debugging procedures combining `sylc check`, `sylc inspect`, `sylc sim --fail-on-x --strict-unique`, `sylc trace`, and `sylc emit --source-map`, see [Using `sylc`](/docs/how-to/sylc), [Configure `syl.toml`](/docs/how-to/configure-syl-toml), [Hardware Debugging](/docs/how-to/hardware-debugging), and [Diagnostic Index](/docs/explanation/diagnostic-index).

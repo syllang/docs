@@ -1,104 +1,95 @@
 ---
 title: 参考手册
-description: Syl 语言规范、语法、内置原语、标准库、项目清单、CLI、诊断码、LSP 与项目策略的技术参考索引。
+description: Syl 语言规范、静态类型与访问能力系统、形式文法、内置原语、标准库、工程清单、CLI 命令、诊断码与 LSP 语言服务器的权威技术参考索引。
 ---
 
 # 参考手册
 
-本手册记录 Syl 硬件描述语言、`sylc` 编译器命令行工具、`std.*` 标准库、`syl.toml` 项目清单、`syl.lock` 依赖锁文件、Opaque Summary Schema、诊断码以及 `syl_lsp` 语言服务器的已实现规范。每篇页面都聚焦具体规则、语法形式、数据结构与工具行为。
+硬件描述语言的工程可信度建立在完全确定的静态语义、RTL 生成规则与命令行契约之上。当你需要核对有符号算术的位宽推导、`std.*` 标准库目录查找优先级、黑盒 IP Opaque Summary 的 JSON Schema 字段，或 `sylc` 的退出状态码契约时，本手册提供与 `syllang/syl` 修订版 `58b6424` 严格对应的权威技术规范。
 
-本手册中的全部规范对应 `syllang/syl` 公开预览修订版 `58b6424`。由于语言特性、标准库与公开 API 仍在演进，当前预览修订版不附带正式发布或长期稳定性承诺。使用同一份源码检出构建本地二进制后，可以通过 `sylc capabilities --json`、`sylc explain CODE` 与仓库中的 `conformance/README.md` 直接核对当前命令清单与诊断说明。
+请将本手册与渐进式的 [实战教程](/zh/docs/tutorials)、面向任务的 [操作指南](/zh/docs/how-to) 以及剖析编译器架构的 [原理解析](/zh/docs/explanation) 配合使用。你也可以直接向本地二进制自省查询：`sylc capabilities --json` 输出 schema v1 格式的子命令、参数与可解释诊断码清单；`sylc explain CODE` 离线打印诊断成因与通过校验的修复示例；仓库 `conformance/README.md` 则记录了可执行的一致性规范套件。返回全站入口或查阅两槽 `SkidBuffer` 流程请访问 [Syl 文档首页](/zh/docs) 或 [示例指南](/zh/docs/how-to/examples)。
 
-请将本手册与面向任务的 [操作指南](/zh/docs/how-to)、循序渐进的 [教程](/zh/docs/tutorials) 以及解析内部架构的 [原理解析](/zh/docs/explanation) 配合使用。如需回到顶层文档入口或回顾两级 `SkidBuffer` 完整流程，可访问 [Syl 文档首页](/zh/docs) 或 [示例指南](/zh/docs/how-to/examples)。
+## Syl 类型与硬件能力系统全景
 
-## 类型系统与核心构造
+Syl 将位宽、端口读写方向、时钟域与复位极性直接编码进静态类型系统，在生成 SystemVerilog（`syl_emit`）或进入原生仿真（`syl_sim`）前，依次跨越语法解析（`syl_syntax`）、类型能力分析（`syl_sema`）与层次展开设计规则检查（`syl_elab`）完成校验：
 
-Syl 在类型系统中直接记录信号位宽、端口方向、时钟域、复位极性以及读写或驱动能力。静态分析会在生成 SystemVerilog 或进入原生仿真之前，跨越语法解析、语义分析与展开阶段检查这些约束。
+| 类型与构造族 | 核心语法形式 | 所属值空间 | 编译期强制保障的硬件不变量 |
+| --- | --- | --- | --- |
+| 编译期标量 | `nat`、`bool` | 编译展开期（`const`、`fn`、静态 `if`/`for`） | 纯函数有界求值、数组与切片静态边界安全、非负位宽与无环常量折叠 |
+| 基础比特与数值字 | `Bit`、`UInt<W>`、`SInt<W>`、`UFixed<W, F>`、`SFixed<W, F>` | 综合硬件信号（`W` 比特） | 零隐式截断与符号转换；`Bit`（`1` 位逻辑线）与 `UInt<1>`（`1` 位无符号字）及 `bool` 严格区分 |
+| 复合与方向总线 | `[N] T`、`bundle`、`enum`、`interface`、`view` | 复合连线与分组端口 | 确定性高位到低位（MSB-to-LSB）打包、完备字段/分支覆盖与逐字段读写驱动能力校验 |
+| 时钟域与时序存储 | `Domain`、`Clock<D>`、`Reset<D>`、`reg`、`next`、`mem`、`@cdc_sync` | 时序存储与同步边界 | 状态单元显式绑定时钟域 `D`、复位极性一致，编译期拒绝未同步的跨时钟域读取 |
+| 组合与结构化单元 | `map`、`cell`、`extern cell`、`place` | 纯组合锥与层次化网表 | `map` 无状态纯组合约束、跨层次完备单驱动所有权与受校验的黑盒 IP 摘要边界 |
 
-**基本类型与编译期类型。** `Bit` 表示单个硬件比特。`nat` 与 `bool` 表示编译期自然数与布尔值，用于表达位宽、数组长度、静态循环边界以及条件展开。
+## 按工程问题快速检索规范
 
-**数值字类型。** `UInt<W>` 与 `SInt<W>` 分别表示 `W` 位无符号与有符号硬件字，其中 `W` 为编译期 `nat`。定点数封装类型 `UFixed<W, F>` 与 `SFixed<W, F>` 在 `std.fixed` 中基于这两种数值字定义。
+- **位宽推导、有符号算术、定点数重标定及 `bool` 与 `Bit` 边界**：查阅 [数值字类型](/zh/docs/reference/numeric-word-types)、[基本类型](/zh/docs/reference/basic-types) 与 [标准库存储与数值](/zh/docs/reference/standard-library-storage)（含 `std.fixed` 的 `ROUND_NEAREST_EVEN`、`ROUND_TOWARD_ZERO`、`SATURATE_OVERFLOW`、`WRAP_OVERFLOW` 模式），配合 [类型与宽度不匹配](/zh/docs/explanation/width-and-type-mismatches) 与 [`bool` 与 `Bit`](/zh/docs/how-to/bool-vs-bit)。
+- **单驱动所有权、缺失驱动、端口能力与时钟复位域**：查阅 [硬件语义](/zh/docs/reference/hardware-semantics)、[时序逻辑](/zh/docs/reference/sequential-logic) 与 [属性](/zh/docs/reference/attributes)（`@cdc_sync`），配合 [缺失驱动](/zh/docs/explanation/missing-drivers)、[多驱动冲突](/zh/docs/explanation/driver-overlap)、[聚合完整性](/zh/docs/explanation/aggregate-completeness)、[边界与索引](/zh/docs/explanation/bounds-and-indexing)、[能力违规](/zh/docs/explanation/capability-violations)、[循环诊断与命名消歧](/zh/docs/explanation/cycles-and-disambiguation) 与 [跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains)。
+- **外部黑盒 IP、工程清单与离线依赖锁**：查阅 [结构构造](/zh/docs/reference/structural-constructs)（`extern cell`）、[包与导入](/zh/docs/reference/packages-and-imports) 与 [清单与 Opaque Schema](/zh/docs/reference/manifest-and-opaque-schema)（`syl.toml`、`schema_version = 1`、`ip.files`、`syl.lock` 及 `driven_fields`、`latency_class`、`trust_boundary` 摘要），实操见 [导入外部模块](/zh/docs/how-to/extern-and-ip) 与 [依赖包与 IP](/zh/docs/how-to/packages-and-ip)。
+- **标准库（`std.*`）存储与协议**：查阅 [标准库总览](/zh/docs/reference/standard-library)、[标准库存储与数值](/zh/docs/reference/standard-library-storage)（`std.fifo`、`std.mem`、`std.cdc`、`std.fixed`）与 [标准库协议与契约](/zh/docs/reference/standard-library-protocols)（`std.stream`、`std.skid`、`std.stage`、`std.pipeline`、`std.bus`、`std.axi`、`std.uart`、`std.spi`、`std.i2c`、`std.contract`）。
+- **CLI、诊断码、LSP 与兼容性策略**：查阅 [命令行工具（`sylc`）](/zh/docs/reference/cli)、[诊断信息](/zh/docs/reference/diagnostics)、[LSP（`syl_lsp`）](/zh/docs/reference/lsp)，以及 [项目状态](/zh/docs/reference/project-status)、[版本与兼容性](/zh/docs/reference/versioning-and-compatibility)、[发布策略](/zh/docs/reference/release-policy)、[路线图](/zh/docs/reference/roadmap)、[更新日志](/zh/docs/reference/changelog)、[常见问题](/zh/docs/reference/faq) 与 [支持](/zh/docs/reference/support)。
 
-**复合类型与接口类型。** 定长数组 `[N] T`、紧致 `bundle` 记录、`enum` 枚举，以及带方向检查的 `interface` 与 `view` 定义用于组织多信号端口。
+## 完整参考规范目录
 
-**硬件与展开期构造。** 纯组合逻辑 `map` 函数、绑定到 `Clock<D>` 与 `Reset<D>` 的时序 `reg`、`next` 与可综合 `mem`、结构化 `cell`、`extern cell` 与 `place` 实例化，以及编译期 `const`、`fn`、`if` 与 `for` 构成了核心语言面。
+### 语言核心规范
 
-## 按工程问题查找对应参考
-
-从你当前遇到的具体工程问题出发，直接跳转到相应的规范页面与配套原理解析。
-
-**位宽截断、有符号运算与 `bool` 和 `Bit` 规则。** 查阅 [数值字类型](/zh/docs/reference/numeric-word-types) 了解 `UInt<W>` 与 `SInt<W>` 的算术与位宽规则，查阅 [基本类型](/zh/docs/reference/basic-types) 了解 `Bit`、`nat` 与 `bool` 的边界，查阅 [标准库存储与数值](/zh/docs/reference/standard-library-storage) 了解 `std.fixed` 的重标定参数（`ROUND_NEAREST_EVEN`、`ROUND_TOWARD_ZERO`、`SATURATE_OVERFLOW`、`WRAP_OVERFLOW`）。如需深入理解相关报错，可结合 [位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches) 与 [bool 与 Bit](/zh/docs/how-to/bool-vs-bit)。
-
-**缺失驱动、多驱动冲突、聚合完整性以及时钟与复位域规则。** 查阅 [硬件语义](/zh/docs/reference/hardware-semantics) 了解连续赋值、单驱动约束与域追踪规则，查阅 [时序逻辑](/zh/docs/reference/sequential-logic) 了解 `reg`、`next`、复位极性与 `mem` 语义，查阅 [属性](/zh/docs/reference/attributes) 了解 `@cdc_sync`。配套诊断原理见 [缺失驱动](/zh/docs/explanation/missing-drivers)、[驱动冲突](/zh/docs/explanation/driver-overlap)、[聚合完整性](/zh/docs/explanation/aggregate-completeness)、[边界与索引](/zh/docs/explanation/bounds-and-indexing)、[能力违规](/zh/docs/explanation/capability-violations)、[循环与消歧](/zh/docs/explanation/cycles-and-disambiguation) 以及 [CDC 与复位域](/zh/docs/explanation/cdc-and-reset-domains)。
-
-**外部 IP、厂商黑盒单元、项目清单与离线锁文件。** 查阅 [结构构造](/zh/docs/reference/structural-constructs) 了解 `extern cell` 声明，查阅 [包与导入](/zh/docs/reference/packages-and-imports) 了解 包元数据、`use` 与工作区根发现，查阅 [清单与 Opaque Schema](/zh/docs/reference/manifest-and-opaque-schema) 了解 `syl.toml`、`schema_version = 1`、`ip.files`、`syl.lock` 以及 JSON 或 TOML 格式的 Opaque Summary（`driven_fields`、`latency_class`、`trust_boundary`）。实操流程见 [Extern 与 IP 集成](/zh/docs/how-to/extern-and-ip) 与 [包管理与 IP](/zh/docs/how-to/packages-and-ip)。
-
-**标准库查找顺序、存储模块与总线串口协议。** 查阅 [标准库总览](/zh/docs/reference/standard-library) 了解 `std.*` 查找优先级与基础组合原语，查阅 [标准库存储与数值](/zh/docs/reference/standard-library-storage) 了解 `std.fifo`、`std.mem`、`std.cdc` 与 `std.fixed`，查阅 [标准库协议与契约](/zh/docs/reference/standard-library-protocols) 了解 `std.stream`、`std.skid`、`std.stage`、`std.pipeline`、`std.bus`、`std.axi`、`std.uart`、`std.spi`、`std.i2c` 与 `std.contract`。
-
-**编译器 CLI 命令、仿真参数、形式化检查与编辑器集成。** 查阅 [命令行工具（`sylc`）](/zh/docs/reference/cli) 了解全部子命令、退出码、仿真与批量参数、测试计划执行以及 JSON 诊断输出。查阅 [LSP（`syl_lsp`）](/zh/docs/reference/lsp) 了解 stdio 语言服务器能力、工作区查询与编辑器交互行为。
-
-**兼容性、已实现限制与支持渠道。** 查阅 [项目状态](/zh/docs/reference/project-status) 了解当前实现范围，查阅 [版本与兼容性](/zh/docs/reference/versioning-and-compatibility) 与 [发布策略](/zh/docs/reference/release-policy) 了解兼容性边界，查阅 [路线图](/zh/docs/reference/roadmap) 与 [更新日志](/zh/docs/reference/changelog) 了解演进方向与历史记录，查阅 [常见问题](/zh/docs/reference/faq) 与 [支持](/zh/docs/reference/support) 获取答疑与问题反馈渠道。
-
-## 参考目录
-
-### 语言规范
-
-| 页面 | 覆盖内容 |
+| 规范页面 | 覆盖范围 |
 | --- | --- |
-| [基本类型](/zh/docs/reference/basic-types) | `Bit`、`nat`、`bool` 以及编译期与硬件期使用规则 |
-| [数值字类型](/zh/docs/reference/numeric-word-types) | `UInt<W>` 与 `SInt<W>` 的声明、算术运算与位宽规则 |
-| [复合类型](/zh/docs/reference/composite-types) | `bundle`、`enum`、定长数组 `[N] T` 与聚合规则 |
-| [接口与视图](/zh/docs/reference/interfaces-and-views) | `interface`、`view`、端口分组与方向访问规则 |
-| [硬件语义](/zh/docs/reference/hardware-semantics) | 连续赋值、单驱动规则、CDC 域追踪与 `@cdc_sync` |
-| [时序逻辑](/zh/docs/reference/sequential-logic) | `reg`、`next`、`Clock<D>`、`Reset<D>` 极性与可综合 `mem` |
-| [编译期构造](/zh/docs/reference/compile-time-constructs) | `const`、`fn`、静态 `if` 与 `for` 以及循环检查 |
-| [结构构造](/zh/docs/reference/structural-constructs) | `cell`、`extern cell`、端口、参数与 `place` 实例化 |
-| [包与导入](/zh/docs/reference/packages-and-imports) | 包元数据、`use`、`syl.toml` 根发现与导出可见性 |
+| [基本类型](/zh/docs/reference/basic-types) | 硬件 `Bit` 与编译期 `nat`、`bool` 边界、字面量推导与阶段隔离 |
+| [数值字类型](/zh/docs/reference/numeric-word-types) | `UInt<W>` 与 `SInt<W>` 参数化声明、算术/按位运算、位切片与显式转换 |
+| [复合类型](/zh/docs/reference/composite-types) | 紧凑 `bundle`、强类型 `enum`、定长数组 `[N] T` 与聚合完整性 |
+| [接口与视图](/zh/docs/reference/interfaces-and-views) | 方向化 `interface`、互补 `view` 投影与跨层次端口连线 |
+| [硬件语义](/zh/docs/reference/hardware-semantics) | 连续驱动（`:=`）、`select priority`/`unique`、单驱动与跨时钟域规则 |
+| [时序逻辑](/zh/docs/reference/sequential-logic) | `Clock<D>`、`Reset<D>` 极性、`reg`/`next` 更新与可综合 `mem` |
+| [编译期构造](/zh/docs/reference/compile-time-constructs) | 纯函数 `const` 与 `fn` 求值、静态 `if`/`for` 展开与循环检测 |
+| [结构构造](/zh/docs/reference/structural-constructs) | `cell`、`extern cell`、默认泛型参数、`map` 单元与 `place` 例化 |
+| [包与导入](/zh/docs/reference/packages-and-imports) | 模块路径映射、`use` 解析、导出可见性与 `syl.toml` 根发现 |
 
-### 语法与内置原语
+### 词法、文法与内置原语
 
-| 页面 | 覆盖内容 |
+| 规范页面 | 覆盖范围 |
 | --- | --- |
-| [词法语法](/zh/docs/reference/lexical-syntax) | 标识符、关键字、字面量、注释与运算符 |
-| [文法规范](/zh/docs/reference/grammar) | 声明、语句与表达式的形式文法 |
-| [属性](/zh/docs/reference/attributes) | `@cdc_sync` 与属性语法及校验规则 |
-| [内置原语](/zh/docs/reference/builtins) | 内置函数、存储器原语与位宽或类型辅助原语 |
+| [词法语法](/zh/docs/reference/lexical-syntax) | UTF-8 编码、标识符、关键字、数值字面量、注释与运算符 |
+| [文法规范](/zh/docs/reference/grammar) | 顶层项、类型、端口、语句、模式匹配与优先级的完整形式文法 |
+| [属性](/zh/docs/reference/attributes) | 属性语法、`@cdc_sync` 跨时钟域同步器标注与合法性校验 |
+| [内置原语](/zh/docs/reference/builtins) | 位宽与转换辅助函数、`mem_write`/`mem_read_sync`/`mem_read_async` 与断言原语 |
 
-### 标准库
+### 标准库（`std.*`）
 
-| 页面 | 覆盖内容 |
+| 规范页面 | 覆盖范围 |
 | --- | --- |
-| [标准库总览](/zh/docs/reference/standard-library) | `std.*` 模块概览、查找优先级、基础束与组合辅助单元 |
+| [标准库总览](/zh/docs/reference/standard-library) | `std.*` 查找优先级、`Maybe<T>`/`Valid<T>`、多路选择、归约辅助与仲裁器 |
 | [标准库存储与数值](/zh/docs/reference/standard-library-storage) | `std.fifo`、`std.mem`、`std.cdc`、`std.fixed` 与 `inplace` 参数守卫 |
 | [标准库协议与契约](/zh/docs/reference/standard-library-protocols) | `std.stream`、`std.skid`、`std.stage`、`std.pipeline`、`std.bus`、`std.axi`、`std.uart`、`std.spi`、`std.i2c` 与 `std.contract` |
 
-### 工具链、Schema 与诊断
+### 工具链、Schema、诊断与治理
 
-| 页面 | 覆盖内容 |
+| 规范页面 | 覆盖范围 |
 | --- | --- |
 | [清单与 Opaque Schema](/zh/docs/reference/manifest-and-opaque-schema) | `syl.toml`、`syl.lock`、`ip.files` 与 `schema_version = 1` Opaque Summary |
-| [命令行工具（`sylc`）](/zh/docs/reference/cli) | 子命令、共享参数、仿真、验证、CSR、依赖管理与退出状态 |
-| [诊断信息](/zh/docs/reference/diagnostics) | 编译器、会话、依赖与运行时 `E_*` 错误码索引 |
-| [LSP（`syl_lsp`）](/zh/docs/reference/lsp) | stdio 语言服务器能力、诊断与硬件查询接口 |
+| [命令行工具（`sylc`）](/zh/docs/reference/cli) | 全部子命令、全局参数、仿真后端、形式化、CSR、依赖管理与退出码 |
+| [诊断信息](/zh/docs/reference/diagnostics) | 语法、语义、展开、会话、依赖与运行期 `E_*` 错误码全集 |
+| [LSP（`syl_lsp`）](/zh/docs/reference/lsp) | stdio JSON-RPC 能力、UTF-16 增量同步、后台展开检查与硬件图查询 |
+| [项目状态](/zh/docs/reference/project-status) | 编译器、仿真器、`syltest`、`std.*` 与 EDA 对接已实现范围 |
+| [常见问题](/zh/docs/reference/faq) | 语言设计、Salsa 缓存、CDC、存储器推断与 `syl_lsp` 常见技术解答 |
+| [支持](/zh/docs/reference/support) | 问题反馈指南、最小复现用例规范与社区渠道 |
+| [路线图](/zh/docs/reference/roadmap) | 已交付里程碑与后续编译器、仿真及验证规划 |
+| [发布策略](/zh/docs/reference/release-policy) | 快照锁定、质量门禁标准与发布流程 |
+| [版本与兼容性](/zh/docs/reference/versioning-and-compatibility) | `schema_version = 1`、Edition 规则与通信协议兼容边界 |
+| [更新日志](/zh/docs/reference/changelog) | 语言、标准库、仿真后端与 CLI 的演进记录 |
 
-### 项目状态与支持
+## 确定性工具链契约：路径解析、退出码与流分离
 
-| 页面 | 覆盖内容 |
-| --- | --- |
-| [项目状态](/zh/docs/reference/project-status) | 编译器、仿真器、标准库与 EDA 集成已实现范围 |
-| [常见问题](/zh/docs/reference/faq) | 关于 Syl、Salsa、CDC、存储器与 `syl_lsp` 的常见疑问 |
-| [支持](/zh/docs/reference/support) | 获取帮助、提交可复现问题与社区渠道 |
-| [路线图](/zh/docs/reference/roadmap) | 已完成里程碑与后续工程方向 |
-| [发布策略](/zh/docs/reference/release-policy) | 预览快照与未来发布的管理策略 |
-| [版本与兼容性](/zh/docs/reference/versioning-and-compatibility) | 清单、Schema 与语言变更的兼容性说明 |
-| [更新日志](/zh/docs/reference/changelog) | 仓库变更记录与功能增量历史 |
+`sylc` 按确定顺序解析标准库：优先搜索 `--std-root`，其次 `syl.toml` 的 `[paths].std_roots`；一旦提供显式根目录或 `--no-std`，隐式探测即停用。启用隐式探测时，非空 `SYL_STD_ROOT` 优先，否则沿工作区和可执行文件向上查找 `share/syl/std` 或 `examples/std`，最后回退至内置快照。常规编译纯离线校验 `syl.lock` 的 SHA-256 摘要，仅 `sylc deps fetch` 与 `sylc deps update` 发起 Git 网络访问。
 
-## 校验编译器行为与排查失败
+传入 `--diagnostics-format json` 后，所有进入分发的子命令均向 `stderr` 输出唯一一份 schema v1 JSON 诊断文档，保证 `stdout` 纯净承载生成的 RTL 或 JSON 数据载荷：
 
-当你需要针对本地构建的二进制核实具体参数或诊断码时，直接查询 `sylc` 最为可靠。运行 `sylc capabilities --json` 会在不加载工程的情况下向 stdout 输出 schema v1 格式的命令、选项、输出与 `diagnostics.explainable_codes` 清单。运行 `sylc explain CODE` 可离线打印受支持诊断码的成因说明与校验过的修复示例，遇到不支持的代码时返回 `E_EXPLAIN`。
+| 退出码 | 诊断来源（`source`） | 典型 `E_*` 诊断码 | 工程含义 |
+| --- | --- | --- | --- |
+| `0` | 任意编译阶段 | 无错误（允许警告） | 执行成功，`stdout` 输出完整有效 |
+| `1` | `syl_syntax`、`syl_sema`、`syl_elab` | `E_PARSE_*`、`E_MIDDLE_TYPE_MISMATCH`、`E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`、`E_MIDDLE_CDC_VIOLATION` | 源码或展开后的硬件违反语法、类型、能力、单驱动或时钟域规则 |
+| `1` | `syl_session` | `E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_OPAQUE_SUMMARY_PARSE`、`E_OPAQUE_SUMMARY_INVALID`、`E_PROJECT`、`E_DEPENDENCY`、`E_DEPENDENCY_LOCK`、`E_DEPENDENCY_CONFLICT`、`E_DEPENDENCY_CYCLE`、`E_DEPENDENCY_FETCH` | 清单、Opaque Summary 或离线锁文件校验失败 |
+| `1` | CLI / 运行时引擎 | `E_CLI`、`E_EXPLAIN`、`E_EMIT`、`E_SIM`、`E_TRACE_MISMATCH`、`E_IO` | 运行期失败（如 `--top` 缺失、不支持的 `explain` 码、仿真断言或波形比对失败） |
+| `2` | 参数解析器 | `E_USAGE`（启用 `--machine` 时输出 JSON，否则纯文本） | 命令行选项语法错误，在子命令分发前中止 |
 
-尽早区分工程配置错误与硬件逻辑诊断。指定 `--diagnostics-format json` 后，所有通过命令行解析的命令都会向 stderr 输出单份 schema v1 JSON 诊断文档，使 stdout 保持纯净以承载生成的 SystemVerilog、测试摘要、结构审查或报告内容。工程与依赖错误以 `syl_session` 为来源，常见错误码包括 `E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_OPAQUE_SUMMARY_PARSE`、`E_OPAQUE_SUMMARY_INVALID`、`E_PROJECT`、`E_DEPENDENCY`、`E_DEPENDENCY_LOCK`、`E_DEPENDENCY_CONFLICT`、`E_DEPENDENCY_CYCLE` 与 `E_DEPENDENCY_FETCH`。运行时与 CLI 错误报告 `E_CLI`、`E_EXPLAIN`、`E_EMIT`、`E_SIM` 与 `E_IO`，命令行参数语法错误则输出纯文本并以状态码 `2` 退出。
-
-编译器先搜索 `--std-root` 指定的目录，再搜索 `syl.toml` 中的 `[paths].std_roots`。只要提供了显式标准库根目录，或传入 `--no-std`，隐式查找就会停用。启用隐式查找时，非空的 `SYL_STD_ROOT` 优先。否则编译器从工作区根目录与可执行文件向上查找 `share/syl/std` 或 `examples/std`，最后回退到内置快照。编译项目会离线校验锁定的输入，只有 `sylc deps fetch` 和 `sylc deps update` 可以获取 Git 依赖。
-
-排查具体电路行为时，可将 `sylc check`、`sylc inspect`、`sylc sim`（四态运行中可启用 `--fail-on-x` 与 `--strict-unique`）、`sylc trace` 以及带 `--source-map` 的 `sylc emit` 组合使用。这些流程的操作步骤见 [使用 `sylc`](/zh/docs/how-to/sylc)、[配置 `syl.toml`](/zh/docs/how-to/configure-syl-toml)、[硬件调试](/zh/docs/how-to/hardware-debugging) 与 [诊断索引](/zh/docs/explanation/diagnostic-index)。
+组合 `sylc check`、`sylc inspect`、`sylc sim --fail-on-x --strict-unique`、`sylc trace` 与 `sylc emit --source-map` 的排障流程见 [使用 `sylc`](/zh/docs/how-to/sylc)、[配置 `syl.toml`](/zh/docs/how-to/configure-syl-toml)、[对比两份波形](/zh/docs/how-to/hardware-debugging) 与 [诊断索引](/zh/docs/explanation/diagnostic-index)。
