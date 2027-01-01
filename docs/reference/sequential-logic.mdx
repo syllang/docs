@@ -41,7 +41,7 @@ cell ReloadCounter(
 `ReloadCounter` allocates three four-bit registers sharing `clk` and synchronous active-high `rst`:
 
 - **`saved`** captures the dynamic input port `seed` whenever a rising clock edge arrives with `rst = 1`, and retains that captured value across all subsequent non-reset edges. Note that a reset value expression need not be a compile-time constant: any type-compatible expression in the same clock domain (such as `seed`) is valid, and cross-domain reads inside a reset value expression remain subject to static CDC verification.
-- **`count`** loads `seed` during synchronous reset and otherwise selects in priority order between reloading `saved`, incrementing mod $2^4$ (`count + 1`), or holding its current value (`default => count`).
+- **`count`** loads `seed` during synchronous reset and otherwise selects in priority order between reloading `saved`, incrementing mod `2^4` (`count + 1`), or holding its current value (`default => count`).
 - **`last`** unconditionally samples `count` on every non-reset edge, forming a one-cycle delay stage.
 
 ### Single-`next` Invariant and Implicit Hold Semantics
@@ -53,7 +53,7 @@ Syl enforces two structural rules on register updates:
 
 Because all `next` expressions sample the pre-edge snapshot concurrently, source order among `next` statements has zero effect on hardware behavior: placing `next last := count` before or after `next count := ...` always captures the pre-edge `count` value into `last`, even on edges where `count` reloads or wraps from `15` to `0`.
 
-Furthermore, `ReloadCounter` demonstrates both explicit and implicit state retention: `count` holds via `default => count`, whereas `saved` omits a `next` statement altogether. In the SystemVerilog `always_ff @(posedge clk)` block emitted by `sylc emit`, omitting `next` lowers to loading `seed` while `rst` is asserted and executing `saved <= saved` otherwise. Extending this pattern yields deeper shift pipelines (adding `reg older: UInt<4> reset(rst, 0)` with `next older := last`), modulo-$2^W$ accumulators (replacing `count + 1` with `count + seed`, where `14 + 5` wraps to `3` in `UInt<4>`), or width-parameterized counters (`W: nat` over `UInt<W>`).
+Furthermore, `ReloadCounter` demonstrates both explicit and implicit state retention: `count` holds via `default => count`, whereas `saved` omits a `next` statement altogether. In the SystemVerilog `always_ff @(posedge clk)` block emitted by `sylc emit`, omitting `next` lowers to loading `seed` while `rst` is asserted and executing `saved <= saved` otherwise. Extending this pattern yields deeper shift pipelines (adding `reg older: UInt<4> reset(rst, 0)` with `next older := last`), modulo-`2^W` accumulators (replacing `count + 1` with `count + seed`, where `14 + 5` wraps to `3` in `UInt<4>`), or width-parameterized counters (`W: nat` over `UInt<W>`).
 
 ## Cycle-by-Cycle Execution Trace
 
@@ -194,7 +194,7 @@ cell Job<D: Domain>(
 }
 ```
 
-Inside `match state`, variant patterns use leading-dot syntax (`.Idle`, `.Busy`, `.Done`), whereas value expressions use type-qualified variant names (`Phase.Idle`). Because `Phase` has three variants, its binary representation occupies $\lceil \log_2 3 \rceil = 2$ bits (`00`, `01`, `10`), leaving binary encoding `11` unused. Including the wildcard arm `_ => Phase.Idle` returns the unused `11` state encoding to `Phase.Idle` on the next clock edge, while resetting `state` via `reset(rst, Phase.Idle)` prevents initial `X` bits from propagating through `state eq Phase.Done`.
+Inside `match state`, variant patterns use leading-dot syntax (`.Idle`, `.Busy`, `.Done`), whereas value expressions use type-qualified variant names (`Phase.Idle`). Because `Phase` has three variants, its binary representation occupies `⌈log₂(3)⌉ = 2` bits (`00`, `01`, `10`), leaving binary encoding `11` unused. Including the wildcard arm `_ => Phase.Idle` returns the unused `11` state encoding to `Phase.Idle` on the next clock edge, while resetting `state` via `reset(rst, Phase.Idle)` prevents initial `X` bits from propagating through `state eq Phase.Done`.
 
 Tracing `Job` across four rising edges of `clk`—first pulsing `clk` with `rst = 1`, then releasing `rst = 0` with `start = 1` for one edge followed by `start = 0` for two edges—produces the sequence `Phase.Idle` (`done = 0`), `Phase.Busy` (`done = 0`), `Phase.Done` (`done = 1`), and back to `Phase.Idle` (`done = 0`).
 

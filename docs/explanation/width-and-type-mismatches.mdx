@@ -5,7 +5,7 @@ description: Understand how Syl enforces explicit bit-width conversions, literal
 
 # Width and Type Mismatches
 
-Consider a hardware datapath that adds a 16-bit accumulator to an 8-bit delta. Should the adder wrap modulo $2^{16}$ and discard carry-out, or should it widen to 17 bits so downstream saturation or boundary-check logic can observe every possible sum? Both architectures appear constantly in real silicon—wrapping adders drive ring-buffer pointers and cryptographic mixers, whereas carry-preserving adders guard DMA address bounds and DSP accumulators. In traditional Verilog, however, context-determined expression sizing silently widens or truncates operands behind your back depending on whatever left-hand wire happens to receive the assignment, turning subtle off-by-one bit-width bugs into silent silent data loss.
+Consider a hardware datapath that adds a 16-bit accumulator to an 8-bit delta. Should the adder wrap modulo `2^16` and discard carry-out, or should it widen to 17 bits so downstream saturation or boundary-check logic can observe every possible sum? Both architectures appear constantly in real silicon—wrapping adders drive ring-buffer pointers and cryptographic mixers, whereas carry-preserving adders guard DMA address bounds and DSP accumulators. In traditional Verilog, however, context-determined expression sizing silently widens or truncates operands behind your back depending on whatever left-hand wire happens to receive the assignment, turning subtle off-by-one bit-width bugs into silent data loss.
 
 Syl replaces implicit expression resizing with **explicit, local width invariants**. Every hardware word carries its exact bit width and signedness in its type (`UInt<8>`, `UInt<16>`, `SInt<32>`), compile-time configuration values inhabit distinct meta-types (`bool`, `nat`) separate from runtime wires (`Bit`, `UInt<1>`), and widening or narrowing a signal requires an explicit operation (`zext`, `sext`, `truncate`) at the exact point where precision changes. Before writing an arithmetic expression or connecting two ports, you decide which bits must survive each stage—and the type checker verifies that every connection, literal, function return, and operator honors that decision.
 
@@ -45,7 +45,7 @@ cell Limit(y: out UInt<4>) {
 }
 ```
 
-Checking `Limit` fails at `example.syl:2:10` with `E_MIDDLE_LITERAL_OUT_OF_RANGE`, highlighting the literal `16`. An unsigned 4-bit word (`UInt<4>`) spans $2^4 = 16$ distinct binary encodings, representing integers `0` (`0000`) through `15` (`1111`). Encoding the value `16` requires a fifth bit (`10000`), which would silently wrap to `0` in permissive RTL languages—a notorious pitfall when specifying power-of-two burst lengths, FIFO watermarks, or counter thresholds.
+Checking `Limit` fails at `example.syl:2:10` with `E_MIDDLE_LITERAL_OUT_OF_RANGE`, highlighting the literal `16`. An unsigned 4-bit word (`UInt<4>`) spans `2^4 = 16` distinct binary encodings, representing integers `0` (`0000`) through `15` (`1111`). Encoding the value `16` requires a fifth bit (`10000`), which would silently wrap to `0` in permissive RTL languages—a notorious pitfall when specifying power-of-two burst lengths, FIFO watermarks, or counter thresholds.
 
 Two distinct architectural edits resolve the range violation depending on what constant the downstream logic actually expects:
 
@@ -79,8 +79,8 @@ Running `sylc check example.syl` reports `E_MIDDLE_TYPE_MISMATCH` at `example.sy
 
 This diagnostic forces you to answer the fundamental architectural question posed at the start of this guide—wrapping arithmetic versus carry preservation—right where the addition is written:
 
-- **16-bit wrapping sum**: Keep the return type `UInt<16>` and widen `b` prior to addition with `a + zext<16>(b)`. Arithmetic operates modulo $2^{16}$, retaining bits `[15:0]`; adding `65535` and `1` wraps cleanly around to `0`.
-- **17-bit carry-preserving sum**: Change the return signature to `UInt<17>` and widen *both* inputs before adding: `zext<17>(a) + zext<17>(b)`. Because the maximum possible sum is $65535 + 255 = 65790 < 2^{17} = 131072$, every possible result is represented exactly without overflow. Crucially, the operands must be widened **before** `+` executes; running `zext<17>(a + zext<16>(b))` would perform a 16-bit wrapping addition first, destroy the carry bit, and merely pad a dead `0` onto bit 16!
+- **16-bit wrapping sum**: Keep the return type `UInt<16>` and widen `b` prior to addition with `a + zext<16>(b)`. Arithmetic operates modulo `2^16`, retaining bits `[15:0]`; adding `65535` and `1` wraps cleanly around to `0`.
+- **17-bit carry-preserving sum**: Change the return signature to `UInt<17>` and widen *both* inputs before adding: `zext<17>(a) + zext<17>(b)`. Because the maximum possible sum is `65535 + 255 = 65790 < 2^17 = 131072`, every possible result is represented exactly without overflow. Crucially, the operands must be widened **before** `+` executes; running `zext<17>(a + zext<16>(b))` would perform a 16-bit wrapping addition first, destroy the carry bit, and merely pad a dead `0` onto bit 16!
 
 Note that operator width rules reflect the mathematical role of each operand rather than demanding identical widths blindly everywhere. Shift operators (`a << b`, `a >> b`), for instance, distinguish the **data word** `a` (whose width dictates the output width) from the **shift amount** `b` (which accepts any unsigned word type `UInt<K>`). Shifting an 8-bit word `a: UInt<8>` by a 3-bit count `b: UInt<3>` produces `UInt<8>` and represents shifts of `0` through `7` bit positions; a 4-bit shift count `UInt<4>` also typechecks, leaving out-of-range shift clamping semantics to your architectural specification.
 
@@ -140,9 +140,9 @@ Inside the `sylc` codebase, `crates/syl_sema/src/tir/checker.rs` orchestrates de
 
 - `check_fn` and `check_map` in `crates/syl_sema/src/tir/check/mod.rs` validate signatures and bodies independently of call sites, which is why unreferenced `fn` and `map` definitions report errors immediately.
 - `crates/syl_sema/src/tir/check/hardware.rs` enforces operand homogeneity, literal range bounds, `select`/`match` branch unification, and call-argument types.
-- `crates/syl_sema/src/tir/bit_ops.rs` implements the directional width constraints for `zext`, `sext` (target width $\ge$ source width), and `truncate` (target width $\le$ source width).
+- `crates/syl_sema/src/tir/bit_ops.rs` implements the directional width constraints for `zext`, `sext` (target width ≥ source width), and `truncate` (target width ≤ source width).
 
-For a real-world production example of carry-preserving widening in the repository, examine `ValidateTransfer` in `examples/dma/plan.syl`: before computing the exclusive end address of a 32-bit DMA transfer, the circuit zero-extends both base address and transfer length to `33` bits (`UInt<33>`), allowing it to distinguish a transfer ending cleanly at the $2^{32}$ boundary from an address-space wraparound fault. You can also run `sylc explain E_MIDDLE_TYPE_MISMATCH` (listed under `diagnostics.explainable_codes` in `sylc capabilities --json`) for a quick terminal refresher.
+For a real-world production example of carry-preserving widening in the repository, examine `ValidateTransfer` in `examples/dma/plan.syl`: before computing the exclusive end address of a 32-bit DMA transfer, the circuit zero-extends both base address and transfer length to `33` bits (`UInt<33>`), allowing it to distinguish a transfer ending cleanly at the `2^32` boundary from an address-space wraparound fault. You can also run `sylc explain E_MIDDLE_TYPE_MISMATCH` (listed under `diagnostics.explainable_codes` in `sylc capabilities --json`) for a quick terminal refresher.
 
 ## Related Documentation
 
