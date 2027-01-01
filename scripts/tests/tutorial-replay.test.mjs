@@ -84,7 +84,7 @@ function sender(cwd) {
   sylc(cwd, emit);
   assert.ok(read(join(cwd, 'bound_test.sv')).includes("localparam INJECT = 1'b1"));
 
-  sylc(cwd, ['test', ...bound, ...plan], 'E_CLI');
+  sylc(cwd, ['test', ...bound, ...plan], 'E_TEST_ASSERT');
   const { data, issue } = report(cwd, capture, 'E_TEST_ASSERT', 'report_test.json');
   assert.deepEqual([issue.location.start_line, issue.location.start_column], [26, 5]);
   assert.deepEqual([data.status, data.ticks, data.cycles, data.failure.tick, data.failure.cycle,
