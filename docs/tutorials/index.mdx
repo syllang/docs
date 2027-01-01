@@ -5,9 +5,11 @@ description: Hands-on, progressive tutorials taking you from your first combinat
 
 # Syl Tutorials
 
-These five progressive lessons build combinational cells, a clocked counter verified with Verilator, a multi-file project with a `syl.toml` manifest and a generic skid buffer, directional interface views for two buffered stages with arbitration, and clock-domain-crossing FIFOs checked with Yosys.
+Learning a hardware description language effectively requires seeing how high-level type rules translate into real wires, registers, simulation waveforms, and synthesized logic gates. Rather than presenting isolated syntax snippets in a vacuum, this five-part curriculum walks you from an empty directory to a multi-clock-domain streaming subsystem. Along the way, every design you write passes through Syl's static elaborator, lowers to clean SystemVerilog, and proves its behavior under cycle-accurate Verilator testbenches or Yosys synthesis.
 
-## Learning Path
+Each lesson introduces one foundational layer of hardware architecture on top of the previous one. You begin by wiring pure combinational datapaths and triggering deliberate driver-conflict diagnostics, then add explicit clock and reset domains to model sequential state, scale up to multi-file packages using `syl.toml` manifests and generics, compose backpressured pipelines with directional `interface` views, and finally bridge asynchronous clock domains safely with synchronizers and dual-clock FIFOs.
+
+## Curriculum Map and Learning Progression
 
 ```mermaid
 flowchart TB
@@ -17,23 +19,23 @@ flowchart TB
   L4 --> L5["5. CDC & FIFO<br/>TwoStageBitSync, FIFOs & Yosys"]
 ```
 
-| Lesson | What You Will Build | Key Concepts | Verification |
+| Lesson | Hardware Artifact You Build | Core Language Constructs | Verification & Sign-Off Flow |
 | :--- | :--- | :--- | :--- |
-| [1. Your First Cell](/docs/tutorials/first-cell) | Combinational `Add8` and `AluAdd8` cells, plus a deliberate duplicate-driver test (`BadDriver`) | `cell`, `in`, `->`, `UInt<8>`, `Bit`, `bundle`, `select priority`, `:=`, `sylc check`, `sylc emit` | Static driver and type checks, SystemVerilog inspection |
-| [2. Sequential Counter & Simulation](/docs/tutorials/sequential-counter-sim) | A clocked 8-bit counter (`Counter8`) | `Domain`, `Clock<D>`, `Reset<D>`, `reg`, `next`, `always @(posedge clk)` | Verilator C++17 cycle-accurate testbench |
-| [3. Multi-File Project](/docs/tutorials/multi-file-project) | A `syl.toml` manifest project with a generic skid buffer | `syl.toml`, module paths, `use`, generics, embedded `std` | Multi-file `sylc check` and `sylc emit` |
-| [4. Interfaces & Pipelines](/docs/tutorials/interfaces-and-pipelines) | Two buffered stages with arbitration using directional views | `bundle`, `interface`, directional `view`, buffered stages, arbitration | Static direction and single-driver checks |
-| [5. CDC & FIFO](/docs/tutorials/cdc-and-fifo) | CDC bridges using `TwoStageBitSync`, `SyncFifo` for destination-side queueing, and `AsyncFifo` for dual-clock transfers | Clock domains, `TwoStageBitSync`, `SyncFifo`, `AsyncFifo` | A negative CDC check and Yosys synthesis |
+| [1. Your First Cell](/docs/tutorials/first-cell) | Combinational `Add8` and `AluAdd8` datapaths, plus an intentional multi-driver fault (`BadDriver`) | `cell`, `in`, `->`, `UInt<8>`, `Bit`, `bundle`, `select priority`, `:=`, `sylc check`, `sylc emit` | Static type and single-driver checks paired with emitted SystemVerilog inspection |
+| [2. Sequential Counter & Simulation](/docs/tutorials/sequential-counter-sim) | Synchronous 8-bit counter (`Counter8`) with explicit reset and enable control | `Domain`, `Clock<D>`, `Reset<D>`, `reg`, `next`, synchronous `always @(posedge clk)` lowering | Cycle-accurate C++17 Verilator testbench driving reset and counting edges |
+| [3. Multi-File Project](/docs/tutorials/multi-file-project) | Manifest-driven package composing an edge detector with a generic skid buffer (`PulseSkidTop`) | `syl.toml`, lexical module paths, `use` imports, generic specialization, bundled `std` | Workspace-wide `sylc check`, multi-file `--out-dir` emission, and filelist generation |
+| [4. Interfaces & Pipelines](/docs/tutorials/interfaces-and-pipelines) | Two-stage buffered packet pipeline with priority arbitration (`TwoStagePipe`) | `bundle` payloads, `interface` definitions, directional `view` contracts, backpressure wiring | Compile-time port-capability enforcement (`E_MIDDLE_NOT_DRIVABLE`) and driver completeness |
+| [5. CDC & FIFO](/docs/tutorials/cdc-and-fifo) | Cross-domain bit synchronizer (`TwoStageBitSync`), single-clock queue, and dual-clock `AsyncStreamBridge` | Distinct `Domain` parameters, `@cdc_sync`, `SyncFifo`, Gray-coded `AsyncFifo` | Deliberate CDC violation rejection (`E_MIDDLE_CDC_VIOLATION`) and Yosys gate-level synthesis |
 
-## Prerequisites and Installation
+## Prerequisites and Toolchain Setup
 
-Before starting [Lesson 1](/docs/tutorials/first-cell), prepare the following tools:
+All five lessons are validated against commit `58b6424` of `syllang/syl`, ensuring that every operator, standard library module, emitted SystemVerilog construct, and diagnostic code matches your terminal output verbatim. Before starting [Lesson 1](/docs/tutorials/first-cell), confirm these host tools:
 
-1. Install the Rust toolchain via `rustup` (MSRV 1.88, and the repository's `rust-toolchain.toml` selects stable) and build `sylc` from the pinned Syl Git checkout at commit `58b6424`.
-2. Install Verilator and a C++17 compiler (`verilator --version` and `g++ --version`) for [Lesson 2](/docs/tutorials/sequential-counter-sim) onward.
-3. Install Yosys (`yosys -V`) for synthesis checks in [Lesson 5](/docs/tutorials/cdc-and-fifo).
+1. **Rust toolchain (1.88 or newer)**: Install via `rustup`; the Syl repository's `rust-toolchain.toml` automatically selects the stable channel required to build `sylc`.
+2. **Verilator and a C++17 compiler**: Required from [Lesson 2](/docs/tutorials/sequential-counter-sim) onward (`verilator --version` and `g++ --version`) to compile emitted SystemVerilog into cycle-accurate simulation binaries.
+3. **Yosys**: Required in [Lesson 5](/docs/tutorials/cdc-and-fifo) (`yosys -V`) to elaborate emitted multi-clock RTL into synthesized logic primitives and storage cells.
 
-From your local Syl Git checkout, check out commit `58b6424`, install `sylc`, and verify that the binary is on your `PATH`:
+From your local `syllang/syl` Git clone, check out commit `58b6424`, install `sylc` into Cargo's binary directory, and verify that the executable resolves on your `PATH`:
 
 ```bash
 git checkout 58b6424
@@ -41,7 +43,7 @@ cargo install --locked --path crates/sylc
 sylc --version
 ```
 
-The starter project uses the bundled standard library without extra configuration. Create a counter, check its formatting and run the test that ships with it.
+Because `sylc` embeds a matching snapshot of the `std` library directly inside the compiler binary, newly scaffolded projects work out of the box with zero environment variables. Generate a starter counter workspace, verify canonical formatting, and execute its built-in native test suite to confirm your installation:
 
 ```bash
 sylc new demo
@@ -51,102 +53,79 @@ sylc fmt --check
 sylc test
 ```
 
-## Workbench Layout and Isolated Exercise Folders
-
-Keep a dedicated workspace root such as `~/syl-tutorials` and create one isolated directory per exercise. Placing standalone `.syl` lessons and `syl.toml` manifest projects in separate folders prevents `sylc check` and `sylc emit` from discovering an unrelated manifest or scanning leftover files from an earlier step. Place the starter `demo` project in its own sibling folder so its generated source tree stays separate from the five lessons.
-
-| Exercise Folder | Lesson | Project Mode | Expected Local Artifacts |
+| Prerequisite Tool | Verification Command | First Used In | Role Across the Curriculum |
 | :--- | :--- | :--- | :--- |
-| `~/syl-tutorials/demo` | Setup smoke check | `syl.toml` starter project | Formatted starter sources and passing `sylc test` output |
-| `~/syl-tutorials/tut1-first-cell` | [Lesson 1](/docs/tutorials/first-cell) | Standalone `.syl` files | `alu_add.syl`, `bad_driver.syl`, optional `alu_add.sv` |
-| `~/syl-tutorials/tut2-counter` | [Lesson 2](/docs/tutorials/sequential-counter-sim) | Standalone `.syl` plus C++ testbench | Emitted `Counter8.sv`, Verilator `obj_dir/`, simulation binary |
-| `~/syl-tutorials/tut3-multi-file` | [Lesson 3](/docs/tutorials/multi-file-project) | `syl.toml` manifest project | Multi-file `src/` tree and emitted SystemVerilog outputs |
-| `~/syl-tutorials/tut4-pipelines` | [Lesson 4](/docs/tutorials/interfaces-and-pipelines) | Multi-module interface design | Checked stage and arbiter sources plus emitted SystemVerilog |
-| `~/syl-tutorials/tut5-cdc-fifo` | [Lesson 5](/docs/tutorials/cdc-and-fifo) | CDC and FIFO exercises | Positive and negative CDC sources, emitted `.sv`, Yosys synthesis logs |
+| Rust toolchain (MSRV 1.88, stable) | `rustc --version` | Setup | Compiles `sylc` with locked dependency versions from source |
+| `sylc` at commit `58b6424` | `sylc --version` | [Lesson 1](/docs/tutorials/first-cell) | Executes static hardware DRC, formatting checks, native simulation tests, and SystemVerilog emission |
+| Verilator | `verilator --version` | [Lesson 2](/docs/tutorials/sequential-counter-sim) | Translates emitted `.sv` modules into cycle-accurate C++ RTL models |
+| C++17 compiler (`g++` or `clang++`) | `g++ --version` | [Lesson 2](/docs/tutorials/sequential-counter-sim) | Compiles and links custom C++17 stimulus harnesses against Verilated models |
+| Yosys Open SYnthesis Suite | `yosys -V` | [Lesson 5](/docs/tutorials/cdc-and-fifo) | Parses emitted SystemVerilog and synthesizes registers, multiplexers, and FIFO memories |
 
-## Complete Prerequisites Matrix
+When resolving `std.*` imports with implicit discovery enabled, `sylc` checks `SYL_STD_ROOT` first, searches ancestor directories of the workspace and executable for `share/syl/std` or `examples/std`, and otherwise falls back cleanly to its embedded standard library snapshot.
 
-Confirm every tool before reaching the lesson that depends on it. Pinning the Syl repository to commit `58b6424` ensures that accepted operators, standard library modules, and diagnostic codes match every lesson step.
+## Organizing Isolated Exercise Directories
 
-| Tool | Verification Command | First Required In | Role in These Tutorials |
+Create a dedicated parent directory such as `~/syl-tutorials` and give every lesson its own subdirectory. Keeping standalone `.syl` exercises separate from manifest-backed `syl.toml` projects matters because `sylc` automatically walks upward from the current working directory when discovering project manifests. Isolating each exercise ensures that standalone commands in Lessons 1, 2, 4, and 5 never accidentally inherit a `syl.toml` from `demo` or Lesson 3, and prevents leftover faulty files (such as intentional negative-test modules) from polluting subsequent workspace scans.
+
+| Directory Path | Lesson Scope | Compilation Mode | Key Generated Artifacts |
 | :--- | :--- | :--- | :--- |
-| Rust toolchain (MSRV 1.88, stable via `rust-toolchain.toml`) | `rustc --version` | Setup | Compiles `sylc` from the local Syl checkout |
-| `sylc` built from commit `58b6424` | `sylc --version` | [Lesson 1](/docs/tutorials/first-cell) | Runs static checks, formatting checks, native tests, and SystemVerilog emission |
-| Verilator | `verilator --version` | [Lesson 2](/docs/tutorials/sequential-counter-sim) | Compiles emitted SystemVerilog into a C++ simulation model |
-| C++17 compiler | `g++ --version` | [Lesson 2](/docs/tutorials/sequential-counter-sim) | Links the Verilator model with the C++17 testbench |
-| Yosys | `yosys -V` | [Lesson 5](/docs/tutorials/cdc-and-fifo) | Reads emitted SystemVerilog and runs logic synthesis checks |
+| `~/syl-tutorials/demo` | Toolchain smoke check | `syl.toml` starter workspace | Formatted `src/` counter template and passing `sylc test` summary |
+| `~/syl-tutorials/tut1-first-cell` | [Lesson 1](/docs/tutorials/first-cell) | Standalone `.syl` files | `alu_add.syl`, deliberate failure `bad_driver.syl`, emitted `AluAdd8` RTL |
+| `~/syl-tutorials/tut2-counter` | [Lesson 2](/docs/tutorials/sequential-counter-sim) | Standalone `.syl` + C++17 bench | `counter8.syl`, `Counter8.sv`, Verilator `obj_dir/`, simulation executable |
+| `~/syl-tutorials/tut3-multi-file` | [Lesson 3](/docs/tutorials/multi-file-project) | `syl.toml` multi-file package | `src/frontend.syl`, `src/main.syl`, `sv_out/*.sv`, `sv_out/files.f` |
+| `~/syl-tutorials/tut4-pipelines` | [Lesson 4](/docs/tutorials/interfaces-and-pipelines) | Standalone multi-cell file | `pipeline_demo.syl`, negative test `bad_dir.syl`, emitted `TwoStagePipe` RTL |
+| `~/syl-tutorials/tut5-cdc-fifo` | [Lesson 5](/docs/tutorials/cdc-and-fifo) | Standalone CDC & FIFO modules | `bad_cdc.syl`, `synchronizer.syl`, `cdc_fifo.syl`, `async_stream_bridge.syl`, Yosys netlist stats |
 
-With no explicit roots and implicit lookup enabled, `sylc` first checks `SYL_STD_ROOT`. It then looks for `share/syl/std` or `examples/std` under ancestors of workspace roots and the compiler executable. The embedded copy is the fallback.
+## Reading Compiler Exit Codes and Deliberate Negative Tests
 
-## Interpreting Command Outcomes and Expected Artifacts
+Several exercises ask you to introduce a realistic hardware bug—driving a wire twice, driving an upstream input view backward, crossing clock domains without a synchronizer, or passing a non-power-of-two depth to an asynchronous Gray-code FIFO—so you can see how Syl intercepts the error at compile time. In those negative exercises, a non-zero exit code accompanied by the exact diagnostic identifier (for example, `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`) confirms that the safeguard worked as designed.
 
-Read the exit status alongside the diagnostic. A deliberate negative exercise succeeds when the command fails with the expected code. If a normal build fails, resolve the first error and regenerate the outputs before running downstream tools.
-
-| Command | Success Indicator | Expected Artifact | Typical Failure Indicator |
+| Toolchain Step | Clean Pass Signal | Produced Output | Diagnostic Failure Signal |
 | :--- | :--- | :--- | :--- |
-| `sylc check` | Exit status `0` with empty stdout | Validated in-memory design | Exit status `1` with error code and source span such as `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` |
-| `sylc emit` | Exit status `0` | SystemVerilog printed to stdout or written to `--out` path | Exit status `1` before emission when static checks fail |
-| `sylc fmt --check` | Exit status `0` | Clean formatting confirmation | Non-zero exit listing files that need formatting |
-| `sylc test` | Exit status `0` | Test pass summary in a manifest project | Non-zero exit reporting failing test assertions |
-| Verilator build and binary | Exit status `0` for build and run | `obj_dir/` C++ files and passing simulation binary | C++ compile errors on port mismatch or runtime assertion failure |
-| Yosys synthesis | Exit status `0` | Synthesized cell statistics and clean log | Syntax or synthesis errors pointing to emitted `.sv` lines |
+| `sylc check` | Exit code `0` (silent stdout) | Verified in-memory typed and elaborated hardware graph | Exit code `1` printing structured error code and offending source span |
+| `sylc emit` | Exit code `0` | Synthesizable SystemVerilog written to stdout, `--out`, or `--out-dir` | Exit code `1` aborting before emission whenever static DRC fails |
+| `sylc fmt --check` | Exit code `0` | Verification that all `.syl` files match canonical formatting | Exit code `1` listing unformatted file paths |
+| `sylc test` | Exit code `0` | Execution summary of discovered self-checking test harnesses | Exit code `1` reporting the failing cycle and signal expectation |
+| Verilator compile & run | Exit code `0` on build and binary | `obj_dir/` generated C++ model and passing cycle assertions | C++ compiler port-binding error or non-zero runtime assertion failure |
+| Yosys synthesis | Exit code `0` | Cell count breakdown (`$dff`, `$mux`, memory primitives) | Non-zero exit reporting elaboration or synthesis syntax diagnostics |
 
-## Source Module Paths and Hardware Hierarchy
+## Mental Model: Lexical Module Paths vs. Instantiated Hardware Hierarchy
 
-Across these five lessons, you work with two distinct structures that serve different roles during compilation and simulation.
+As you progress from single-file cells to multi-file packages in [Lesson 3](/docs/tutorials/multi-file-project) and multi-stage pipelines in [Lesson 4](/docs/tutorials/interfaces-and-pipelines), keep two orthogonal hierarchies clearly separated in your mind:
 
-Source module paths control `use` imports. Each file stem in the path must match `[A-Za-z_][A-Za-z0-9_]*`. Names like `alu-add.syl` and `2alu.syl` trigger `E_INVALID_MODULE_PATH`.
+- **Source Module Paths (`use` namespaces)** mirror your directory and filename layout on disk. Every file stem in an import path must be a valid Syl identifier matching `[A-Za-z_][A-Za-z0-9_]*`. Naming a file with hyphens (such as `alu-add.syl`) or a leading digit (`2alu.syl`) violates lexical path formation and immediately triggers `E_INVALID_MODULE_PATH`.
+- **Hardware Instance Hierarchy (`cell` containment)** is constructed exclusively during elaboration when an enclosing `cell` instantiates child cells via `place` (or inline instantiation). This structural tree governs how SystemVerilog `module` instances nest, how wires route across ports, and where registers appear inside Verilator or Yosys hierarchies. Declaring two cells side by side in the same `.syl` file places them in the same lexical namespace without nesting one inside the other; conversely, cells imported from completely separate packages sit side by side in the same parent hardware module whenever that parent instantiates both.
 
-Hardware instance hierarchy comes from instantiating one `cell` inside another `cell`. That containment tree determines how emitted SystemVerilog modules nest, how ports wire together, and how signals appear in Verilator testbenches or Yosys netlists. Two cells defined in the same `.syl` file can sit at different levels of the instantiated circuit when one instantiates the other, and two cells declared in separate `.syl` files can sit side by side inside the same top-level module.
+## How Complementary Verification Stages Fit Together
 
-## Staged Verification Scope and Physical Limits
+Hardware verification works best as a layered filter where fast, exhaustive static proofs eliminate structural bugs before cycle-based simulation and gate-level synthesis run:
 
-Each verification step in this series proves a specific class of properties and stops at a clear boundary.
+1. **Compile-Time Static Analysis (`sylc check`)** proves type and bit-width consistency, port directionality, exhaustive single-driver coverage across conditional branches, compile-time parameter bounds (such as power-of-two Gray-code depths), and clock/reset domain isolation across the entire elaborated hierarchy in milliseconds.
+2. **Cycle-Accurate RTL Simulation (`sylc sim` and Verilator)** exercises dynamic temporal behavior—reset exit timing, counter wrap-around, skid-buffer stall recovery, and arbiter fairness—across concrete sequences of clock edges.
+3. **Gate-Level Logic Synthesis (Yosys)** lowers the emitted SystemVerilog into concrete flip-flops, multiplexers, and memory blocks, confirming that every construct maps cleanly onto synthesizable hardware primitives ready for downstream FPGA or ASIC place-and-route, static timing analysis (STA), and physical CDC sign-off constraints.
 
-1. Static analysis with `sylc check` validates bit widths, types, port directions, single-driver legality, and clock-domain rules before any downstream tool runs.
-2. Verilator simulation in [Lesson 2](/docs/tutorials/sequential-counter-sim) checks cycle-accurate RTL behavior across clock edges. It operates on discrete logic values and omits gate propagation delays, setup and hold margins, and analog metastability resolution windows.
-3. Yosys synthesis in [Lesson 5](/docs/tutorials/cdc-and-fifo) checks that emitted SystemVerilog lowers cleanly to logic gates and storage elements. Target-specific place-and-route, static timing analysis, power estimation, and physical board constraints belong to FPGA or ASIC vendor toolchains outside these tutorials.
+### Keeping Emitted RTL and Compiled Simulators in Sync
 
-## Debugging Stale Generated Files
+Because `sylc check` performs purely in-memory analysis without touching disk outputs, editing a `.syl` file and running `sylc check` alone leaves previously emitted `.sv` files and compiled Verilator binaries untouched. Whenever a Verilator testbench or Yosys script appears to ignore a recent source change, refresh the pipeline in order:
 
-Running `sylc check` validates `.syl` sources without updating any previously generated `.sv` file or compiled Verilator executable. When simulation or synthesis still shows old behavior after a source edit, follow this recovery sequence.
+1. Run `sylc check` to confirm the updated `.syl` source passes all static checks, then immediately re-run `sylc emit` targeting the exact `--out` file or `--out-dir` directory consumed by your testbench.
+2. If you added, renamed, resized, or redirected any top-level ports (including fields inside a packed `bundle` port), remove the stale `obj_dir/` directory before invoking `verilator --cc --exe --build` so generated C++ port headers recompile cleanly.
 
-1. Compare modification timestamps on your `.syl` source, emitted `.sv` output, and compiled simulator executable to confirm which artifact fell behind.
-2. Re-run `sylc check` and then re-run `sylc emit` with the exact `--out` path used by Verilator or Yosys so the `.sv` file on disk is overwritten.
-3. Delete `obj_dir` and run a fresh Verilator build whenever port names, port directions, or packed bundle widths change.
-4. Open the newly emitted `.sv` file and confirm that your latest port declarations or expression edits appear before running the simulator or Yosys again.
+## Choosing Your Entry Point by Background
 
-## First-Time Reader Self-Assessment Checklist
+While completing all five lessons in sequence takes less than an afternoon and gives the most cohesive picture of the language, experienced engineers can tailor their focus using the matrix below (after installing `sylc` at commit `58b6424`):
 
-Use this checklist to pick your starting lesson based on your current background. Every path assumes `sylc` is installed from commit `58b6424`.
-
-| Reader Profile | Recommended Starting Lesson | Suggested Focus |
+| Engineer Background | Recommended Trajectory | Key Mechanics to Inspect |
 | :--- | :--- | :--- |
-| Software developer new to HDLs | [Lesson 1](/docs/tutorials/first-cell) | Complete all five lessons in order, focusing on continuous `:=` drivers and `bundle` packing |
-| Verilog or VHDL engineer evaluating Syl | [Lesson 1](/docs/tutorials/first-cell) then [Lesson 2](/docs/tutorials/sequential-counter-sim) | Inspect `AluAdd8` SystemVerilog lowering, `BadDriver` rejection, and `Clock<D>` register syntax |
-| RTL designer familiar with single-module tests | [Lesson 3](/docs/tutorials/multi-file-project) then [Lesson 4](/docs/tutorials/interfaces-and-pipelines) | Practice `syl.toml` layout, `use` imports, generic modules, and directional `view` checks |
-| Hardware engineer focused on multi-clock transfers | [Lesson 2](/docs/tutorials/sequential-counter-sim) review then [Lesson 5](/docs/tutorials/cdc-and-fifo) | Confirm `Domain`, `Clock<D>`, and `Reset<D>` syntax, then run CDC diagnostics and Yosys checks |
+| Software engineer new to hardware design | Start at [Lesson 1](/docs/tutorials/first-cell) and proceed `1` through `5` | Concurrent continuous assignment (`:=`), bit-exact `bundle` layout, and clocked `reg`/`next` state transitions |
+| Production Verilog / SystemVerilog / VHDL designer | Skim [Lesson 1](/docs/tutorials/first-cell), focus on [Lesson 2](/docs/tutorials/sequential-counter-sim) and [Lesson 4](/docs/tutorials/interfaces-and-pipelines) | How `AluAdd8` and `Counter8` lower to 1-to-1 SystemVerilog, `BadDriver` static rejection, and directional `view` ergonomics |
+| Chisel / SpinalHDL / generator developer | Start at [Lesson 3](/docs/tutorials/multi-file-project) and [Lesson 4](/docs/tutorials/interfaces-and-pipelines) | Compile-time `nat` generics without a host VM, `syl.toml` package resolution, and standalone `interface` contracts |
+| SoC integrator & CDC verification lead | Review `Domain` typing in [Lesson 2](/docs/tutorials/sequential-counter-sim), then dive into [Lesson 5](/docs/tutorials/cdc-and-fifo) | Domain-parameterized `Clock<D>`/`Reset<D>`, `E_MIDDLE_CDC_VIOLATION` enforcement, `@cdc_sync`, and Yosys netlist output |
 
-## Three Realistic Setup and Source Mistakes with Remediation
+## Resolving Common First-Session Pitfalls
 
-Small environment or naming mistakes account for most first-session failures. Use these three worked cases to recover cleanly.
+Nearly every initial setup hiccup falls into one of three straightforward environment or naming patterns:
 
-1. **Hyphenated filename causes `E_INVALID_MODULE_PATH`.** Saving the first exercise as `alu-add.syl` makes `sylc check alu-add.syl` fail with `E_INVALID_MODULE_PATH` because `-` is invalid in a module path segment. Rename the file to `alu_add.syl` and run `sylc check alu_add.syl` again to get exit status `0`.
-2. **Wrong commit or shadowed `sylc` binary on `PATH`.** Running a pre-existing `sylc` built from another commit can produce unexpected diagnostics or reject operators shown in the lessons. Switch your Syl checkout with `git checkout 58b6424`, reinstall via `cargo install --locked --path crates/sylc`, check `which sylc` to ensure Cargo's bin directory comes first on `PATH`, and confirm `sylc --version`.
-3. **Stale `SYL_STD_ROOT` environment variable breaks standard library imports.** If an old `SYL_STD_ROOT` points to a removed or mismatched directory, `sylc check` fails to resolve standard library items even though `sylc` embeds `std`. Unset `SYL_STD_ROOT` in your shell, verify that no stale `std_roots` path sits in `syl.toml`, and re-run `sylc check`.
-
-### Quick Self-Check Questions
-
-**Question 1.** You edit a `.syl` file, run `sylc check` with exit status `0`, and re-run your existing Verilator binary, yet the test prints the previous cycle output. What step was missed?
-
-**Answer.** `sylc check` validates the source without regenerating `.sv` or recompiling the simulator. You must re-run `sylc emit` to refresh the `.sv` file and rebuild the Verilator executable before running the test again.
-
-**Question 2.** Two cells are declared in the same `.syl` file. Does that automatically place one cell inside the other in the emitted hardware hierarchy?
-
-**Answer.** No. Co-location in one `.syl` file affects only source module paths. Hardware hierarchy is created only when one `cell` explicitly instantiates another `cell`.
-
-## How to Use These Tutorials
-
-- Type or copy each step in order so you follow every design from a minimal skeleton to a verified circuit.
-- Run `sylc check` on the deliberate negative examples, such as the duplicate-driver cell in Lesson 1, to practice reading compiler diagnostics.
-- Compare your `.syl` source with the emitted SystemVerilog to build intuition for how cells, bundles, and registers map to wires and flip-flops.
+- **Hyphenated `.syl` filenames (`E_INVALID_MODULE_PATH`)**: Saving an exercise as `alu-add.syl` causes `sylc check alu-add.syl` to reject `-` inside the inferred module identifier. Use snake_case filenames such as `alu_add.syl` so every file stem forms a valid module path segment.
+- **Shadowed or mismatched `sylc` executable on `PATH`**: If an older `sylc` binary sits ahead of `~/.cargo/bin` on your `PATH`, syntax forms or diagnostic codes may differ from revision `58b6424`. Run `which sylc` and `sylc --version` after `cargo install --locked --path crates/sylc` from the `58b6424` checkout to confirm the active binary.
+- **Pointing `SYL_STD_ROOT` at a stale directory**: Setting `SYL_STD_ROOT` overrides the compiler's embedded standard library snapshot. If `use std.skid.SkidBuffer` or `use std.fifo.AsyncFifo` fails to resolve, run `unset SYL_STD_ROOT` (and verify `syl.toml` contains no outdated `std_roots` override) so `sylc` uses its built-in `std` modules directly.

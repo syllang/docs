@@ -1,32 +1,33 @@
 ---
 title: "第 1 课：你的第一个 Cell"
-description: 用 Syl 编写组合逻辑 cell（Add8 与 AluAdd8），验证重复驱动拦截，并用 sylc emit 检视生成的 SystemVerilog。
+description: 用 Syl 构建精确位宽的组合逻辑硬件单元，掌握复合 bundle、优先级多路选择、单驱动静态校验与 SystemVerilog 代码生成。
 ---
 
 # 第 1 课：你的第一个 Cell
 
-在本课中，你将编写两个组合逻辑硬件模块——`Add8` 与 `AluAdd8`，使用 `sylc check` 进行静态检查，阅读 `sylc emit` 生成的 SystemVerilog 片段，并刻意构造一个重复驱动反例（`BadDriver`），观察编译器如何拦截冲突驱动。
+软件程序在处理器上按时间顺序执行指令，而硬件描述直接在硅片上塑造物理电路。写下一个硬件模块时，每条声明都对应真实的金属连线与逻辑门——只要上电，所有门电路就在同一时刻并发求值。传统 RTL 语言借用了软件顺序赋值语法，容易放过位宽截断、锁存器意外推断与多驱动短路，直到后期仿真才暴露故障。
+
+Syl 围绕数字电路的物理不变量建模：线网携带精确位宽的静态类型，成组信号封装在 `bundle` 中，多路器要求完备覆盖，所有连线在编译期强制执行单驱动（Single-Driver）检查。本课将带你安装 `sylc`，编写 8 位组合加法器 `Add8`，演进为输出打包 `bundle` 的算术逻辑单元 `AluAdd8`，解读 `sylc emit` 生成的 SystemVerilog，并验证多驱动冲突的编译期拦截。
 
 ## 学习目标
 
-完成本课后，你将能够：
+完成本课后，你将掌握贯穿所有 Syl 工程的组合逻辑开发工作流：
 
-- 从固定提交 `58b6424` 的 Git 检出安装 `sylc`，并熟练使用 `sylc check` 与 `sylc emit`。
-- 声明带有强类型输入端口（`in`）和命名输出端口（`->`）的组合逻辑 `cell`。
-- 使用 `bundle` 将多个相关输出信号打包为复合类型，并用 `select priority` 描述优先级多路选择。
-- 理解 Syl 使用 `:=` 表示硬件连续驱动的原因，以及单驱动检查如何拦截冲突赋值。
-- 阅读 `sylc` 生成的 SystemVerilog 代码片段。
+- 基于提交 `58b6424` 编译安装 `sylc`，通过 `sylc new` 验证工程脚手架，并配合使用静态检查（`sylc check`）与 RTL 生成（`sylc emit`）。
+- 用 `cell` 描述空间组合电路，编写强类型输入端口（`in`）、命名输出子句（`->`）与连续硬件驱动（`:=`）。
+- 用 `bundle` 聚合多字段输出，并用完备的 `select priority` 构建无锁存器隐患的优先级多路器。
+- 建立从 Syl 原语到可综合 SystemVerilog 位向量、三目表达式与位拼接（`{...}`）的精确映射。
+- 诊断并修复由多驱动冲突触发的 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 错误。
 
-## 前置条件
+## 环境准备
 
-- 已通过 `rustup` 安装 Rust 工具链（最低支持版本 1.88），并拥有本地 Syl Git 仓库检出目录。
-- 准备一个练习目录（例如 `mkdir -p ~/syl-tut1 && cd ~/syl-tut1`）。
+请确认本机已通过 `rustup` 安装 Rust 工具链（最低版本 `1.88`）并克隆了本地 Syl 仓库。建议在仓库外新建一个干净的练习目录（例如 `mkdir -p ~/syl-tut1 && cd ~/syl-tut1`）存放本课源码。
 
 ---
 
-## 第 1 步：安装并验证工具链
+## 第 1 步：安装并验证 `sylc` 工具链
 
-在本地 Syl 仓库检出目录中切换到提交 `58b6424`，安装 `sylc`，并在终端中确认命令可用：
+本系列教程的代码与诊断均对齐到提交 `58b6424`。进入本地 Syl 仓库检出该提交，通过 Cargo 安装 `sylc` 并确认版本输出：
 
 ```bash
 git checkout 58b6424
@@ -34,7 +35,7 @@ cargo install --locked --path crates/sylc
 sylc --version
 ```
 
-`sylc` 由 Rust 通过 Cargo 编译生成，可直接从命令行运行。它默认内置了标准库，你可以先通过生成示例计数器工程来可选地验证本地工程工作流：
+`sylc` 将标准库直接内嵌于二进制可执行文件中，无需配置外部环境变量。开始手写电路前，可以先用 `sylc new` 生成计数器模板工程，快速验证检查、格式化校验与内置测试闭环：
 
 ```bash
 sylc new demo
@@ -44,13 +45,15 @@ sylc fmt --check
 sylc test
 ```
 
-准备开始本课练习时，切换回你的练习目录（例如 `mkdir -p ~/syl-tut1 && cd ~/syl-tut1`）。
+看到 `sylc test` 通过后，切换回独立练习目录（`mkdir -p ~/syl-tut1 && cd ~/syl-tut1`），保持单文件练习环境整洁。
 
 ---
 
-## 第 2 步：编写最小组合逻辑 Cell（`Add8`）
+## 第 2 步：编写最小组合逻辑单元（`Add8`）
 
-创建 `alu_add.syl`，编写计算两个 8 位无符号整数之和的组合逻辑 `cell`。
+组合逻辑的输出纯粹由当前输入决定，不含任何存储元件；输入电平一旦翻转，信号便沿门网络自然传播并在固定门延迟后稳定输出，无需时钟沿参与。
+
+在练习目录创建 `alu_add.syl`，定义一个 8 位无符号加法器 `Add8`：
 
 ```syl
 cell Add8(
@@ -61,28 +64,28 @@ cell Add8(
 }
 ```
 
-逐项说明 `Add8` 的组成：
+审视这 6 行代码，可以看到 Syl 如何将硬件空间结构与软件函数区分开来：
 
-- 头部 `cell Add8(...)` 声明一个名为 `Add8` 的硬件模块。与调用一次、顺序执行并返回的软件函数不同，`cell` 描述的是在硬件中持续存在的物理电路块。
-- 输入端口声明 `a: in UInt<8>` 将端口名放在冒号之前，后面依次是方向（`in`）与精确位宽类型（`UInt<8>`）。
-- 输出子句 `-> sum: UInt<8>` 声明一个名为 `sum` 的 8 位无符号输出端口。
-- 驱动语句 `sum := a + b` 将 `a + b` 持续连接到输出线网 `sum`。Syl 使用 `:=` 来表达永久性的硬件连线驱动。
+- **空间电路边界（`cell Add8`）**：`cell` 不是被调用后销毁栈帧的函数，而是边界焊有固定引脚的物理门电路块；每次实例化都在芯片版图上摆放一份独立电路。
+- **名称前置的端口（`a: in UInt<8>`）**：信号名位于冒号左侧，随后是方向 `in` 与精确位宽类型 `UInt<8>`，在引入泛型或复合类型时依然保持端口列表清晰对齐。
+- **命名输出子句（`-> sum: UInt<8>`）**：醒目标出模块主输出，同时保留明确的线网名 `sum`，与生成的 SystemVerilog 端口及波形信号名完全一致。
+- **连续硬件驱动（`sum := a + b`）**：`:=` 专用于物理连线驱动。两侧均为 `UInt<8>` 时，加法严格按模 `256`（`2^8`）回绕，与真实二进制加法器硬件一致，无隐式位宽扩展。
 
-运行静态检查：
+运行静态检查验证 `alu_add.syl`：
 
 ```bash
 sylc check alu_add.syl
 ```
 
-若文件全部检查通过，`sylc check` 将以退出码 `0` 静默退出。
+当语法解析、位宽类型检查与驱动完备性校验全部通过时，`sylc check` 以退出码 `0` 静默返回。
 
 ---
 
-## 第 3 步：使用 `bundle` 与 `select priority` 演进为 `AluAdd8`
+## 第 3 步：用 `bundle` 与 `select priority` 演进为 `AluAdd8`
 
-真实电路通常需要同时返回多个相关信号。接下来扩展设计，使其支持按位异或（由 `use_xor: in Bit` 控制），并同时输出零标志位（`is_zero: Bit`）。
+真实的算术逻辑单元（ALU）不仅根据控制位在多种运算间切换，还会随运算结果一并输出零标志或进位标志。将同向关联信号封装进复合结构，能让模块接口既紧凑又自解释。
 
-将 `alu_add.syl` 更新为：
+将 `alu_add.syl` 更新为 `AluAdd8`：新增选择线 `use_xor: in Bit` 切换按位异或与模加法，并将 8 位结果与零检测标志打包进 `AddResult` 输出：
 
 ```syl
 bundle AddResult {
@@ -108,32 +111,32 @@ cell AluAdd8(
 }
 ```
 
-### 硬件语义解析
+### `AluAdd8` 硬件语义拆解
 
-1. `bundle AddResult` 将 8 位的 `sum` 与 1 位的 `is_zero` 打包为一个复合线网类型，在 SystemVerilog 中降级为紧凑的 9 位向量。
-2. `signal val: UInt<8>` 声明内部组合逻辑线网，没有时钟也没有存储状态。
-3. `select priority { ... }` 描述一个带优先级的多路选择器。当 `use_xor` 为 `1` 时，`val` 取 `a xor b`，否则由 `default` 分支选择 `a + b`，保证 `val` 始终被驱动。
-4. `val eq 0` 将 `val` 与零比较并输出一个 `Bit`。硬件信号上支持哪些比较或算术运算符随 Syl 版本而变化，建议先使用本课演示的运算符（`+`、`xor`、`eq`），并以提交 `58b6424` 下 `sylc check` 的检查结果为准。
+1. **零开销复合类型（`bundle AddResult`）**：将同向流动的 `sum: UInt<8>` 与 `is_zero: Bit` 聚合为 `8 + 1 = 9` 比特的值类型，生成 SystemVerilog 时按声明顺序平铺为 9 位紧凑总线。
+2. **内部组合线网（`signal val: UInt<8>`）**：声明无触发器、无时钟域的纯组合连线（对应 `wire [7:0]`），让计算结果同时扇出给 `rsp.sum` 和零值比较器，避免重复书写运算逻辑。
+3. **完备优先级多路器（`select priority`）**：硬件中 `a xor b` 与 `a + b` 两路门网络并行存在，再由 2:1 多路选择器（MUX）择一送入 `val`。`select priority` 自上而下判定条件并强制要求 `default` 兜底分支，从构造上杜绝锁存器（Latch）意外推断。
+4. **字级相等归约（`val eq 0`）**：`xor` 表示按位异或，`eq` 表示结构相等；`val eq 0` 综合为一棵 8 输入或非门（NOR）归约树，仅当 `val` 全部 8 位为 `0` 时输出 `Bit` 值 `1`。
 
-再次运行 `sylc check`：
+再次运行静态检查确认升级后的设计通过验证：
 
 ```bash
 sylc check alu_add.syl
 ```
 
-退出码为 `0`，说明更新后的设计已通过静态检查。
+退出码 `0` 表明 `AddResult` 字段赋值完整、`val` 驱动完备且全通路位宽一致。
 
 ---
 
 ## 第 4 步：生成并解读 SystemVerilog
 
-将 `AluAdd8` 编译为 SystemVerilog（如需直接写入文件，可加上 `--out alu_add.sv`）：
+Syl 通过输出可读的可综合 SystemVerilog 直接对接 Verilator、Yosys、Vivado 等主流 EDA 工具。执行 `sylc emit` 查看生成的 RTL（附加 `--out alu_add.sv` 可直接写入文件）：
 
 ```bash
 sylc emit alu_add.syl
 ```
 
-生成的 SystemVerilog 模块示意片段如下：
+生成的 `AluAdd8` 模块直接映射了源码的微架构意图：
 
 ```verilog
 module AluAdd8 (
@@ -148,15 +151,27 @@ module AluAdd8 (
 endmodule
 ```
 
-每个 Syl 语法结构都清晰地对应到面向综合的 SystemVerilog：
+Syl 原语与 SystemVerilog 及物理网表的对应关系如下：
 
-- 内部信号 `signal val: UInt<8>` 降级为 `wire [7:0] val;`。
-- `select priority` 表达式降级为三目条件 `assign` 语句。
-- 结构体构造 `AddResult { sum: val, is_zero: val eq 0 }` 降级为位拼接 `{val, (val == 0)}`。
+| Syl 源码结构 | 生成的 SystemVerilog | 综合硬件结构 |
+| :--- | :--- | :--- |
+| `a: in UInt<8>` | `input [7:0] a` | 8 位输入总线 |
+| `use_xor: in Bit` | `input use_xor` | 1 位控制输入引脚 |
+| `-> rsp: AddResult` | `output [(8 + 1)-1:0] rsp` | 9 位打包输出总线 `rsp[8:0]` |
+| `signal val: UInt<8>` | `wire [7:0] val;` | 内部 8 位组合线网 |
+| `select priority { ... }` | `assign val = /* priority */ (use_xor ? (a ^ b) : (a + b));` | 并行异或/加法器接 8 位 2:1 多路器 |
+| `AddResult { sum: val, is_zero: val eq 0 }` | `assign rsp = {val, (val == 0)};` | 零检测器与 `val` 的高低位拼接 |
 
-### 演算向量表与打包位段切片分析
+### 演算向量表与打包位段切片布局
 
-生成的端口 `output [(8 + 1)-1:0] rsp` 是一个 9 位向量 `rsp[8:0]`。在 `assign rsp = {val, (val == 0)};` 中，SystemVerilog 位拼接将左侧操作数放在高位，将右侧操作数放在低位。由于 `val` 占 8 位、`(val == 0)` 占 1 位，因此 `rsp[8:1]` 保存字段 `sum`，而最低位 `rsp[0]` 保存字段 `is_zero`。从无符号整数角度看，9 位打包值等于 `(val * 2) + is_zero`。任何下游 Verilog 模块或 testbench 解包时都必须截取 `rsp[8:1]` 作为 `sum`、读取 `rsp[0]` 作为 `is_zero`，如果误读 `rsp[7:0]` 就会丢弃 `sum` 的最高位并把 `is_zero` 混入第 0 位。
+将 Syl 模块接入外部 Verilog 封装或 C++ 测试台时，必须清楚 `bundle` 的位段排布。`output [(8 + 1)-1:0] rsp` 共 9 位（`rsp[8:0]`），SystemVerilog 位拼接 `{val, (val == 0)}` 将先声明的字段放在高位、后声明的字段放在低位：
+
+- **`rsp[8:1]`** 保存 8 位字段 `sum`（即 `val`）。
+- **`rsp[0]`** 保存 1 位字段 `is_zero`（即 `val == 0`）。
+
+按 9 位无符号整数看，`rsp` 的数值等于 `(val * 2) + is_zero`。外部 Verilog 解包时必须取 `rsp[8:1]` 作为 `sum`、取 `rsp[0]` 作为 `is_zero`；若误取 `rsp[7:0]`，会丢掉 `sum` 的最高位并把 `is_zero` 混入最低位。
+
+对照以下 6 组向量核验 8 位模回绕、异或自消与打包输出：
 
 | `a`（十进制 / 十六进制） | `b`（十进制 / 十六进制） | `use_xor` | 选中运算 | `val`（`sum`，8 位） | `is_zero`（`rsp[0]`） | 打包输出 `rsp[8:0]`（二进制 / 十六进制） |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -167,15 +182,15 @@ endmodule
 | `90`（`0x5A`） | `90`（`0x5A`） | `1` | `a xor b` | `0`（`0x00`） | `1` | `9'b00000000_1`（`0x001`） |
 | `0`（`0x00`） | `0`（`0x00`） | `0` | `a + b` | `0`（`0x00`） | `1` | `9'b00000000_1`（`0x001`） |
 
-重点观察第二行（`255 + 1`）。因为 `val` 的类型是 `UInt<8>`，加法按模 256 回绕并丢弃第 9 位进位，结果 `val` 变为 `0`。随后的比较 `val eq 0` 作用在回绕后的 8 位线网上，所以尽管两个操作数均非零，`is_zero` 仍置为 `1`，打包输出 `rsp[8:0]` 等于 `0x001`。第五行（`90 xor 90`）按位异或全部抵消为零，通过异或路径得到了同样的打包结果 `0x001`。
+重点看第 2 行（`255 + 1`，`use_xor = 0`）：`UInt<8>` 加法丢弃第 9 位进位，按模 `256` 回绕至 `val = 0x00`；随后 `val eq 0` 采样该回绕线网输出 `is_zero = 1`，得到 `9'b00000000_1`（`0x001`）。第 3 行（`200 + 100 = 300`）回绕余 `44`（`0x2C`），左移 1 位拼上 `0` 得 `0x058`。第 5 行（`90 xor 90`）则通过异或按位抵消归零，得到与第 2 行相同的 `0x001`。
 
 ---
 
-## 第 5 步：验证重复驱动的编译期拦截
+## 第 5 步：在编译期拦截多驱动冲突
 
-在传统 Verilog 中，对同一根 `wire` 写两条 `assign` 语句往往能通过编译，直到仿真阶段才暴露 `X` 态冲突。在 Syl 中，每根信号至多只能有一个驱动源，且每个输出端口都必须有驱动源。
+软件里连写两次赋值只是覆盖内存变量；但在 CMOS 电路中把两个逻辑门的输出端拧在同一根金属线上，当一端拉高、一端拉低时就会发生电气短路（仿真中表现为 `X` 态冲突）。传统 Verilog 允许对同一 `wire` 写多条 `assign` 而不报编译错误，Syl 则在编译期强制每根 `signal` 与输出端口有且仅有一个驱动源。
 
-创建 `bad_driver.syl`，刻意对 `sum` 编写两条驱动语句：
+新建 `bad_driver.syl`，刻意对 `sum` 编写两条冲突驱动：
 
 ```syl
 cell BadDriver(
@@ -193,39 +208,33 @@ cell BadDriver(
 sylc check bad_driver.syl
 ```
 
-`sylc check` 会以退出码 `1` 失败，并报告重复驱动错误 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，同时指出两条相互冲突的 `sum :=` 语句位置，无需启动仿真器即可在编译期拦截问题。
+`sylc check` 立即以退出码 `1` 终止并报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，同时标出 `sum := b` 与先前的 `sum := a`。
 
-### 刻意失败后的修复演练
+### 从报错到修复闭环
 
-确认 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 报错后，亲手修复 `bad_driver.syl`，完成从诊断到通过检查的闭环。如果电路只需固定输出单一输入，删除多余的 `sum := b` 语句即可恢复单驱动。如果硬件需要在 `a` 与 `b` 之间动态切换，则新增一个控制端口（例如 `sel: in Bit`），并用单条由 `select priority` 驱动的 `sum :=` 语句覆盖 `sel` 与 `default` 两个分支。修改后重新执行 `sylc check bad_driver.syl`，确认退出码回到 `0`，最后将 `bad_driver.syl` 删除或移出当前练习目录。
+遇到 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 时，按电路意图二选一修复：删去多余的 `sum := b` 保留单驱动；或新增控制端口（如 `sel: in Bit`）合并为 `sum := select priority { sel => b, default => a }`。修复后重新执行 `sylc check bad_driver.syl` 确认返回 `0`，随后删除该临时文件。
 
 ---
 
-## 常见踩坑与排障
+## 工程避坑速查与自测题
 
-- 文件名去掉扩展名后应符合 `[A-Za-z_][A-Za-z0-9_]*`，例如 `alu_add.syl`。连字符和数字开头的文件名会触发 `E_INVALID_MODULE_PATH`。
-- 请将端口名写在冒号之前（`a: in UInt<8>`），写成 `in a: UInt<8>` 会在语法解析阶段报错。
-- 避免将 `out`、`in`、`reg`、`signal` 等保留字用作端口名，输出端口可选用 `rsp`、`result` 或 `dout` 等名称。
-- 硬件信号上不支持的运算符属于版本相关行为，请以 `sylc check` 的反馈为准，在提交 `58b6424` 中，`eq`、`xor` 与 `+` 均可按 `AluAdd8` 的方式正常使用。
+- **合法模块文件名**：`.syl` 文件名主干必须匹配 `[A-Za-z_][A-Za-z0-9_]*`（如 `alu_add.syl`），连字符或数字开头会触发 `E_INVALID_MODULE_PATH`。
+- **名称前置的端口语法**：始终写 `a: in UInt<8>`，写成 `in a: UInt<8>` 会被语法解析器拒绝。
+- **避开保留字**：切勿将 `in`、`out`、`reg`、`signal` 等关键字用作端口名，输出建议命名为 `sum`、`rsp` 或 `dout`。
+- **`select priority` 始终保留 `default`**：即便条件只是 1 位 `Bit`，写明 `default` 也能静态证明组合线网在一切状态下均有确定驱动。
 
-## 复盘自测题
+**问题 1。** 当 `AluAdd8` 输入 `a = 255`、`b = 1`、`use_xor = 0` 时，`sum`、`is_zero` 与 `rsp[8:0]` 分别是多少？
 
-**问题 1。** 在 `AluAdd8` 中，当 `a` 为 `255`、`b` 为 `1` 且 `use_xor` 为 `0` 时，`sum`、`is_zero` 以及 9 位打包输出 `rsp[8:0]` 分别是多少？
+**解答。** `(255 + 1) mod 256` 回绕为 `0`（`0x00`），`val eq 0` 求值为 `1`（`is_zero = 1`），打包输出 `rsp[8:0]` 为 `9'b00000000_1`（`0x001`）。
 
-**参考答案。** 8 位无符号加法按模 256 回绕为 `0`（`0x00`），因此 `val eq 0` 求值为 `1`（`is_zero = 1`），打包输出 `rsp[8:0]` 为 `9'b00000000_1`（`0x001`）。
+**问题 2。** 外部 SystemVerilog 模块应如何对 `rsp` 切片以分别提取 `sum` 与 `is_zero`？
 
-**问题 2。** 结合生成的 SystemVerilog 语句 `assign rsp = {val, (val == 0)};`，`rsp` 的哪几位对应 `sum`，哪一位对应 `is_zero`？
+**解答。** `assign rsp = {val, (val == 0)};` 将先声明的 8 位 `sum` 置于 `rsp[8:1]`，将 1 位 `is_zero` 置于 `rsp[0]`。
 
-**参考答案。** 高 8 位 `rsp[8:1]` 对应 `sum`（即 `val`），最低位 `rsp[0]` 对应 1 位零标志 `is_zero`。
+**问题 3。** 为什么连续写 `sum := a` 和 `sum := b` 会报 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，而不是用 `b` 覆盖 `a`？
 
-**问题 3。** 即使 `use_xor` 已经是 1 位的 `Bit` 信号，为什么 `AluAdd8` 的 `select priority` 仍包含 `default` 分支？
-
-**参考答案。** 写出 `default` 分支可以确保覆盖所有输入条件，让组合逻辑线网 `val` 在任何情况下都获得明确驱动值。
-
-**问题 4。** `BadDriver` 触犯了哪条静态检查规则？如何让单个输出端口合法地在两个输入之间二选一？
-
-**参考答案。** 单驱动检查禁止对 `sum` 编写多条 `:=` 赋值，从而报出 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。引入一个 `Bit` 选择输入，并通过单条 `select priority` 表达式统一驱动 `sum`，即可恢复合法性并使 `sylc check` 返回退出码 `0`。
+**解答。** `:=` 代表永久物理连线而非顺序变量赋值；两路门输出直连同一线网会造成电气竞争，多源切换必须通过 `select priority` 显式综合为多路器。
 
 ## 下一步
 
-纯组合逻辑只是数字电路的一半。在[第 2 课：时序计数器与仿真](/zh/docs/tutorials/sequential-counter-sim)中，你将引入 `Clock<D>`、`Reset<D>` 与 `reg` 寄存器状态原语构建 `Counter8`，并编写 C++17 Verilator testbench 完成周期级仿真验证。
+纯组合电路只能在瞬时变换数据，而计数器、状态机与流水线还必须跨周期保存状态。请继续前往[第 2 课：时序计数器与仿真](/zh/docs/tutorials/sequential-counter-sim)，引入 `Clock<D>`、`Reset<D>` 与 `reg` 触发器构建 `Counter8`，并使用 C++17 与 Verilator 完成周期精确仿真。

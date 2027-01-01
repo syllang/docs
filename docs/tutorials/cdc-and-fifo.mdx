@@ -1,32 +1,39 @@
 ---
 title: "Lesson 5: CDC & FIFO"
-description: Cross clock domains safely using @cdc_sync, std.cdc.TwoStageBitSync, std.fifo.SyncFifo, and std.fifo.AsyncFifo, diagnose E_MIDDLE_CDC_VIOLATION, and verify with Yosys.
+description: Prevent clock-domain crossing bugs at compile time with Domain types and @cdc_sync, bridge control flags with TwoStageBitSync, stream multi-bit payloads across asynchronous clocks with Gray-coded AsyncFifo, and verify synthesis in Yosys.
 ---
 
 # Lesson 5: CDC & FIFO
 
-In real SoCs and FPGAs, subsystems rarely share a single clock. Crossing from one clock domain (`A`) to another (`B`) without proper synchronization causes **metastability**—a physical failure mode that functional RTL simulation often misses completely. In this final lesson, you will intentionally trigger Syl's compile-time CDC checker (`E_MIDDLE_CDC_VIOLATION`), inspect how `std.cdc.TwoStageBitSync` (`@cdc_sync`) marks a single-bit synchronizer boundary, distinguish a destination-domain synchronous FIFO (`std.fifo.SyncFifo`) from a true dual-clock FIFO (`std.fifo.AsyncFifo`), cross a real data stream with `AsyncFifo`, and verify synthesis with **Yosys**.
+Every flip-flop in CMOS silicon carries a physical timing contract: its data input (`D`) must hold steady across a setup window (`t_su`) before the rising clock edge and a hold window (`t_h`) after the edge. Inside a single clock domain, static timing analysis (STA) sizes paths so every register-to-register transfer meets setup and hold margins by construction.
 
-## Learning Objectives
+Real SoCs and FPGAs rarely run on a single oscillator. An interconnect running at `250 MHz` exchanges traffic with a `125 MHz` Ethernet MAC, a `100 MHz` PCIe endpoint, and a `24 MHz` external sensor bus whose crystal drifts independently. Whenever a flip-flop launched by clock `A` feeds a flip-flop sampled by asynchronous clock `B`, transitions inevitably land inside `B`'s setup/hold aperture. The sampling flip-flop enters **metastability**—lingering near mid-rail voltage for an unbounded interval before collapsing randomly to `0` or `1` and fanning inconsistent logic levels into downstream logic. Standard digital RTL simulators evaluate idealized zero-width edges and miss metastability completely, while traditional Verilog defers clock-domain crossing (CDC) checks to late-stage external signoff tools.
 
-By the end of this lesson, you will be able to:
+Syl verifies clock-domain crossings every time you run `sylc check`. Because `Clock<D>`, `Reset<D>`, and `reg` carry their static `Domain` parameter `D`, the compiler builds the cross-domain dataflow graph and rejects unsynchronized domain-to-domain paths with `E_MIDDLE_CDC_VIOLATION` unless routed through an explicitly annotated `@cdc_sync` synchronizer. In this capstone lesson, you will trigger `E_MIDDLE_CDC_VIOLATION`, inspect `std.cdc.TwoStageBitSync`, contrast single-domain `std.fifo.SyncFifo` queues against Gray-coded dual-clock `std.fifo.AsyncFifo` bridges, cross an 8-bit `Stream<UInt<8>>` safely between independent clocks, and verify gate-level synthesis with **Yosys**.
+
+## What You Will Build and Learn
+
+Completing this lesson equips you with Syl's multi-clock architecture workflow:
 
 - Trigger and diagnose `E_MIDDLE_CDC_VIOLATION` when a register in domain `A` feeds a register in domain `B` directly.
-- Understand how `@cdc_sync(async_in, sync_out, dst_clk)` in `std.cdc.TwoStageBitSync` marks a verified single-bit synchronizer boundary.
-- Distinguish a destination-domain synchronous FIFO (`std.fifo.SyncFifo`) from a dual-clock FIFO (`std.fifo.AsyncFifo`).
-- Cross a multi-bit `Stream<UInt<8>>` across clock domains using `std.fifo.AsyncFifo` while respecting its clock, reset, and physical constraints.
-- Run Yosys synthesis to confirm the emitted SystemVerilog is synthesis-ready.
+- Understand how `@cdc_sync(async_in, sync_out, dst_clk)` marks a verified single-bit synchronizer boundary in `std.cdc.TwoStageBitSync`.
+- Select the proper primitive for each crossing—distinguishing single-bit levels (`TwoStageBitSync`), single-domain queues (`SyncFifo`), and multi-bit cross-domain streams (`AsyncFifo`).
+- Bridge a `Stream<UInt<8>>` across `Clock<A>` and `Clock<B>` with `std.fifo.AsyncFifo`, understanding its 4-bit Gray-coded pointers, power-of-two depth check (`E_MIDDLE_COMPILE_ERROR`), and coordinated reset contract.
+- Synthesize both generated SystemVerilog bridges to gate-level netlists in Yosys.
 
 ## Prerequisites
 
-- Completed [Lesson 4](/docs/tutorials/interfaces-and-pipelines).
+- Completed [Lesson 4](/docs/tutorials/interfaces-and-pipelines) with `sylc` installed from commit `58b6424`.
 - `yosys` installed and available on your `PATH` (`yosys -V`).
+- A clean scratch directory (for example, `mkdir -p ~/syl-tut5 && cd ~/syl-tut5`).
 
 ---
 
-## Step 1: Triggering `E_MIDDLE_CDC_VIOLATION`
+## Step 1: Catch an Unsynchronized Crossing (`E_MIDDLE_CDC_VIOLATION`)
 
-Create a deliberately failing file `bad_cdc.syl` with two independent clock domains `A` and `B`, and connect a flip-flop in `A` directly to a flip-flop in `B`:
+Start by writing the bug that passes every Verilog compiler silently: launching a 1-bit register `stage_a` in clock domain `A` and sampling it directly into `stage_b` in clock domain `B`.
+
+Create `bad_cdc.syl`:
 
 ```syl
 cell BadCdc<A: Domain, B: Domain>(
@@ -46,21 +53,21 @@ cell BadCdc<A: Domain, B: Domain>(
 }
 ```
 
-Run `sylc check`:
+Run static checking:
 
 ```bash
 sylc check bad_cdc.syl
 ```
 
-`sylc check` rejects the design with `E_MIDDLE_CDC_VIOLATION` (`CDC violation: stage_a launched in clk_a sampled by stage_b in clk_b`). The diagnostic points to the destination register `stage_b` as the violation site and attaches a note identifying `stage_a` (launched by `clk_a`) as the source register.
-
-In Verilog, this bug compiles without a single warning. In Syl, because `stage_a` is bound to `rst_a` (domain `A`) and `stage_b` is bound to `rst_b` (domain `B`), `sylc` proves at compile time that an unsynchronized crossing occurred and refuses to accept it.
+`sylc check` exits with status `1` and reports `E_MIDDLE_CDC_VIOLATION` (`CDC violation: stage_a launched in clk_a sampled by stage_b in clk_b`), pointing at `next stage_b := stage_a` and attaching a note tracing `stage_a` back to `clk_a`. Because `A` and `B` are distinct `Domain` parameters, `sylc` forbids any direct combinational or wire path from a `reg` in `A` to a `reg` in `B`.
 
 ---
 
-## Step 2: How `@cdc_sync` Works in `std.cdc`
+## Step 2: How `@cdc_sync` Marks a Verified Synchronizer Boundary
 
-Syl's generic standard library is embedded in `sylc`, so `std.cdc` and `std.fifo` are available via `use` without extra flags. Inside `std.cdc`, `TwoStageBitSync` is annotated with `@cdc_sync(async_in, sync_out, dst_clk)`:
+Physically, you cannot stop the first sampling flip-flop in domain `B` from occasionally entering metastability when an asynchronous input toggles near `posedge clk_b`. Instead, you isolate that first flip-flop from all combinational fan-out, giving its internal feedback loop a full `clk_b` cycle to resolve exponentially to a solid `0` or `1` before a second series flip-flop in domain `B` samples the settled voltage.
+
+Syl's embedded `std.cdc` library packages this two-flip-flop synchronizer in `TwoStageBitSync` with `@cdc_sync(async_in, sync_out, dst_clk)`:
 
 ```syl
 @cdc_sync(async_in, sync_out, dst_clk)
@@ -75,18 +82,19 @@ cell TwoStageBitSync<D_DST: Domain>(
 }
 ```
 
-The `@cdc_sync` attribute tells `sylc`'s CDC pass: *"This cell intentionally accepts an asynchronous input `async_in` and synchronizes it into `dst_clk`'s domain on `sync_out`."*
+The `@cdc_sync` attribute informs `sylc`'s CDC analyzer that `async_in` intentionally accepts an external-domain bit and transfers domain ownership of `sync_out` into `dst_clk`'s domain `D_DST`. Uphold three hardware invariants whenever you instantiate `TwoStageBitSync`:
 
-Keep two physical rules in mind for `TwoStageBitSync`:
-
-- It is strictly for **single-bit level signals**. The input must remain stable long enough to be sampled by two destination clock edges.
-- Digital simulation verifies latency only, not metastability resolution.
+1. **Registered glitch-free launch**: Drive `async_in` straight from a source-domain flip-flop, never from a multi-input combinational cloud whose hazard glitches could be sampled by a fast destination clock.
+2. **Sustained single-bit levels**: Hold each level transition stable across at least two `dst_clk` rising edges. (For single-cycle event pulses, use `std.cdc.PulseSynchronizer`.)
+3. **Never parallel-synchronize multi-bit words**: Routing an 8-bit bus across eight parallel `TwoStageBitSync` cells fails because wire skew lets some bits latch on cycle `N` and others on cycle `N + 1`, fabricating corrupted binary words.
 
 ---
 
 ## Step 3: Control Synchronization + Destination-Domain `SyncFifo`
 
-Create `cdc_fifo.syl`, combining `std.cdc.TwoStageBitSync` for a single-bit control flag with `std.fifo.SyncFifo<UInt<8>, 8, 3, 4, B>` for an 8-entry, 8-bit synchronous FIFO in domain `B`:
+Subsystems frequently pair a single-bit control enable crossing from domain `A` into domain `B` with local elastic buffering living *entirely* inside domain `B`. Keeping those roles distinct prevents a classic mistake: `std.fifo.SyncFifo` buffers multi-bit words within **one** clock domain, whereas `std.fifo.AsyncFifo` transports words **across two** clock domains.
+
+Create `cdc_fifo.syl` to synchronize a registered flag `src_flag` (`A -> B`) via `TwoStageBitSync<B>` alongside an 8-deep, 8-bit `SyncFifo<UInt<8>, 8, 3, 4, B>` operating purely in domain `B`:
 
 ```syl
 use std.cdc.TwoStageBitSync
@@ -131,37 +139,46 @@ cell CdcFifoBridge<A: Domain, B: Domain>(
 }
 ```
 
-### Understanding What Crosses—and What Does Not
+### Domain Boundaries and `SyncFifo` Semantics
 
-Look closely at the domain boundaries in `CdcFifoBridge`:
+- **What crosses vs. what stays local**: `TwoStageBitSync<B>` moves `src_flag` from `A` into `B` (`req_b`). `SyncFifo<UInt<8>, 8, 3, 4, B>` binds solely to domain `B` (`clk_b`, `rst_b`), so `push`, `pop`, `wdata`, `rdata`, `full`, `empty`, and `count` are all synchronous to `clk_b`.
+- **`SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` contract**:
+  - **First-Word Fall-Through (FWFT)**: Whenever `empty == 0`, `rdata` presents the oldest queued word ahead of the clock edge.
+  - **Pre-edge occupancy guards**: `full == 1` blocks writes and `empty == 1` blocks reads based on pre-edge count (even when `push` and `pop` assert together).
+  - **Elaborated width checks**: `ADDR_W >= 1` must address `0 .. DEPTH - 1` (`3` bits for `0..7`), and `CNT_W >= 1` must represent `0 .. DEPTH` inclusive (`4` bits for `0..8`; `6` entries fit in `6, 3, 3`).
 
-- **`TwoStageBitSync<B>` crosses the clock boundary**: it moves the single-bit control register `src_flag` from domain `A` into domain `B` (`req_b`).
-- **`SyncFifo<UInt<8>, 8, 3, 4, B>` lives entirely in destination domain `B`**: its `push`, `pop`, `wdata`, `rdata`, `full`, `empty`, and `count` ports are all synchronous to `clk_b` and `rst_b`. A synchronous FIFO buffers words within **one** clock domain; it does **not** transfer multi-bit data from `clk_a` to `clk_b`.
-
-Key `SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` semantics:
-
-- **First-word fall-through (FWFT)**: `rdata` presents the oldest queued word before the clock edge whenever `empty` is low.
-- **Pre-edge occupancy**: `full` blocks writes and `empty` blocks reads, including on cycles where `push` and `pop` are both high.
-- **Width rules.** `SyncFifo` checks the widths automatically. Both must be positive. `ADDR_W` must represent `DEPTH - 1` and `CNT_W` must represent `DEPTH`. For eight entries, use `8, 3, 4`. Six entries fit in `6, 3, 3`.
-
-Run `sylc check` and emit SystemVerilog:
+Check `cdc_fifo.syl` and emit `CdcFifoBridge.sv`:
 
 ```bash
 sylc check cdc_fifo.syl
 sylc emit cdc_fifo.syl > CdcFifoBridge.sv
 ```
 
-Both commands succeed with exit code `0`.
+Try one quick domain-type experiment: change `dst_rst: rst_b` inside `TwoStageBitSync<B>` to `dst_rst: rst_a` and run `sylc check cdc_fifo.syl`. Because `TwoStageBitSync<B>` expects `Reset<B>` while `rst_a` supplies `Reset<A>`, `sylc` immediately reports `E_MIDDLE_TYPE_MISMATCH`. Restore `dst_rst: rst_b` before continuing.
 
 ---
 
-## Step 4: Crossing an Actual Data Stream with `AsyncFifo`
+## Step 4: Bridge a Multi-Bit Data Stream with `AsyncFifo`
 
-If your multi-bit data words themselves are produced in domain `A` and must be consumed in domain `B`, you cannot use `SyncFifo` or wire parallel `TwoStageBitSync` instances across the data bus (bits skewing across clock edges would corrupt words). Instead, use a **dual-clock asynchronous FIFO**: `std.fifo.AsyncFifo<T, DEPTH, ADDR_W, W_DOM, R_DOM>`.
+When multi-bit payloads originate in domain `A` and must be consumed in domain `B`, use `std.fifo.AsyncFifo<T, DEPTH, ADDR_W, W_DOM, R_DOM>`. `AsyncFifo` decouples **payload storage** from **pointer synchronization**:
 
-Internally, `AsyncFifo` stores payloads in `DualClockSdpRam` and sends only **registered Gray-coded pointers** across the clock boundary through `std.cdc.GraySync`.
+1. **Stationary RAM payloads (`DualClockSdpRam`)**: Domain `A` writes `wdata` into dual-port RAM *before* incrementing its write pointer, so data bits sit motionless in memory well before domain `B` observes the updated pointer.
+2. **Unit-distance Gray-coded pointers (`std.cdc.GraySync`)**: Each side converts its `(ADDR_W + 1)`-bit binary pointer into reflected Gray code (`gray = bin ^ (bin >> 1)`) in a source flip-flop before crossing `GraySync`. Because adjacent Gray values flip **only 1 bit**—including wraparound—sampling mid-transition resolves cleanly to either the old or new pointer, never a corrupt address:
 
-Create `async_stream_bridge.syl` to cross a ready/valid `Stream<UInt<8>>` from domain `A` to domain `B`:
+| Step | 4-Bit Binary | RAM Slot | 4-Bit Gray | Flipped Bit |
+| --- | --- | --- | --- | --- |
+| `0` | `4'b0000` | `0` | `4'b0000` | Wrap from `15` (`4'b1000 -> 4'b0000`, bit `3`) |
+| `1` | `4'b0001` | `1` | `4'b0001` | Bit `0` |
+| `2` | `4'b0010` | `2` | `4'b0011` | Bit `1` |
+| `3` | `4'b0011` | `3` | `4'b0010` | Bit `0` |
+| `4` | `4'b0100` | `4` | `4'b0110` | Bit `2` |
+| `7` | `4'b0111` | `7` | `4'b0100` | Steps `5`, `6` also flip 1 bit each |
+| `8` | `4'b1000` | `0` | `4'b1100` | Bit `3` (binary flips 4 bits; Gray flips `1`) |
+| `15` | `4'b1111` | `7` | `4'b1000` | Wraps back to `4'b0000` in `1` bit flip |
+
+Notice steps `7 -> 8` and `15 -> 0`: wraparound preserves single-bit Gray steps **if and only if `DEPTH == 2^ADDR_W`**.
+
+Create `async_stream_bridge.syl` to cross `Stream<UInt<8>>` from domain `A` to domain `B`:
 
 ```syl
 use std.fifo.AsyncFifo
@@ -195,47 +212,56 @@ cell AsyncStreamBridge<A: Domain, B: Domain>(
 }
 ```
 
-(`std.fifo` also provides `StreamAsyncFifo<T, DEPTH, ADDR_W, W_DOM, R_DOM>` if you want this exact ready/valid wrapper directly.)
+*(`std.fifo` also provides `StreamAsyncFifo<T, DEPTH, ADDR_W, W_DOM, R_DOM>` as a ready-made wrapper for this pattern.)*
 
-Run `sylc check` and emit SystemVerilog:
+Check and emit `AsyncStreamBridge.sv`:
 
 ```bash
 sylc check async_stream_bridge.syl
 sylc emit async_stream_bridge.syl > AsyncStreamBridge.sv
 ```
 
-### Clock, Reset, and Physical Assumptions
+### Physical Implementation Checklist for `AsyncFifo`
 
-The check caught the direct connection in step 1. A real asynchronous FIFO also requires careful review of clocking, resets, and physical timing.
-
-1. **Power-of-two depth.** `AsyncFifo` checks `DEPTH == 2^ADDR_W` and `ADDR_W >= 1` during elaboration. In `async_stream_bridge.syl`, try `AsyncFifo<UInt<8>, 6, 3, A, B>`. Running `sylc check async_stream_bridge.syl` reports `E_MIDDLE_COMPILE_ERROR`. Restore the depth to `8` before continuing.
-2. **Coordinated reset**: Assert both synchronous resets (`rst_a` and `rst_b`) together for at least two clock edges in **each** domain, and flush both sides on any restart. Resetting only one side loses pointer coherence. Deassert each reset locally in its own domain (for example, using `std.cdc.ResetSynchronizer<D>`).
-3. **Delayed remote status**: Because pointers cross via two-stage `GraySync` synchronizers, `full` (in `A`) and `empty` (in `B`) reflect delayed remote pointers. The flags are conservative—temporarily reporting `full` after a read or `empty` after a write—never overwriting unread data or reading invalid entries.
-4. **Gray bus skew and placement**: Constrain the routing skew of each Gray-coded pointer bus to strictly less than one source clock period so the destination never samples a mixed transition, and place each synchronizer register pair together in the backend flow.
-5. **Prefetch and memory initialization**: `AsyncFifo` prefetches the head entry on the read side while advancing the read pointer only when data is consumed, preserving all `DEPTH` slots. Underlying RAM contents are uninitialized; downstream logic must qualify `rdata` with `not empty` (`down.valid`).
-6. **Simulation scope**: Digital RTL simulation checks latency and FIFO ordering only. It does not simulate metastability or physical bus skew—those require proper synthesis/P&R timing constraints.
+1. **Power-of-two depth check**: `AsyncFifo` checks `ADDR_W >= 1` and `DEPTH == 2^ADDR_W` at compile time. Temporarily edit `AsyncFifo<UInt<8>, 8, 3, A, B>` to `AsyncFifo<UInt<8>, 6, 3, A, B>` and run `sylc check async_stream_bridge.syl` to observe `E_MIDDLE_COMPILE_ERROR`, then restore `8`.
+2. **Coordinated dual reset**: Assert `rst_a` and `rst_b` together across at least two rising clock edges in *each* domain on initialization or flush, and release each locally (e.g., via `std.cdc.ResetSynchronizer<D>`). Resetting only one side breaks pointer coherence.
+3. **Fail-safe flag latency**: Two-stage `GraySync` synchronization makes `full` (in `A`) and `empty` (in `B`) conservatively delayed—briefly reporting `full` after a read or `empty` after a write, never overflowing or reading invalid slots.
+4. **Head prefetch & valid gating**: `AsyncFifo` prefetches the head slot while advancing the read pointer only when consumed, preserving all `DEPTH` entries. Qualify `rdata` downstream with `down.valid` (`not empty`).
+5. **Backend STA skew & placement**: Constrain each Gray pointer bus's routing skew strictly below one source clock period (`set_bus_skew` / `set_max_delay -datapath_only`) and co-locate `GraySync` flip-flop pairs (`ASYNC_REG`).
 
 ---
 
-## Step 5: Synthesis Verification with Yosys
+## Step 5: Gate-Level Synthesis Verification with Yosys
 
-Verify that both emitted SystemVerilog files synthesize cleanly to standard logic cells and flip-flops using Yosys:
+Synthesize both generated SystemVerilog bridges to standard cells, memories, and flip-flops with **Yosys**:
 
 ```bash
 yosys -q -p "read_verilog -sv CdcFifoBridge.sv; synth -top CdcFifoBridge"
 yosys -q -p "read_verilog -sv AsyncStreamBridge.sv; synth -top AsyncStreamBridge"
 ```
 
-A zero exit status for each command means that Yosys synthesized both examples. Validate clock constraints, routing and timing separately for the selected device.
+Exit status `0` on both runs confirms clean synthesis across `@cdc_sync` synchronizers, `SyncFifo`, `DualClockSdpRam`, and `GraySync`.
 
 ---
 
-## Common Pitfalls
+## CDC Primitive Selection Matrix & Review Questions
 
-- Connect `TwoStageBitSync<B>` to `rst_b`. Changing the connection to `dst_rst: rst_a` in `cdc_fifo.syl` triggers `E_MIDDLE_TYPE_MISMATCH` because the port expects `Reset<B>` and `rst_a` supplies `Reset<A>`.
-- **Expecting `SyncFifo` to cross clock domains**: `SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` has a single clock domain `D`. Use `AsyncFifo` (or `StreamAsyncFifo`) whenever write and read sides run on different clocks.
-- **Using `TwoStageBitSync` for multi-bit buses or single-cycle pulses**: `TwoStageBitSync` is for single-bit level signals only. For isolated single-cycle pulses, use `std.cdc.PulseSynchronizer` (space events by at least three destination edges and reset both domains together); for multi-bit streams, use `std.fifo.AsyncFifo`.
+| Traffic Pattern | Standard Library Cell | Domains | Key Structural Invariant |
+| --- | --- | --- | --- |
+| Single-bit sustained level | `std.cdc.TwoStageBitSync<D_DST>` | `A -> B` | Registered source; stable `>= 2` `dst_clk` edges |
+| Single-cycle isolated pulse | `std.cdc.PulseSynchronizer<A, B>` | `A -> B` | Space events `>= 3` `dst_clk` edges; dual reset |
+| Local reset release sync | `std.cdc.ResetSynchronizer<D>` | Async -> `D` | Aligns reset deassertion to `Clock<D>` |
+| Multi-bit queue in one domain | `std.fifo.SyncFifo<T, DEPTH, ADDR_W, CNT_W, D>` | `D` only | Any `DEPTH >= 1`; `CNT_W` covers `DEPTH` |
+| Multi-bit stream across clocks | `std.fifo.AsyncFifo` / `StreamAsyncFifo` | `A -> B` | `DEPTH == 2^ADDR_W`; dual reset; bus-skew constraint |
 
-## Congratulations!
+**Question 1.** Why does passing `dst_rst: rst_a` to `TwoStageBitSync<B>` produce `E_MIDDLE_TYPE_MISMATCH`?
 
-You have completed the Syl Tutorials series—from your first combinational `cell` to statically checked single-domain pipelines, multi-clock-domain synchronization, dual-clock stream FIFOs, and Yosys synthesis verification.
+**Answer.** `TwoStageBitSync<B>` types `dst_rst` as `Reset<B>`, whereas `rst_a` has type `Reset<A>`, catching the mismatched reset domain during port typechecking.
+
+**Question 2.** Why does `AsyncFifo<UInt<8>, 6, 3, A, B>` fail with `E_MIDDLE_COMPILE_ERROR` while `SyncFifo<UInt<8>, 6, 3, 3, B>` succeeds?
+
+**Answer.** `SyncFifo` evaluates binary pointers synchronously on one clock, whereas `AsyncFifo` crosses Gray-coded pointers asynchronously and requires `DEPTH == 2^ADDR_W` so pointer wraparound flips only a single bit.
+
+## Where to Go Next
+
+Congratulations on completing all five core Syl tutorials—from combinational cells ([Lesson 1](/docs/tutorials/first-cell)), sequential Verilator simulation ([Lesson 2](/docs/tutorials/sequential-counter-sim)), and `syl.toml` workspaces ([Lesson 3](/docs/tutorials/multi-file-project)) to elastic `Stream` pipelines ([Lesson 4](/docs/tutorials/interfaces-and-pipelines)) and compile-time CDC signoff with Yosys synthesis! Explore the How-To Guides and Language Reference next to dive deeper into RAM inference, stream arbitration, and formal verification.

@@ -1,32 +1,33 @@
 ---
 title: "Lesson 1: Your First Cell"
-description: Write combinational cells Add8 and AluAdd8 in Syl, verify duplicate-driver rejection, and inspect emitted SystemVerilog.
+description: Build combinational hardware modules in Syl with exact bit-widths, composite bundles, priority multiplexers, single-driver verification, and SystemVerilog emission.
 ---
 
 # Lesson 1: Your First Cell
 
-In this lesson, you will build two combinational hardware modules—`Add8` and `AluAdd8`—verify them with `sylc check`, inspect an excerpt of the SystemVerilog emitted by `sylc emit`, and run a deliberate duplicate-driver example (`BadDriver`) to see how the compiler catches conflicting signal drivers.
+Software programs execute instructions one after another on a processor that already exists; hardware description builds the physical circuit itself. When you write a hardware module, every declaration instantiates wires and logic gates on silicon that evaluate simultaneously and continuously for as long as power is applied. Traditional register-transfer level (RTL) languages blur this physical reality by borrowing sequential software assignment syntax and forgiving ambiguous wiring—letting silent width truncations, inferred latches, and conflicting signal drivers slip past compilation into late-stage simulation.
 
-## Learning Objectives
+Syl models digital hardware directly around its physical invariants. Wires carry explicit, bit-accurate types; composite signals travel together in typed `bundle` structures; multiplexers require explicit coverage; and every hardware net enforces a strict single-driver discipline at compile time. In this first lesson, you will install the `sylc` toolchain, build an 8-bit combinational adder (`Add8`), evolve it into a dual-function arithmetic/logic unit (`AluAdd8`) returning a packed `bundle`, inspect the SystemVerilog emitted by `sylc emit`, and verify how the compiler intercepts duplicate hardware drivers before a simulator ever runs.
 
-By the end of this lesson, you will be able to:
+## What You Will Build and Learn
 
-- Install `sylc` from the pinned `58b6424` Git checkout and run `sylc check` and `sylc emit`.
-- Declare a combinational `cell` with typed input ports (`in`) and a named output (`->`).
-- Group related output signals in a `bundle` and select values with `select priority`.
-- Explain why Syl uses `:=` for continuous hardware driving and how single-driver checking rejects conflicting assignments.
-- Read an excerpt of the SystemVerilog emitted by `sylc`.
+Working through this lesson establishes the core combinational workflow used across every Syl project:
+
+- Build and install `sylc` from commit `58b6424`, verify project scaffolding with `sylc new`, and run static analysis (`sylc check`) alongside RTL code generation (`sylc emit`).
+- Express spatial combinational hardware as a `cell` with typed input ports (`in`), a named output port (`->`), and continuous wire connections (`:=`).
+- Aggregate multi-field outputs into a strongly typed `bundle` and route datapaths through a total `select priority` multiplexer.
+- Map Syl constructs directly onto synthesis-clean SystemVerilog bit vectors, ternary expressions, and packed concatenations (`{...}`).
+- Diagnose and repair conflicting wire assignments flagged by `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`.
 
 ## Prerequisites
 
-- Rust installed via `rustup` (MSRV 1.88) and a local Syl Git checkout.
-- A working directory for your lesson files (for example, `mkdir -p ~/syl-tut1 && cd ~/syl-tut1`).
+Before starting, confirm that your workstation has the Rust toolchain installed via `rustup` (minimum supported Rust version `1.88`) and a local Git clone of the Syl repository. Create a clean scratch folder outside the compiler repository—such as `mkdir -p ~/syl-tut1 && cd ~/syl-tut1`—where you will write the standalone `.syl` files for this lesson.
 
 ---
 
-## Step 1: Install and Verify Your Toolchain
+## Step 1: Install and Verify the `sylc` Toolchain
 
-From your local Syl repository checkout, switch to commit `58b6424`, install `sylc`, and verify that it runs from your terminal:
+Every code listing and diagnostic in this tutorial series is verified against revision `58b6424`. Inside your local Syl repository checkout, switch to that revision, install the `sylc` binary into Cargo's bin directory, and confirm that your shell resolves it:
 
 ```bash
 git checkout 58b6424
@@ -34,7 +35,7 @@ cargo install --locked --path crates/sylc
 sylc --version
 ```
 
-`sylc` is compiled from Rust via Cargo and invoked directly from your shell. It embeds the standard library by default, so you can optionally verify the local project workflow right away with a generated counter project:
+The `sylc` binary compiles from Rust and embeds Syl's standard library directly into the executable, so no external environment variables or library search paths are required. Before writing hardware from scratch, you can smoke-test the full project lifecycle—manifest checking, source formatting verification, and built-in unit testing—by generating a starter project in a temporary directory:
 
 ```bash
 sylc new demo
@@ -44,13 +45,15 @@ sylc fmt --check
 sylc test
 ```
 
-When you are ready for the lesson exercises, switch back to your scratch directory (such as `mkdir -p ~/syl-tut1 && cd ~/syl-tut1`).
+Once `sylc test` reports its passing counter test, move into your dedicated scratch directory (`mkdir -p ~/syl-tut1 && cd ~/syl-tut1`) so your single-file exercises stay separate from the generated `demo` workspace.
 
 ---
 
-## Step 2: Build the `Add8` Combinational Cell
+## Step 2: Build a Minimal Combinational Cell (`Add8`)
 
-Create `alu_add.syl` with a combinational cell that adds two unsigned 8-bit integers.
+Combinational logic is the foundation of every digital datapath: its outputs are a pure, memoryless function of its current inputs. Whenever an input bit flips, voltage changes propagate through the logic gates and settle onto the output wires after a finite gate delay, with no clock edge required.
+
+Create `alu_add.syl` in your scratch directory and define an 8-bit unsigned adder cell named `Add8`:
 
 ```syl
 cell Add8(
@@ -61,28 +64,28 @@ cell Add8(
 }
 ```
 
-Here is what each part of `Add8` means:
+Reading `Add8` from top to bottom reveals how Syl separates physical hardware structure from sequential software habits:
 
-- The header `cell Add8(...)` declares a hardware module named `Add8`. Unlike a software function that runs sequentially and returns once, a `cell` describes a physical circuit block that exists continuously in hardware.
-- Each input port declaration such as `a: in UInt<8>` places the port name before the colon, followed by the direction (`in`) and the bit-accurate type (`UInt<8>`).
-- The output clause `-> sum: UInt<8>` declares an 8-bit unsigned output port named `sum`.
-- The driver statement `sum := a + b` connects the output wire `sum` continuously to the 8-bit sum of `a` and `b`. Syl uses `:=` to denote a permanent physical wire connection.
+- **Spatial module boundary (`cell Add8`)**: A `cell` is not a function that gets called, pushes a stack frame, and returns control. It is a physical block of gates with permanent pins on its boundary. Instantiating a `cell` stamps a copy of that circuit onto the die.
+- **Identifier-first input ports (`a: in UInt<8>`)**: Port declarations place the signal name before the colon, followed by the port direction (`in`) and its exact width-parameterized type (`UInt<8>`, an 8-bit unsigned integer). Placing names on the left aligns port lists visually and eliminates ambiguity when types become generic or composite.
+- **Named output clause (`-> sum: UInt<8>`)**: Instead of burying return wires inside a single undifferentiated port list, `-> sum: UInt<8>` highlights the primary output port of the cell while still giving it an explicit hardware net name (`sum`) that shows up verbatim in generated SystemVerilog and waveform viewers.
+- **Continuous hardware driving (`sum := a + b`)**: Syl uses `:=` exclusively for physical wire connections. Writing `sum := a + b` solders the output of an 8-bit binary adder network onto the `sum` port. Because both operands have type `UInt<8>`, arithmetic wraps modulo `256` (`2^8`), matching standard two's-complement adder hardware without hidden width promotion.
 
-Run the static checker:
+Run the compiler's front-end and middle-end static checker on `alu_add.syl`:
 
 ```bash
 sylc check alu_add.syl
 ```
 
-When the file passes all checks, `sylc check` exits with status `0` and produces no output.
+Following Unix convention, `sylc check` exits silently with status `0` when parsing, name resolution, bit-width typechecking, and driver completeness all succeed.
 
 ---
 
-## Step 3: Evolve the Design into `AluAdd8`
+## Step 3: Evolve `Add8` into `AluAdd8` with `bundle` and `select priority`
 
-Real hardware blocks often return multiple related signals. Next, extend the design to support optional bitwise XOR (controlled by `use_xor: in Bit`) and report whether the result equals zero (`is_zero: Bit`).
+Real datapath units rarely emit a bare number in isolation. Arithmetic Logic Units (ALUs) compute a result alongside status flags—such as zero, carry, or sign indicators—and choose among multiple operations based on decoded control bits. Wiring each output flag as an unrelated top-level port quickly clutters module hierarchies; grouping related signals into a composite record keeps interfaces cohesive and self-documenting.
 
-Update `alu_add.syl` as follows:
+Replace the contents of `alu_add.syl` with `AluAdd8`, which adds an operation selector (`use_xor: in Bit`), computes either bitwise XOR or modular addition, and packages the 8-bit result together with a zero-detection flag inside an `AddResult` bundle:
 
 ```syl
 bundle AddResult {
@@ -108,32 +111,34 @@ cell AluAdd8(
 }
 ```
 
-### Hardware Semantics
+### Architectural Breakdown of `AluAdd8`
 
-1. The `bundle AddResult` declaration packs `sum` (8 bits) and `is_zero` (1 bit) into one composite wire type, which lowers to a packed 9-bit vector in SystemVerilog.
-2. The `signal val: UInt<8>` declaration defines an internal combinational wire with no clock and no stored state.
-3. The `select priority { ... }` expression describes a priority multiplexer. When `use_xor` is `1`, `val` takes `a xor b`, and otherwise the `default` branch selects `a + b`, guaranteeing that `val` is always driven.
-4. The expression `val eq 0` compares `val` against zero and produces a `Bit`. Which hardware comparison or arithmetic operators are supported on signals is version-dependent across Syl releases, so use the operators shown in this lesson (`+`, `xor`, `eq`) and rely on `sylc check` to confirm what commit `58b6424` accepts.
+Each construct in `AluAdd8` corresponds to a concrete piece of combinational RTL hardware:
 
-Run `sylc check` again:
+1. **Composite value records (`bundle AddResult`)**: A `bundle` groups named, typed fields (`sum: UInt<8>` and `is_zero: Bit`) that always travel in the same direction. At the hardware level, `AddResult` is a zero-overhead abstraction: it carries `8 + 1 = 9` bits in declaration order and flattens cleanly into a 9-bit packed vector during SystemVerilog emission.
+2. **Named internal nets (`signal val: UInt<8>`)**: Declaring `signal val` introduces an internal combinational wire—analogous to a `wire [7:0]` in Verilog—with no flip-flops and no clock domain attachment. Naming `val` lets downstream logic fan out the computed 8-bit result both into `rsp.sum` and into the zero comparator without duplicating the adder/XOR hardware in source code.
+3. **Priority-encoded multiplexing (`select priority`)**: Hardware multiplexers do not "jump over" unchosen branches like software `if`/`else` statements; both `a xor b` and `a + b` exist simultaneously as gate networks, and a 2-to-1 multiplexer forwards one result onto `val`. The `select priority` block evaluates guard conditions from top to bottom (`use_xor` first) and requires an explicit `default` arm so `val` is driven under every possible input combination—eliminating accidental latch inference by construction.
+4. **Word-level equality (`val eq 0`)**: Syl uses explicit word operators (`xor` for bitwise exclusive-OR, `eq` for structural value equality) that produce unambiguous hardware types. Comparing the 8-bit wire `val` against `0` synthesizes an 8-input NOR reduction tree whose single-bit `Bit` output becomes `1` precisely when all eight bits of `val` are zero.
+
+Re-run static analysis to verify the expanded design:
 
 ```bash
 sylc check alu_add.syl
 ```
 
-Exit status `0` confirms the updated design passes static checking.
+Exit status `0` confirms that `AddResult` is fully populated, `val` has an exhaustive combinational driver, and every width aligns across the datapath.
 
 ---
 
-## Step 4: Emit and Inspect SystemVerilog
+## Step 4: Emit and Inspect Synthesis-Ready SystemVerilog
 
-Compile `AluAdd8` to SystemVerilog (pass `--out alu_add.sv` if you prefer writing to a file):
+Syl integrates directly into existing ASIC and FPGA toolchains—such as Verilator, Yosys, Vivado, and Design Compiler—by lowering checked designs into clean, human-readable SystemVerilog. Run `sylc emit` to print the generated RTL to standard output (or pass `--out alu_add.sv` whenever you want to write directly to disk):
 
 ```bash
 sylc emit alu_add.syl
 ```
 
-An illustrative excerpt of the emitted SystemVerilog module looks like this:
+The emitted `AluAdd8` module translates each Syl abstraction into idiomatic RTL without obscured temporaries:
 
 ```verilog
 module AluAdd8 (
@@ -148,15 +153,27 @@ module AluAdd8 (
 endmodule
 ```
 
-Each Syl construct maps directly to synthesis-oriented SystemVerilog:
+Compare the Syl source side by side with the generated SystemVerilog:
 
-- The internal `signal val: UInt<8>` lowers to `wire [7:0] val;`.
-- The `select priority` block lowers to a ternary conditional `assign` expression.
-- The bundle construction `AddResult { sum: val, is_zero: val eq 0 }` lowers to the packed concatenation `{val, (val == 0)}`.
+| Syl Source Construct | Emitted SystemVerilog | Synthesized Hardware Structure |
+| :--- | :--- | :--- |
+| `a: in UInt<8>` | `input [7:0] a` | 8-bit primary module input bus |
+| `use_xor: in Bit` | `input use_xor` | Scalar 1-bit control input |
+| `-> rsp: AddResult` | `output [(8 + 1)-1:0] rsp` | Packed 9-bit output bus (`rsp[8:0]`) |
+| `signal val: UInt<8>` | `wire [7:0] val;` | Internal 8-bit combinational net |
+| `select priority { ... }` | `assign val = /* priority */ (use_xor ? (a ^ b) : (a + b));` | Parallel XOR/adder feeding an 8-bit 2:1 mux |
+| `AddResult { sum: val, is_zero: val eq 0 }` | `assign rsp = {val, (val == 0)};` | Zero comparator concatenated with `val` |
 
-### Worked Input Vectors and Packed Field Slicing
+### Worked Input Vectors and Packed Bit-Slice Layout
 
-The emitted port `output [(8 + 1)-1:0] rsp` is a 9-bit vector indexed as `rsp[8:0]`. In `assign rsp = {val, (val == 0)};`, SystemVerilog places the leftmost operand in the upper bits and the rightmost operand in the lower bits. Because `val` is 8 bits wide and `(val == 0)` is 1 bit wide, `rsp[8:1]` holds `sum` and `rsp[0]` holds `is_zero`. Numerically, the 9-bit packed value equals `(val * 2) + is_zero`. Any downstream Verilog consumer or testbench must slice `rsp[8:1]` for `sum` and `rsp[0]` for `is_zero`, because reading `rsp[7:0]` would discard the most significant bit of `sum` and pull `is_zero` into bit `0`.
+Understanding how `sylc` packs a `bundle` into a flat SystemVerilog vector is essential whenever you connect Syl modules to handwritten Verilog wrappers or C++ Verilator testbenches. In `output [(8 + 1)-1:0] rsp`, the output port spans nine bits indexed from `rsp[8]` (most significant bit) down to `rsp[0]` (least significant bit). SystemVerilog's concatenation operator `{val, (val == 0)}` packs fields in declaration order from MSB to LSB:
+
+- **`rsp[8:1]`** carries the first field, `sum` (`val`, 8 bits wide).
+- **`rsp[0]`** carries the second field, `is_zero` (`val == 0`, 1 bit wide).
+
+Arithmetically, the unsigned 9-bit integer observed on `rsp` equals `(sum << 1) | is_zero`, or `(val * 2) + is_zero`. An external Verilog module reading `AluAdd8` must slice `rsp[8:1]` to extract `sum`—accidentally reading `rsp[7:0]` shifts the result left by one bit, drops `sum[7]`, and mistakes `is_zero` for the least significant bit of the sum.
+
+Walk through the six input vectors below to see modular 8-bit arithmetic, XOR cancellation, and bit packing working together:
 
 | `a` (dec / hex) | `b` (dec / hex) | `use_xor` | Selected Expression | `val` (`sum`, 8-bit) | `is_zero` (`rsp[0]`) | Packed `rsp[8:0]` (bin / hex) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -167,15 +184,15 @@ The emitted port `output [(8 + 1)-1:0] rsp` is a 9-bit vector indexed as `rsp[8:
 | `90` (`0x5A`) | `90` (`0x5A`) | `1` | `a xor b` | `0` (`0x00`) | `1` | `9'b00000000_1` (`0x001`) |
 | `0` (`0x00`) | `0` (`0x00`) | `0` | `a + b` | `0` (`0x00`) | `1` | `9'b00000000_1` (`0x001`) |
 
-Notice the second row (`255 + 1`). Because `val` has type `UInt<8>`, the addition wraps modulo 256 and drops the ninth carry bit, producing `val = 0`. The comparison `val eq 0` evaluates on that wrapped 8-bit wire, so `is_zero` becomes `1` and `rsp[8:0]` becomes `0x001` even though both operands are nonzero. In the fifth row (`90 xor 90`), every matching bit cancels to zero, producing the same packed output `0x001` through the XOR path.
+Two rows merit close inspection. In row two (`255 + 1` with `use_xor = 0`), mathematical addition yields `256`, which in binary is `9'b1_0000_0000`. Because `a + b` operates on `UInt<8>`, the carry out of bit `7` is discarded, wrapping `val` cleanly to `0x00`. Since `is_zero` inspects `val eq 0` *after* the 8-bit addition, `is_zero` asserts `1`, producing `9'b00000000_1` (`0x001`). Row three (`200 + 100 = 300`) wraps modulo `256` to `44` (`0x2C`), shifts left by one bit into `rsp[8:1]`, and appends `is_zero = 0` to form `0x058` (`44 * 2 + 0 = 88`). Row five (`90 xor 90` with `use_xor = 1`) reaches the exact same `0x001` output as row two through bitwise self-cancellation on the XOR arm.
 
 ---
 
-## Step 5: Reject a Deliberate Duplicate Driver
+## Step 5: Catch Conflicting Hardware Drivers at Compile Time
 
-In traditional Verilog, driving the same `wire` from two `assign` statements can compile silently and produce `X` contention during simulation. In Syl, every signal may have at most one driver and every output must be driven.
+In sequential software, writing `x = a;` followed by `x = b;` simply overwrites a memory location—the second statement wins. In physical CMOS hardware, connecting the outputs of two active logic gates directly onto the same metal wire shorts them together. If one gate pulls the wire toward `VDD` (`1`) while the other pulls it toward `GND` (`0`), high short-circuit current flows and the voltage settles in an indeterminate logic state (`X` contention in Verilog simulation). Worse, traditional Verilog allows two `assign` statements to drive the same `wire` without a compile error, deferring discovery until a testbench happens to exercise opposing values.
 
-Create `bad_driver.syl` with two assignments to `sum`:
+Syl treats single-driver ownership as a static invariant: every `signal` and output port must have **exactly one** driver across the `cell`. To watch the compiler enforce this rule, create `bad_driver.syl` with two competing `:=` connections to `sum`:
 
 ```syl
 cell BadDriver(
@@ -187,45 +204,48 @@ cell BadDriver(
 }
 ```
 
-Run the checker:
+Check `bad_driver.syl`:
 
 ```bash
 sylc check bad_driver.syl
 ```
 
-`sylc check` exits with status `1` and reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` pointing to both conflicting `sum :=` statements before any simulator is invoked.
+Instead of emitting shorted SystemVerilog, `sylc check` terminates with exit status `1` and reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`, highlighting `sum := b` alongside the earlier `sum := a` driver.
 
-### Deliberate Failure Recovery
+### Repairing a Duplicate-Driver Diagnostic
 
-After confirming `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`, repair `bad_driver.syl` to practice closing the loop from diagnostic to passing check. When only one signal should feed `sum`, remove the duplicate `sum := b` line so a single driver remains. When hardware must switch between `a` and `b`, add a control input such as `sel: in Bit` and replace both statements with one `sum :=` driven by a `select priority` expression covering `sel` and `default`. Re-run `sylc check bad_driver.syl` until exit status returns to `0`, then delete `bad_driver.syl` or move it out of your active working folder.
+Whenever `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` appears during development, ask what physical circuit you actually intended:
+
+- **Unintended leftover assignment**: Delete the redundant `sum :=` line so a single continuous connection owns the net.
+- **Conditional multiplexing**: Whenever two sources must share one destination wire under runtime control, introduce an explicit selector port (for example, `sel: in Bit`) and merge both paths into a single `select priority` expression (`sum := select priority { sel => b, default => a }`).
+
+Practice repairing `bad_driver.syl` using either approach and re-run `sylc check bad_driver.syl` until it returns exit status `0`, then remove `bad_driver.syl` so your scratch directory stays clean.
 
 ---
 
-## Common Pitfalls
+## Engineering Pitfalls & Quick Reference
 
-- Use a file stem matching `[A-Za-z_][A-Za-z0-9_]*`, as in `alu_add.syl`. Hyphens and leading digits cause `E_INVALID_MODULE_PATH`.
-- Place the port name before the colon (`a: in UInt<8>`). Writing `in a: UInt<8>` is rejected by the parser.
-- Avoid reserved keywords such as `out`, `in`, `reg`, and `signal` as port names, and choose names like `rsp`, `result`, or `dout` for output ports.
-- Treat unsupported hardware operators as version-dependent and verify expressions with `sylc check`. For commit `58b6424`, `eq`, `xor`, and `+` work cleanly as shown in `AluAdd8`.
+Keep these structural rules in mind as you author combinational cells:
+
+- **Valid module filenames**: Every `.syl` file stem implicitly defines a Syl module identifier and must match `[A-Za-z_][A-Za-z0-9_]*` (such as `alu_add.syl`). Filenames containing hyphens (`alu-add.syl`) or leading digits (`1_alu.syl`) are rejected immediately with `E_INVALID_MODULE_PATH`.
+- **Colon-separated port syntax**: Always write `name: in Type` (for example, `a: in UInt<8>`). Placing the direction keyword before the identifier (`in a: UInt<8>`) is a Verilog habit that Syl's parser rejects.
+- **Reserved hardware keywords**: Identifiers such as `in`, `out`, `reg`, `signal`, `cell`, and `bundle` are language keywords. Name output ports descriptively—`sum`, `rsp`, `result`, or `dout`—rather than `out`.
+- **Exhaustive `select priority` blocks**: Even when switching on a 1-bit `Bit` signal like `use_xor`, always terminate `select priority` with a `default => ...` arm so the compiler can verify total combinational drive without relying on two-state boolean assumptions.
 
 ## Review Questions
 
-**Question 1.** In `AluAdd8`, when `a` is `255`, `b` is `1`, and `use_xor` is `0`, what are `sum`, `is_zero`, and the 9-bit packed value `rsp[8:0]`?
+**Question 1.** When `AluAdd8` receives `a = 255`, `b = 1`, and `use_xor = 0`, what values appear on `sum`, `is_zero`, and the 9-bit SystemVerilog port `rsp[8:0]`?
 
-**Answer.** The 8-bit sum wraps modulo 256 to `0` (`0x00`), so `val eq 0` evaluates to `1` (`is_zero = 1`). The packed output `rsp[8:0]` is `9'b00000000_1` (`0x001`).
+**Answer.** Modular `UInt<8>` addition wraps `(255 + 1) mod 256` to `0` (`0x00`). Because `val` equals `0`, `val eq 0` evaluates to `1` (`is_zero = 1`), yielding a packed output `rsp[8:0]` of `9'b00000000_1` (`0x001`).
 
-**Question 2.** Looking at `assign rsp = {val, (val == 0)};` in the emitted SystemVerilog, which slice of `rsp` contains `sum` and which bit contains `is_zero`?
+**Question 2.** If a SystemVerilog testbench instantiates `AluAdd8`, how must it slice `rsp` to recover `sum` and `is_zero` independently?
 
-**Answer.** `rsp[8:1]` contains the 8-bit `sum` (`val`), and `rsp[0]` contains the 1-bit `is_zero` flag.
+**Answer.** Because `AddResult` declares `sum: UInt<8>` before `is_zero: Bit`, `assign rsp = {val, (val == 0)};` places `sum` in `rsp[8:1]` and `is_zero` in `rsp[0]`.
 
-**Question 3.** Why does `AluAdd8` include a `default` branch inside `select priority` even though `use_xor` is a single `Bit`?
+**Question 3.** Why does `sum := a` followed by `sum := b` trigger `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` instead of letting `b` overwrite `a`?
 
-**Answer.** Including `default` guarantees total coverage across every input condition so the combinational wire `val` is always driven with a defined value.
-
-**Question 4.** Which static rule rejects `BadDriver`, and how do you make a single output legally choose between two inputs?
-
-**Answer.** Single-driver checking rejects multiple `:=` assignments to `sum` with `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`. Adding a `Bit` select input and driving `sum` once from a `select priority` expression restores legality and returns `sylc check` to exit status `0`.
+**Answer.** In Syl, `:=` describes a permanent physical wire connection rather than sequential variable mutation. Driving one net from two gate outputs simultaneously creates electrical contention, so `sylc` requires multiplexers to be written explicitly via `select priority`.
 
 ## Next Step
 
-Combinational logic is only half of digital design. In [Lesson 2: Sequential Counter & Simulation](/docs/tutorials/sequential-counter-sim), you will introduce `Clock<D>`, `Reset<D>`, and `reg` state elements to build `Counter8`, and verify it with a C++17 Verilator testbench.
+Combinational datapaths transform values instantaneously, whereas real processors, counters, and protocol engines must remember state across time. Continue to [Lesson 2: Sequential Counter & Simulation](/docs/tutorials/sequential-counter-sim) to introduce domain-typed clocks (`Clock<D>`), resets (`Reset<D>`), and synchronous registers (`reg`), and verify cycle-accurate behavior with a C++17 Verilator testbench.

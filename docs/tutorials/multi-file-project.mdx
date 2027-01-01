@@ -1,25 +1,29 @@
 ---
 title: "Lesson 3: Multi-File Project"
-description: Organize a multi-file Syl project with syl.toml, module paths, use imports, embedded std.pulse/std.skid reuse with SkidBuffer<UInt<8>, D>, and multi-file SystemVerilog emission.
+description: Structure a multi-file Syl workspace with syl.toml, compose local modules with generic std.pulse and std.skid components, and emit dependency-ordered SystemVerilog filelists.
 ---
 
 # Lesson 3: Multi-File Project
 
-Real hardware designs rarely live in a single `.syl` file. As your codebase grows, you need a project manifest, clean module boundaries, and a way to reuse standard library components without copy-pasting code. In this lesson, you will structure a multi-file Syl project using `syl.toml`, import both local modules and embedded `std.*` library cells (`std.pulse` and `std.skid`), and emit a multi-file SystemVerilog build tree with `--out-dir`, `--filelist`, and `--source-comments`.
+Single-file `.syl` prototypes are ideal for exploring an ALU or a counter, yet real silicon subsystems quickly outgrow a single source file. Once a design spans ingress conditioning, elastic buffering, datapath stages, and control state machines, flat Verilog builds traditionally devolve into fragile `include` chains, global macro collisions, and hand-maintained `.f` filelists where swapping two lines breaks elaboration order.
 
-## Learning Objectives
+Syl brings deterministic workspace management to hardware engineering. A declarative `syl.toml` manifest anchors the project root, maps filesystem paths cleanly onto lexical module namespaces (`use`), and gives every file direct access to `sylc`'s embedded generic standard library (`std.*`). Better still, when you lower the checked workspace to RTL, the compiler topologically sorts the module dependency graph automatically—emitting one SystemVerilog file per hardware module alongside a ready-to-consume `.f` filelist and source-line traceability comments.
 
-By the end of this lesson, you will be able to apply these multi-file project workflows.
+In this lesson, you will build a complete multi-file workspace named `pulse_skid` that combines a local edge-detecting frontend (`src/frontend.syl`) with a generic two-slot elastic stream buffer (`std.skid.SkidBuffer<UInt<8>, D>`) inside a top-level design (`src/main.syl`), inspect structured JSON compiler diagnostics, and generate a multi-file SystemVerilog build tree.
 
-- Configure a Syl project with a genuine `syl.toml` manifest.
-- Organize source files under `src/` and import cells across files using `use`.
-- Reuse `std.pulse.RisingEdgeDetector`, `std.stream.Stream`, and the generic `std.skid.SkidBuffer<UInt<8>, D>` from `sylc`'s embedded standard library.
-- Check the project with `sylc check` (and inspect structured JSON diagnostics), then emit one SystemVerilog file per module using `--out-dir`, `--filelist`, and `--source-comments`.
+## What You Will Build and Learn
+
+Working through this lesson equips you with Syl's project-scale engineering workflow:
+
+- Anchor a Syl workspace with a `syl.toml` manifest and understand how filesystem paths under the project root map to `use` module paths.
+- Encapsulate reusable domain-typed subcircuits in `src/` and instantiate child cells structurally with `place`.
+- Reuse embedded standard-library components—`std.pulse.RisingEdgeDetector`, `std.stream.Stream`, and the type-generic `std.skid.SkidBuffer<UInt<8>, D>`—with zero external dependency setup.
+- Validate the entire workspace via `sylc check`, consume machine-readable JSON diagnostics for CI/tooling integration, and emit dependency-ordered `.sv` trees with `--out-dir`, `--filelist`, and `--source-comments`.
 
 ## Prerequisites
 
-- Completed [Lesson 2](/docs/tutorials/sequential-counter-sim).
-- A fresh project directory created with the command below.
+- Completed [Lesson 2](/docs/tutorials/sequential-counter-sim) with `sylc` installed from commit `58b6424`.
+- Create and enter a fresh workspace directory with a `src/` subfolder:
 
 ```bash
 mkdir -p ~/syl-tut3/src && cd ~/syl-tut3
@@ -27,9 +31,9 @@ mkdir -p ~/syl-tut3/src && cd ~/syl-tut3
 
 ---
 
-## Step 1: Create the Project Manifest (`syl.toml`)
+## Step 1: Anchor the Workspace with `syl.toml`
 
-In the root of your project (`~/syl-tut3/syl.toml`), create a `syl.toml` file with these fields.
+Every multi-file Syl project begins with a `syl.toml` manifest at its root directory. Create `~/syl-tut3/syl.toml` with the `[project]` table below:
 
 ```toml
 [project]
@@ -38,15 +42,20 @@ version = "0.1.0"
 edition = "2026"
 ```
 
-When you run `sylc check` or `sylc emit` from inside the project, `sylc` discovers `syl.toml` upward from the current directory (or from any positional input path). Because `[paths]` is omitted here, `workspace_roots` defaults to the manifest's directory (`.`), so file paths relative to the project root map directly to module paths—meaning `src/frontend.syl` becomes `src.frontend`.
+When you invoke `sylc check` or `sylc emit` without specifying an explicit `--manifest` flag, `sylc` walks upward from your current directory (or from any target path you pass) until it locates `syl.toml`.
 
-The default lookup rules handle `std.*` imports without any extra options in this project.
+Two workspace conventions follow immediately from this minimal manifest:
+
+1. **Filesystem-to-module path mapping**: Because no custom `[paths]` table overrides `workspace_roots`, the workspace root defaults to the directory containing `syl.toml` (`.`). Every `.syl` file path relative to `~/syl-tut3` translates directly into a dot-separated module path—so `src/frontend.syl` becomes module `src.frontend`, and `src/main.syl` becomes module `src.main`.
+2. **Zero-configuration standard library**: `sylc` resolves any `use std.<package>.<Item>` import automatically against its built-in standard library unless you override the lookup root or disable it explicitly.
 
 ---
 
-## Step 2: Create a Local Module (`src/frontend.syl`)
+## Step 2: Encapsulate a Local Submodule (`src/frontend.syl`)
 
-Create `src/frontend.syl` containing a `ButtonPulse` cell that wraps `std.pulse.RisingEdgeDetector` to turn a level-based button input into a single-cycle pulse.
+Hardware frontends frequently convert a clean, sustained level transition—such as a debounced control line asserting high—into a single-cycle trigger pulse that increments a counter or kicks off a state machine. Rather than rewriting shift-register edge detectors by hand in every project, let us wrap `std.pulse.RisingEdgeDetector` inside a domain-parameterized local module.
+
+Create `src/frontend.syl`:
 
 ```syl
 use std.pulse.RisingEdgeDetector
@@ -65,17 +74,19 @@ cell ButtonPulse<D: Domain>(
 }
 ```
 
-### Why This Works
+### Architectural Notes on `ButtonPulse`
 
-- **`use std.pulse.RisingEdgeDetector`** imports `RisingEdgeDetector` from the embedded Syl standard library (`std.pulse`).
-- **`place RisingEdgeDetector<D>(...)`** instantiates the sub-cell and connects its `rising` output port directly to `ButtonPulse`'s `trig` output. Passing `D` through binds both cells statically to the same clock domain.
-- **Input conditioning assumption** — `ButtonPulse` treats `raw_btn` as a signal already sampled in clock domain `D` and debounced elsewhere upstream. Feeding an unsynchronized physical switch directly into `RisingEdgeDetector` would expose the internal state to metastability and mechanical contact bounce.
+- **Explicit lexical imports (`use std.pulse.RisingEdgeDetector`)**: Syl has no global namespace pollution. Importing `RisingEdgeDetector` brings only that declaration into `src/frontend.syl`, keeping `src/main.syl` completely decoupled from `std.pulse` internals.
+- **Structural child instantiation (`place`)**: Writing `place RisingEdgeDetector<D>(...)` stamps a physical instance of `RisingEdgeDetector` inside `ButtonPulse` and wires its named ports (`clk`, `rst`, `level`, `rising`) directly to `ButtonPulse`'s boundary pins. Forwarding the domain type parameter `<D>` proves at compile time that parent and child share the exact same clock and reset tree.
+- **Synchronous input contract**: `RisingEdgeDetector` delays `level` by one flip-flop in domain `D` and asserts `rising` for one cycle when `level and not prev_level` holds. Consequently, `raw_btn` at the boundary of `ButtonPulse` must already be synchronized into clock domain `D` and debounced upstream; synchronizing truly asynchronous external pins across clock domains is the subject of [Lesson 5](/docs/tutorials/cdc-and-fifo).
 
 ---
 
-## Step 3: Compose the Top-Level Cell (`src/main.syl`)
+## Step 3: Compose the Top-Level System (`src/main.syl`)
 
-Now create `src/main.syl` to combine `ButtonPulse` with `std.skid.SkidBuffer<UInt<8>, D>`—a generic two-slot elastic buffer that registers both forward outputs (`valid`, `payload`) and backward backpressure (`ready`) on a `Stream<UInt<8>>` interface.
+Next, build the top-level module `PulseSkidTop` in `src/main.syl`. Alongside `ButtonPulse`, `PulseSkidTop` instantiates `std.skid.SkidBuffer<UInt<8>, D>`: a two-slot elastic pipeline buffer that registers *both* the forward datapath (`valid` and `payload`) and the backward backpressure signal (`ready`) on a `Stream<UInt<8>>` handshake link, breaking long combinational timing paths across chip hierarchies.
+
+Create `src/main.syl`:
 
 ```syl
 use std.stream.Stream
@@ -107,53 +118,64 @@ cell PulseSkidTop<D: Domain>(
 }
 ```
 
-### Key Details
+### How `place` Expression Forms Work Together
 
-- **`use src.frontend.ButtonPulse`** imports `ButtonPulse` from `src/frontend.syl` using its project-relative module path.
-- **`SkidBuffer<UInt<8>, D>`** accepts any hardware type `T` (such as `UInt<8>`, an enum, or a `bundle`) as its first parameter. Syl derives the packed width from `UInt<8>` automatically at instantiation.
-- **`let skid_out = place SkidBuffer<UInt<8>, D>(...)`** binds the bidirectional interface view (`Stream<UInt<8>>.source`) returned by `SkidBuffer` with `let` so you can wire the forward (`valid`, `payload`) and backward (`ready`) channels explicitly. (We will explore `bundle`, `interface`, and `view` in depth in [Lesson 4](/docs/tutorials/interfaces-and-pipelines).)
+Compare the two `place` instantiations in `PulseSkidTop`—each tailored to the kind of port returned by the child cell:
+
+1. **Expression-form `place` on a unidirectional output (`signal trig: Bit := place ButtonPulse<D>(...)`)**: Because `ButtonPulse` declares a single named return port (`-> trig: Bit`), `place ButtonPulse<D>(...)` can omit `trig:` inside the argument list and return that wire directly as an expression to initialize `signal trig`. Both explicit port binding (as used in `src/frontend.syl`) and return-value capture synthesize to identical netlists.
+2. **Type-generic hardware instantiation (`SkidBuffer<UInt<8>, D>`)**: Notice that `SkidBuffer`'s first generic argument is a *type* (`UInt<8>`), not an integer bit-width like `8`. During elaboration, `sylc` monomorphizes `SkidBuffer` for `UInt<8>` and computes its packed payload width automatically—meaning the exact same `SkidBuffer` works seamlessly for `UInt<32>`, enums, or multi-field `bundle` packets.
+3. **Bidirectional interface binding (`let skid_out = place SkidBuffer<UInt<8>, D>(...)`)**: Unlike a unidirectional `Bit` wire, `SkidBuffer` returns a bidirectional protocol endpoint (`Stream<UInt<8>>.source`) where `valid` and `payload` flow *out* of the buffer while `ready` flows *into* the buffer. Binding that endpoint with `let skid_out` preserves its directional view so `PulseSkidTop` can read `skid_out.valid` / `skid_out.payload` onto `down` and drive `down.ready` backward into `skid_out.ready`. ([Lesson 4](/docs/tutorials/interfaces-and-pipelines) unpacks `interface` and `view` mechanics in full detail.)
 
 ---
 
-## Step 4: Check the Whole Project
+## Step 4: Check the Workspace and Inspect JSON Diagnostics
 
-Run `sylc check` from the project root (without positional inputs, `sylc` checks the manifest's workspace roots automatically).
+From `~/syl-tut3`, invoke `sylc check` with no file arguments. The compiler discovers `syl.toml`, scans the workspace root, resolves both `src.frontend` and the three `std.*` packages, and typechecks every cell across module boundaries:
 
 ```bash
 sylc check
 ```
 
-A clean check exits with status `0` and prints nothing to stderr. To inspect machine-readable diagnostics on stderr, run the command below.
+A clean build exits with code `0` and zero terminal noise. When integrating `sylc` into editors, CI pipelines, or automated build scripts, pass `--diagnostics-format json` so structured compiler diagnostics stream to `stderr` in a stable schema:
 
 ```bash
 sylc --diagnostics-format json check
 ```
 
-Expected stderr output is an empty diagnostics array.
+On a passing project, `stderr` emits a single JSON document with `schema_version: 1` and an empty `diagnostics` array:
 
 ```json
 {"schema_version":1,"diagnostics":[]}
 ```
 
-With no explicit roots and implicit lookup enabled, `sylc` first checks `SYL_STD_ROOT`. It then looks for `share/syl/std` or `examples/std` under ancestors of workspace roots and the compiler executable. The embedded copy is the fallback. Set `--std-root /path/to/std` or `[paths] std_roots` to choose another directory. Pass `--no-std` to disable implicit lookup.
+### How `sylc` Locates `std.*` Packages
+
+Under normal operation, standard-library resolution requires zero flags, following a deterministic precedence chain:
+
+1. An explicit CLI `--std-root /path/to/std` flag or a `std_roots` entry under `[paths]` in `syl.toml`, when provided.
+2. The `SYL_STD_ROOT` environment variable, when set.
+3. Ancestor directories of the workspace root or compiler binary containing `share/syl/std` or `examples/std` (useful when hacking on the standard library inside a `syl` checkout).
+4. The immutable standard-library archive embedded directly inside the `sylc` binary. Passing `--no-std` disables implicit standard-library lookup entirely.
 
 ---
 
-## Step 5: Multi-File SystemVerilog Emission
+## Step 5: Emit a Multi-File SystemVerilog Build Tree
 
-For synthesis tools (Yosys, Vivado) and simulators (Verilator), emitting one `.sv` file per module alongside a `.f` filelist is standard practice. Run the emission command from the project root.
+EDA synthesis engines (Yosys, Vivado, Design Compiler) and RTL simulators (Verilator, VCS, Questa) work best when a multi-module design is emitted as one `.sv` file per module accompanied by a dependency-ordered `.f` filelist and source-location comments linking generated RTL lines back to `.syl` files.
+
+Run `sylc emit` from `~/syl-tut3` with `--out-dir`, `--filelist`, and `--source-comments`:
 
 ```bash
 sylc emit --out-dir sv_out --filelist sv_out/files.f --source-comments .
 ```
 
-Inspect `sv_out/files.f`.
+Inspect the generated filelist:
 
 ```bash
 cat sv_out/files.f
 ```
 
-Expected output lists each emitted module in dependency order.
+`sv_out/files.f` lists every emitted SystemVerilog module in bottom-up topological dependency order—leaf cells first, callers after their callees, and `PulseSkidTop.sv` at the very bottom:
 
 ```text
 RisingEdgeDetector.sv
@@ -167,69 +189,72 @@ SkidBuffer.sv
 PulseSkidTop.sv
 ```
 
-The file list puts dependencies before the cells that instantiate them. In `PulseSkidTop.sv`, look for comments like `// source: file:///…/src/main.syl:5`. The path depends on your working directory. To produce a single SystemVerilog file, run `sylc emit --manifest syl.toml --out design.sv`.
+Open `sv_out/PulseSkidTop.sv` in your editor and you will also see traceability annotations such as `// source: file:///.../src/main.syl:5` preceding module declarations and logic blocks, letting synthesis timing reports and netlist viewers point straight back to the originating Syl line. Whenever a downstream flow prefers a single concatenated RTL file instead of a split directory, run `sylc emit --manifest syl.toml --out design.sv`.
 
 ---
 
-## Project Imports and Instance Hierarchy
+## Lexical Module Paths vs. Physical Netlist Hierarchy
 
-In `pulse_skid`, module import paths (`use`) and hardware instance hierarchy (`place`) serve two distinct roles. An import path locates a declaration inside the workspace or the embedded `std` library, whereas `place` constructs parent-child containment in the synthesized netlist.
+Newcomers to modular HDLs sometimes conflate *where a declaration is imported from* (`use`) with *where an instance lives on silicon* (`place`). In Syl, lexical namespaces and physical netlist hierarchy are orthogonal concepts:
 
-| Cell | Source or import path | Hardware parent | Nested `place` children | Emitted file |
+| Hardware `cell` | Lexical Definition / Import Path | Physical Parent in Netlist | Child Instances (`place`) | Emitted RTL File |
 | --- | --- | --- | --- | --- |
-| `PulseSkidTop` | `src/main.syl` (`src.main`) | Top level | `ButtonPulse`, `SkidBuffer` | `PulseSkidTop.sv` |
+| `PulseSkidTop` | `src/main.syl` (`src.main`) | Top-level design root | `ButtonPulse`, `SkidBuffer` | `PulseSkidTop.sv` |
 | `ButtonPulse` | `src.frontend.ButtonPulse` | `PulseSkidTop` | `RisingEdgeDetector` | `ButtonPulse.sv` |
-| `RisingEdgeDetector` | `std.pulse.RisingEdgeDetector` | `ButtonPulse` | None | `RisingEdgeDetector.sv` |
-| `SkidBuffer<UInt<8>, D>` | `std.skid.SkidBuffer` | `PulseSkidTop` | None | `SkidBuffer.sv` |
+| `RisingEdgeDetector` | `std.pulse.RisingEdgeDetector` | `ButtonPulse` | None (leaf flip-flop cell) | `RisingEdgeDetector.sv` |
+| `SkidBuffer<UInt<8>, D>` | `std.skid.SkidBuffer` | `PulseSkidTop` | None (leaf two-slot buffer) | `SkidBuffer.sv` |
 
-Notice two consequences of this separation. First, `src/main.syl` never imports `std.pulse.RisingEdgeDetector` even though `RisingEdgeDetector` sits two levels down inside `PulseSkidTop`, because `ButtonPulse` encapsulates that dependency in `src/frontend.syl`. Second, `sv_out/files.f` also emits sibling cells from the loaded `std.pulse` and `std.stream` modules (`FallingEdgeDetector.sv`, `EdgeDetector.sv`, `PulseStretcher.sv`, `stream_connect.sv`, and `FallThroughBuffer.sv`) even though `PulseSkidTop` instantiates only `ButtonPulse` and `SkidBuffer`.
+Two practical insights emerge from this table:
 
-Keep in mind that `raw_btn` enters `PulseSkidTop` and `ButtonPulse` as a plain `Bit` within domain `D`. This design explicitly assumes `raw_btn` has already been sampled into clock domain `D` and debounced upstream before reaching `PulseSkidTop`. Clock-domain synchronization for asynchronous external inputs is covered in [Lesson 5](/docs/tutorials/cdc-and-fifo).
-
----
-
-## Command Directory, Filelist Resolution, and Stale Outputs
-
-Where you invoke `sylc` affects how relative arguments expand. Although `sylc check` discovers `syl.toml` upward from `~/syl-tut3/src`, the `emit` command resolves `.`, `--out-dir sv_out`, and `--filelist sv_out/files.f` relative to your current shell working directory. Running `sylc emit --out-dir sv_out --filelist sv_out/files.f --source-comments .` from `~/syl-tut3` scans the whole manifest root and places outputs cleanly in `~/syl-tut3/sv_out`.
-
-Pay close attention to the paths written inside `sv_out/files.f`. Each entry is a bare filename such as `RisingEdgeDetector.sv` or `PulseSkidTop.sv` with no `sv_out/` prefix. Downstream simulators and synthesis scripts resolve bare paths differently depending on the flag you pass. A tool invoked inside `~/syl-tut3/sv_out` with `-f files.f` locates every file directly, while a tool invoked from `~/syl-tut3` needs either a filelist-relative flag (such as `-F sv_out/files.f` in tools that support it) or an explicit search path pointing to `sv_out`.
-
-When you rename or delete a cell in `src/` and re-run `sylc emit --out-dir sv_out --filelist sv_out/files.f --source-comments .`, `sylc` overwrites active modules and regenerates `sv_out/files.f`, while older `.sv` files from deleted or renamed cells remain on disk. Feeding a shell wildcard such as `sv_out/*.sv` to a simulator would pull those stale modules back into the build and cause duplicate or outdated definitions. Delete `sv_out` before re-running `sylc emit` whenever you rename cells, delete source files, or change `[paths]` in `syl.toml`.
+- **Information hiding across hierarchy levels**: `PulseSkidTop` physically contains `RisingEdgeDetector` two levels deep (`PulseSkidTop -> ButtonPulse -> RisingEdgeDetector`), yet `src/main.syl` never imports `std.pulse`. You could swap `ButtonPulse`'s internal implementation tomorrow without touching a single line of `src/main.syl`.
+- **Whole-module unit emission**: Notice that `sv_out/files.f` includes sibling cells defined inside the loaded `std.pulse` and `std.stream` files—such as `FallingEdgeDetector.sv`, `EdgeDetector.sv`, `PulseStretcher.sv`, `stream_connect.sv`, and `FallThroughBuffer.sv`. Because `sylc` compiles loaded modules as complete compilation units during directory emission, every concrete cell in those loaded modules is emitted in topological order, while synthesis tools elaborated with `-top PulseSkidTop` automatically prune unreferenced sibling modules.
 
 ---
 
-## Verification Probes and Review Questions
+## Working Directory Discipline, Filelists, and Build Hygiene
 
-Run these baseline checks and optional probes from `~/syl-tut3` (commit `58b6424`) to confirm how `sylc` resolves manifests, imports, and outputs.
+Managing generated RTL trees cleanly in larger engineering repos comes down to three operational habits:
 
-| Probe command or edit | Expected result | What it verifies |
+1. **Run `sylc emit` from the project root**: While `sylc check` searches upward for `syl.toml` even if you run it inside `~/syl-tut3/src`, CLI path arguments such as `.`, `--out-dir sv_out`, and `--filelist sv_out/files.f` resolve relative to your shell's current working directory. Invoking `sylc emit` consistently from `~/syl-tut3` keeps `sv_out/` anchored at the workspace root.
+2. **Understand bare filenames in `files.f`**: Each line in `sv_out/files.f` is written as a bare filename (`ButtonPulse.sv`, not `sv_out/ButtonPulse.sv`). Different EDA tools interpret `.f` paths differently: `-f` typically resolves entries relative to the *invoking shell's working directory*, whereas `-F` (supported by Verilator and commercial simulators) resolves entries relative to *the directory containing `files.f`*. Either pass `-F sv_out/files.f` from `~/syl-tut3`, or `cd sv_out` before passing `-f files.f`.
+3. **Never glob `sv_out/*.sv` blindly after refactoring**: Re-running `sylc emit --out-dir sv_out --filelist sv_out/files.f ...` overwrites active `.sv` files and rewrites `sv_out/files.f` from scratch, leaving orphaned `.sv` files on disk if you deleted or renamed a cell earlier. Consuming `sv_out/files.f` ignores orphans safely, whereas a shell glob `sv_out/*.sv` sweeps stale modules back into compilation. Wipe `rm -rf sv_out` before emitting whenever you rename or remove cells.
+
+---
+
+## Hands-On Workspace Probes & Review Questions
+
+Run these five quick experiments from `~/syl-tut3` (commit `58b6424`) to see how `sylc` enforces manifest discovery, library isolation, and module paths:
+
+| Workspace Command or Temporary Edit | Observed Compiler Output | Architectural Principle Verified |
 | --- | --- | --- |
-| `sylc check` | Exit code `0`, empty stdout and stderr | Whole project passes static checks |
-| `sylc --diagnostics-format json check` | Exit code `0`, `{"schema_version":1,"diagnostics":[]}` on stderr | Structured diagnostic schema with zero errors |
-| `sylc emit --manifest syl.toml --out design.sv` | Exit code `0`, single combined `design.sv` in `~/syl-tut3` | Single-file emission alongside manifest lookup |
-| `sylc --no-std check` | Non-zero exit with unresolved `std.*` imports | `std.pulse`, `std.stream`, and `std.skid` come from embedded std |
-| Temporarily change `src.frontend.ButtonPulse` to `frontend.ButtonPulse` and run `sylc check` | Non-zero exit with `E_IMPORT_RESOLVE` | Default `workspace_roots` is `.`, requiring the `src.` prefix |
+| `sylc check` | Exit status `0`, silent stdout/stderr | Upward `syl.toml` discovery and full workspace typecheck |
+| `sylc --diagnostics-format json check` | Exit status `0`, `{"schema_version":1,"diagnostics":[]}` | Machine-readable diagnostic output contract |
+| `sylc emit --manifest syl.toml --out design.sv` | Exit status `0`, unified `design.sv` written | Single-file concatenated RTL emission mode |
+| `sylc --no-std check` | Exit status `1`, three `E_IMPORT_RESOLVE` errors | Confirms `std.pulse`, `std.stream`, and `std.skid` resolve from embedded `std` |
+| Edit `src/main.syl` to `use frontend.ButtonPulse` and run `sylc check` | Exit status `1` with `E_IMPORT_RESOLVE` on `frontend.ButtonPulse` | Default `workspace_roots = ["."]` requires the `src.` directory prefix |
 
-Restore `use src.frontend.ButtonPulse` after the last probe and re-run `sylc check` to confirm exit code `0`.
+Be sure to restore `use src.frontend.ButtonPulse` in `src/main.syl` after the final probe and confirm `sylc check` returns `0`!
 
-**Question 1.** Why does `PulseSkidTop.sv` appear on the final line of `sv_out/files.f`?
-**Answer.** `PulseSkidTop` instantiates `ButtonPulse` (which instantiates `RisingEdgeDetector`) and `SkidBuffer`. Because `sylc` orders dependencies ahead of their callers, `RisingEdgeDetector.sv`, `ButtonPulse.sv`, and `SkidBuffer.sv` all precede `PulseSkidTop.sv`.
+**Question 1.** Why does `RisingEdgeDetector.sv` precede `ButtonPulse.sv`, and why does `PulseSkidTop.sv` appear last in `sv_out/files.f`?
 
-**Question 2.** If a simulator runs from `~/syl-tut3` with a flag that interprets filelist lines relative to the current working directory, why does reading `sv_out/files.f` fail?
-**Answer.** Every line in `sv_out/files.f` is a bare filename such as `ButtonPulse.sv` without the `sv_out/` prefix, so the simulator looks for `~/syl-tut3/ButtonPulse.sv` unless you change into `sv_out` or supply a filelist-relative flag.
+**Answer.** Many Verilog compilers and lint flows require child module definitions (or interfaces) to be compiled before parent modules that instantiate them. `sylc` performs a post-order traversal of the instantiation dependency graph, placing leaf dependencies (`RisingEdgeDetector`, `SkidBuffer`) ahead of intermediate wrappers (`ButtonPulse`) and the top-level root (`PulseSkidTop`) last.
 
-**Question 3.** Why is `raw_btn` assumed to be already sampled in domain `D` and debounced before entering `ButtonPulse`?
-**Answer.** `RisingEdgeDetector` compares the current and previous cycle values of `level` on `clk`. An unsynchronized or bouncing switch can cause metastability or multiple false rising edges across consecutive clock cycles.
+**Question 2.** Why must `let skid_out = place SkidBuffer<UInt<8>, D>(...)` use `let` rather than `signal skid_out: ...`?
+
+**Answer.** A `signal` represents a unidirectional combinational hardware net whose bits all flow in one direction. `SkidBuffer` returns a `Stream<UInt<8>>.source` interface view carrying both forward outputs (`valid`, `payload`) and a backward input (`ready`), which `let` binds as a structured protocol endpoint without flattening away field directions.
+
+**Question 3.** What physical malfunction occurs if an external mechanical push-button pin is wired straight into `ButtonPulse.raw_btn` without an upstream synchronizer and debouncer?
+
+**Answer.** Mechanical contact bounce toggles the pin dozens of times over several milliseconds while asynchronous edge arrivals violate flip-flop setup/hold windows in `RisingEdgeDetector`, causing metastable state corruption and bursts of spurious single-cycle pulses on `btn_pulse`.
 
 ---
 
-## Common Pitfalls
+## Engineering Pitfalls & Quick Reference
 
-- **Writing `[package]` in `syl.toml`** — `sylc` expects `[project]` (and optional `[paths]`). Unknown tables or keys fail manifest loading with a structured project error (`E_MANIFEST_PARSE` / `E_MANIFEST_INVALID`).
-- **Passing an integer width to `SkidBuffer`** — `SkidBuffer<T, D: Domain>` takes a hardware type such as `UInt<8>` as its first parameter (avoid passing a bare integer like `8`). (When simulating a generic cell like `SkidBuffer` directly as `--top` with `sylc sim`, pass `--param T_WIDTH=8`.)
-- **Omitting `src.` in `use` paths** — With `[paths]` omitted, `workspace_roots` defaults to the manifest directory (`.`), so `src/frontend.syl` is addressed as `src.frontend`. Using `use frontend.ButtonPulse` triggers `E_IMPORT_RESOLVE` unless you explicitly configure `workspace_roots = ["src"]` under `[paths]`.
-- **Binding a bidirectional `Stream` view with `signal`** — Use `let skid_out = place ...` for interface views so you can drive `skid_out.ready` and read `skid_out.valid` / `skid_out.payload`.
+- **Use `[project]`, never `[package]`, in `syl.toml`**: Cargo veterans sometimes type `[package]` out of muscle memory. Syl manifests use `[project]` (plus optional `[paths]`); unknown TOML sections fail immediately with `E_MANIFEST_PARSE` or `E_MANIFEST_INVALID`.
+- **Pass hardware types, not integers, to `SkidBuffer<T, D>`**: Write `SkidBuffer<UInt<8>, D>`, never `SkidBuffer<8, D>`. (If you ever simulate the generic library cell `SkidBuffer` directly as `--top` in `sylc sim`, supply `--param T_WIDTH=8` at the CLI.)
+- **Include `src.` in workspace imports**: Under default `workspace_roots` (`.`), `src/frontend.syl` lives at `src.frontend.ButtonPulse`. Writing `frontend.ButtonPulse` triggers `E_IMPORT_RESOLVE` unless you explicitly set `workspace_roots = ["src"]` under `[paths]` in `syl.toml`.
 
 ## Next Step
 
-You have now used `Stream<T>.sink` and `Stream<T>.source` from `std.stream` alongside `std.skid.SkidBuffer`. In [Lesson 4: Interfaces & Pipelines](/docs/tutorials/interfaces-and-pipelines), you will define your own `bundle`, `interface`, and `view` types, and build a 2-stage backpressured pipeline with `std.skid` and `std.arbiter`.
+In `PulseSkidTop`, you wired `Stream<UInt<8>>.sink` and `Stream<UInt<8>>.source` endpoints into `SkidBuffer`. How are bidirectional interfaces defined in Syl, how do two-slot skid buffers absorb pipeline stalls cycle by cycle without combinational ready paths, and how does the compiler catch reversed handshake wires statically? Continue to [Lesson 4: Interfaces & Pipelines](/docs/tutorials/interfaces-and-pipelines) to build custom `interface`/`view` protocols and trace a backpressured multi-stage pipeline.

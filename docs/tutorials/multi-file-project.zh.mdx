@@ -1,25 +1,29 @@
 ---
 title: "第 3 课：多文件工程"
-description: 使用 syl.toml 组织多文件 Syl 工程，按路径导入本地模块与内置 std.pulse/std.skid（泛型 SkidBuffer<UInt<8>, D>），并发射带 filelist 与源码注释的多文件 SystemVerilog。
+description: 使用 syl.toml 清单管理多文件 Syl 工作区，组合本地模块与内置泛型标准库 std.pulse、std.skid，并发射按依赖拓扑排序的 SystemVerilog 构建树。
 ---
 
 # 第 3 课：多文件工程
 
-真实的硬件设计很少只放在一个 `.syl` 文件里。随着规模增长，你需要工程清单、清晰的模块边界，以及对标准库组件的直接复用。本课将带你用 `syl.toml` 组织多文件工程，导入本地模块与内置 `std.*` 标准库（`std.pulse` 与 `std.skid`），并使用 `--out-dir`、`--filelist` 和 `--source-comments` 发射多文件 SystemVerilog 构建树。
+单文件 `.syl` 适合快速验证算术单元或计数器，但真实芯片子系统很快就会跨越信号调理、弹性流控缓冲与控制状态机等多个模块。传统的扁平 Verilog 工程依赖易碎的 `` `include `` 链、全局模块命名空间与手工维护顺序的 `.f` 文件列表，一旦顺序颠倒便导致编译报错。
+
+Syl 提供确定性的工作区管理：根目录下的 `syl.toml` 清单锚定工程边界，将目录结构直接映射为词法模块命名空间（`use`），并让所有源码零配置访问内置泛型标准库（`std.*`）。在生成 RTL 时，编译器自动对实例化依赖图做拓扑排序，按模块输出独立的 `.sv` 文件、`.f` 文件清单与源码行号溯源注释。
+
+本课将搭建名为 `pulse_skid` 的多文件工程：在 `src/frontend.syl` 中封装上升沿脉冲前端，在 `src/main.syl` 中将其与标准库双槽弹性流缓冲器 `std.skid.SkidBuffer<UInt<8>, D>` 组装为顶层系统，体验结构化 JSON 诊断并生成多文件 SystemVerilog 构建树。
 
 ## 学习目标
 
-完成本课后，你将掌握以下多文件工程开发流程。
+完成本课后，你将掌握工程级 Syl 代码库的组织与交付流程：
 
-- 使用规范的 `syl.toml` 清单配置 Syl 工程。
-- 在 `src/` 下按文件划分模块，并使用 `use` 跨文件导入 `cell`。
-- 直接从 `sylc` 内置标准库复用 `std.pulse.RisingEdgeDetector`、`std.stream.Stream` 与泛型 `std.skid.SkidBuffer<UInt<8>, D>`。
-- 使用 `sylc check`（以及结构化 JSON 诊断）检查工程，并用 `--out-dir`、`--filelist` 与 `--source-comments` 按模块发射带依赖排序与源码追溯注释的 SystemVerilog。
+- 用 `syl.toml` 定义工程根目录，掌握相对文件路径到 `use` 模块路径的映射规则。
+- 在 `src/` 下封装时钟域参数化的本地模块，并通过 `place` 组装层次化网表实例。
+- 直接复用编译器内置的 `std.pulse.RisingEdgeDetector`、`std.stream.Stream` 与类型泛型 `std.skid.SkidBuffer<UInt<8>, D>`。
+- 用 `sylc check` 与 JSON 诊断校验整个工作区，并通过 `--out-dir`、`--filelist` 与 `--source-comments` 发射拓扑排序的多文件 SystemVerilog。
 
-## 前置条件
+## 环境准备
 
-- 已完成[第 2 课](/zh/docs/tutorials/sequential-counter-sim)。
-- 使用以下命令准备一个新的工程目录。
+- 已完成[第 2 课](/zh/docs/tutorials/sequential-counter-sim)，并基于提交 `58b6424` 安装 `sylc`。
+- 创建并进入带有 `src/` 子目录的新工程目录：
 
 ```bash
 mkdir -p ~/syl-tut3/src && cd ~/syl-tut3
@@ -27,9 +31,9 @@ mkdir -p ~/syl-tut3/src && cd ~/syl-tut3
 
 ---
 
-## 第 1 步：创建工程清单（`syl.toml`）
+## 第 1 步：创建工程清单 `syl.toml`
 
-在工程根目录（`~/syl-tut3/syl.toml`）创建 `syl.toml` 并填入以下配置。
+在工程根目录 `~/syl-tut3/syl.toml` 中写入 `[project]` 配置表：
 
 ```toml
 [project]
@@ -38,15 +42,16 @@ version = "0.1.0"
 edition = "2026"
 ```
 
-在工程目录内运行 `sylc check` 或 `sylc emit` 时，`sylc` 会从当前目录（或传入的输入路径）向上查找 `syl.toml`。由于此处省略了 `[paths]`，`workspace_roots` 默认指向清单所在目录（`.`），相对于工程根的文件路径会直接映射为模块路径——因此 `src/frontend.syl` 对应的模块路径就是 `src.frontend`。
+在工程内运行 `sylc check` 或 `sylc emit` 时，`sylc` 会从当前目录（或目标输入路径）逐级向上查找 `syl.toml`。这份精简清单确立了两条默认规则：
 
-在本工程中，可直接导入 `std.*`，使用默认的标准库查找规则。
+1. **目录路径直接映射模块路径**：省略 `[paths]` 表时，`workspace_roots` 默认取 `syl.toml` 所在目录（`.`），因此 `src/frontend.syl` 映射为模块 `src.frontend`，`src/main.syl` 映射为 `src.main`。
+2. **零配置标准库解析**：所有 `use std.<包名>.<符号>` 自动解析到 `sylc` 内置的标准库，无需外部路径配置。
 
 ---
 
-## 第 2 步：创建本地模块（`src/frontend.syl`）
+## 第 2 步：封装本地前端模块（`src/frontend.syl`）
 
-创建 `src/frontend.syl`，封装 `std.pulse.RisingEdgeDetector`，将电平按键信号转换为单周期脉冲。
+控制通路前端常需要将已同步的电平拉高事件转换为单周期触发脉冲。新建 `src/frontend.syl`，封装 `std.pulse.RisingEdgeDetector`：
 
 ```syl
 use std.pulse.RisingEdgeDetector
@@ -65,17 +70,19 @@ cell ButtonPulse<D: Domain>(
 }
 ```
 
-### 硬件语义解析
+### `ButtonPulse` 架构与接口契约
 
-- **`use std.pulse.RisingEdgeDetector`** 从内置 Syl 标准库（`std.pulse`）导入上升沿检测器。
-- **`place RisingEdgeDetector<D>(...)`** 实例化子模块，并将其 `rising` 输出直接连到 `ButtonPulse` 的 `trig` 输出。由于透传了类型参数 `D`，两个模块在编译期被静态绑定到同一个时钟域。
-- **输入预处理假设**——`ButtonPulse` 明确假设 `raw_btn` 在进入本模块前已经采样到时钟域 `D` 中，并在外部完成了去抖处理。如果直接将未经同步的物理按键引脚接入 `RisingEdgeDetector`，会引发亚稳态与机械触点抖动造成的多次误触发脉冲。
+- **词法隔离导入（`use std.pulse.RisingEdgeDetector`）**：Syl 无全局命名空间污染，仅在 `src/frontend.syl` 内部引入边沿检测器，使顶层模块与 `std.pulse` 解耦。
+- **结构化实例化（`place`）**：`place RisingEdgeDetector<D>(...)` 在网表中例化子单元并连接命名端口；透传类型参数 `<D>` 在编译期静态证明父子模块共享同一时钟树与复位域。
+- **同步输入前提**：`RisingEdgeDetector` 在时钟域 `D` 下将 `level` 打一拍寄存并比较相邻周期电平。因此 `ButtonPulse` 明确假定输入 `raw_btn` 在上游**已同步至时钟域 `D` 并完成去抖**；若直接接入未经同步的异步机械按键，触点抖动与建立/保持违例会导致亚稳态和连续伪脉冲（异步引脚同步将在[第 5 课](/zh/docs/tutorials/cdc-and-fifo)解决）。
 
 ---
 
 ## 第 3 步：组装顶层模块（`src/main.syl`）
 
-创建 `src/main.syl`，将 `ButtonPulse` 与 `std.skid.SkidBuffer<UInt<8>, D>`（一个两槽泛型弹性缓冲器，可同时寄存 `Stream<UInt<8>>` 接口的前向输出 `valid`/`payload` 与反向反压 `ready`）组合在一起。
+接下来在 `src/main.syl` 中构建顶层 `PulseSkidTop`，将 `ButtonPulse` 与双槽弹性缓冲器 `std.skid.SkidBuffer<UInt<8>, D>` 结合——后者同时用触发器寄存 `Stream<UInt<8>>` 的前向通路（`valid`、`payload`）与反向背压（`ready`），彻底切断跨模块组合路径。
+
+创建 `src/main.syl`：
 
 ```syl
 use std.stream.Stream
@@ -107,53 +114,53 @@ cell PulseSkidTop<D: Domain>(
 }
 ```
 
-### 关键细节
+### 两种 `place` 绑定形态与类型泛型
 
-- **`use src.frontend.ButtonPulse`** 通过工程相对路径导入 `src/frontend.syl` 中的 `ButtonPulse`。
-- **`SkidBuffer<UInt<8>, D>`** 以任意硬件类型 `T`（例如 `UInt<8>`、枚举或 `bundle`）作为首个参数。Syl 会在实例化时自动由 `UInt<8>` 推导其打包位宽。
-- **`let skid_out = place SkidBuffer<UInt<8>, D>(...)`** 使用 `let` 绑定 `SkidBuffer` 返回的双向接口视图（`Stream<UInt<8>>.source`），从而显式连接前向通道（`valid`、`payload`）与反向背压通道（`ready`）。（我们将在[第 4 课](/zh/docs/tutorials/interfaces-and-pipelines)深入讲解 `bundle`、`interface` 与 `view`。）
+1. **单向输出的表达式捕获（`signal trig: Bit := place ButtonPulse<D>(...)`）**：`ButtonPulse` 声明了主输出 `-> trig: Bit`，因此 `place` 可省略输出端口映射，直接作为表达式赋给 `signal trig`，与显式端口绑定生成相同的网表。
+2. **以硬件类型参数化泛型（`SkidBuffer<UInt<8>, D>`）**：首个泛型实参是硬件类型 `UInt<8>` 而非裸整数 `8`。编译器在展开期自动推导打包位宽，因此同一个 `SkidBuffer` 可直接承载 `UInt<32>`、枚举或自定义 `bundle`。
+3. **用 `let` 绑定双向接口视图（`let skid_out = place SkidBuffer<UInt<8>, D>(...)`）**：`SkidBuffer` 返回双向端点 `Stream<UInt<8>>.source`（`valid`/`payload` 流出，`ready` 流入）。使用 `let` 绑定能保留各字段独立的方向规则，从而正向读取 `skid_out.valid` / `skid_out.payload` 并反向驱动 `skid_out.ready`（详见[第 4 课](/zh/docs/tutorials/interfaces-and-pipelines)）。
 
 ---
 
-## 第 4 步：检查整个工程
+## 第 4 步：检查整个工程与 JSON 结构化诊断
 
-在工程根目录运行 `sylc check`（未传位置参数时，`sylc` 会自动检查清单的工作区根目录）。
+在根目录 `~/syl-tut3` 下不带文件参数直接运行 `sylc check`，编译器会自动扫描整个工作区并完成跨模块静态校验：
 
 ```bash
 sylc check
 ```
 
-检查通过时退出码为 `0`，stderr 无输出。如需查看机器可读的 JSON 诊断结果，可运行下方命令。
+零错误时命令以退出码 `0` 静默返回。对接 CI 或编辑器插件时，可传入 `--diagnostics-format json` 在 `stderr` 上获取结构化诊断：
 
 ```bash
 sylc --diagnostics-format json check
 ```
 
-预期 stderr 输出为空诊断列表。
+检查通过时输出空诊断数组：
 
 ```json
 {"schema_version":1,"diagnostics":[]}
 ```
 
-未指定标准库根目录并启用自动查找时，`sylc` 先检查 `SYL_STD_ROOT`，再沿工作区根目录和编译器路径逐级向上查找 `share/syl/std` 或 `examples/std`。若仍未找到，则使用内置副本。可通过 `--std-root /path/to/std` 或清单中的 `[paths] std_roots` 指定其他目录，传入 `--no-std` 可关闭自动查找。
+`sylc` 查找 `std.*` 时按固定优先级回退：优先采用显式传入的 `--std-root` 或清单 `[paths] std_roots`；其次检查环境变量 `SYL_STD_ROOT`；再沿工作区与编译器路径向上查找 `share/syl/std` 或 `examples/std`；最终回退到二进制内置的标准库副本（传 `--no-std` 可关闭自动查找）。
 
 ---
 
 ## 第 5 步：多文件 SystemVerilog 发射
 
-对接综合工具（Yosys、Vivado）和仿真器（Verilator）时，通常需要按模块拆分为独立的 `.sv` 文件并生成 `.f` 文件列表。在工程根目录运行以下命令。
+对接 Yosys、Vivado 或 Verilator 时，按模块发射独立 `.sv` 文件并配齐 `.f` 列表是标准工程实践。在 `~/syl-tut3` 执行：
 
 ```bash
 sylc emit --out-dir sv_out --filelist sv_out/files.f --source-comments .
 ```
 
-查看 `sv_out/files.f`。
+查看生成的 `sv_out/files.f`：
 
 ```bash
 cat sv_out/files.f
 ```
 
-预期输出按依赖顺序依次列出全部模块文件。
+文件列表按自底向上的依赖拓扑顺序排列，被依赖的叶子模块在前，顶层 `PulseSkidTop.sv` 殿后：
 
 ```text
 RisingEdgeDetector.sv
@@ -167,69 +174,58 @@ SkidBuffer.sv
 PulseSkidTop.sv
 ```
 
-文件列表中，被实例化的模块排在使用它的模块之前。在 `PulseSkidTop.sv` 中查找形如 `// source: file:///…/src/main.syl:5` 的注释。路径取决于工作目录。需要单个 SystemVerilog 文件时，可运行 `sylc emit --manifest syl.toml --out design.sv`。
+打开 `sv_out/PulseSkidTop.sv` 还能看到 `// source: file:///.../src/main.syl:5` 等溯源注释，方便从综合报告直接跳回 Syl 源码行。若下游需要合并为单文件，运行 `sylc emit --manifest syl.toml --out design.sv` 即可。
 
 ---
 
-## 工程导入路径与硬件实例层次
+## 词法模块路径与物理网表层次
 
-在 `pulse_skid` 工程中，`use` 导入路径与 `place` 实例层次承担着两种不同的职责。导入路径用于定位工作区或内置标准库中的源码声明，而 `place` 用于在综合网表中构建父子包含关系。
+在 Syl 中，词法导入路径（`use`）与物理网表父子层次（`place`）彼此正交：
 
-| 单元 `cell` | 源码或导入路径 | 网表中的父模块 | 内部 `place` 子实例 | 发射文件 |
+| 硬件单元 `cell` | 词法定义或 `use` 路径 | 网表父模块 | 内部 `place` 子实例 | 发射文件 |
 | --- | --- | --- | --- | --- |
-| `PulseSkidTop` | `src/main.syl`（`src.main`） | 顶层模块 | `ButtonPulse`、`SkidBuffer` | `PulseSkidTop.sv` |
+| `PulseSkidTop` | `src/main.syl`（`src.main`） | 顶层根模块 | `ButtonPulse`、`SkidBuffer` | `PulseSkidTop.sv` |
 | `ButtonPulse` | `src.frontend.ButtonPulse` | `PulseSkidTop` | `RisingEdgeDetector` | `ButtonPulse.sv` |
 | `RisingEdgeDetector` | `std.pulse.RisingEdgeDetector` | `ButtonPulse` | 无 | `RisingEdgeDetector.sv` |
 | `SkidBuffer<UInt<8>, D>` | `std.skid.SkidBuffer` | `PulseSkidTop` | 无 | `SkidBuffer.sv` |
 
-这一区分在当前示例中带来两点直接现象。第一，尽管 `RisingEdgeDetector` 在硬件层次上位于 `PulseSkidTop` 下方两层，`src/main.syl` 却完全不需要导入 `std.pulse.RisingEdgeDetector`，因为该依赖已封装在 `src/frontend.syl` 的 `ButtonPulse` 内部。第二，`sv_out/files.f` 还同时发射了已加载的 `std.pulse` 与 `std.stream` 模块中的同级单元（`FallingEdgeDetector.sv`、`EdgeDetector.sv`、`PulseStretcher.sv`、`stream_connect.sv` 与 `FallThroughBuffer.sv`），即使 `PulseSkidTop` 只实例化了 `ButtonPulse` 和 `SkidBuffer`。
-
-同时请始终牢记接口边界假设：`raw_btn` 以时钟域 `D` 内的普通 `Bit` 进入 `PulseSkidTop` 和 `ButtonPulse`，本工程明确假定它已在上游同步至时钟域 `D` 并完成去抖。针对异步外部信号的跨时钟域同步方法将在[第 5 课](/zh/docs/tutorials/cdc-and-fifo)中展开。
+注意两点直接推论：第一，尽管 `RisingEdgeDetector` 在物理上位于 `PulseSkidTop` 下方两层，`src/main.syl` 却无需导入 `std.pulse`，内部实现被 `ButtonPulse` 完全封装；第二，目录发射模式会将已加载标准库模块（`std.pulse`、`std.stream`）中的同级具体单元（如 `FallingEdgeDetector.sv`、`FallThroughBuffer.sv`）一并写出，下游综合器指定 `-top PulseSkidTop` 时会自动裁剪未引用模块。
 
 ---
 
-## 命令执行目录、文件列表解析与陈旧产物清理
+## 构建目录规范、Filelist 解析与陈旧产物清理
 
-调用 `sylc` 时的当前工作目录会直接决定相对路径的展开位置。尽管在 `~/syl-tut3/src` 下运行 `sylc check` 仍能向上找到 `~/syl-tut3/syl.toml`，但发射命令中的 `.`、`--out-dir sv_out` 与 `--filelist sv_out/files.f` 均按当前 Shell 工作目录解析。因此在工程根目录 `~/syl-tut3` 执行 `sylc emit --out-dir sv_out --filelist sv_out/files.f --source-comments .`，才能扫描完整工作区并将产物集中写入 `~/syl-tut3/sv_out`。
-
-请留意 `sv_out/files.f` 内部记录的格式。每一行都是不带 `sv_out/` 前缀的裸文件名（例如 `RisingEdgeDetector.sv` 与 `PulseSkidTop.sv`）。下游仿真器或综合脚本解析裸文件名的方式取决于所用选项。若在 `~/syl-tut3/sv_out` 目录内通过 `-f files.f` 调用工具，所有文件都能直接命中；若在 `~/syl-tut3` 目录调用下游工具，则需使用相对于 filelist 所在目录解析路径的选项（如部分工具支持的 `-F sv_out/files.f`），或显式将 `sv_out` 加入文件搜索目录。
-
-当你重命名或删除 `src/` 中的某个 `cell` 后重新执行 `sylc emit --out-dir sv_out --filelist sv_out/files.f --source-comments .`，编译器会覆盖现有模块并重写 `sv_out/files.f`，但旧模块遗留的 `.sv` 文件仍会留在磁盘上。如果下游脚本使用 `sv_out/*.sv` 通配符收集源码，就会把陈旧定义重新编入工程并导致重复声明或行为失真。每当重命名单元、删除源文件或修改 `syl.toml` 的 `[paths]` 时，请先删除整个 `sv_out` 目录再重新发射。
+1. **固定在工程根目录执行 `emit`**：`.`、`--out-dir sv_out` 与 `--filelist sv_out/files.f` 均相对于当前 Shell 目录解析，在 `~/syl-tut3` 下执行可确保产物统一落在 `~/syl-tut3/sv_out`。
+2. **区分下游工具的 `-f` 与 `-F`**：`sv_out/files.f` 中记录的是不带 `sv_out/` 前缀的裸文件名（如 `ButtonPulse.sv`）。多数 EDA 工具中 `-f` 按当前终端目录解析，而 `-F` 按 filelist 所在目录解析；因此在 `~/syl-tut3` 下调用仿真器时应使用 `-F sv_out/files.f`（或先 `cd sv_out` 再传 `-f files.f`）。
+3. **重命名模块后清理 `sv_out`**：重新运行 `sylc emit` 会更新现存模块和 `files.f`，但不会删除旧名称遗留的 `.sv` 文件。下游务必消费 `sv_out/files.f` 而非 `sv_out/*.sv` 通配符；重构文件名或模块名时先执行 `rm -rf sv_out` 最稳妥。
 
 ---
 
-## 验证探针与自测题
+## 验证探针、避坑清单与自测题
 
-在 `~/syl-tut3` 目录下（基于提交 `58b6424`）运行以下基线检查与可选探针，可逐项确认清单解析、标准库查找与多文件发射行为。
+在 `~/syl-tut3`（提交 `58b6424`）运行以下探针核验工作区机制：
 
-| 探针命令或临时修改 | 预期准确结果 | 验证目标 |
+| 探针命令或临时编辑 | 预期输出 | 验证机制 |
 | --- | --- | --- |
-| `sylc check` | 退出码 `0`，stdout 与 stderr 均为空 | 整个工程通过静态检查 |
-| `sylc --diagnostics-format json check` | 退出码 `0`，stderr 输出 `{"schema_version":1,"diagnostics":[]}` | 结构化诊断格式正常且无错误 |
-| `sylc emit --manifest syl.toml --out design.sv` | 退出码 `0`，在 `~/syl-tut3` 生成单文件 `design.sv` | 清单驱动的单文件合并发射 |
-| `sylc --no-std check` | 非零退出，报 `std.*` 导入无法解析 | 确认 `std.pulse`、`std.stream`、`std.skid` 来自内置标准库 |
-| 临时将 `src.frontend.ButtonPulse` 改为 `frontend.ButtonPulse` 后运行 `sylc check` | 非零退出并报 `E_IMPORT_RESOLVE` | 确认默认 `workspace_roots` 为 `.`，必须带 `src.` 前缀 |
+| `sylc check` | 退出码 `0`，无输出 | 自动发现 `syl.toml` 并完成全工程检查 |
+| `sylc --diagnostics-format json check` | 退出码 `0`，`{"schema_version":1,"diagnostics":[]}` | JSON 诊断输出协议 |
+| `sylc emit --manifest syl.toml --out design.sv` | 退出码 `0`，生成单文件 `design.sv` | 单文件合并发射模式 |
+| `sylc --no-std check` | 退出码 `1`，报 3 条 `E_IMPORT_RESOLVE` | 验证 `std.*` 来自内置标准库 |
+| 临时将 `src.frontend.ButtonPulse` 改为 `frontend.ButtonPulse` 后运行 `sylc check` | 退出码 `1`，报 `E_IMPORT_RESOLVE` | 默认 `workspace_roots = ["."]` 必须保留 `src.` 前缀 |
 
-完成最后一项探针后，请恢复 `use src.frontend.ButtonPulse` 并重新执行 `sylc check` 确认返回退出码 `0`。
+做完最后一项探针后，请恢复 `use src.frontend.ButtonPulse` 并确认 `sylc check` 返回 `0`。
 
-**问题 1。** 为什么 `PulseSkidTop.sv` 排在 `sv_out/files.f` 的最后一行？
-**解答。** 因为 `PulseSkidTop` 实例化了 `ButtonPulse`（其内部又实例化了 `RisingEdgeDetector`）与 `SkidBuffer`。`sylc` 将被依赖模块排在调用者之前，因此 `RisingEdgeDetector.sv`、`ButtonPulse.sv` 与 `SkidBuffer.sv` 都位于 `PulseSkidTop.sv` 之前。
+- **清单表头写 `[project]` 而非 `[package]`**：未知 TOML 表名会触发 `E_MANIFEST_PARSE` 或 `E_MANIFEST_INVALID`。
+- **`SkidBuffer` 首参传类型而非整数**：写 `SkidBuffer<UInt<8>, D>` 而非 `8`（仅用 `sylc sim` 直接把泛型 `SkidBuffer` 当 `--top` 仿真时才传 `--param T_WIDTH=8`）。
 
-**问题 2。** 如果下游仿真器在 `~/syl-tut3` 运行，且所用参数按当前工作目录解析 filelist 中的路径，为什么直接传入 `sv_out/files.f` 会找不到文件？
-**解答。** `sv_out/files.f` 中每行只写裸文件名（如 `ButtonPulse.sv`），没有 `sv_out/` 前缀，因此工具会尝试读取 `~/syl-tut3/ButtonPulse.sv`。切换到 `sv_out` 目录执行或改用按 filelist 所在目录解析的选项即可解决。
+**问题 1。** 为什么 `PulseSkidTop.sv` 排在 `sv_out/files.f` 最后一行？
 
-**问题 3。** 为什么本课明确假设 `raw_btn` 在进入 `ButtonPulse` 前已经采样到时钟域 `D` 且完成去抖？
-**解答。** `RisingEdgeDetector` 在 `clk` 节拍下比较 `level` 的相邻周期状态。若直接接入异步或存在机械抖动的按键信号，可能诱发亚稳态或在连续多个时钟周期内产生多余的伪脉冲。
+**解答。** `PulseSkidTop` 依赖 `ButtonPulse`（依赖 `RisingEdgeDetector`）与 `SkidBuffer`，拓扑排序将被调用的底层模块排在调用者之前。
 
----
+**问题 2。** 为什么接收 `SkidBuffer` 返回值要用 `let skid_out = place ...` 而非 `signal`？
 
-## 常见踩坑与排障
-
-- **在 `syl.toml` 中误写 `[package]`**——`sylc` 要求使用 `[project]`（及可选的 `[paths]`）。未知表名或键名会在加载清单时触发结构化工程错误（`E_MANIFEST_PARSE` / `E_MANIFEST_INVALID`）。
-- **向 `SkidBuffer` 传入整数位宽**——`SkidBuffer<T, D: Domain>` 的首个参数是硬件类型（如 `UInt<8>`），请勿传入整数 `8`。（若直接使用 `sylc sim` 将泛型 `SkidBuffer` 本身作为 `--top` 仿真，则需传入 `--param T_WIDTH=8`。）
-- **`use` 路径漏掉 `src.`**——省略 `[paths]` 时，`workspace_roots` 默认指向清单目录（`.`），因此 `src/frontend.syl` 对应 `src.frontend`。写成 `use frontend.ButtonPulse` 会触发 `E_IMPORT_RESOLVE`（除非在 `[paths]` 中显式配置 `workspace_roots = ["src"]`）。
-- **用 `signal` 绑定双向 `Stream` 视图**——接口视图请使用 `let skid_out = place ...`，这样才能同时驱动 `skid_out.ready` 并读取 `skid_out.valid` / `skid_out.payload`。
+**解答。** `signal` 只能表达单向组合线网，而 `Stream<UInt<8>>.source` 同时包含前向输出与反向 `ready` 输入，`let` 绑定才能保留双向视图的字段方向检查。
 
 ## 下一步
 
-你已经体验了 `std.stream` 中的 `Stream<T>.sink` / `Stream<T>.source` 以及 `std.skid.SkidBuffer`。在[第 4 课：接口与流水线](/zh/docs/tutorials/interfaces-and-pipelines)中，你将亲手定义 `bundle`、`interface` 和 `view`，并结合 `std.skid` 与 `std.arbiter` 构建带反压的多级流水线。
+你已经在工程中连接了 `Stream<UInt<8>>.sink` 与 `SkidBuffer`。接下来前往[第 4 课：接口与流水线](/zh/docs/tutorials/interfaces-and-pipelines)，亲手定义 `bundle`、`interface` 与 `view`，并逐周期剖析两级弹性流水线的停顿吸收与反压传播机制。

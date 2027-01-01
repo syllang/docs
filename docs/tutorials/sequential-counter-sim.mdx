@@ -1,42 +1,51 @@
 ---
 title: "Lesson 2: Sequential Counter & Simulation"
-description: Build a clocked Counter8 cell with Clock<D>, Reset<D>, and reg, inspect its always @(posedge clk) SystemVerilog, and verify it with a C++17 Verilator testbench.
+description: Model synchronous state in Syl with domain-parameterized Clock<D> and Reset<D>, inspect generated always @(posedge clk) RTL, and verify cycle-accurate timing in Verilator with C++17.
 ---
 
 # Lesson 2: Sequential Counter & Simulation
 
-In [Lesson 1](/docs/tutorials/first-cell), you built purely combinational cells. Sequential digital circuits also need state—flip-flops that capture values on clock edges and initialize cleanly on reset. In this lesson, you will build a domain-parameterized 8-bit clocked counter (`Counter8`), inspect its `always @(posedge clk)` SystemVerilog output, and verify it cycle-by-cycle with **Verilator** and **C++17**.
+In [Lesson 1](/docs/tutorials/first-cell), every wire inside `AluAdd8` reacted instantaneously to changes on its inputs: take away the inputs, and the output vanishes. Real digital systems—from simple timer peripherals to out-of-order CPU cores—also need memory across time. Hardware remembers state using edge-triggered flip-flops: storage elements that ignore intermediate combinational glitches during a clock period, sample their next-state input cleanly on a rising clock edge, and initialize to a known baseline when reset is asserted.
 
-## Learning Objectives
+Designing sequential logic in traditional Verilog invites two subtle classes of bugs. First, clocks and resets are untyped 1-bit wires, so nothing stops an engineer from clocking a register on `clk_usb` while resetting it with a signal synchronized to `clk_axi`. Second, mixing blocking (`=`) and non-blocking (`<=`) procedural assignments inside `always` blocks blurs the boundary between combinational next-state logic and physical flip-flops.
 
-By the end of this lesson, you will be able to apply these sequential design skills.
+Syl eliminates both hazards structurally. Clocks (`Clock<D>`) and resets (`Reset<D>`) carry a compile-time `Domain` type parameter `D` that locks every flip-flop to a verified clock/reset pair, while `reg` declarations and `next` assignments separate physical storage elements cleanly from combinational `signal` nets. In this lesson, you will build an 8-bit synchronous counter (`Counter8`), examine the `always @(posedge clk)` SystemVerilog emitted by `sylc`, and verify every state transition cycle-by-cycle using a C++17 **Verilator** testbench.
 
-- Parameterize a `cell` over a clock domain `D: Domain` using `Clock<D>` and `Reset<D>`.
-- Declare flip-flop state with `reg ... reset(rst, 0)` and drive its next-state input with `next`.
-- Understand how Syl lowers `reg` to a synchronous `always @(posedge clk)` block in SystemVerilog in this version.
-- Write and run a C++17 Verilator testbench to verify sequential behavior.
+## What You Will Build and Learn
+
+By completing this lesson, you will master the core sequential design and RTL simulation loop:
+
+- Parameterize sequential cells over a static clock domain `D: Domain` with `Clock<D>` and `Reset<D>`.
+- Declare edge-triggered state with `reg ... reset(rst, 0)` and drive flip-flop data inputs explicitly via `next`.
+- Layer synchronous reset, synchronous clear, and count-enable priority cleanly using `select priority`, and read the resulting `always @(posedge clk)` SystemVerilog.
+- Author, compile, and run a cycle-accurate C++17 Verilator testbench (`VCounter8`) and trace pre-edge combinational wires versus post-edge registered outputs.
 
 ## Prerequisites
 
 - Completed [Lesson 1](/docs/tutorials/first-cell) with `sylc` installed from commit `58b6424`.
-- `verilator` and `g++` (with C++17 support) installed and available on your `PATH`.
+- `verilator` and a C++17-capable C++ compiler (`g++` or `clang++`) available on your `PATH`.
+- A clean working directory for this lesson (for example, `mkdir -p ~/syl-tut2 && cd ~/syl-tut2`).
 
 ---
 
-## Step 1: Domain-Parameterized Clock and Reset
+## Step 1: Why Clocks and Resets Carry a `Domain` Parameter
 
-In Verilog, a clock is a plain 1-bit wire, so nothing stops a register clocked by one clock from accidentally reading a reset synchronized to another. Syl binds each clock and reset to a **domain** type parameter `D: Domain`.
+In untyped RTL, `input wire clk` and `input wire rst` look indistinguishable from `input wire enable`. The synthesizer discovers which wire is a clock only by tracing sensitivity lists (`@(posedge clk)`), and cross-domain mistakes—such as wiring a reset from domain `A` into a flip-flop clocked by domain `B`—compile without complaint.
 
-- `clk: in Clock<D>`
-- `rst: in Reset<D>`
+Syl elevates clock domains into the static type system. When a sequential cell declares a generic parameter `D: Domain`, its clock and reset ports carry that domain tag directly in their types:
 
-Because `clk` and `rst` share the same type parameter `D`, the compiler tracks them as belonging to one clock domain. You will work with multi-clock-domain transfers in [Lesson 5](/docs/tutorials/cdc-and-fifo).
+- `clk: in Clock<D>` — a physical clock tree belonging to domain `D`.
+- `rst: in Reset<D>` — a reset signal synchronized to domain `D`.
+
+Because `Clock<D>` and `Reset<D>` are distinct types rather than raw `Bit` wires, you cannot accidentally add `1` to a clock, XOR a reset with data, or attach a `Reset<A>` to a register clocked in domain `B`. Within a single-clock module like `Counter8`, the shared type parameter `D` proves that all internal flip-flops sample on the same clock and reset together; in [Lesson 5](/docs/tutorials/cdc-and-fifo), multiple domain parameters (`A: Domain, B: Domain`) allow `sylc` to verify multi-clock crossings statically.
 
 ---
 
-## Step 2: Writing `Counter8`
+## Step 2: Implement the Synchronous `Counter8` Cell
 
-Create `counter8.syl` with the following implementation.
+A hardware counter consists of two distinct physical pieces: an 8-bit bank of D-type flip-flops holding the current count, and a combinational next-state cloud (an incrementer plus priority multiplexers) feeding the `D` input pins of those flip-flops.
+
+Create `counter8.syl` in your working directory with the following implementation:
 
 ```syl
 cell Counter8<D: Domain>(
@@ -59,14 +68,16 @@ cell Counter8<D: Domain>(
 }
 ```
 
-### Hardware Semantics
+### Dissecting the Hardware Architecture
 
-1. `reg count: UInt<8> reset(rst, 0)` declares an 8-bit flip-flop initialized to `0` when `rst` is asserted, associated with the domain `D` of `rst` and `clk`.
-2. `signal count_next: UInt<8>` computes the combinational next-state value. Because `select priority` evaluates branches in order, `clear` overrides `enable`, and `default => count` holds the current value when neither input is asserted.
-3. `next count := count_next` connects the computed value to the register. Each rising edge with reset deasserted loads that value.
-4. `value := count` continuously drives the output port `value` with the stored register value.
+Trace the feedback loop inside `Counter8` from the flip-flop output back around to its next-state pin:
 
-Check the design and emit `Counter8.sv`.
+1. **Flip-flop bank (`reg count: UInt<8> reset(rst, 0)`)**: Declares an 8-bit synchronous register bound to `rst`'s domain `D` (and therefore clocked by `clk: in Clock<D>`). Whenever `rst` is active on a rising edge of `clk`, `count` loads `0`. Reading `count` anywhere in an expression accesses the stable `Q` output of those flip-flops during the current clock cycle.
+2. **Combinational next-state cloud (`signal count_next: UInt<8>`)**: Computes what `count` should become on the *upcoming* clock edge. Because `select priority` evaluates top-to-bottom, asserting `clear` forces `count_next` to `0` even if `enable` is simultaneously high; when `clear` is `0` and `enable` is `1`, `count_next` advances to `(count + 1) mod 256`; when both controls are `0`, `default => count` routes the current register output back to its input so the counter holds steady.
+3. **Explicit register update (`next count := count_next`)**: Wires the combinational net `count_next` onto the `D` input pin of the `count` flip-flops. Keeping `:=` for immediate combinational connections and `next ... :=` for clocked state updates makes every pipeline stage boundary jump off the page during code review.
+4. **Registered output drive (`value := count`)**: Connects the `Q` output of `count` directly to the module's output port `value`. Because `value` is driven straight from a flip-flop with zero combinational gates in between, downstream logic receives a glitch-free signal with maximum timing slack.
+
+Run static verification and emit the standalone SystemVerilog file `Counter8.sv`:
 
 ```bash
 sylc check counter8.syl
@@ -75,9 +86,9 @@ sylc emit --out Counter8.sv counter8.syl
 
 ---
 
-## Step 3: Inspecting the Generated `always @(posedge clk)` Logic
+## Step 3: Inspect the Emitted `always @(posedge clk)` RTL
 
-Open `Counter8.sv`. An illustrative excerpt of the emitted SystemVerilog module appears below.
+Open `Counter8.sv` to examine how `sylc` lowers `reg`, `reset(rst, 0)`, and `next count := count_next` into standard synthesizable SystemVerilog:
 
 ```verilog
 module Counter8 (
@@ -98,13 +109,18 @@ module Counter8 (
 endmodule
 ```
 
-In this version (`58b6424`), `reg count: UInt<8> reset(rst, 0)` lowers to a synchronous active-high reset `always @(posedge clk)` block with non-blocking `<=` assignments.
+Notice the clean two-process style that seasoned RTL architects recommend for synthesis and static timing analysis:
+
+- **Purely sequential state block**: The `always @(posedge clk)` block contains *only* synchronous active-high reset handling (`if (rst) count <= 0;`) and state capture (`else count <= count_next;`) using non-blocking assignments (`<=`), guaranteeing race-free simulation across every compliant Verilog simulator.
+- **Purely combinational datapath**: All control multiplexing and arithmetic live outside the clocked block in continuous `assign` statements (`count_next` and `value`). There is zero ambiguity about which expressions synthesize into flip-flops (`reg [7:0] count`) versus LUTs and standard-cell gates (`wire [7:0] count_next`).
 
 ---
 
-## Step 4: Writing a C++17 Verilator Testbench
+## Step 4: Write a Cycle-Accurate C++17 Verilator Testbench
 
-Create `tb_counter8.cpp` to drive `Counter8.sv` through reset, counting, hold, and synchronous clear.
+Verilator compiles synthesizable SystemVerilog directly into a high-speed C++ cycle model (`VCounter8`), letting you write deterministic, assertion-driven hardware unit tests in standard C++17 without proprietary simulator licenses.
+
+Create `tb_counter8.cpp` in the same directory as `Counter8.sv` to exercise synchronous reset, three cycles of active counting, a hold cycle, and a synchronous clear:
 
 ```cpp
 #include "VCounter8.h"
@@ -154,11 +170,13 @@ int main(int argc, char** argv) {
 }
 ```
 
+Pay attention to how the `tick()` lambda drives the simulated clock. Calling `dut->eval()` with `dut->clk = 0` settles all combinational wires (`count_next`) for the current stimulus and establishes a low clock level; then setting `dut->clk = 1` and calling `dut->eval()` a second time creates the `0 -> 1` transition that triggers `always @(posedge clk)` inside `VCounter8`.
+
 ---
 
-## Step 5: Compile and Run the Simulation
+## Step 5: Build and Run the Verilator Simulation
 
-Invoke Verilator to translate `Counter8.sv` into C++, compile it with `tb_counter8.cpp`, and run the resulting executable.
+Invoke `verilator` with `--cc --exe --build` to translate `Counter8.sv` into C++ model headers under `obj_dir/`, link them with `tb_counter8.cpp`, and execute the compiled binary:
 
 ```bash
 verilator --cc --exe --build -j 2 -CFLAGS "-std=c++17" \
@@ -166,7 +184,7 @@ verilator --cc --exe --build -j 2 -CFLAGS "-std=c++17" \
 ./obj_dir/VCounter8
 ```
 
-Expected output matches the line below.
+Every C++ `assert` passes without error, printing the confirmation banner:
 
 ```text
 Counter8 Verilator testbench PASSED!
@@ -174,68 +192,70 @@ Counter8 Verilator testbench PASSED!
 
 ---
 
-## Cycle-by-Cycle Trace of the Testbench
+## Cycle-by-Cycle Waveform Analysis
 
-Each call to `tick()` drives `clk` to `0`, evaluates combinational logic, drives `clk` to `1`, and evaluates the rising edge. The table below tracks the exact values sampled right before `posedge clk` and the registered output visible immediately after `posedge clk` across all six ticks in `tb_counter8.cpp`.
+Reading sequential RTL fluently requires distinguishing what exists on the wires *immediately before* a rising clock edge (the setup window sampled by flip-flops) from what appears on register outputs *immediately after* the edge. Trace all six `tick()` invocations in `tb_counter8.cpp` below. On Tick `1`, Verilator initializes 2-state C++ member variables to `0` prior to the first clock edge, whereas physical silicon powers up in an arbitrary `0`/`1` state until Tick `1`'s synchronous reset locks `count` to `0`:
 
-The two pre-edge zeros on the first row assume the simulator’s default initial values. In hardware, the power-up state may be unknown. Only the result after the first reset edge matters to this test.
-
-| Tick | `rst` | `enable` | `clear` | Pre-edge `count` | Pre-edge `count_next` | Post-edge `value` | Active rule |
+| Tick | `rst` | `enable` | `clear` | Pre-edge `count` | Pre-edge `count_next` | Post-edge `value` | Active Hardware Path |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `1` | `0` | `0` | `0` | `0` | `0` | Synchronous `rst` |
+| 1 | `1` | `0` | `0` | `0` | `0` | `0` | Synchronous `if (rst)` reset |
 | 2 | `0` | `1` | `0` | `0` | `1` | `1` | `enable => count + 1` |
 | 3 | `0` | `1` | `0` | `1` | `2` | `2` | `enable => count + 1` |
 | 4 | `0` | `1` | `0` | `2` | `3` | `3` | `enable => count + 1` |
-| 5 | `0` | `0` | `0` | `3` | `3` | `3` | `default => count` |
+| 5 | `0` | `0` | `0` | `3` | `3` | `3` | `default => count` (hold) |
 | 6 | `0` | `0` | `1` | `3` | `0` | `0` | `clear => 0` |
 
-This trace highlights the boundary between combinational and synchronous observation. Because `count_next` is a combinational `signal` (`wire`), changing `enable` or `clear` while `clk` stays `0` updates `count_next` immediately when `dut->eval()` runs. Because `value := count` reads a synchronous `reg`, `dut->value` stays unchanged until `clk` transitions from `0` to `1`. Right after Tick 2 finishes, `dut->value` reads `1`, while `count_next` has already advanced to `2` in combinational logic because `enable` remains `1`.
+Look closely at the moment right after Tick `2` completes. As soon as `clk` rises on Tick `2`, `count` updates from `0` to `1`, so `dut->value` reads `1`. At that exact same instant, because `dut->enable` is still `1`, the internal combinational net `count_next` (`count + 1`) immediately settles to `2`—primed and waiting at the flip-flop's `D` input for Tick `3`'s rising edge. Changing `enable` or `clear` while `clk` is low mutates `count_next` instantaneously during `dut->eval()`, yet `dut->value` remains completely immune until the next `0 -> 1` transition of `clk`.
 
 ---
 
-## Simultaneous Requests and Reset Timing
+## Control Priority Hierarchy and Synchronous Reset Timing
 
-When multiple control inputs are high on the same rising edge, `Counter8` resolves them through two nested priority layers. In the emitted `always @(posedge clk)` block, `if (rst)` runs ahead of `count_next`, so `rst` has the highest priority. When `rst` is `0`, `select priority` checks `clear` before `enable`, and falls through to `default => count` when both are `0`. The table below shows four representative combinations starting from `count = 3`.
+When multiple control inputs assert on the same clock cycle, `Counter8` resolves them deterministically across two nested hardware layers. In `Counter8.sv`, `if (rst)` sits outside `count_next` inside the `always @(posedge clk)` block, giving synchronous `rst` unconditional top priority. Whenever `rst` is `0`, the combinational `select priority` mux checks `clear` ahead of `enable`, falling back to `default => count` when both are deasserted. Starting from `count = 3`, the four canonical input combinations behave as follows:
 
-| Pre-edge `count` | `rst` | `enable` | `clear` | Pre-edge `count_next` | Post-edge `value` | Winning path |
+| Pre-edge `count` | `rst` | `enable` | `clear` | Pre-edge `count_next` | Post-edge `value` | Winning Decision Layer |
 | --- | --- | --- | --- | --- | --- | --- |
-| `3` | `1` | `1` | `0` | `4` | `0` | `if (rst)` overrides `count_next` |
-| `3` | `0` | `1` | `1` | `0` | `0` | `clear => 0` overrides `enable` |
+| `3` | `1` | `1` | `0` | `4` | `0` | Outer `if (rst)` overrides `count_next` |
+| `3` | `0` | `1` | `1` | `0` | `0` | `clear => 0` outranks `enable` |
 | `3` | `0` | `1` | `0` | `4` | `4` | `enable => count + 1` |
 | `3` | `0` | `0` | `0` | `3` | `3` | `default => count` |
 
-A frequent Verilator testbench mistake is pulsing `dut->rst = 1`, calling `dut->eval()` once without toggling `clk`, and immediately setting `dut->rst = 0` before calling `tick()`. In commit `58b6424`, `reg count: UInt<8> reset(rst, 0)` lowers to a synchronous active-high reset that samples `rst` exclusively at `posedge clk`. If `rst` drops back to `0` before a rising clock edge, the reset branch never executes. Starting from `count = 3` with `enable = 1`, that missed reset leaves `count` at `3` pre-edge and produces `value = 4` on the following tick.
+Notice the first row (`rst = 1, enable = 1`): combinational logic still computes `count_next = 4`, yet the flip-flop's synchronous reset mux ignores `count_next` at `posedge clk` and loads `0`.
+
+Understanding synchronous reset timing also prevents one of the most common Verilator testbench bugs. Because `reg count: UInt<8> reset(rst, 0)` lowers to `always @(posedge clk) if (rst)`—with `rst` absent from the `@(...)` sensitivity list—the circuit samples `rst` **only on a rising edge of `clk`**. If a testbench sets `dut->rst = 1`, calls `dut->eval()` without toggling `clk`, and drops `dut->rst = 0` before calling `tick()`, the flip-flop never sees `rst` high at a clock edge! From `count = 3` with `enable = 1`, that sub-cycle pulse misses reset completely and increments `value` to `4` on the following `tick()`. Always hold synchronous resets active across at least one full `tick()`.
 
 ---
 
-## Paper Extensions and Review Questions
+## Architectural Variations & Review Questions
 
-Before editing `counter8.syl`, work through three small behavior changes on paper and verify the exact numeric results.
+Before moving on, trace three frequent RTL counter variations against `Counter8` to solidify how small edits to `select priority` alter cycle-level behavior:
 
-1. **8-bit wraparound**. Unsigned `UInt<8>` arithmetic wraps modulo `256`. Starting from `count = 255` with `rst = 0`, `clear = 0`, and `enable = 1`, `count_next` evaluates to `0` (`(255 + 1) mod 256`), and post-edge `value` becomes `0`.
-2. **Saturating hold at `255`**. To clamp the counter at `255` on overflow, insert `enable and (count eq 255) => 255` directly above `enable => count + 1` inside `select priority`. At `count = 255` with `rst = 0`, `clear = 0`, and `enable = 1`, `count_next` stays `255`, so `value` holds at `255` until `clear` or `rst` returns it to `0`.
-3. **Priority swap**. Swapping the first two arms of `select priority` so `enable => count + 1` precedes `clear => 0` changes simultaneous requests. Starting from `count = 3` with `rst = 0`, `enable = 1`, and `clear = 1`, `count_next` becomes `4` and post-edge `value` becomes `4`. Under that ordering, `clear` zeroes the counter only when `enable` is `0`.
+1. **Modular 8-bit wraparound**: Because `count` has type `UInt<8>`, `count + 1` wraps modulo `256`. From `count = 255` with `rst = 0`, `clear = 0`, and `enable = 1`, `count_next` computes `0`, wrapping `value` cleanly to `0` after the clock edge.
+2. **Saturating counter clamped at `255`**: When tracking error counters where overflow wraparound would erase evidence of faults, insert `enable and (count eq 255) => 255` immediately above `enable => count + 1`. At `count = 255`, `count_next` locks at `255` while `enable` is high, holding `value = 255` until an explicit `clear` or `rst` zeroes it.
+3. **Reversing `enable` and `clear` priority**: Swapping the first two arms of `select priority` so `enable => count + 1` precedes `clear => 0` changes simultaneous assertion behavior. From `count = 3` with `rst = 0`, `enable = 1`, and `clear = 1`, `count_next` evaluates to `4` instead of `0`, meaning `clear` takes effect only on idle cycles (`enable = 0`).
 
-Check your understanding against these three questions and answers.
+Test your mental model against these three scenarios:
 
-**Question 1.** In the original `Counter8`, what is post-edge `value` when pre-edge `count = 255`, `rst = 0`, `enable = 1`, and `clear = 1`?
-**Answer.** Post-edge `value` is `0`. Both `clear => 0` and 8-bit wraparound give `0`, and `clear => 0` is the winning branch because it appears first in `select priority`.
+**Question 1.** In unmodified `Counter8`, if pre-edge `count = 255` and `rst = 0`, `enable = 1`, and `clear = 1`, what is post-edge `value`, and which branch produces it?
 
-**Question 2.** Right after Tick 4 finishes in `tb_counter8.cpp`, the testbench sets `dut->enable = 0` and calls `dut->eval()` with `clk` still `1`. Does `dut->value` change?
-**Answer.** No. `dut->value` stays `3` because `value` is driven by the register `count`, which updates only on a `0` to `1` transition of `clk`. Only the internal combinational wire `count_next` changes from `4` to `3`.
+**Answer.** Post-edge `value` is `0`. Although `(255 + 1) mod 256` would also wrap to `0`, `clear => 0` is the active hardware path because it precedes `enable => count + 1` inside `select priority`.
 
-**Question 3.** Suppose `count` holds `3`, and a testbench sets `dut->rst = 1`, calls `dut->eval()`, sets `dut->rst = 0`, sets `dut->enable = 0`, and then calls `tick()`. What does `dut->value` equal after `tick()`?
-**Answer.** `dut->value` equals `3`. Because `rst` was already `0` at `posedge clk`, the synchronous reset never fired, and `default => count` held `3`.
+**Question 2.** Immediately after Tick `4` in `tb_counter8.cpp` (`clk` is still `1` and `dut->value` is `3`), suppose you set `dut->clear = 1` and call `dut->eval()` without toggling `clk`. What does `dut->value` equal?
+
+**Answer.** `dut->value` remains `3`. Asserting `clear` drives the internal combinational wire `count_next` to `0` immediately, whereas `value` reads the flip-flop `count`, which updates only on the next `0 -> 1` edge of `clk`.
+
+**Question 3.** What happens if you delete `next count := count_next` from `counter8.syl`, re-emit `Counter8.sv`, and re-run `./obj_dir/VCounter8`?
+
+**Answer.** Without `next count := count_next`, the register holds its reset value `0` permanently across clock edges, causing `assert(dut->value == i)` on the first counting cycle (`i = 1`) to abort the testbench.
 
 ---
 
-## Common Pitfalls
+## Engineering Pitfalls & Quick Reference
 
-- Try removing `next count := count_next`. In this version, `sylc check` accepts the design and the generated RTL holds `count` at its previous value between resets. Rebuild the testbench and it will fail on the first increment. Restore the update before moving on.
-- Use `name := expr` for combinational `signal` wires and `next name := expr` for sequential `reg` updates so register boundaries stay explicit.
-- Toggle both edges in your Verilator `tick` helper (`clk = 0; dut->eval(); clk = 1; dut->eval();`) so Verilator observes each rising edge (`posedge clk`).
-- Use a file stem matching `[A-Za-z_][A-Za-z0-9_]*`, as in `counter8.syl`. Hyphens and leading digits cause `E_INVALID_MODULE_PATH`.
+- **Keep `:=` and `next ... :=` distinct**: Drive combinational `signal` wires and output ports with `name := expr`; drive sequential `reg` inputs with `next name := expr`.
+- **Complete a full `0 -> 1` clock cycle in Verilator**: If a testbench leaves `clk = 1` and calls `dut->eval()` again with `clk = 1`, Verilator detects no `posedge clk` and advances zero sequential state. Always pull `clk = 0; dut->eval();` before raising `clk = 1; dut->eval();`.
+- **Valid module filenames**: Just as in Lesson 1, keep `.syl` file stems valid identifiers matching `[A-Za-z_][A-Za-z0-9_]*` (`counter8.syl`, never `counter-8.syl`) to avoid `E_INVALID_MODULE_PATH`.
 
 ## Next Step
 
-Single-file designs are convenient for small blocks, while larger hardware projects use a manifest and reusable modules. In [Lesson 3: Multi-File Project](/docs/tutorials/multi-file-project), you will configure a `syl.toml` manifest and build a generic skid buffer.
+You now know how to build and verify both combinational and sequential cells in isolation. Real chips assemble dozens or hundreds of specialized cells across directories while reusing battle-tested standard library components. Continue to [Lesson 3: Multi-File Project](/docs/tutorials/multi-file-project) to configure a `syl.toml` project manifest, compose modules across `src/`, reuse generic `std.pulse` and `std.skid` building blocks, and emit dependency-ordered SystemVerilog filelists.

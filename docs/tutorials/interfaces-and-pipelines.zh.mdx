@@ -1,32 +1,34 @@
 ---
 title: "第 4 课：接口与流水线"
-description: 使用 bundle、interface、view、std.stream、std.skid 与 std.arbiter 构建带反压的流水线，并体会静态方向与单驱动检查。
+description: 用 bundle、interface 与 view 建模双向硬件握手协议，结合泛型 SkidBuffer 与 PriorityArbiter 构建零组合反压的满吞吐弹性流水线，并在编译期静态拦截端口反驱。
 ---
 
 # 第 4 课：接口与流水线
 
-在[第 3 课](/zh/docs/tutorials/multi-file-project)中，你使用了标准库中的 `Stream<UInt<8>>.sink` 与 `Stream<UInt<8>>.source`。本课将带你深入理解 Syl 如何用 `bundle`、`interface` 与 `view` 描述双向握手协议，使用泛型 `std.skid.SkidBuffer` 串联带完整反压的弹性流水线，集成 `std.arbiter.PriorityArbiter`，并亲眼见证 `sylc` 如何在编译期拦截接口方向错误。
+高性能数字芯片由各级流水线衔接而成：上游向前推送数据包，下游在拥塞时逆向施加反压（Backpressure）。在传统 Verilog 中用散落的标量端口手写握手信号不仅难以维护——新增一个字段就要跨十几层模块修改端口列表，而且一旦接反某根 `ready` 线便会引发多驱动冲突或死锁。更关键的是**反压时序收敛**：如果末级停顿时靠纯组合逻辑逐级向前拉低 `ready`，横跨全芯片的反向 `ready` 组合链很快就会限制系统最高主频。
+
+Syl 同时解决了接口连线与反压时序难题：语言层用 `bundle` 聚合单向载荷，用 `interface` 与 `view`（`source` / `sink`）封装双向握手并在编译期强制校验每个字段的驱动方向；微架构层则通过 `std.skid.SkidBuffer<T, D>` 双槽弹性缓冲器同时寄存前向数据与反向 `ready`，在归零跨级组合反压路径的同时保持 100% 稳态吞吐率。本课将定义自定义接口视图，构建带 `PriorityArbiter<4>` 的两级弹性流水线，验证 `E_MIDDLE_NOT_DRIVABLE` 静态流向拦截，并逐拍追踪 8 周期停顿与排空过程。
 
 ## 学习目标
 
-完成本课后，你将掌握以下接口建模与流水线设计技能。
+完成本课后，你将掌握弹性流水线与双向协议建模的核心方法：
 
-- 使用 `bundle` 定义复合数据载荷，使用 `interface` 与 `view`（`source` / `sink`）定义双向握手协议。
-- 串联 `std.stream.Stream` 与泛型 `std.skid.SkidBuffer<T, D>` 构建带反压的两级流水线。
-- 集成 `std.arbiter.PriorityArbiter<N>` 实现组合逻辑请求仲裁。
-- 理解当违反 `view` 方向驱动信号时，编译器报告的 `E_MIDDLE_NOT_DRIVABLE` 诊断含义。
+- 区分单向复合载荷（`bundle`）与双向握手协议契约（`interface` + `view source` / `view sink`）。
+- 串联 `std.stream.Stream` 与泛型 `std.skid.SkidBuffer<UInt<8>, D>` 构建前反向全寄存的两级流水线。
+- 集成 `std.arbiter.PriorityArbiter<N>` 实现单周期固定优先级组合仲裁。
+- 诊断违反视图方向赋值时触发的 `E_MIDDLE_NOT_DRIVABLE` 编译期错误。
+- 在寄存器级别推演 Skid Buffer 的主副槽提升机制、停顿缓存容量、延迟与吞吐率。
 
-## 前置条件
+## 环境准备
 
-- 已完成[第 3 课](/zh/docs/tutorials/multi-file-project)。
+- 已完成[第 3 课](/zh/docs/tutorials/multi-file-project)，并基于提交 `58b6424` 安装 `sylc`。
+- 准备独立练习目录（如 `mkdir -p ~/syl-tut4 && cd ~/syl-tut4`）。
 
 ---
 
-## 第 1 步：定义 `bundle` 与带 `view` 的 `interface`
+## 第 1 步：定义 `bundle` 与带双向 `view` 的 `interface`
 
-用 `bundle` 打包一同传输的数据，用 `interface` 描述一条链路中的信号，再用 `view` 限定每个端点能驱动哪些信号。
-
-创建 `pipeline_demo.syl`，首先定义一个 `bundle` 和一个 `SimpleBus<T>` 接口。
+`valid`/`ready` 握手链路无法写成普通 `bundle`，因为 `valid` 与 `data` 从发送端流向接收端，而 `ready` 从接收端**逆向**流回发送端。创建 `pipeline_demo.syl`，分别声明单向报文载荷 `Packet` 与泛型双向接口 `SimpleBus<T>`：
 
 ```syl
 bundle Packet {
@@ -53,19 +55,17 @@ interface SimpleBus<T> {
 }
 ```
 
-### 硬件语义解析
+### 三层抽象的职责划分
 
-- **`bundle Packet`** 将 `data` 与 `tag` 打包为一个单向值类型，所有字段始终同向流动。
-- **`interface SimpleBus<T>`** 声明一组信号（`valid`、`data`、`ready`），它们在不同端点处具有**相反**的流动方向。
-- **`view source` / `view sink`** 锁定每个字段的方向。`source` 端驱动 `valid` 与 `data`（`out`）并读取 `ready`（`in`），`sink` 端读取 `valid` 与 `data`（`in`）并驱动 `ready`（`out`）。
+- **`bundle Packet`（单向值类型）**：将 `data: UInt<8>` 与 `tag: UInt<2>` 打包为 10 位值类型，所有字段始终同向流动，可存入 `signal`、`reg` 或直接作为 `SimpleBus<Packet>` 的类型实参。
+- **`interface SimpleBus<T>`（链路信号集）**：声明构成点对点通道的物理线网（`valid`、`data`、`ready`），尚未选定端点视角。
+- **`view source` / `view sink`（对偶端点视角）**：`source` 驱动 `valid`、`data`（`out`）并读取 `ready`（`in`）；`sink` 读取 `valid`、`data`（`in`）并驱动 `ready`（`out`）。对偶视图直连时，每根线天然满足“一驱一收”。
 
 ---
 
-## 第 2 步：构建带反压的两级流水线
+## 第 2 步：构建两级弹性流水线与优先级仲裁器
 
-Syl 的泛型标准库已直接内嵌在编译器 `sylc` 中，因此无需额外命令行参数即可直接通过 `use std.<package>.<name>` 导入。标准库单元（如 `SkidBuffer<T, D>`）以任意硬件载荷类型 `T`（例如 `UInt<8>`、`Packet` 这样的 `bundle` 或枚举类型）作为类型参数。
-
-将 `pipeline_demo.syl` 的全部内容替换为下面的设计。它保留第 1 步的定义，新增的 `TwoStagePipe` 使用标准库的流接口。
+内置标准库 `std.stream` 用同样的 `source`/`sink` 模式定义了 `Stream<T>`（载荷字段名为 `payload: T`）。将 `pipeline_demo.syl` 替换为完整设计，在保留第 1 步声明的基础上新增 `TwoStagePipe`：
 
 ```syl
 use std.stream.Stream
@@ -114,28 +114,27 @@ cell TwoStagePipe<D: Domain>(
 }
 ```
 
-### 设计要点
+### `TwoStagePipe` 微架构要点
 
-1. **双槽位寄存器级反压**。每个 `SkidBuffer<UInt<8>, D>` 内部包含两个存储槽，同时寄存前向 `valid`/`payload` 与反向 `ready` 路径。将 `s1` 串联到 `s2` 构成两级弹性流水线，在下游 `down.ready == 0` 时安全吸收背压而不丢数。由于 `Stream<T>` 要求源端保持 `valid` 与 `payload` 稳定直到 `ready` 为高的时钟上升沿，每个缓冲级都能在停顿期间严格维持协议语义。
-2. **类型泛型载荷**。`SkidBuffer<T, D>` 会自动从类型 `T` 推导打包位宽——此处为 `UInt<8>`，同一个 `cell` 也能直接承载 `Packet` 等复合类型。（如果只需要具备组合直通路径的单槽位缓冲，`std.stream` 还提供 `FallThroughBuffer<T, D>`。）
-3. **组合逻辑仲裁器**。`PriorityArbiter<4>` 是按通道数 `N`（`N >= 1`）参数化的纯组合逻辑 `cell`，其中第 `0` 通道（`req` 最低有效位）优先级最高并输出独热码 `grant`。若需要带停顿保持的流级仲裁器，`std.arbiter` 还提供 `StreamPriorityArbiter` 与 `StreamRoundRobinArbiter`。
-4. **显式握手连接**。通过 `down.valid := s2.valid`、`down.payload := s2.payload` 与 `s2.ready := down.ready` 完成下游 `Stream` 对接。
+为什么寄存 `ready` 的流水线级不能只放一个数据寄存器？因为一旦下游拉低 `ready`，本级经过触发器打拍的 `up.ready` 要到**下一拍**才拉低，上游在这滞后一拍里还会再推入一笔在途数据：
 
-运行 `sylc check`。
+1. **双槽位吸收滑行数据，零组合反压穿透**：`SkidBuffer` 内部设有主槽 `head` 与备用滑行槽 `tail`。只要 `tail` 空闲（`full == 0`），直接取自寄存器的 `up.ready`（`not full`）即保持 `1`；当下游停顿而新数据滑入时，`tail` 接住该数据并将 `full` 置 `1`，下一拍干净停住上游且零丢数。
+2. **视图级联直连（`up: s1`）**：`let s1` 绑定的第一级 `Stream<UInt<8>>.source` 可直接传给 `s2` 的 `up: s1`（期望 `sink`），编译器自动对接三根握手线。（若需带组合直通的单槽缓冲，`std.stream` 也提供 `FallThroughBuffer<T, D>`。）
+3. **固定优先级组合仲裁（`PriorityArbiter<4>`）**：第 `0` 通道（最低位）优先级最高，输出独热码 `grant`。若需在背压停顿期间锁定胜者的流级仲裁，`std.arbiter` 提供 `StreamPriorityArbiter` 与 `StreamRoundRobinArbiter`。
+
+运行静态检查验证 `pipeline_demo.syl`：
 
 ```bash
 sylc check pipeline_demo.syl
 ```
 
-退出码 `0` 表明所有 `view` 方向与单驱动规则均已通过静态验证。
+退出码 `0` 确认全部视图方向与单驱动规则均已满足。
 
 ---
 
-## 第 3 步：编译期方向检查（`E_MIDDLE_NOT_DRIVABLE`）
+## 第 3 步：验证编译期方向拦截（`E_MIDDLE_NOT_DRIVABLE`）
 
-如果你不小心在接收 `up: in Stream<UInt<8>>.sink` 的模块内部尝试驱动 `up.valid`，会发生什么？
-
-创建一个故意出错的文件 `bad_dir.syl`。
+新建故意违例的 `bad_dir.syl`，在声明为 `sink` 的输入端口 `up` 上尝试反向驱动 `up.valid`：
 
 ```syl
 use std.stream.Stream
@@ -147,75 +146,68 @@ cell BadDirection(
 }
 ```
 
-运行 `sylc check`。
+运行 `sylc check`：
 
 ```bash
 sylc check bad_dir.syl
 ```
 
-`sylc check` 会以 `E_MIDDLE_NOT_DRIVABLE` 报错退出，指出在赋值 `up.valid := 1` 处 `up.valid` 在当前作用域不可驱动（`up.valid is not drivable in this scope`）。
-
-这是因为 `up` 的视图是 `Stream<UInt<8>>.sink`，其中 `up.valid` 和 `up.payload` 是只读输入字段（`in`），只有 `up.ready` 是输出字段（`out`）。`sylc` 在编译期就拦截了这一非法写入，避免反向驱动把多驱动冲突或隐蔽连线错误带入综合阶段。
+编译器立即以 `E_MIDDLE_NOT_DRIVABLE` 拒绝 `up.valid := 1`：在 `Stream<UInt<8>>.sink` 视图下，`valid` 与 `payload` 是由上游驱动的只读 `in` 引脚，本模块仅能驱动 `up.ready`。
 
 ---
 
-## `TwoStagePipe` 握手逐周期追踪
+## `TwoStagePipe` 逐周期握手与停顿追踪
 
-`std.skid` 中的每个 `SkidBuffer` 内部都包含 4 个复位为 `0` 的寄存器（`head`、`tail`、`valid`、`full`）。它驱动 `up.ready := not full`、`down.valid := valid` 与 `down.payload := head`，内部传输条件为 `push := up.valid and not full` 以及 `pop := valid and down.ready`。当某一级存有 1 笔数据（`valid = 1, full = 0`）且发生写入但未弹出时，新数据会存入 `tail` 并将 `full` 置为 `1`，从而在下一拍拉低 `up.ready`。当满缓冲级发生弹出（`pop and full`）时，`tail` 会提升到 `head` 并将 `full` 清回 `0`。
+每个 `SkidBuffer` 拥有 4 个复位为 `0` 的寄存器（`head`、`tail`、`valid`、`full`），满足 `up.ready := not full`、`down.valid := valid`、`down.payload := head`，读写条件为 `push := up.valid and not full` 与 `pop := valid and down.ready`。稳态同进同出时新数据直接写入 `head`；仅在 `valid = 1` 且只进不出（`push and not pop`）时新数据才存入 `tail` 并将 `full` 置 `1`；后续满态弹出（`pop and full`）时 `tail` 晋升至 `head` 并将 `full` 清 `0`。
 
-先看复位清空后单个孤立数据 `0xA5` 穿过流水线的过程。第 0 个上升沿复位后，`s1` 与 `s2` 的 `valid` 与 `full` 均为 `0`，此时 `up.ready = 1` 且 `down.valid = 0`。沿 1 之前，上游驱动 `up.valid = 1`、`up.payload = 0xA5` 且 `down.ready = 1`，于是 `s1.push = 1` 在沿 1 将 `0xA5` 锁存进 `s1.head`（`s1.valid = 1`）。沿 2 之前，上游撤销 `up.valid = 0`，而 `s1.valid = 1` 与 `s1.ready = not s2.full = 1` 在沿 2 把 `0xA5` 移入 `s2.head`（`s1.valid` 回到 `0`，`s2.valid` 变为 `1`）。沿 3 之前，`down.valid = 1`、`down.payload = 0xA5` 与 `down.ready = 1` 完成握手，沿 4 之前两级重新回到空态。
+先看复位清空后单字节 `0xA5` 穿过空流水线：第 1 沿 `0xA5` 入 `s1.head`；第 2 沿上游停发，`0xA5` 从 `s1` 移入 `s2.head`；第 3 沿 `0xA5` 在 `down` 完成握手排出，第 4 沿前两级恢复空态。
 
-再追踪一组连续数据流（`0x10`、`0x20`、`0x30`、`0x40`、`0x50`）从复位空态出发，在沿 3 至沿 5 遭遇下游停顿并于沿 6 释放反压的完整过程。下表每一行都记录对应时钟上升沿之前的寄存器状态与组合握手信号。
+再追踪连续 5 字节突发流（`0x10`～`0x50`）从空态起步、在第 3～5 沿遭遇下游停顿（`down.ready = 0`）并于第 6 沿恢复的完整沿前状态：
 
 | 上升沿 | 沿前 `up`（`v`, `data`, `r`） | 沿前 `s1`（`v`, `f`, `head`, `tail`） | 沿前 `s2`（`v`, `f`, `head`, `tail`） | 沿前 `down`（`v`, `data`, `r`） | 本沿发生的传输 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `1`, `0x10`, `1` | `0`, `0`, `0x00`, `0x00` | `0`, `0`, `0x00`, `0x00` | `0`, `0x00`, `1` | `0x10` 进入 `s1.head` |
-| 2 | `1`, `0x20`, `1` | `1`, `0`, `0x10`, `0x00` | `0`, `0`, `0x00`, `0x00` | `0`, `0x00`, `1` | `0x10` 至 `s2.head`，`0x20` 至 `s1.head` |
-| 3 | `1`, `0x30`, `1` | `1`, `0`, `0x20`, `0x00` | `1`, `0`, `0x10`, `0x00` | `1`, `0x10`, `0` | 下游停顿，`0x20` 入 `s2.tail`（`s2.f=1`），`0x30` 入 `s1.head` |
-| 4 | `1`, `0x40`, `1` | `1`, `0`, `0x30`, `0x00` | `1`, `1`, `0x10`, `0x20` | `1`, `0x10`, `0` | `s1.ready=0`，`0x40` 入 `s1.tail`（`s1.f=1`） |
-| 5 | `1`, `0x50`, `0` | `1`, `1`, `0x30`, `0x40` | `1`, `1`, `0x10`, `0x20` | `1`, `0x10`, `0` | 两级全满，`0x50` 由上游保持 |
+| 1 | `1`, `0x10`, `1` | `0`, `0`, `0x00`, `0x00` | `0`, `0`, `0x00`, `0x00` | `0`, `0x00`, `1` | `0x10` 入 `s1.head` |
+| 2 | `1`, `0x20`, `1` | `1`, `0`, `0x10`, `0x00` | `0`, `0`, `0x00`, `0x00` | `0`, `0x00`, `1` | `0x10` 至 `s2.head`，`0x20` 入 `s1.head` |
+| 3 | `1`, `0x30`, `1` | `1`, `0`, `0x20`, `0x00` | `1`, `0`, `0x10`, `0x00` | `1`, `0x10`, `0` | 停顿开始，`0x20` 滑入 `s2.tail`（`s2.f=1`），`0x30` 入 `s1.head` |
+| 4 | `1`, `0x40`, `1` | `1`, `0`, `0x30`, `0x00` | `1`, `1`, `0x10`, `0x20` | `1`, `0x10`, `0` | `s1.ready` 降为 `0`，`0x40` 滑入 `s1.tail`（`s1.f=1`） |
+| 5 | `1`, `0x50`, `0` | `1`, `1`, `0x30`, `0x40` | `1`, `1`, `0x10`, `0x20` | `1`, `0x10`, `0` | 两级 4 槽全满，`0x50` 由上游保持 |
 | 6 | `1`, `0x50`, `0` | `1`, `1`, `0x30`, `0x40` | `1`, `1`, `0x10`, `0x20` | `1`, `0x10`, `1` | `0x10` 弹出，`0x20` 升至 `s2.head`（`s2.f=0`） |
 | 7 | `1`, `0x50`, `0` | `1`, `1`, `0x30`, `0x40` | `1`, `0`, `0x20`, `0x20` | `1`, `0x20`, `1` | `0x20` 弹出，`0x30` 至 `s2.head`，`0x40` 升至 `s1.head`（`s1.f=0`） |
-| 8 | `1`, `0x50`, `1` | `1`, `0`, `0x40`, `0x40` | `1`, `0`, `0x30`, `0x20` | `1`, `0x30`, `1` | `0x30` 弹出，`0x40` 至 `s2.head`，`0x50` 进入 `s1.head` |
+| 8 | `1`, `0x50`, `1` | `1`, `0`, `0x40`, `0x40` | `1`, `0`, `0x30`, `0x20` | `1`, `0x30`, `1` | `0x30` 弹出，`0x40` 至 `s2.head`，`0x50` 入 `s1.head` |
 
 ---
 
-## 延迟、吞吐、仲裁示例与方向排错
+## 延迟、吞吐、补码仲裁与方向排错
 
-对照单笔数据推演与第 8 沿的行为，可以清楚区分延迟与吞吐。单个孤立数据穿越 `TwoStagePipe` 的**延迟为 2 个时钟周期**（沿 1 在 `up` 握手，沿 2 后出现在 `down`，沿 3 在 `down` 握手），因为 `s1` 与 `s2` 均对 `valid` 与 `payload` 进行了寄存。而在 `down.ready = 1` 的稳态流中，**吞吐率可达每周期 1 笔数据**，正如第 8 沿所示，同一上升沿同时完成 `0x50` 写入 `s1`、`0x40` 从 `s1` 移入 `s2` 以及 `0x30` 从 `down` 弹出。由于 `up.ready := not full` 直接来自触发器，`down.ready` 到 `up.ready` 之间不存在组合路径，两级串联最多可在停顿期间暂存 4 笔数据（`s2.head`、`s2.tail`、`s1.head`、`s1.tail`）。
+- **延迟（`2` 拍）与稳态吞吐（每拍 `1` 笔）**：两级均寄存输出，故孤立数据穿越延迟为 **2 拍**，停顿期最多驻留 **4 笔数据**；稳态下（如第 8 沿）每周期无气泡退休 **1 笔数据**，且 `down.ready` 到 `up.ready` 零组合路径。
+- **补码最低位提取仲裁**：`PriorityArbiter<4>` 利用补码恒等式 `req and (zero<UInt<4>>() - req)`（即 `req & -req`）单步并行掩掉所有高位请求，仅保留最低有效请求位：
 
-在 `TwoStagePipe` 内部，`PriorityArbiter<4>` 是完全独立于 `clk`、`rst`、`up` 和 `down` 的纯组合逻辑单元。它通过 `req and (zero<UInt<4>>() - req)` 提取最低有效请求位。
-
-| `req`（二进制） | 发起请求的通道 | `grant`（二进制） | 获胜通道 |
+| `req`（二进制） | 请求通道 | `grant`（二进制） | 获胜通道 |
 | --- | --- | --- | --- |
 | `4'b0000` | 无 | `4'b0000` | 无 |
 | `4'b0101` | 通道 `0`、`2` | `4'b0001` | 通道 `0` |
 | `4'b1100` | 通道 `2`、`3` | `4'b0100` | 通道 `2` |
 | `4'b1000` | 通道 `3` | `4'b1000` | 通道 `3` |
 
-当 `sylc check` 报告 `E_MIDDLE_NOT_DRIVABLE` 时，请同时核对视图角色以及该标识符属于模块端口还是 `let` 绑定的子模块输出。在输入端口 `up: in Stream<UInt<8>>.sink` 上，当前模块只能驱动 `up.ready`。在返回端口 `down: Stream<UInt<8>>.source` 上，当前模块负责驱动 `down.valid` 与 `down.payload` 并读取 `down.ready`。而在实例化的子单元 `let s2 = place SkidBuffer<UInt<8>, D>(...)` 上，从父模块视角看 `s2` 是子单元对外暴露的 `source` 端，因此父模块应当读取 `s2.valid` 与 `s2.payload`，并驱动 `s2.ready`。
+- **排障 `E_MIDDLE_NOT_DRIVABLE`**：核对标识符属于**外端口**还是**内部子实例返回值**。输入 `up: in Stream<T>.sink` 只能驱动 `up.ready`；输出 `-> down: Stream<T>.source` 驱动 `down.valid`/`down.payload`；而子实例 `let s2 = place SkidBuffer(...)` 对父模块暴露子单元的 `source` 端，故父模块读取 `s2.valid`/`s2.payload` 并驱动 `s2.ready`。
 
 ---
 
-## 自测题
+## 改错实验、避坑要点与自测题
 
-**问题 1。** 在上述停顿追踪表中，下游在沿 3 之前就已拉低 `down.ready`，为什么沿 4 之前 `up.ready` 仍然为 `1`？沿 4 结束后流水线内共缓存了多少笔数据？
-**解答。** 每个 `SkidBuffer` 都用寄存器 `full` 输出反压。沿 3 只将 `s2.full` 置为 `1`，因此沿 4 之前 `s1.ready` 变为 `0`，但 `s1.full` 仍为 `0`。沿 4 把 `0x40` 存入 `s1.tail` 并将 `s1.full` 置为 `1`，此时流水线内共缓存了 4 笔数据（`0x10`、`0x20`、`0x30`、`0x40`）。
+试着把 `TwoStagePipe` 末尾的 `s2.ready := down.ready` 临时反写为 `down.ready := s2.ready` 并运行 `sylc check pipeline_demo.syl`，观察编译器在 `down.ready` 上报出 `E_MIDDLE_NOT_DRIVABLE`，随后恢复原状。
 
-**问题 2。** 当 `down.ready` 在沿 6 之前恢复为 `1` 时，为什么 `0x50` 要等到沿 8 才能进入 `s1`？
-**解答。** 沿 6 弹出 `s2` 并将 `s2.full` 清零，使 `s1.ready` 在沿 7 之前恢复为 `1`。随后沿 7 弹出 `s1` 并将 `s1.full` 清零，使 `up.ready` 在沿 8 之前恢复为 `1`，从而在沿 8 接收 `0x50`。
+- **切勿漏连 `s2.ready := down.ready`**：悬空反向握手端会被驱动完备性检查直接拦截。
+- **泛型参数传硬件类型**：`SkidBuffer<T, D>` 首参直接传 `UInt<8>` 或自定义 `Packet`，切勿传整数 `8`。
 
-**问题 3。** 如果在 `TwoStagePipe` 中将 `s2.ready := down.ready` 误写为 `down.ready := s2.ready`，`sylc check` 会报什么错，原因是什么？
-**解答。** 会在 `down.ready` 处报 `E_MIDDLE_NOT_DRIVABLE`，因为 `down` 的视图是 `Stream<UInt<8>>.source`，其中的 `ready` 是由下游消费端驱动的只读 `in` 字段。
+**问题 1。** 为什么下游在第 3 沿前拉低 `down.ready`，而 `up.ready` 到第 5 沿前才降为 `0`？第 4 沿后共缓存了多少字节？
 
----
+**解答。** 每级反压均由寄存器 `full` 输出：第 3 沿填满 `s2.tail`（`s2.full = 1`）拉低 `s1.ready`；第 4 沿填满 `s1.tail`（`s1.full = 1`）才拉低 `up.ready`，共安全缓存 4 笔数据（`0x10`～`0x40`）。
 
-## 常见踩坑与排障
+**问题 2。** 下游在第 6 沿前恢复 `down.ready = 1` 后，为什么 `0x50` 要到第 8 沿才进入 `s1`？
 
-- **在 `sink` 视图上驱动 `in` 字段**——牢记 `sink` 驱动 `ready`（`out ready`）并读取 `valid`/`payload`（`in valid`、`in payload`）。
-- **向 `SkidBuffer` 传入整数位宽**——`SkidBuffer<T, D>` 的第一个类型参数是硬件类型（例如 `UInt<8>` 或 `Packet`），请勿传入整数 `8`。
-- **忘记连接 `s2.ready := down.ready`**——遗漏反向通道驱动会被 `sylc check` 静态捕获。
+**解答。** 第 6 沿排空 `s2.full` 恢复第 7 沿前的 `s1.ready = 1`；第 7 沿排空 `s1.full` 恢复第 8 沿前的 `up.ready = 1`，第 8 沿 `0x50` 正式握手入列。
 
 ## 下一步
 
-到目前为止，所有电路都运行在单一时钟域 `D` 中。在[第 5 课：跨时钟域与 FIFO](/zh/docs/tutorials/cdc-and-fifo)中，你将连接两个独立时钟域（`A` 与 `B`），触发并理解 `E_MIDDLE_CDC_VIOLATION`，使用 `std.cdc.TwoStageBitSync` 同步单比特控制信号，厘清目标域同步 FIFO（`std.fifo.SyncFifo`）与双时钟异步 FIFO（`std.fifo.AsyncFifo`）的区别，安全跨时钟域传递真实数据流，并完成 Yosys 综合验证。
+前四课的电路均运行在单一时钟域 `D` 内。请前往收官之课[第 5 课：跨时钟域与 FIFO](/zh/docs/tutorials/cdc-and-fifo)，在两个异步时钟域间触发并修复 `E_MIDDLE_CDC_VIOLATION`，掌握 `TwoStageBitSync`、`SyncFifo` 与格雷码双时钟 `AsyncFifo`，并用 Yosys 完成网表综合验证。
