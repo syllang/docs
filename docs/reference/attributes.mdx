@@ -1,39 +1,40 @@
 ---
 title: Attributes
-description: Attribute arguments and targets, packed data, checked state machines and pipelines, clock crossings, and SystemVerilog metadata.
+description: Prefix declaration attributes for enum encoding, bundle packing conventions, finite-state machine verification, pipeline latency checking, CDC synchronizers, memory images, and SystemVerilog metadata in Syl.
 ---
 
 # Attributes
 
-An attribute attaches information to a declaration. In preview revision `58b6424`, the effect depends on both the attribute and its target. For example, `@layout(onehot)` determines enum encodings, `@pipeline` checks register paths, and `@sv_attr` passes metadata to generated SystemVerilog. Start with the target column below to find the spelling that applies to your design.
+Attributes attach compile-time directives, structural verification contracts, and backend metadata to Syl declarations. Rather than acting as untyped comments, built-in attributes participate directly in semantic checking (`TIR`), elaboration design-rule checking (`DRC`), SystemVerilog emission, and build packaging: `@layout` controls enum bit representations, `@fsm` and `@pipeline` enforce structural invariants over sequential logic, `@cdc_sync` defines and validates clock-domain crossing boundaries, `@mem_init_file` binds memory initialization images, and `@sv_attr` forwards synthesis attributes into generated RTL.
 
-Save each block separately as `example.syl` in an empty directory. Run `sylc check example.syl` or `sylc --diagnostics-format json check example.syl`. The first three examples and the last one pass. For those files, `sylc fmt --check example.syl` checks formatting and `sylc emit example.syl` writes SystemVerilog to standard output. The fourth example has one intentional clock-domain crossing error.
+This specification defines attribute syntax, valid targets, argument contracts, and verification semantics at compiler revision `58b6424` (`syllang/syl`).
 
-## Syntax and scope
+Each of the five `.syl` blocks on this page is a standalone compilation unit. Save one block at a time as `example.syl` in an empty directory and run `sylc check example.syl` (or `sylc --diagnostics-format json check example.syl`). Blocks 1, 2, 3, and 5 pass verification, format cleanly under `sylc fmt --check example.syl`, and emit SystemVerilog via `sylc emit example.syl`; Block 4 demonstrates a single-stage `@cdc_sync` structural violation (`E_MIDDLE_CDC_VIOLATION`).
 
-Write `@name` or `@name(positional_arguments)` immediately before the declaration. You can stack compatible attributes, as the `Delay` example does. Inside a cell body, attributes can precede `signal`, `reg` and `mem` declarations. The parser checks the argument syntax and some target restrictions. Other checks need the declared types or the actual circuit.
+## Attribute Syntax, Stacking, and Dispatch
 
-Separate arguments with commas and omit the trailing comma. A trailing comma in `@sv_attr("keep",)` produces `E_SYNTAX_PARSE`. Arguments are positional. For example, `@cdc_sync(in = raw, out = clean, dst_clk = clk)` fails to parse at `in`. Write `@cdc_sync(raw, clean, clk)` with the three port names in order.
+An attribute takes the prefix form `@name` or `@name(arg1, arg2, ...)` placed immediately before a top-level declaration (`bundle`, `enum`, `cell`, `extern cell`) or an in-cell storage declaration (`signal`, `reg`, `mem`). Multiple compatible attributes may stack above the same declaration, as shown in `Delay` below where `@pipeline` and `@sv_attr` annotate the same `cell`.
 
-Check the attribute name first if a cell produces an unexpected clock-domain diagnostic. In this revision, an unknown cell attribute such as `@deprecated` reaches the clock-domain checker and triggers `E_MIDDLE_INVALID_CDC_ATTR`. Use `@sv_attr` for tool-specific synthesis hints.
+Attribute argument lists obey three syntactic rules (`crates/syl_syntax/src/parser/item.rs`, `stmt.rs`):
+1. **Positional arguments only**: Named arguments are rejected by the parser. Writing `@cdc_sync(in = raw, out = clean, dst_clk = clk)` fails with `E_SYNTAX_PARSE` at `in`; write `@cdc_sync(raw, clean, clk)`.
+2. **No trailing commas**: Every comma must be followed by another argument. Writing `@sv_attr("keep",)` fails parsing with `E_SYNTAX_PARSE`.
+3. **Closed cell-attribute namespace**: Cell attributes are dispatched directly to structural checkers. Applying an unrecognized attribute name (such as `@deprecated`) to a `cell` reaches the CDC attribute validator and fails with `E_MIDDLE_INVALID_CDC_ATTR`. Vendor-specific synthesis directives belong inside `@sv_attr("key", "value")`.
 
-## Targets and arguments
+## Built-in Attribute Specification Table
 
-A declaration can carry more than one kind of information. In particular, the same cell can request a structural check and carry a synthesis hint.
-
-| Attribute | Target | Arguments | Effect |
+| Attribute | Permitted Targets | Positional Arguments | Compiler and Lowering Effect |
 | --- | --- | --- | --- |
-| `@layout(packed)` | `bundle` | `packed` | Documents the packing convention. `pack` converts a value to bits. |
-| `@layout` | `enum` | `ordinal`, `flags` or `onehot` | Selects the encoding rules for variants. |
-| `@fsm` | `cell` with a body | Enum register name | Checks reset, explicit transitions and state reachability. |
-| `@pipeline` | `cell` with a body | Four port names and a latency, optionally followed by `stall` and `flush` | Checks the depths of the payload and valid paths. |
-| `@sv_attr` | `cell`, `extern cell`, `signal`, `reg`, `mem` | Key string and optional value string | Adds a SystemVerilog attribute to an emitted declaration. |
-| `@cdc_sync` | `cell` or `extern cell` | Input, output or result, destination clock | Declares a crossing. The checker inspects the implementation where available. |
-| `@mem_init_file` | `mem` | One nonempty path string | Supplies a memory image for `$readmemh` and build packaging. |
+| `@layout(packed)` | `bundle` | `packed` | Marks packed bit-concatenation convention for `pack(...)` and `unpack<T>(...)`. |
+| `@layout(...)` | `enum` | `ordinal`, `flags`, or `onehot` | Governs implicit variant discriminants and validates explicit variant encodings. |
+| `@fsm(...)` | `cell` (with body) | `state_reg` (enum register identifier) | Verifies top-level enum register reset, explicit per-state transition arms, and graph reachability. |
+| `@pipeline(...)` | `cell` (with body) | `in_data, in_valid, out_data, out_valid, latency [, stall, flush]` | Verifies register stage depth, domain alignment, valid reset clearing, and stall/flush priority. |
+| `@sv_attr(...)` | `cell`, `extern cell`, `signal`, `reg`, `mem` | `"key"` or `"key", "value"` | Emits SystemVerilog `(* key *)` or `(* key = "value" *)` on the lowered declaration. |
+| `@cdc_sync(...)` | `cell`, `extern cell` | `src_in, dst_out, dst_clk` | Declares a legal CDC boundary and enforces `>= 2` destination-clocked stages on internal paths. |
+| `@mem_init_file(...)` | `mem` | `"relative/path.hex"` | Emits `initial $readmemh(...)` in RTL and packages the hex image during `sylc build`. |
 
-## Packing a bundle
+## Bundle Packing (`@layout(packed)`)
 
-For a protocol header or a register map, decide which field occupies the high bits. `Header` declares a three-bit `kind` followed by a five-bit `count`. The call `pack(header)` converts those fields into an eight-bit vector.
+Hardware protocol headers and control/status register words pack multiple typed fields into a contiguous bit vector in MSB-to-LSB declaration order. `Header` pairs a 3-bit `kind` with a 5-bit `count`, and `Encode` converts the aggregate into `Bits<8>` via `pack`:
 
 ```syl
 @layout(packed)
@@ -48,15 +49,19 @@ cell Encode(kind: in UInt<3>, count: in UInt<5>) -> word: Bits<8> {
 }
 ```
 
-Run `sylc emit example.syl` and find `assign word = ($unsigned({kind, count}))`. The first field occupies `[7:5]` and the second occupies `[4:0]`. For `kind = 5` and `count = 3`, the packed byte is `0xA3`. Replacing `pack(header)` with `as_bits(header)` produces `E_MIDDLE_TYPE_MISMATCH` because `as_bits` expects a bit vector.
+Running `sylc emit example.syl` lowers `pack(header)` to `assign word = ($unsigned({kind, count}));`. The first declared field (`kind`) occupies the most significant slice `[7:5]`, and `count` occupies `[4:0]`; when `kind = 5` (`3'b101`) and `count = 3` (`5'b00011`), `word` evaluates to `0xA3` (`8'b1010_0011`). Note that `pack(...)` is required to flatten a `bundle` into `Bits<W>`—calling `as_bits(header)` fails with `E_MIDDLE_TYPE_MISMATCH` because `as_bits` reinterprets scalar bit vectors rather than aggregates.
 
-The bundle marker `@layout(packed)` also appears in `examples/std/bundle.syl`. Removing it from this example leaves the generated RTL unchanged. Repeating it or spelling it `@layout(unpacked)` leaves the same concatenation in place. Do not rely on that spelling to request an alternate representation or on attribute checking to catch a bundle layout typo. Verify the bit positions against your interface specification. See [Composite Types](/docs/reference/composite-types).
+In revision `58b6424`, every `bundle` already packs fields MSB-first under `pack(...)` (as used throughout `examples/std/bundle.syl`); `@layout` on a `bundle` serves as an explicit architectural annotation rather than switching between alternative memory layouts. Full aggregate packing rules appear in [Composite Types](/docs/reference/composite-types).
 
-## Enum encoding and state machines
+## Enum Encodings (`@layout`) and Finite-State Machines (`@fsm`)
 
-An `enum` accepts at most one `@layout` attribute. The default `ordinal` starts at `0` and assigns each implicit value by incrementing the preceding value. `flags` and `onehot` assign successive powers of two by declaration position, beginning with `1`. An explicit `flags` value can be zero or have a single set bit. `onehot` requires exactly one set bit. All values must be distinct and fit the declared width. Repeating `@layout` or writing `@layout(packed)` on an enum produces `E_SYNTAX_PARSE`.
+An `enum` declaration accepts at most one `@layout(mode)` attribute (`crates/syl_sema/src/tir/enum_layout.rs`); duplicating `@layout` or passing `packed` on an enum fails parsing with `E_SYNTAX_PARSE`. All resolved variant values must be distinct and fit within any explicit underlying width (such as `enum Op: UInt<2>`):
 
-In `Toggle`, `@layout(onehot)` applies to the enum and `@fsm(phase)` applies to the cell that implements the transitions.
+- **`@layout(ordinal)` (default when omitted)**: Assigns `0` to the first implicit variant and increments by `1` from the preceding variant's value.
+- **`@layout(flags)`**: Assigns successive powers of two (`1`, `2`, `4`, ...) by declaration index. Explicit discriminants (`Variant = expr`) may be `0` or a power of two (at most one set bit).
+- **`@layout(onehot)`**: Assigns successive powers of two (`1`, `2`, `4`, ...) by declaration index. Every implicit or explicit discriminant must contain **exactly one** set bit (`0` is rejected).
+
+In `Toggle`, `@layout(onehot)` assigns `1` (`2'b01`) to `Phase.First` and `2` (`2'b10`) to `Phase.Second`, while `@fsm(phase)` verifies the state controller (`crates/syl_sema/src/tir/checked/fsm.rs`):
 
 ```syl
 @layout(onehot)
@@ -77,19 +82,24 @@ cell Toggle<D: Domain>(clk: in Clock<D>, rst: in Reset<D>) -> state: Phase {
 }
 ```
 
-`sylc emit example.syl` shows a two-bit `phase` register. `First` is encoded as `1` and `Second` as `2`. Reset selects `First`. After reset, each rising clock edge toggles the state. The wildcard `_` sends unused encodings back to `First` on the next edge.
+`@fsm(reg_name)` enforces four static structural invariants on an implemented `cell`:
+1. **Top-level enum state register**: `reg_name` must name a `reg` of `enum` type declared directly in the top-level scope of the cell body.
+2. **Named reset variant**: The register's `reset(...)` initializer must resolve to a declared variant of that enum (here `Phase.First`).
+3. **Explicit per-variant transition arms**: The register must be updated by a single unconditional `next reg_name := match reg_name { ... }` statement containing a dedicated source arm for every declared enum variant, even when a wildcard `_` recovery arm is also present. Deleting `.Second => Phase.First` while leaving `_ => Phase.First` triggers `E_MIDDLE_FSM_MISSING_TRANSITION`.
+4. **Static transition-graph reachability**: Treating every variant referenced in a transition arm's result expression as a directed graph edge from that source state, every declared enum variant must be reachable from the reset state. Changing `.First => Phase.Second` to `.First => Phase.First` isolates `Second` and reports `E_MIDDLE_FSM_UNREACHABLE_STATE`. See [State Machines](/docs/how-to/state-machines) and `examples/mvp/job_controller.syl` for multi-input controllers.
 
-`@fsm(phase)` requires an enum register declared at the top level of the cell body, a named reset state and one unconditional `next` update that matches the annotated register. Each declared state needs its own source arm. Reachability follows possible transitions from reset and ignores the conditions on the edges. A passing check alone cannot show that a particular input sequence reaches a state.
+## Pipeline Depth Verification (`@pipeline`) and RTL Metadata (`@sv_attr`)
 
-Try two independent changes. Removing the `.Second` arm while keeping `_` triggers `E_MIDDLE_FSM_MISSING_TRANSITION`. Restore the arm, then change `.First => Phase.Second` to `.First => Phase.First`. This time `E_MIDDLE_FSM_UNREACHABLE_STATE` identifies `Second`. Restore the original transition to make it reachable. For a larger controller, see `examples/mvp/job_controller.syl` and [State Machines](/docs/how-to/state-machines).
+`@pipeline` verifies register-stage alignment across data and validity paths in an implemented `cell` (`crates/syl_sema/src/tir/checked/pipeline/mod.rs`), without synthesizing or inserting implicit registers of its own. Two arities are supported:
 
-## Pipeline checks and synthesis hints
+- **5-argument form**: `@pipeline(payload_in, valid_in, payload_out, valid_out, latency)` requires four distinct ports of the cell and a positive integer literal `latency >= 1` (`0` fails with `E_MIDDLE_INVALID_PIPELINE`). Every structural path from `payload_in` to `payload_out` and from `valid_in` to `valid_out` must traverse exactly `latency` sequential register stages clocked and reset consistently, and reset must drive every valid-path register to `0`. Any stage count discrepancy reports `E_MIDDLE_PIPELINE_LATENCY_MISMATCH`.
+- **7-argument form**: `@pipeline(payload_in, valid_in, payload_out, valid_out, latency, stall, flush)` adds backpressure and invalidation checks: asserting `stall` must hold stage registers stable, and asserting `flush` must clear stage valid registers to `0` with priority over `stall` (as demonstrated in `examples/mvp/aligned_pipeline.syl`).
 
-Write `@pipeline(payload_in, valid_in, payload_out, valid_out, latency)` on a cell with a body. Supply distinct ports for each role and a positive integer literal for the latency. The checker traces both paths through the registers you declared. The data and valid paths must each have the declared depth and share compatible clock and reset controls. Reset must clear every valid register.
+`@sv_attr("key")` and `@sv_attr("key", "value")` pass synthesis or physical-implementation attributes directly into emitted SystemVerilog:
+- The `key` string must be a valid, non-reserved SystemVerilog simple identifier without `$` (for example, `@sv_attr("module")` fails parsing with `E_SYNTAX_PARSE`).
+- The optional `value` string cannot contain ASCII control characters or the SystemVerilog attribute delimiters `(*` and `*)`.
 
-The seven-argument form adds `stall` and `flush`, in that order. In this form, stages must hold on stall, and flush must clear validity even when stall is asserted. See `examples/mvp/aligned_pipeline.syl` for the corresponding `select priority` updates.
-
-The `Delay` example also uses `@sv_attr` at two levels. Give the key as a string containing a simple, non-reserved SystemVerilog identifier without `$`. The optional value must be a string free of control characters and the delimiters `(*` and `*)`. For example, `@sv_attr("module")` fails with `E_SYNTAX_PARSE` because the key is reserved.
+`Delay` combines `@pipeline` with module-level and register-level `@sv_attr` annotations:
 
 ```syl
 @pipeline(x, valid_in, y, valid_out, 1)
@@ -107,15 +117,18 @@ cell Delay<D: Domain>(
 }
 ```
 
-The emitted RTL has `(* keep_hierarchy = "yes" *)` on `Delay` and `(* keep *)` on `data`. Downstream tools decide how to interpret these hints. An `extern cell` can accept `@sv_attr`, but `sylc emit` leaves the external module definition to the provider. Adding the attribute to an external signature does not insert it on the caller's instance.
+Running `sylc emit example.syl` emits `(* keep_hierarchy = "yes" *)` ahead of `module Delay` and `(* keep *)` ahead of the `data` register declaration. When `@sv_attr` is attached to an `extern cell`, the signature checks cleanly, while `sylc emit` leaves module-level attributes to the external SystemVerilog provider rather than attaching them to caller instantiation statements. See [Pipeline Design](/docs/how-to/pipeline) for multi-stage pipeline patterns.
 
-Changing the latency from `1` to `2` yields `E_MIDDLE_PIPELINE_LATENCY_MISMATCH` because each path still crosses one register. Changing it to `0` yields `E_MIDDLE_INVALID_PIPELINE`. To implement a two-stage design, add a register to each path and update the declared count. The checker inserts no registers. See [Pipeline Design](/docs/how-to/pipeline).
+## Clock-Domain Synchronizers (`@cdc_sync`)
 
-## Clock-domain synchronizers
+`@cdc_sync(src_in, dst_out, dst_clk)` marks a `cell` or `extern cell` as an explicit clock-domain crossing boundary (`crates/syl_sema/src/tir/check/cdc_attr.rs` and `crates/syl_elab/src/driver/drc/cdc/structure.rs`):
+- `src_in` must name an `in` data port of the cell.
+- `dst_out` must name an `out` port or the cell's named `-> result: Type` port.
+- `dst_clk` must name an `in Clock` or `in Clock<D>` port representing the destination sampling clock.
 
-`@cdc_sync(raw, clean, clk)` names an input port, an output port or named result, and an input `Clock` for the destination domain. Reversing the signal directions, omitting an argument or passing `rst` in the clock position produces `E_MIDDLE_INVALID_CDC_ATTR`. Repeating the same annotation on this cell passes in this revision. An `extern cell` can declare the same boundary. Its signature can be checked, but its internal circuitry is unavailable for inspection.
+Swapping `src_in` and `dst_out`, omitting an argument, or passing a `Reset` port in the `dst_clk` slot triggers `E_MIDDLE_INVALID_CDC_ATTR`. On an `extern cell`, the compiler validates the port signature and trusts the external blackbox boundary; on a `cell` with a body, elaboration DRC inspects the netlist between `src_in` and `dst_out` and requires **every** path to traverse **at least two** sequential registers clocked by `dst_clk`.
 
-The next cell has the correct argument list. Follow the path from `raw` to `clean` to see why the circuit fails.
+In the single-stage `Sync` below, the signature is valid, but `raw` reaches `clean` through only one register (`meta`):
 
 ```syl
 @cdc_sync(raw, clean, clk)
@@ -126,7 +139,7 @@ cell Sync<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, raw: in Bit) -> clean: 
 }
 ```
 
-`sylc check example.syl` reports `E_MIDDLE_CDC_VIOLATION` at `1:1`. The path crosses only one destination register, `meta`. For this level synchronizer, the shortest path must cross at least two destination registers. Add a second register clocked in the same domain and drive the result from that stage.
+Running `sylc check example.syl` rejects the cell at `1:1` with `E_MIDDLE_CDC_VIOLATION`. Cascading a second register (`stable`) clocked in domain `D` satisfies the two-stage synchronizer topology:
 
 ```syl
 @cdc_sync(raw, clean, clk)
@@ -139,14 +152,13 @@ cell Sync<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, raw: in Bit) -> clean: 
 }
 ```
 
-This version passes. `meta` samples `raw` and `stable` samples the previous value of `meta`. Adding a bypass such as `clean := stable or raw` would let `raw` reach `clean` through zero registers and fail the check again. When instantiating `Sync`, use `place`. Substituting `inplace` in a wrapper yields `E_MIDDLE_INPLACE_ON_CDC_SYNC`.
+Here `meta` captures the asynchronous input `raw` and `stable` resamples `meta` one destination clock cycle later. Any combinational feedthrough path—such as changing the output driver to `clean := stable or raw`—reduces the minimum register depth back to `0` and triggers `E_MIDDLE_CDC_VIOLATION`. Furthermore, callers must instantiate `@cdc_sync` cells with `place` so hierarchy preservation keeps the synchronizer boundary intact for downstream SDC/timing constraints; attempting `inplace Sync<D>(...)` fails with `E_MIDDLE_INPLACE_ON_CDC_SYNC`. See [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) and [CDC and Async Reset](/docs/how-to/cdc-and-async-reset).
 
-This circuit synchronizes a single-bit level. The source needs to remain stable long enough for destination sampling. A short pulse can be missed, and the structural check cannot establish analog metastability performance. See `examples/std/cdc.syl`, [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) and [CDC and Async Reset](/docs/how-to/cdc-and-async-reset).
+## Memory Initialization Images (`@mem_init_file`)
 
-## Memory initialization
+Attaching `@mem_init_file("boot.hex")` to an in-cell `mem` declaration binds an external hexadecimal memory image without an inline `= [...]` array literal:
+- The attribute may appear at most once per `mem` declaration, takes a single non-empty relative path string, and is mutually exclusive with an inline `= [...]` initializer.
+- During `sylc emit`, a memory `mem rom: [256] UInt<32>` annotated with `@mem_init_file("boot.hex")` emits an `initial $readmemh("boot.hex", rom);` block inside the generated SystemVerilog module.
+- During `sylc build` (`crates/sylc/src/build/image.rs`), the packager validates that the path is portable and relative to the workspace working directory, reads the file from disk, and bundles the image into the build output directory (reporting `E_BUILD` if the referenced file is absent or escapes the root).
 
-Apply `@mem_init_file("boot.hex")` once to a `mem` declaration. Supply one nonempty path and omit the inline initializer. With a memory named `data`, `sylc emit` produces `initial $readmemh("boot.hex", data)`. A successful `sylc check` does not establish that the image exists. When packaging a design, `sylc build` expects a portable path relative to the working directory, reads the file and includes it in the bundle. A missing `boot.hex` produces `E_BUILD`.
-
-To trace a diagnostic, start with `crates/syl_syntax/src/parser/item.rs` and `crates/syl_syntax/src/parser/stmt.rs` for placement and argument rules. The enum and crossing checks are in `crates/syl_sema/src/tir/enum_layout.rs` and `crates/syl_sema/src/tir/check/cdc_attr.rs`. State and pipeline checks are in `crates/syl_sema/src/tir/checked/fsm.rs` and `crates/syl_sema/src/tir/checked/pipeline/mod.rs`. The synchronizer path check lives in `crates/syl_elab/src/driver/drc/cdc/structure.rs`. Image packaging is in `crates/sylc/src/build/image.rs`.
-
-See [Diagnostics](/docs/reference/diagnostics) or run `sylc explain E_MIDDLE_CDC_VIOLATION`. To discover other codes with built-in help, inspect `diagnostics.explainable_codes` in `sylc capabilities --json`.
+For built-in CLI help on attribute diagnostics, inspect `diagnostics.explainable_codes` in `sylc capabilities --json`, run `sylc explain E_MIDDLE_CDC_VIOLATION`, or consult [Diagnostics](/docs/reference/diagnostics).

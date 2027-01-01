@@ -1,21 +1,19 @@
 ---
 title: Lexical Syntax
-description: Source encoding, comment attachment, keyword spellings, numeric literals, and operator tokenization in Syl.
+description: UTF-8 source encoding, lossless trivia attachment, reserved keywords, radix integer literals, string escapes, and hardware versus software operator tokens in Syl.
 ---
 
 # Lexical Syntax
 
-Syl reads UTF-8 source text and groups it into tokens. A token can be a name, a keyword, a literal, an operator or a delimiter. The lexer recognizes `256` as a decimal integer. Only once the checker knows the destination type can it report that the number is too large for `UInt<8>`. Knowing which step failed tells you whether to change the spelling of a literal or the way your circuit uses it.
+Syl source files are decoded as UTF-8 text and partitioned into a lossless stream of lexical tokens—identifiers, reserved keywords, numeric and string literals, operators, punctuation, whitespace, and comments—before parsing and semantic analysis. Separating lexical scanning from type and elaboration checking establishes crisp diagnostic boundaries: the scanner validates character encodings, radix digits, underscore placement, and operator spellings without type context, whereas width capacity checks (such as rejecting decimal `256` when driving `UInt<8>`) occur later during typed intermediate representation (`TIR`) checking.
 
-This reference covers preview revision `58b6424`. The token definitions live in `crates/syl_syntax/src/token.rs`. The scanner reads names, numbers and strings in `crates/syl_syntax/src/lexer/scanner.rs`.
+This specification defines the lexical grammar of Syl at compiler revision `58b6424` (`syllang/syl`), corresponding to the token definitions in `crates/syl_syntax/src/token.rs`, the character scanner in `crates/syl_syntax/src/lexer/scanner.rs`, and the lossless trivia layer in `crates/syl_syntax/src/lexer/lossless.rs`.
 
-## Reading masks and fixing errors
+## Worked Examples: Literals, Word Operators, and Lexical Diagnostics
 
-Save each of the five blocks separately as `example.syl` in an empty directory. Each file is a complete example. Run `sylc check example.syl` for human-readable errors or `sylc --diagnostics-format json check example.syl` for a structured report. In JSON, `location.start_line` and `location.start_column` count from one. A clean check returns an empty `diagnostics` array in JSON mode and prints nothing in the default mode.
+Each of the five `.syl` blocks below is a self-contained compilation unit. Save one block at a time as `example.syl` in an empty directory and run `sylc check example.syl` for terminal output or `sylc --diagnostics-format json check example.syl` for structured JSON diagnostics (where `location.start_line` and `location.start_column` are 1-indexed). On valid files, `sylc fmt --check example.syl` verifies canonical formatting over the lossless token tree, and `sylc emit example.syl` prints the lowered SystemVerilog to standard output.
 
-For each passing example, `sylc fmt --check example.syl` checks formatting without editing the file. `sylc emit example.syl` writes SystemVerilog to standard output. Use it to compare the source spellings with the values and operators that reach the RTL.
-
-`MaskByte` uses a decimal shift count, a binary mask, a hexadecimal mask and an octal constant. The first two lines also show file and declaration documentation.
+The first unit, `MaskByte`, combines inner file documentation (`//!`), outer item documentation (`///`), decimal, binary, hexadecimal, and octal integer literals, and hardware word operators:
 
 ```syl
 //! Byte masks.
@@ -28,9 +26,9 @@ cell MaskByte(data_in: in UInt<8>) -> masked: UInt<8> {
 }
 ```
 
-The shift moves input bits `4` through `1` down one position. The low mask keeps those four bits and clears the rest. Octal `0o200` sets only bit `7`, so the second masked term sets the high bit and leaves bits `6` through `4` clear. For input `0xB6`, shifting yields `0x5B`, the low mask leaves `0x0B`, and the final result is `0x8B`. Look for decimal `15`, `240` and `128` in the emitted RTL.
+Right-shifting `data_in` by `SHIFT` (`1`) moves input bits `4` down to `1` into bit positions `3` down to `0`. Bitwise `and` with `low` (`0b0000_1111`, decimal `15`) isolates that low nibble while clearing bits `7` through `4`. In the second term, octal `0o200` (decimal `128`) has only bit `7` set; masking it with `high` (`0xF0`, decimal `240`) yields `0x80`, which forces bit `7` high via `or` while leaving bits `6` through `4` zero. Supplying `data_in = 0xB6` shifts to `0x5B`, masks to `0x0B`, and outputs `0x8B`. Inspecting `sylc emit example.syl` confirms that `0b0000_1111`, `0xF0`, and `0o200` lower to decimal constants `15`, `240`, and `128` in SystemVerilog.
 
-The next two versions of `Nibble` each contain a different error. The first uses a single ampersand for a bitwise operation.
+The next two versions of `Nibble` trigger distinct lexical failures. The first attempts to write a bitwise mask using C/Verilog single-ampersand `&`:
 
 ```syl
 cell Nibble(x: in UInt<8>) -> y: UInt<8> {
@@ -38,9 +36,9 @@ cell Nibble(x: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-`sylc check example.syl` reports `E_SYNTAX_UNEXPECTED_CHARACTER` at `2:12`, the position of `&`. The hardware operator for this mask is `and`. Typing `&&` would form a valid token but would still be an error in this hardware expression.
+Running `sylc check example.syl` reports `E_SYNTAX_UNEXPECTED_CHARACTER` at `2:12` pointing directly at `&`. Single-character `&`, `|`, `^`, and `~` are not tokens in Syl; bitwise hardware logic uses the word operators `and`, `or`, `xor`, and `not` (while `&&` tokenizes as a compile-time boolean operator and is rejected on hardware bit vectors).
 
-The second version uses the right operator and puts an underscore immediately after the hexadecimal prefix.
+The second failing version uses the `and` keyword operator properly, but places an underscore separator immediately after the hexadecimal radix prefix `0x`:
 
 ```syl
 cell Nibble(x: in UInt<8>) -> y: UInt<8> {
@@ -48,9 +46,9 @@ cell Nibble(x: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-The scanner consumes `0x_0F` as a single candidate literal. It checks the separators after reading the candidate, so `E_SYNTAX_INTEGER_LITERAL` at `2:16` covers the entire literal. A separator needs a digit on both sides.
+The scanner greedily consumes the entire contiguous alphanumeric/underscore run `0x_0F` as a single candidate integer token before validating separator placement. Because `_` does not appear strictly between two valid hexadecimal digits, `sylc check example.syl` emits `E_SYNTAX_INTEGER_LITERAL` spanning `0x_0F` at line 2, column 16.
 
-Here is a complete working version with the prefix followed by a hexadecimal digit.
+Removing the misplaced underscore produces a valid hardware mask:
 
 ```syl
 cell Nibble(x: in UInt<8>) -> y: UInt<8> {
@@ -58,9 +56,9 @@ cell Nibble(x: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-The lower four bits of `x` reach `y` unchanged, and the upper four bits become zero. The emitted assignment is `assign y = (x & 15)`. The ampersand is valid in the generated SystemVerilog. Keep `and` in the Syl file.
+`Nibble` preserves the lower four bits of `x` and clears the upper four bits. Running `sylc emit example.syl` lowers the Syl word operator `and` and hexadecimal literal `0x0F` into the SystemVerilog continuous assignment `assign y = (x & 15);`.
 
-`CheckWidth` uses two string escapes in a diagnostic message.
+The fifth unit, `CheckWidth`, demonstrates string escape sequences inside a compile-time diagnostic guard:
 
 ```syl
 cell CheckWidth<N: nat = 8>() {
@@ -68,64 +66,87 @@ cell CheckWidth<N: nat = 8>() {
 }
 ```
 
-The escaped quotes `\"` surround the letter `N` in the message. The escape `\n` starts a second line. With the default value `8`, the condition `N == 0` is false. In the generated module, a conditional generate block retains the check for a downstream instance that overrides the parameter.
+Inside the double-quoted string literal, `\"` embeds literal quotation marks around `N` and `\n` inserts a line feed. Under the default generic parameter `N = 8`, `N == 0` evaluates to `false` during standalone checking, while emitted parameterized RTL preserves the conditional check for downstream instantiations that override `N`.
 
-## Source text and comments
+## Source Encoding, Whitespace, Identifiers, and Comments
 
-Identifiers are case-sensitive. Start a name with an ASCII letter or `_` and continue with ASCII letters, digits or underscores. `count` and `Count` denote different names. One special case matters when generating identifiers. If the very first character is `_` and the next character is an ASCII digit, the lexer tries to read a number. `_1state` fails, while `_en`, `lane_1` and `__1state` are valid names. The `é` in `Café` is invalid in a name. Comments and double-quoted strings can contain Unicode text.
+Syl source files must be valid UTF-8. Non-ASCII Unicode text may appear freely inside comments and double-quoted string literals, whereas identifiers, keywords, numbers, and punctuation are strictly ASCII.
 
-Whitespace follows Rust's `char::is_whitespace`, including spaces, tabs, line breaks and nonbreaking spaces. Braces delimit blocks. Indentation is free, but inserting a space inside a multicharacter operator can change the token stream.
+### Whitespace and Lossless Trivia
 
-A `//` comment extends to the end of the line. The lossless lexer keeps the comment text and the following line ending separately, including when the file uses CRLF. There is no `/* */` block comment syntax.
+Whitespace characters are recognized according to Rust's Unicode `char::is_whitespace` predicate (including ASCII space `0x20`, horizontal tab `\t`, line feed `\n`, carriage return `\r`, and Unicode whitespace such as `U+00A0`). Whitespace has no syntactic significance beyond separating adjacent tokens; block structure is delimited exclusively by `{` and `}`. The lossless lexer (`crates/syl_syntax/src/lexer/lossless.rs`) retains every whitespace run and comment token alongside its exact line ending (`\n` or `\r\n`) so `sylc fmt` and IDE refactorings reconstruct trivia faithfully.
 
-Use `//!` for file documentation before the first syntax token. Write `///` immediately above a declaration. Consecutive documentation lines stay together, and a following ordinary `//` line can continue the text. A blank line detaches pending outer documentation. A detached `///` or a late `//!` produces `E_SYNTAX_DOC_COMMENT`. See `crates/syl_syntax/src/parser/doc.rs` for attachment rules.
+### Identifier Lexical Rules
 
-## Keywords and names
+Identifiers are case-sensitive (`count` and `Count` are distinct symbols) and begin with an ASCII letter (`a`–`z`, `A`–`Z`) or underscore (`_`), followed by zero or more ASCII letters, ASCII digits (`0`–`9`), or underscores.
 
-The scanner recognizes these keywords, with exact lowercase spellings.
+Code generators must observe one lexical disambiguation rule on leading underscores: when a token begins with `_` followed immediately by an ASCII digit (such as `_1state`), the scanner enters the numeric literal state and rejects the token as a malformed integer literal. Leading underscores followed by an ASCII letter or a second underscore—such as `_en`, `lane_1`, and `__1state`—scan normally as valid identifiers. Non-ASCII letters (such as `é` in `Café`) are rejected outside strings and comments.
 
-Declarations and storage use `use`, `const`, `fn`, `enum`, `struct`, `bundle`, `interface`, `view`, `map`, `cell`, `extern`, `signal` and `reg`.
+### Line Comments and Documentation Attachment
 
-Binding, control flow and placement use `let`, `var`, `this`, `return`, `for`, `while`, `if`, `else`, `match`, `select`, `priority`, `unique`, `place`, `inplace` and `next`.
+Syl supports single-line comments starting with `//` and extending to the end of the line. Block comments (`/* ... */`) are not part of the lexical grammar.
 
-Port directions are `in`, `out` and `inout`. Word operators are `and`, `or`, `not`, `xor` and `eq`.
+Documentation comments are first-class tokens validated by `crates/syl_syntax/src/parser/doc.rs`:
+- **Inner file documentation (`//!`)**: Attaches to the enclosing `.syl` file and must appear before the first non-trivia syntax token in the file. Any `//!` appearing after a declaration triggers `E_SYNTAX_DOC_COMMENT`.
+- **Outer declaration documentation (`///`)**: Attaches to the declaration immediately following it. Consecutive `///` lines merge into a single documentation block, and an immediately adjacent ordinary `//` comment line continues the block without detaching it. Leaving a blank line between a `///` comment and the target declaration—or placing `///` at the end of a block with no subsequent declaration—detaches the comment and triggers `E_SYNTAX_DOC_COMMENT`.
 
-`true` and `false` are boolean tokens. The parser also allows the keywords `bundle` and `struct` as path segments in a `use` declaration, as in `use std.bundle.ReadyValid`. The word `package` is an identifier. A `package` declaration fails to parse.
+## Keywords and Predeclared Identifiers
 
-The names `Bit`, `Domain`, `Clock`, `Reset`, `nat`, `int` and `bool` are identifiers resolved in context. The built-in types use these exact spellings. `Nat` and `Bool` are unknown types unless defined separately. The parser recognizes `mem` in memory declarations and `reset` after a register declaration. In expression position, `compile_error` starts a call of the form `compile_error(message)`.
+All reserved keywords use exact lowercase ASCII spellings and cannot be used as ordinary variable, port, or cell identifiers. As a targeted path exception, the parser permits the keywords `bundle` and `struct` as intermediate module segments inside `use` paths (for example, `use std.bundle.ReadyValid`).
 
-## Literal and operator boundaries
-
-An integer token holds an unsigned magnitude from zero through `2^128 - 1`. A negative literal such as `-0x80` contains two tokens, a minus sign and the magnitude `0x80`. Binary, octal and hexadecimal prefixes accept either case, so `0B1010`, `0O12` and `0x0A` all denote decimal `10`.
-
-Use a single underscore between digits, as in `1_000_000`. A missing digit after `0x`, a repeated separator in `1__0`, the trailing separator in `1_` and the invalid octal digit in `0o89` all produce `E_SYNTAX_INTEGER_LITERAL`. The same diagnostic covers numeric suffixes such as `42u8`, exponent notation such as `1e3`, and magnitudes above the 128-bit lexical limit. Syl has no floating-point or Verilog-style sized literal syntax.
-
-An integer that passes lexical analysis may still be too large for its destination. Unsigned `UInt<8>` holds values from `0` through `255`. Driving it with `256` produces `E_MIDDLE_LITERAL_OUT_OF_RANGE`. Compile-time `nat` values are limited to 64 bits.
-
-Double-quoted strings accept `\n`, `\t`, `\"` and `\\` for newline, tab, quote and backslash. A literal newline can also occur inside a string. An unsupported escape can produce `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE`. A missing closing quote produces `E_SYNTAX_UNTERMINATED_STRING`. Fix the string first if the parser reports additional errors on the following lines.
-
-Arithmetic uses `+`, `-`, `*`, `/` and `%`. Comparisons use `==`, `!=`, `<`, `<=`, `>` and `>=`. Hardware equality also accepts `eq`. For bitwise operations use `and`, `or`, `xor` and `not`. Single `&`, `|`, `^`, `~` and `#` characters fail lexing outside strings and comments.
-
-The logical operators `!`, `&&` and `||` can appear in boolean expressions such as `true && !false`. Using them on hardware values yields `E_MIDDLE_SOFTWARE_OP_IN_HARDWARE`. A `bool` represents a proposition. Drive a high `Bit` with `1`.
-
-The scanner recognizes `<<` directly. The expression parser in `crates/syl_syntax/src/parser/expr.rs` combines adjacent `>` tokens into `>>` or `>>>` for right shifts. A space in `> >` breaks that adjacency. In `Stream<UInt<8>>`, each closing angle bracket ends a different type argument list.
-
-## Delimiters and separators
-
-The surrounding construct determines the role of each delimiter. In particular, the position of square brackets distinguishes an array type from a projection.
-
-| Tokens | Role | Example |
+| Category | Exact Spellings | Lexical and Contextual Notes |
 | --- | --- | --- |
-| `()` and `{}` | Parameters, arguments and grouping use parentheses. Braces enclose bodies and aggregate fields. | `choose(which, parts)` |
-| `[]` and `<>` | Array length, index or slice, and generic arguments | `[4] UInt<8>`, `x[7:4]` |
-| `.` and `..` | Path or field selection, and a range with an excluded upper bound | `src.data`, `0..LANES` |
-| `:` and `,` | Type annotations, named arguments and list separators | `x: in Bit`, `x: words[i]` |
-| `=` and `:=` | Local bindings and hardware drivers | `let v = x`, `y := v` |
-| `->` and `=>` | Result binding and selection arm | `-> y: Bit`, `default => saved` |
-| `;` and `@` | Statement terminator and attribute introducer | `return;`, `@layout(packed)` |
+| Declarations & Storage | `use`, `const`, `fn`, `enum`, `struct`, `bundle`, `interface`, `view`, `map`, `cell`, `extern`, `signal`, `reg` | Strict reserved keywords. Note that `package` and `module` are ordinary identifiers, not declaration keywords. |
+| Bindings & Control Flow | `let`, `var`, `this`, `return`, `for`, `while`, `if`, `else`, `match`, `select`, `priority`, `unique` | Strict reserved keywords governing local bindings, loops, elaboration branches, and multiplexers. |
+| Placement & Updates | `place`, `inplace`, `next` | Reserved keywords for child cell instantiation and sequential register updates. |
+| Port Directions | `in`, `out`, `inout` | Reserved port capability keywords in `cell` signatures and `interface` views. |
+| Word & Boolean Tokens | `and`, `or`, `not`, `xor`, `eq`, `true`, `false` | Bitwise/equality word operators and boolean literal tokens. |
+| Contextual Identifiers | `mem`, `reset`, `compile_error` | Scanned as identifiers and recognized contextually by the parser in memory declarations, register reset clauses, and `compile_error(msg)` calls. |
+| Predeclared Type Names | `Bit`, `UInt`, `SInt`, `Bits`, `Domain`, `Clock`, `Reset`, `nat`, `int`, `bool` | Scanned as case-sensitive identifiers and resolved in type scope (`Nat` and `Bool` are unresolved unless user-defined). |
 
-## Related references
+## Literals and Operator Tokenization
 
-See [Grammar](/docs/reference/grammar) for precedence and [Syntax and AST](/docs/explanation/syntax-ast) for the whitespace and comments preserved by `crates/syl_syntax/src/lexer/lossless.rs`. [Basic Types](/docs/reference/basic-types) and [Hardware Semantics](/docs/reference/hardware-semantics) cover value ranges and hardware operators.
+### Integer Literals
 
-For [Diagnostics](/docs/reference/diagnostics), run `sylc capabilities --json` and look under `diagnostics.explainable_codes` for codes with a built-in explanation. Try `sylc explain E_MIDDLE_LITERAL_OUT_OF_RANGE` for an example of a target-width error.
+An integer literal token encodes an unsigned integer magnitude in the range `0` through `2^128 - 1`. Negative constants such as `-0x80` scan as two separate tokens: prefix unary `-` followed by the unsigned integer literal `0x80`.
+
+Four radix forms are supported:
+- **Decimal**: Starts with `0`–`9` followed by decimal digits and single `_` separators (e.g., `0`, `256`, `1_000_000`).
+- **Binary (`0b` or `0B`)**: Followed by one or more binary digits (`0`, `1`) with optional single `_` separators (e.g., `0b0000_1111`, `0B1010`).
+- **Octal (`0o` or `0O`)**: Followed by one or more octal digits (`0`–`7`) with optional single `_` separators (e.g., `0o200`, `0O12`).
+- **Hexadecimal (`0x` or `0X`)**: Followed by one or more hexadecimal digits (`0`–`9`, `a`–`f`, `A`–`F`) with optional single `_` separators (e.g., `0x0F`, `0xDEAD_BEEF`).
+
+Every `_` separator must be flanked on both sides by a valid digit of the active radix. Prefix-adjacent underscores (`0x_0F`), consecutive underscores (`1__0`), trailing underscores (`1_`), missing digits (`0x`), out-of-radix digits (`0o89`), type suffixes (`42u8`), scientific exponents (`1e3`), and magnitudes exceeding `2^128 - 1` all fail scanning with `E_SYNTAX_INTEGER_LITERAL`. Floating-point literals and Verilog sized literals (`8'hFF`) are not part of Syl's lexical syntax.
+
+Passing lexical scanning guarantees only a valid 128-bit unsigned token. During semantic checking, compile-time `nat` values are constrained to 64-bit unsigned range, and hardware destinations enforce exact bit-width bounds—driving an 8-bit `UInt<8>` (`0` to `255`) with `256` reports `E_MIDDLE_LITERAL_OUT_OF_RANGE`.
+
+### String Literals
+
+String literals are enclosed in ASCII double quotes (`"..."`) and may span multiple lines directly or use escape sequences. Exactly four escape sequences are recognized: `\n` (LF newline), `\t` (horizontal tab), `\"` (double quote), and `\\` (backslash). Any other backslash escape produces `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE`, and reaching end-of-file before a closing quote produces `E_SYNTAX_UNTERMINATED_STRING`.
+
+### Hardware Word Operators, Software Operators, and Shift Adjacency
+
+Syl separates hardware bitwise logic from compile-time boolean logic at the token level:
+
+- **Arithmetic and relational operators**: `+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, plus the hardware word alias `eq` for equality.
+- **Hardware bitwise operators**: `and`, `or`, `xor`, and unary `not`. Raw single characters `&`, `|`, `^`, `~`, and `#` are lexically invalid outside comments and strings (`E_SYNTAX_UNEXPECTED_CHARACTER`).
+- **Compile-time boolean operators**: `!`, `&&`, and `||` scan as valid tokens for `bool` propositions (such as `N > 0 && !bypass`). Applying `!`, `&&`, or `||` to hardware `Bit`, `UInt<W>`, `SInt<W>`, or `Bits<W>` operands fails semantic checking with `E_MIDDLE_SOFTWARE_OP_IN_HARDWARE`. Note also that `bool` is an elaboration-time proposition type; drive a high hardware `Bit` wire with `1`, not `true`.
+- **Left and right shifts versus nested generics**: The scanner tokenizes `<<` directly as a two-character token, whereas `>` is always emitted as a single `Gt` token so nested generic types such as `Stream<UInt<8>>` never collide with right-shift operators. In expression contexts (`crates/syl_syntax/src/parser/expr.rs`), the parser merges two or three immediately adjacent `>` tokens (with zero intervening whitespace) into logical right shift `>>` or arithmetic right shift `>>>`. Writing `a > > b` with an intervening space breaks adjacency and fails to parse as a shift.
+
+## Delimiters and Punctuation Reference
+
+Several punctuation tokens serve distinct grammatical roles depending on whether they appear in type signatures, local bindings, or hardware driver statements:
+
+| Tokens | Grammatical Role | Representative Form |
+| --- | --- | --- |
+| `()` and `{}` | Parameter/argument lists and expression grouping (`()`); block bodies and aggregate literals (`{}`) | `choose(which, parts)` |
+| `[]` and `<>` | Prefix array dimensions and postfix index/slice projections (`[]`); generic type/value arguments (`<>`) | `[4] UInt<8>`, `x[7:4]` |
+| `.` and `..` | Module path, field, view, or enum variant projection (`.`); half-open elaboration range (`..`) | `src.data`, `0..LANES` |
+| `:` and `,` | Type annotations, named call arguments, and slice ranges (`:`); item list separator (`,`) | `x: in Bit`, `word: x` |
+| `=` and `:=` | Compile-time/local binding and `var` reassignment (`=`); continuous or `next` hardware drive (`:=`) | `let v = x`, `y := v` |
+| `->` and `=>` | Function, map, and cell result signature (`->`); `match` and `select` arm body separator (`=>`) | `-> y: Bit`, `default => 0` |
+| `;` and `@` | Optional item terminator and bare `return;` terminator (`;`); prefix attribute introducer (`@`) | `return;`, `@layout(packed)` |
+
+## Further Reference
+
+For operator precedence, associativity, and declaration productions built over these tokens, see [Grammar](/docs/reference/grammar). For lossless concrete syntax tree construction and formatter mechanics, see [Syntax and AST](/docs/explanation/syntax-ast). Value representation limits and bitwise operator semantics are specified in [Basic Types](/docs/reference/basic-types) and [Hardware Semantics](/docs/reference/hardware-semantics). To inspect built-in diagnostic explanations from the CLI, query `sylc capabilities --json` under `diagnostics.explainable_codes` or run `sylc explain E_MIDDLE_LITERAL_OUT_OF_RANGE` (see [Diagnostics](/docs/reference/diagnostics)).

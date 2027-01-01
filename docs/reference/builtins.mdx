@@ -1,19 +1,23 @@
 ---
 title: Built-in Types and Primitives
-description: Choose hardware widths, interpret a clocked trace, and connect a memory with a single write port in Syl.
+description: Predeclared scalar and parameterized hardware types, static math intrinsics, bit-width conversions, clocked logging and assertions, and single-write-port memory primitives in Syl.
 ---
 
 # Built-in Types and Primitives
 
-The same three bits `111` can represent unsigned `7` or signed `-1`. The first example shows how to choose the interpretation before widening a signal. The remaining examples use the built-in clock, reset, logging and memory primitives in Syl preview `58b6424`.
+Syl provides a self-contained prelude of compile-time types, parameterized hardware bit vectors, clock and reset domain handles, width-conversion intrinsics, clocked verification statements, and synchronous/combinational memory primitives. Because every prelude symbol is predeclared in the root lexical scope, designs use sizing math (`clog2`, `pow2`, `max`), zero-cost bit reinterpretations (`as_uint`, `as_sint`, `as_bits`), explicit sign or zero extensions (`sext`, `zext`, `truncate`, `resize`), formatted trace statements (`log`, `assert`), and RAM port primitives (`mem_write`, `mem_read_sync`, `mem_read_comb`) without `use` imports or a `syl.toml` manifest.
 
-Each example is a complete file. Save one block at a time as `example.syl` in an empty directory and run `sylc check example.syl`. You need no manifest or imports. The fourth example deliberately requests a second write port. The other four pass without output.
+This specification defines the signatures, static constraints, simulation semantics, and SystemVerilog lowering of Syl's built-in types and primitives at compiler revision `58b6424` (`syllang/syl`).
 
-## Static values and hardware widths
+Each of the five `.syl` blocks below is a complete standalone file. Save one block at a time as `example.syl` in an empty directory and run `sylc check example.syl`. Block 4 intentionally triggers `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` by attaching two write ports to one `mem`; the remaining four blocks pass static checking and run directly in the native simulator (`sylc sim`) or SystemVerilog emitter (`sylc emit`).
 
-Use lowercase `nat` for natural numbers and `bool` for `true` and `false` at elaboration time. A comparison such as `DEPTH > 1` yields a static condition when `DEPTH` is a natural parameter. Use `&&`, `||` and `not` to combine static conditions. A hardware `Bit` represents a single wire. Operations on bits include `and`, `or`, `xor`, `not` and the equality test `eq`.
+## Compile-Time Sizing Math and Bit-Vector Width Conversions
 
-A word needs a positive static width `W`. Choose `UInt<W>` for an unsigned integer, `SInt<W>` for a signed two's-complement integer or `Bits<W>` for the raw encoding. In `Sign` the number of possible addresses determines the input width.
+Syl separates elaboration-time scalar types from synthesized hardware wires:
+- **Compile-time scalars**: `nat` (64-bit unsigned natural numbers), `int` (signed compile-time integers), and `bool` (`true` and `false`, combined with `&&`, `||`, and `!` / `not`).
+- **Single-wire and multi-bit hardware vectors**: `Bit` represents a 1-bit wire supporting `and`, `or`, `xor`, `not`, and `eq`. Multi-bit vectors require a statically known positive width `W >= 1`: `UInt<W>` encodes unsigned integers (`0` to `2^W - 1`), `SInt<W>` encodes two's-complement signed integers (`-2^(W-1)` to `2^(W-1) - 1`), and `Bits<W>` represents uninterpreted raw bit patterns.
+
+In `Sign`, compile-time sizing functions compute the address width `W` from `DEPTH`, after which bit-reinterpretation and sign-extension intrinsics widen a 3-bit constant `7` (`3'b111`) to `Bits<8>`:
 
 ```syl
 const DEPTH: nat = pow2(3)
@@ -25,17 +29,21 @@ cell Sign() -> widened: Bits<8> {
 }
 ```
 
-`pow2(3)` gives eight addresses, numbered 0 through 7. `clog2(8)` gives the three bits needed to select one. In general `clog2(n)` rounds the base-two logarithm up and returns zero for both 0 and 1. `max(1, clog2(DEPTH))` keeps a one-bit address for a single entry. Check that the depth itself is positive separately. Other helpers include `min(a, b)` and the boolean predicate `is_pow2(n)`. The exponent in `pow2(n)` must be below 64.
+Evaluating the constants gives `DEPTH = 8` via `pow2(3)` and `W = 3` via `max(1, clog2(8))`. Wrapping `clog2(DEPTH)` inside `max(1, ...)` is standard hardware sizing practice because `clog2(1)` (and `clog2(0)`) evaluates to `0`, whereas `UInt<W>` requires `W >= 1`. Executing `sylc sim example.syl --top Sign` evaluates the combinational circuit at cycle 0 (`Sign cycles=0`) and outputs `widened=11111111`:
+1. `as_sint(word)` reinterprets the 3-bit pattern `111` from unsigned `7` (`UInt<3>`) to two's-complement `-1` (`SInt<3>`) without altering any bits.
+2. `sext<8>(...)` replicates the sign bit (`1`) across bits `[7:3]`, yielding `SInt<8>` value `-1` (`11111111`).
+3. `as_bits(...)` reinterprets `SInt<8>` into `Bits<8>`. Replacing the expression with `as_bits(zext<8>(word))` zero-extends the unsigned value `7` instead, producing `widened=00000111`.
 
-Run `sylc sim example.syl --top Sign`. The circuit is combinational, so the result is `Sign cycles=0` and `widened=11111111`. The expression works from the inside out. `as_sint(word)` interprets `111` as `-1` at width three. `sext<8>` copies the sign bit into the five new positions. `as_bits` exposes the eight-bit pattern.
+| Intrinsic Category | Built-in Signatures | Preconditions and Semantics |
+| --- | --- | --- |
+| Compile-Time Math | `clog2(n)`, `pow2(e)`, `min(a, b)`, `max(a, b)`, `is_pow2(n)` | `clog2(n)` returns `ceil(log2(n))` with `clog2(0) == 0` and `clog2(1) == 0`; `pow2(e)` requires `e < 64`; `is_pow2(n)` returns `bool`. |
+| Same-Width Casts | `as_uint(x)`, `as_sint(x)`, `as_bits(x)` | Preserves exact bit width `W` and bit pattern while converting between `UInt<W>`, `SInt<W>`, and `Bits<W>`. |
+| Width Adjustments | `zext<N>(x)`, `sext<N>(x)`, `truncate<N>(x)`, `resize<N>(x)` | `zext<N>` and `sext<N>` require `N >= W`; `truncate<N>` keeps `[N-1:0]` and requires `N <= W`; `resize<N>` truncates when `N < W`, sign-extends `SInt<W>`, and zero-extends `UInt<W>` / `Bits<W>`. |
+| Aggregate Packing & Constants | `bits_of<T>()`, `pack(v)`, `unpack<T>(b)`, `zero<T>()`, `z<T>()` | `pack(v)` flattens a packable type `T` to `Bits<bits_of<T>()>`; `unpack<T>(b)` reconstructs `T` from exact-width `Bits`; `zero<T>()` returns all-zero `T`; `z<T>()` drives high-impedance `Z` on `inout` ports. |
 
-To preserve the unsigned value 7 instead, change the right-hand side to `as_bits(zext<8>(word))`. Running the same command gives `widened=00000111`. The difference comes from the extension step. The three views `as_uint`, `as_sint` and `as_bits` leave every bit in place.
+## Clock Domains, Formatted `log`, and Synchronous `assert`
 
-For a destination width `N`, `sext<N>` and `zext<N>` require at least the input width. `truncate<N>` keeps the low bits and requires at most the input width. All three allow equal widths. `resize<N>` handles both directions. It keeps the low bits when narrowing, and when widening it sign-extends an `SInt` and zero-extends an unsigned word. Narrowing can change the represented value.
-
-## Clocked logs and assertions
-
-The parameter `D: Domain` labels a clock domain. `Clock<D>` and `Reset<D>` associate controls with that domain. Unparameterized `Clock` and `Reset` are also legal. Here the reset value `zero<UInt<4>>()` sets every register bit to zero. The separate constructor `z<T>()` supplies a high-impedance value for an `inout` driver.
+Clock and reset signals carry optional domain type parameters (`Clock<D>` and `Reset<D>` for `D: Domain`, or unparameterized `Clock` and `Reset`) so the compiler verifies domain consistency across registers, memories, logs, and assertions. `Counter` uses `zero<UInt<4>>()` as its reset value and attaches both `log` and `assert` to the clock edge:
 
 ```syl
 cell Counter<D: Domain>(clk: in Clock<D>, rst: in Reset<D>) -> count: UInt<4> {
@@ -47,31 +55,35 @@ cell Counter<D: Domain>(clk: in Clock<D>, rst: in Reset<D>) -> count: UInt<4> {
 }
 ```
 
-Run `sylc sim example.syl --top Counter --cycles 4`. The first cycle resets `q` and suppresses both statements. On each subsequent rising edge, `log` and `assert` sample the current `q` before the register takes the value computed by `next q`.
+Running `sylc sim example.syl --top Counter --cycles 4` applies reset during cycle 1—initializing `q` to `0` while suppressing both `log` and `assert`—and then samples `q` on cycles 2, 3, and 4 immediately *before* committing `next q := q + 1`:
 
 - `[cycle 2] Counter: {q} 0x0000 0 0000`
 - `[cycle 3] Counter: {q} 0x0001 1 0001`
 - `[cycle 4] Counter: {q} 0x0002 2 0010`
-- `Counter cycles=4`
-- `count=0011`
+- `Counter cycles=4` and `count=0011`
 
-The last log shows 2 and the final port shows 3. At the next edge the condition `q < 3` fails. Run `sylc sim example.syl --top Counter --cycles 5` to see `[cycle 5] Counter: {q} 0x0003 3 0011` followed by `error[E_SIM]: cycle 5, Counter.assert[0]: limit 3` at line 6, column 5. Static checking succeeds in both cases.
+Extending the run by one cycle with `sylc sim example.syl --top Counter --cycles 5` prints `[cycle 5] Counter: {q} 0x0003 3 0011` when `q` is `3`, at which point `q < 3` evaluates to `0` and aborts simulation with `error[E_SIM]: cycle 5, Counter.assert[0]: limit 3` at line 6, column 5.
 
-Write `log` and `assert` as standalone statements. Optional named controls `clk:` and `rst:` come first. Only `log` accepts `when:`, a `Bit` guard that defaults to enabled. Supply a literal format string followed by any positional arguments. For `assert`, supply a `Bit` condition and an optional message. A zero condition reports failure. The default message is `assert failed`.
+### Control Binding, Domain Inference, and Lowering
 
-Omitting `clk:` requires a single distinct clock source. Omitting `rst:` selects the unique reset in that clock's domain if one exists. With no matching reset the statements run without reset masking. Direct aliases count as one source. Specify the control explicitly if independent candidates remain. Active reset suppresses both statements according to its polarity. Clock-domain checks include the reset, guard, assertion condition and values read for formatting.
+`log` and `assert` are standalone cell statements with optional leading named control arguments:
+- **`log` signature**: `log([clk: c,] [rst: r,] [when: guard,] "fmt", args...)`, where `when:` takes a `Bit` enable (defaults to `1`).
+- **`assert` signature**: `assert([clk: c,] [rst: r,] cond [, "fmt", args...])`, where `cond` is a `Bit` condition (`0` fails with default message `"assert failed"` when the format string is omitted).
 
-In the example, `{{` and `}}` print literal braces around the letter q. `{q:#06x}` reads q in hexadecimal with a prefix and pads the result with zeros to at least six characters, including the prefix. `{}` consumes the next positional value. `{0:b}` reuses the first value in binary. Reference every supplied argument. An inline field can also contain an expression such as `{x + x:#x}`.
+When `clk:` is omitted, the enclosing scope must contain a single unambiguous clock source (direct signal aliases count as one source; multiple independent clocks require an explicit `clk:`). When `rst:` is omitted, the compiler binds the unique reset belonging to that clock's domain if one exists, or runs unmasked if no reset exists in that domain. While reset is active (honoring `active_high` or `active_low` polarity), both `log` and `assert` are suppressed. Every signal read by `when:`, `cond`, or format arguments is checked for clock-domain compatibility against `clk`. In emitted SystemVerilog, `$display` and deferred `$error` reporting are guarded inside simulation preprocessor blocks so synthesis ignores them, while `ifdef FORMAL` blocks retain native `assert` properties.
 
-The default format is unsigned decimal for bit vectors, signed decimal for `SInt` and `true` or `false` for `bool`. Use `:d` or `:u` for unsigned decimal and `:s` for signed decimal. Decimal output falls back to binary if any bit is X or Z. Hexadecimal `:x` and `:X` and binary `:b` support prefixes and minimum widths. Debug format `:?` includes the width, as in `8'h2a`.
+### Format String Placeholders and Specifiers
 
-An enum can print as `Phase.Busy` by default or `Phase.Busy(2'd1)` in debug format. A known but unassigned code gives `Phase(3)`. Unknown bits can give `Phase(2'bxx)`. Numeric formats use the underlying bits. Formatting a bundle or an elaboration-time struct visits its fields in declaration order and applies the format to each leaf.
+Format strings must be string literals. Escape literal braces as `{{` and `}}`. Placeholders support sequential positional `{}` slots, indexed `{0}` slots, named/expression `{q}` or `{x + x:#x}` inline slots, and every trailing positional argument must be referenced at least once:
 
-When a simulation batch fails, the simulator can replay the failing trajectory to recover its messages. In emitted SystemVerilog the simulation branch guards `$display` and the deferred `$error` reporter against synthesis. The `FORMAL` branch retains the assertion.
+- **Default formatting (`{}`)**: Prints `UInt<W>` and `Bits<W>` in unsigned decimal, `SInt<W>` in signed decimal, `bool` as `true` / `false`, `enum` values by variant name (such as `Phase.Busy`, falling back to `Phase(3)` for unassigned bit patterns or `Phase(2'bxx)` when `X`/`Z` bits are present), and `bundle` / `struct` values recursively by field declaration order.
+- **Radix and debug specifiers**: `:d` or `:u` forces unsigned decimal, `:s` forces signed decimal (decimal specifiers automatically fall back to binary when 4-state `X` or `Z` bits occur), `:x` / `:X` formats lowercase/uppercase hexadecimal, `:b` formats binary (supporting `#` base prefixes and zero-padded minimum widths such as `{q:#06x}`), and `:?` emits width-prefixed debug notation (`8'h2a` or `Phase.Busy(2'd1)`).
 
-## Memory reads and writes
+## Addressable Memories (`mem`) and Single-Write-Port Discipline
 
-A `mem` declaration gives a memory its depth and word type. `Ram` has four eight-bit words. Compare `now`, which follows the current address, with `saved`, which changes only on an enabled clock edge.
+An in-cell `mem name: [DEPTH] WordType` declaration allocates an addressable storage array of `DEPTH` elements (`E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE` if the type is not `[DEPTH] T`). Passing an ordinary wire/value array instead of a `mem` identifier to memory primitives triggers `E_MIDDLE_MEMORY_TARGET_NOT_MEM`, and embedding synchronous memory primitives inside value expressions triggers `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`.
+
+`Ram` contrasts registered synchronous read (`mem_read_sync`) against combinational asynchronous read (`mem_read_comb`) alongside synchronous write (`mem_write`):
 
 ```syl
 cell Ram<D: Domain>(
@@ -85,13 +97,15 @@ cell Ram<D: Domain>(
 }
 ```
 
-Both clocked operations take five positional arguments. The first four are the memory, clock, enable and address. The last argument to `mem_write` is the input data. The last argument to `mem_read_sync` is the destination that receives the word. Both calls are statements. The expression `mem_read_comb(words, addr)` is equivalent to `words[addr]`.
+Syl provides four built-in memory access forms:
+1. **`mem_write(mem, clk, we, addr, data)`** *(statement)*: Writes `data` to `mem[addr]` on a rising edge of `clk` when `we` (`Bit`) is `1`.
+2. **`mem_write_masked(mem, clk, we, mask, addr, data)`** *(statement)*: Divides `WordType` into `M` equal-width bit lanes matching the width `M` of `mask` (`Bits<M>` or `UInt<M>`)—for example, a 2-bit mask partitions `UInt<8>` into two 4-bit nibble lanes—and updates enabled lanes on the rising clock edge.
+3. **`mem_read_sync(mem, clk, re, addr, dst)`** *(statement)*: Captures `mem[addr]` into output/signal target `dst` on a rising edge of `clk` when `re` (`Bit`) is `1`, holding `dst` unchanged on cycles where `re` is `0`. During a simultaneous read and write (`we == 1` and `re == 1`) to the same address on the same clock edge, native simulation exhibits **read-first (old-data)** behavior on `saved`, whereas combinational `now` immediately reflects the newly written word after the edge.
+4. **`mem_read_comb(mem, addr)` or `mem[addr]`** *(expression)*: Combinationally reads `mem` at `addr` (`addr < DEPTH`) with zero clock latency.
 
-Initially the memory and `saved` are uninitialized. Keep the address at 1 and write 11 on one rising edge. On the next rising edge enable both ports and write 22. In simulation `saved` captures the old word 11, and `now` shows 22 after the write. If both enables then go low, `saved` holds 11. Check the target memory's collision rules before depending on this behavior in hardware.
+### Enforcing a Single Write Port via Explicit Multiplexing
 
-Keep addresses below the memory depth. For independent lane enables, use `mem_write_masked(m, clk, en, mask, addr, data)`. A `Bits` or `UInt` mask supplies one bit per equal-width lane. For example, a two-bit mask divides an eight-bit word into two four-bit lanes.
-
-A memory has at most one write port. The two independent enables in the following example still describe two ports.
+To ensure direct lowering to standard single-write-port SRAM macros and block RAMs without hidden multi-write arbitration hardware, each `mem` declaration permits **at most one** `mem_write` or `mem_write_masked` statement across the cell body. Calling `mem_write` twice on `words`—even under separate enable signals `a` and `b`—allocates two write ports:
 
 ```syl
 cell TwoWrites<D: Domain>(clk: in Clock<D>, a: in Bit, b: in Bit, addr: in UInt<2>) -> q: UInt<8> {
@@ -102,7 +116,7 @@ cell TwoWrites<D: Domain>(clk: in Clock<D>, a: in Bit, b: in Bit, addr: in UInt<
 }
 ```
 
-The second call fails at line 4, column 5 with `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`. To share the port, select the data separately and enable the write whenever either requester is active.
+Running `sylc check example.syl` rejects the second `mem_write` at line 4, column 5 with `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`. To arbitrate multiple write requesters onto a single physical write port, multiplex the address and write data explicitly in front of one `mem_write` call and combine the request enables with `or`:
 
 ```syl
 cell OneWrite<D: Domain>(clk: in Clock<D>, a: in Bit, b: in Bit, addr: in UInt<2>) -> q: UInt<8> {
@@ -116,16 +130,15 @@ cell OneWrite<D: Domain>(clk: in Clock<D>, a: in Bit, b: in Bit, addr: in UInt<2
 }
 ```
 
-`select priority` chooses the first true arm. If both requests are high, `a` wins and writes 11. If only `b` is high, the default supplies 22. When neither is high, the default still supplies 22 but `a or b` disables the write.
+When `a` and `b` assert simultaneously, `select priority` gives precedence to `a` (`11`); when only `b` asserts, `data` selects `22` while `a or b` enables the write; when both `a` and `b` are `0`, `a or b` deasserts the write enable so `words[addr]` remains untouched. When write enables are guaranteed to be mutually exclusive by design, replace `select priority` with `select unique` and pass `--strict-unique` to `sylc sim` to detect any runtime overlap dynamically.
 
-## Selection, expansion and diagnostics
+## Built-in Structural and Elaboration Helpers
 
-Use `select unique` for mutually exclusive guards. Add `--strict-unique` to a simulation command to detect overlapping true guards during that run. For an enum, use `match` with patterns such as `.Busy` and an optional `_` fallback. To convert a packed value into raw bits, use `pack(x)`. Its width is `bits_of<T>()` for a value of type `T`. `unpack<T>(bits)` requires a `Bits` input of that exact width.
+Beyond scalar intrinsics and memory primitives, three built-in forms complete the prelude:
+- **Compile-time configuration guards**: `if DEPTH == 0 { compile_error("empty memory") }` aborts elaboration with `E_MIDDLE_COMPILE_ERROR` whenever a generic specialization violates an invariant.
+- **Hierarchy control**: `place Cell(...)` preserves a distinct child module boundary in elaborated hardware and emitted SystemVerilog, whereas `inplace Cell(...)` flattens the child's logic into the enclosing parent cell.
+- **Self-describing CLI explanations**: Query `sylc capabilities --json` (`diagnostics.explainable_codes`) and run `sylc explain E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE` for built-in diagnostic examples.
 
-Static `if` chooses hardware according to a `bool`. A guard such as `if DEPTH == 0 { compile_error("empty memory") }` rejects a configuration when the condition holds. For repeated structure, `for i in 0..N` excludes the upper bound. Use `place` to instantiate a child cell or `inplace` to expand its body into the caller.
+## Further Reference
 
-A non-array `mem` declaration gives `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`. Passing an ordinary array to a clocked memory operation gives `E_MIDDLE_MEMORY_TARGET_NOT_MEM`. Using the operation in an expression can produce `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY`. Look under `diagnostics.explainable_codes` in `sylc capabilities --json` for codes with built-in help. Try `sylc explain E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE` for a corrected example.
-
-## Related references
-
-See [Basic Types](/docs/reference/basic-types) for literal rules, [Composite Types](/docs/reference/composite-types) for packed layouts and [Sequential Logic](/docs/reference/sequential-logic) for register updates. [Run native simulations](/docs/how-to/native-simulation) covers simulation flags. [Synthesizable RAM and FIFO](/docs/how-to/synthesizable-ram-fifo) describes memory designs such as those in `examples/std/mem.syl`.
+Literal typing and arithmetic width rules are specified in [Basic Types](/docs/reference/basic-types), packed aggregates and enums in [Composite Types](/docs/reference/composite-types), and clocked register semantics in [Sequential Logic](/docs/reference/sequential-logic). Practical simulation and memory-building workflows appear in [Run native simulations](/docs/how-to/native-simulation) and [Synthesizable RAM and FIFO](/docs/how-to/synthesizable-ram-fifo) (alongside `examples/std/mem.syl`).

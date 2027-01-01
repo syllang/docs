@@ -1,41 +1,54 @@
 ---
 title: FIFOs, Storage and Clock Domains
-description: Look up Syl FIFOs, memory, synchronizers, pulse logic, assertions and vendor primitives.
+description: Specification of Syl standard library synchronous and asynchronous FIFOs, synthesizable RAM wrappers, CDC synchronizers, pulse shapers, selection primitives, and black-box boundaries.
 ---
 
 # FIFOs, Storage and Clock Domains
 
-The [standard library overview](/docs/reference/standard-library) covers imports, generic payloads and handshake interfaces. This page continues with storage, clock crossings, combinational logic, assertions and device-specific primitives.
+This second part of the standard library reference specifies the eight storage, clock-domain crossing (CDC), combinational selection, observation, and external IP boundary modules in `syllang/syl` revision `58b6424`: `std.fifo`, `std.mem`, `std.cdc`, `std.pulse`, `std.selection`, `std.logic`, `std.assert`, and `std.vendor`.
 
-## 8. `std.fifo`
+For `std.*` lookup rules, generic payload monomorphization, streams, pipelines, arbiters, and memory-mapped buses, see [Standard Library](/docs/reference/standard-library). For verification contract monitors, AXI4 bridges, fixed-point arithmetic, and serial peripheral controllers, see [Standard Library Protocols and Datapaths](/docs/reference/standard-library-protocols).
 
-Synchronous FWFT FIFOs, dual-clock asynchronous FIFOs, `Stream<T>` wrappers, and compile-time parameter check cells.
+## `std.fifo` — Synchronous and Dual-Clock Asynchronous Queues
+
+`std.fifo` provides single-clock first-word fall-through (FWFT) queues, dual-clock Gray-coded asynchronous queues, ready/valid `Stream<T>` adapters for both architectures, and zero-logic compile-time geometry validators.
 
 ### Declarations
 
-- **`fn clog2(x: nat) -> nat`**: Compile-time bit-width helper computing the width needed for `x - 1` (lowers to SystemVerilog `$clog2` for symbolic parameters).
-- **`cell CheckSyncFifo<DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1>() -> last_addr: UInt<ADDR_W>`**: Generates no hardware. Checks `DEPTH >= 1`, `ADDR_W >= 1 && ADDR_W >= clog2(DEPTH)`, and `CNT_W >= 1 && CNT_W >= clog2(DEPTH + 1)`, returning `DEPTH - 1`.
-- **`cell CheckAsyncFifo<DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH))>()`**: Generates no hardware. Checks `ADDR_W >= 1` and `DEPTH == 2^ADDR_W`.
-- **`cell SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, push: in Bit, pop: in Bit, wdata: in T, rdata: out T, full: out Bit, empty: out Bit, count: out UInt<CNT_W>)`**: Synchronous first-word fall-through (FWFT) FIFO.
-- **`cell StreamSyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`**: `Stream<T>` wrapper around `SyncFifo` (`up.ready := not full and not rst`, `down.valid := not empty and not rst`).
-- **`cell AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, push: in Bit, wdata: in T, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>, pop: in Bit, full: out Bit, empty: out Bit, rdata: out T)`**: Dual-clock asynchronous FIFO using Gray-coded pointers and `DualClockSdpRam`.
-- **`cell StreamAsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, up: in Stream<T>.sink, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>) -> down: Stream<T>.source`**: `Stream<T>` wrapper around `AsyncFifo` (`up.ready := not full and not wrst`, `down.valid := not empty and not rrst`).
+- `fn clog2(x: nat) -> nat`: Compile-time bit-width function returning the minimum bits required to index `0..x - 1` (lowering to SystemVerilog `$clog2` when applied to symbolic module parameters).
+- `cell CheckSyncFifo<DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1>() -> last_addr: UInt<ADDR_W>`: Zero-hardware validator enforcing `DEPTH >= 1`, `ADDR_W >= 1 && ADDR_W >= clog2(DEPTH)`, and `CNT_W >= 1 && CNT_W >= clog2(DEPTH + 1)`, returning `DEPTH - 1`.
+- `cell CheckAsyncFifo<DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH))>()`: Zero-hardware validator enforcing `ADDR_W >= 1` and exact power-of-two capacity `DEPTH == 2^ADDR_W`.
+- `cell SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, push: in Bit, pop: in Bit, wdata: in T, rdata: out T, full: out Bit, empty: out Bit, count: out UInt<CNT_W>)`: Single-clock FWFT queue with explicit occupancy count.
+- `cell StreamSyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`: `Stream<T>` adapter wrapping `SyncFifo`, driving `up.ready := not full and not rst` and `down.valid := not empty and not rst`.
+- `cell AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, push: in Bit, wdata: in T, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>, pop: in Bit, full: out Bit, empty: out Bit, rdata: out T)`: Dual-clock queue backed by `DualClockSdpRam` and registered `(ADDR_W + 1)`-bit Gray pointers.
+- `cell StreamAsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, wrst: in Reset<W_DOM>, up: in Stream<T>.sink, rclk: in Clock<R_DOM>, rrst: in Reset<R_DOM>) -> down: Stream<T>.source`: Dual-clock `Stream<T>` adapter driving `up.ready := not full and not wrst` and `down.valid := not empty and not rrst`.
 
-### Contract & Limits
+### Compile-Time Geometry Validation
 
-- **Parameter checks.** `SyncFifo` and `AsyncFifo` call `CheckSyncFifo` and `CheckAsyncFifo` internally. Both `sylc check` and `sylc emit` validate concrete dimensions automatically, including through `StreamSyncFifo` and `StreamAsyncFifo`. Invalid dimensions trigger `E_MIDDLE_COMPILE_ERROR`. At revision `58b6424`, the address default never drops below one bit. The count formula `clog2(DEPTH / 2 + 1) + 1` represents the inclusive range from zero through a positive `DEPTH` without forming `DEPTH + 1`.
-- **`SyncFifo` rules**:
-  - Supports single-entry (`DEPTH = 1`) and non-power-of-two depths. `ADDR_W` must fit `DEPTH - 1` and `CNT_W` must fit `DEPTH` (both positive). For six entries, use `<T, 6, 3, 3, D>`.
-  - **FWFT and pre-edge occupancy**: Presents the oldest word on `rdata` before the clock edge (or `zero<T>()` when `empty`). Acceptance uses the pre-edge count: `full` blocks `push` even when `pop` is asserted simultaneously, and `empty` blocks `pop` even when `push` is asserted simultaneously. At intermediate occupancy (`0 < count < DEPTH`), simultaneous `push` and `pop` both succeed.
-  - Reset clears pointers and count, suppresses writes, and discards queued entries.
-  - **Memory inference**: Uses combinational read `storage[rptr]`, which maps to distributed RAM or flip-flops rather than synchronous block RAM.
-- **`AsyncFifo` rules**:
-  - Requires `DEPTH == 2^ADDR_W` with `ADDR_W >= 1` (at least 2 entries).
-  - Uses `DualClockSdpRam` for storage and `GraySync<ADDR_W + 1, ...>` for registered Gray pointers. The read port prefetches the head entry into the synchronous RAM read register while advancing the read pointer only on consumption (`pop and valid and not rrst`), preserving all `DEPTH` entries and outputting `zero<T>()` when `empty`.
-  - **Reset requirement**: Assert **both `wrst` and `rrst` together** for at least two clock edges in each domain, and flush both sides on any restart. Deassert each reset locally in its own domain. Independent resets lose pointer coherence.
-  - **CDC & physical constraints**: `full` and `empty` reflect delayed remote pointers. Constrain Gray bus skew to less than one source clock period and place each synchronizer register pair together. Digital simulation verifies latency and ordering only, not metastability.
+Both `SyncFifo` and `AsyncFifo` instantiate their respective `Check*Fifo` validators internally, so `sylc check` and `sylc emit` reject malformed capacities or bit widths with `E_MIDDLE_COMPILE_ERROR` regardless of whether you instantiate the raw FIFO or its `Stream*Fifo` wrapper. At revision `58b6424`, default `ADDR_W` uses `max(1, clog2(DEPTH))` so single-entry synchronous queues (`DEPTH = 1`) still allocate a valid 1-bit address bus, and default `CNT_W` uses the overflow-safe identity `clog2(DEPTH / 2 + 1) + 1` to span the inclusive occupancy range `0..=DEPTH` without evaluating `DEPTH + 1` near integer limits.
 
-### Example
+### `SyncFifo` Semantics and Synthesis Mapping
+
+`SyncFifo` supports arbitrary positive depths (`DEPTH >= 1`), including `DEPTH = 1` and non-power-of-two capacities (such as `<T, 6, 3, 3, D>` for a 6-entry queue). Its read port presents the head element combinationally before the clock edge (`rdata := storage[rptr]` when non-empty, and `zero<T>()` when `empty == 1`), which guides synthesis tools toward distributed LUTRAM or flip-flop arrays rather than synchronous block RAM.
+
+Push and pop acceptance are governed strictly by the **pre-edge** occupancy `count`:
+
+- **Boundary rejection**: When `full == 1` (`count == DEPTH`), `push` is ignored even if `pop` is asserted on the same rising edge. When `empty == 1` (`count == 0`), `pop` is ignored even if `push` is asserted on the same rising edge (no empty-queue combinational feedthrough).
+- **Interior simultaneous transfer**: At intermediate occupancy (`0 < count < DEPTH`), asserting `push` and `pop` together writes the new tail element, advances both circular pointers modulo `DEPTH`, and leaves `count` unchanged.
+- **Synchronous reset**: Asserting `rst` zeroes `wptr`, `rptr`, and `count`, blocks writes, and forces `rdata` to `zero<T>()`.
+
+### `AsyncFifo` Architecture, Prefetching, and Dual-Domain Reset
+
+`AsyncFifo` requires `ADDR_W >= 1` and `DEPTH == 2^ADDR_W` (minimum `2` entries) so its `(ADDR_W + 1)`-bit binary write and read counters wrap cleanly under binary-to-Gray conversion, changing only a single bit per increment across `GraySync<ADDR_W + 1, ...>`. Data resides inside `DualClockSdpRam<T, DEPTH, ADDR_W, W_DOM, R_DOM>`, enabling synchronous block RAM inference on FPGAs.
+
+To provide FWFT-compatible `Stream<T>` output timing on top of a synchronous-read block RAM without sacrificing one storage slot, the read domain prefetches the head entry from `DualClockSdpRam` into the synchronous read output register as soon as synchronized write occupancy appears, while advancing the architectural read pointer only upon actual consumption (`pop and valid and not rrst`). All `DEPTH` entries remain usable, and `rdata` outputs `zero<T>()` whenever `empty` is high.
+
+Operating `AsyncFifo` in hardware imposes two structural requirements:
+
+1. **Coupled dual-domain reset**: Assert `wrst` and `rrst` **together** across at least two active clock edges of both `wclk` and `rclk` before traffic or whenever restarting the link, then release each reset synchronously within its own local clock domain (for example via `ResetSynchronizer`). Resetting only one side leaves the remote Gray pointers nonzero and breaks pointer coherence.
+2. **Physical CDC constraints**: Because `full` and `empty` compare local pointers against two-FF delayed remote Gray pointers, queue status updates conservatively by two destination cycles. Constrain bus skew across the `(ADDR_W + 1)`-bit Gray vector to strictly less than one source clock period and colocate each synchronizer flip-flop pair during placement.
+
+`CrossDomainByteQueue` below bridges an 8-bit `Stream<UInt<8>>` from `W_DOM` into `R_DOM` over an 8-entry (`DEPTH = 8`, `ADDR_W = 3`) `StreamAsyncFifo`:
 
 ```syl
 use std.fifo.StreamAsyncFifo
@@ -61,57 +74,52 @@ cell CrossDomainByteQueue<W_DOM: Domain, R_DOM: Domain>(
 }
 ```
 
----
+## `std.mem` — Synthesizable RAM Wrappers
 
-## 9. `std.mem`
-
-Synthesizable single-clock, dual-clock, distributed, and byte-masked RAM wrappers.
+`std.mem` encapsulates Syl's synchronous (`mem_read_sync`), combinational, dual-clock, and byte-enabled memory access patterns behind geometry-checked wrappers (`CheckRamGeometry` enforces `DEPTH >= 1` and `ADDR_W >= max(1, clog2(DEPTH))`).
 
 ### Declarations
 
-- **`cell SinglePortRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, en: in Bit, we: in Bit, addr: in UInt<ADDR_W>, wdata: in T) -> rdata: T`**: Single-port synchronous RAM. `en = 0` holds both `rdata` and storage; writes (`en = 1, we = 1`) also hold `rdata`.
-- **`cell SimpleDualPortRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`**: Independent synchronous write and synchronous read ports in domain `D`.
-- **`cell DistributedRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, raddr: in UInt<ADDR_W>) -> rdata: T`**: Synchronous write with combinational read (`rdata := storage[raddr]`).
-- **`@cdc_sync(wdata, rdata, rclk) cell DualClockSdpRam<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, rclk: in Clock<R_DOM>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`**: Dual-clock simple dual-port RAM with synchronous write on `wclk` and synchronous read on `rclk`.
-- **`cell ByteMaskedRam<LANES: nat = 4, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in [LANES] UInt<8>, wmask: in UInt<LANES>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: [LANES] UInt<8>`**: Simple dual-port RAM with per-byte write enables.
-- **Helper cells**:
-  - `cell MergeBytes<LANES: nat>(wmask: in UInt<LANES>, wdata: in [LANES] UInt<8>, prev: in [LANES] UInt<8>) -> merged: [LANES] UInt<8>`
-  - `cell ByteLane(en: in Bit, data: in UInt<8>, old: in UInt<8>, y: out UInt<8>)`
+- `cell SinglePortRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, en: in Bit, we: in Bit, addr: in UInt<ADDR_W>, wdata: in T) -> rdata: T`: Single-port synchronous RAM with read-hold on disable (`en == 0`) and on write (`en == 1, we == 1`).
+- `cell SimpleDualPortRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`: Independent synchronous write (`we`) and synchronous read (`re`) ports in clock domain `D`.
+- `cell DistributedRam<T, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, raddr: in UInt<ADDR_W>) -> rdata: T`: Synchronous write on `clk` paired with asynchronous combinational read `rdata := storage[raddr]`.
+- `@cdc_sync(wdata, rdata, rclk) cell DualClockSdpRam<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>(wclk: in Clock<W_DOM>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in T, rclk: in Clock<R_DOM>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: T`: Dual-clock simple dual-port synchronous RAM crossing safely from `W_DOM` to `R_DOM` on the synchronous `rclk` read port.
+- `cell ByteMaskedRam<LANES: nat = 4, DEPTH: nat = 16, ADDR_W: nat = max(1, clog2(DEPTH)), D: Domain>(clk: in Clock<D>, we: in Bit, waddr: in UInt<ADDR_W>, wdata: in [LANES] UInt<8>, wmask: in UInt<LANES>, re: in Bit, raddr: in UInt<ADDR_W>) -> rdata: [LANES] UInt<8>`: Simple dual-port synchronous RAM with per-byte write strobes (`wmask[0]` controls low byte `0`).
+- Internal byte-merge helpers: `MergeBytes<LANES>` and `ByteLane`.
 
-### Contract & Memory Inference Limits
+### Initialization, Read/Write Collisions, and Block RAM Inference
 
-- RAM contents and synchronous read outputs start uninitialized. Read only addresses written earlier. `CheckRamGeometry` checks positive depth and an address width of at least `max(1, clog2(DEPTH))` for these wrappers. The caller must still keep each address below `DEPTH`, particularly for depths that are not powers of two.
-- **Collisions**:
-  - In `SimpleDualPortRam`, a same-address read and write returns the old word in simulation (read-before-write); physical collision behavior depends on the target technology.
-  - In `DualClockSdpRam`, the caller must prevent concurrent access to the same word across unrelated clocks. Only the synchronous read port transfers data into `R_DOM`.
-- **Inference behavior**:
-  - `SinglePortRam`, `SimpleDualPortRam`, and `DualClockSdpRam` use `mem_read_sync` and are structured for synchronous block RAM inference.
-  - `DistributedRam` uses combinational `storage[raddr]` and targets distributed RAM / LUTRAM or registers rather than synchronous block RAM.
-  - `ByteMaskedRam` maps `wmask[0]` to byte `0` (the low byte) and has the same read timing as `SimpleDualPortRam`. Disabled byte lanes feed back `storage[waddr]` through `MergeBytes`/`ByteLane` into `mem_write`; **flatten the hierarchy before memory inference** so Yosys can fold the disabled-byte feedback paths into native byte write enables.
+All RAM storage arrays and synchronous read registers power up uninitialized; callers must write an address before reading it and keep every active `addr`, `waddr`, and `raddr` strictly below `DEPTH` (especially when `DEPTH` is not a power of two).
 
----
+| Wrapper | Read Timing | Same-Address Read/Write Behavior | Target Synthesis Primitive & Flow Notes |
+| --- | --- | --- | --- |
+| `SinglePortRam` | Synchronous (`1` cycle) | Shared `addr`; `we == 1` writes storage and holds `rdata` unchanged | Synchronous Block RAM (`mem_read_sync`, no-change write mode) |
+| `SimpleDualPortRam` | Synchronous (`1` cycle) | Simulation returns pre-write word (read-before-write); silicon collision behavior is target-specific | Synchronous Block RAM (`mem_read_sync`) |
+| `DistributedRam` | Combinational (`0` cycles) | Write commits on rising `clk` edge; `rdata` reflects new word immediately after edge | Distributed LUTRAM or flip-flop array |
+| `DualClockSdpRam` | Synchronous on `rclk` | Caller must prevent concurrent write/read to identical address across unrelated clocks | Dual-clock Block RAM (`@cdc_sync` boundary) |
+| `ByteMaskedRam` | Synchronous (`1` cycle) | Same read timing as `SimpleDualPortRam`; disabled lanes preserve prior bytes | Block RAM with byte enables; **flatten hierarchy prior to memory inference** so Yosys folds `MergeBytes`/`ByteLane` feedback into native byte write strobes |
 
-## 10. `std.cdc`
+## `std.cdc` — Clock-Domain and Reset Synchronizers
 
-Clock-domain crossing (CDC) and reset synchronizers.
+`std.cdc` provides compiler-recognized `@cdc_sync` primitives that satisfy Syl's static clock-domain checker while implementing industry-standard two-flip-flop level, toggle-pulse, Gray-vector, and reset synchronization circuits.
 
 ### Declarations
 
-- **`@cdc_sync(async_in, sync_out, dst_clk) cell TwoStageBitSync<D_DST: Domain>(dst_clk: in Clock<D_DST>, dst_rst: in Reset<D_DST>, async_in: in Bit) -> sync_out: Bit`**: Two-flip-flop single-bit level synchronizer with synchronous active-high reset.
-- **`@cdc_sync(async_in, sync_out, dst_clk) cell Sync2FFAsyncLow<D_DST: Domain>(dst_clk: in Clock<D_DST>, dst_rst_n: in Reset<D_DST, Async, ActiveLow>, async_in: in Bit) -> sync_out: Bit`**: Two-flip-flop single-bit level synchronizer with asynchronous active-low reset.
-- **`cell PulseSynchronizer<D_SRC: Domain, D_DST: Domain>(src_clk: in Clock<D_SRC>, src_rst: in Reset<D_SRC>, src_pulse: in Bit, dst_clk: in Clock<D_DST>, dst_rst: in Reset<D_DST>) -> dst_pulse: Bit`**: Toggle-based single-cycle pulse synchronizer across arbitrary clock ratios.
-- **`@cdc_sync(async_in, sync_out, dst_clk) cell GraySync<W: nat = 4, D: Domain>(dst_clk: in Clock<D>, dst_rst: in Reset<D>, async_in: in UInt<W>) -> sync_out: UInt<W>`**: Two-stage synchronizer for registered Gray-coded vectors.
-- **`@cdc_sync(sync_request, sync_rst, dst_clk) cell ResetRequestSync<D: Domain>(dst_clk: in Clock<D>, async_rst: in Reset<D, Async, ActiveHigh>, sync_request: in Bit, sync_rst: out Reset<D>)`**: Two-stage reset synchronizer with asynchronous active-high preset (`1`) and a CDC-checked `sync_request` input.
-- **`cell ResetSynchronizer<D: Domain>(dst_clk: in Clock<D>, async_rst: in Reset<D, Async, ActiveHigh>) -> sync_rst: Reset<D>`**: Wraps `ResetRequestSync<D>` with `sync_request` tied to `0`.
+- `@cdc_sync(async_in, sync_out, dst_clk) cell TwoStageBitSync<D_DST: Domain>(dst_clk: in Clock<D_DST>, dst_rst: in Reset<D_DST>, async_in: in Bit) -> sync_out: Bit`: Two-stage single-bit level synchronizer with synchronous active-high reset to `0`.
+- `@cdc_sync(async_in, sync_out, dst_clk) cell Sync2FFAsyncLow<D_DST: Domain>(dst_clk: in Clock<D_DST>, dst_rst_n: in Reset<D_DST, Async, ActiveLow>, async_in: in Bit) -> sync_out: Bit`: Two-stage single-bit level synchronizer with asynchronous active-low reset to `0`.
+- `cell PulseSynchronizer<D_SRC: Domain, D_DST: Domain>(src_clk: in Clock<D_SRC>, src_rst: in Reset<D_SRC>, src_pulse: in Bit, dst_clk: in Clock<D_DST>, dst_rst: in Reset<D_DST>) -> dst_pulse: Bit`: Toggle-encoded single-cycle pulse bridge supporting arbitrary `src_clk`/`dst_clk` frequency ratios.
+- `@cdc_sync(async_in, sync_out, dst_clk) cell GraySync<W: nat = 4, D: Domain>(dst_clk: in Clock<D>, dst_rst: in Reset<D>, async_in: in UInt<W>) -> sync_out: UInt<W>`: Two-stage vector synchronizer for registered Gray-encoded buses.
+- `@cdc_sync(sync_request, sync_rst, dst_clk) cell ResetRequestSync<D: Domain>(dst_clk: in Clock<D>, async_rst: in Reset<D, Async, ActiveHigh>, sync_request: in Bit, sync_rst: out Reset<D>)`: Asynchronous-assert, synchronous-release reset bridge with an additional CDC-synchronized `sync_request` trigger.
+- `cell ResetSynchronizer<D: Domain>(dst_clk: in Clock<D>, async_rst: in Reset<D, Async, ActiveHigh>) -> sync_rst: Reset<D>`: Standard asynchronous-assert, synchronous-deassert reset generator wrapping `ResetRequestSync<D>` with `sync_request` tied to `0`.
 
-### Synchronizer & Reset Nuances
+### Operational Preconditions and Timing Rules
 
-- **`TwoStageBitSync` and `Sync2FFAsyncLow`**: Level inputs must remain stable long enough to be sampled by two destination clock edges. Digital simulation checks cycle latency only, not metastability.
-- **`PulseSynchronizer`**: Uses toggle encoding so isolated single-cycle pulses cross safely in either clock ratio (fast-to-slow or slow-to-fast). Space source pulses by at least **three destination clock edges**. Reset **both domains together** to discard pending toggles; resetting one domain independently can be interpreted as a spurious pulse in the other domain.
-- **`GraySync`**: Sample **only registered Gray code**, never combinational expressions or independently changing multi-bit data. Constrain Gray bus skew to less than one source clock period and place each synchronizer flip-flop pair together.
-- **`ResetRequestSync` and `ResetSynchronizer`**: Both registers asynchronously preset to `1` immediately when `async_rst` (`Reset<D, Async, ActiveHigh>`) asserts. With `sync_request` tied low in `ResetSynchronizer`, the output `sync_rst: Reset<D>` (synchronous active-high) deasserts on the **second rising edge of `dst_clk`** after `async_rst` is removed. Use `ResetRequestSync` directly when you also need a synchronous reset request path.
+- **Single-bit level crossings (`TwoStageBitSync`, `Sync2FFAsyncLow`)**: Drive `async_in` directly from a source-domain flip-flop (never from glitch-prone combinational logic) and hold each transition stable across at least two rising edges of `dst_clk`.
+- **Single-cycle pulse crossings (`PulseSynchronizer`)**: Asserting `src_pulse` for one `src_clk` cycle flips a source toggle register, crosses via `TwoStageBitSync<D_DST>`, and emits a one-cycle `dst_pulse` via XOR edge detection in `D_DST`. Space consecutive `src_pulse` assertions by at least **three rising edges of `dst_clk`**, and assert `src_rst` and `dst_rst` together during initialization so neither side misinterprets a unilateral reset toggle change as a pulse.
+- **Multi-bit Gray crossings (`GraySync`)**: Drive `async_in` exclusively from registered Gray-code flip-flops where at most one bit transitions per source clock cycle, and constrain inter-bit routing skew below one source clock period.
+- **Reset synchronization (`ResetSynchronizer`, `ResetRequestSync`)**: Asserting `async_rst` (`Reset<D, Async, ActiveHigh>`) immediately presets both internal flip-flops to `1` asynchronously without waiting for `dst_clk`. Once `async_rst` deasserts (with `sync_request == 0`), `sync_rst: Reset<D>` remains high through the first rising edge of `dst_clk` and deasserts cleanly on the **second rising edge of `dst_clk`**, delivering a synchronous active-high reset suitable for all standard library sequential cells.
 
-### Example
+`SyncResetSkid` below converts an external asynchronous active-high pin `async_rst` into a domain-synchronous `Reset<D>` via `ResetSynchronizer<D>` and feeds it directly into `SkidBuffer<UInt<8>, D>`:
 
 ```syl
 use std.cdc.ResetSynchronizer
@@ -138,74 +146,47 @@ cell SyncResetSkid<D: Domain>(
 }
 ```
 
----
+## `std.pulse` — Edge Detectors and Retriggerable Pulse Stretching
 
-## 11. `std.pulse`
-
-Edge detectors and a retriggerable pulse stretcher.
+`std.pulse` provides single-cycle transition detectors and a parameterized down-counting pulse stretcher within a single synchronous clock domain `D`.
 
 ### Declarations
 
-- **`cell RisingEdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, rising: out Bit)`**: Asserts `rising` for one cycle on a `0 -> 1` transition (`level and not previous`).
-- **`cell FallingEdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, falling: out Bit)`**: Asserts `falling` for one cycle on a `1 -> 0` transition (`previous and not level`).
-- **`cell EdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, rising: out Bit, falling: out Bit, any_edge: out Bit)`**: Drives `rising`, `falling`, and `any_edge` (`level xor previous`).
-- **`cell PulseStretcher<CYCLES: nat = 4, CNT_W: nat = clog2(CYCLES / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, trigger: in Bit) -> pulse: Bit`**: Loads a `CNT_W`-bit down-counter with `CYCLES` whenever `trigger` is high and drives `pulse := not (remaining eq 0)`.
+- `cell RisingEdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, rising: out Bit)`: Registers `previous` (reset to `0`) and drives `rising := level and not previous`.
+- `cell FallingEdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, falling: out Bit)`: Registers `previous` (reset to `0`) and drives `falling := previous and not level`.
+- `cell EdgeDetector<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, level: in Bit, rising: out Bit, falling: out Bit, any_edge: out Bit)`: Simultaneously computes `rising`, `falling`, and `any_edge` (`level xor previous`).
+- `cell PulseStretcher<CYCLES: nat = 4, CNT_W: nat = clog2(CYCLES / 2 + 1) + 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, trigger: in Bit) -> pulse: Bit`: Retriggerable registered pulse extender holding `pulse` high for `CYCLES` clock cycles after each active edge where `trigger == 1`.
 
-### Contract & Limits
+### Edge and Retrigger Semantics
 
-- In the edge detectors, `previous` resets to `0` on `rst`; if `level` is already `1` on the first cycle after reset, `rising` asserts for that cycle.
-- `PulseStretcher` checks `CYCLES >= 1` and rejects a counter too narrow to represent `CYCLES`. A trigger reloads the counter on the active edge. The registered output stays high for the selected number of cycles and another trigger reloads the full interval.
+Because `previous` resets to `0` across all three edge detectors, presenting `level == 1` on the first cycle after `rst` deasserts produces an immediate one-cycle `rising` (and `any_edge`) pulse. `PulseStretcher` validates `CYCLES >= 1` and `CNT_W >= clog2(CYCLES + 1)` at compile time. Sampling `trigger == 1` on an active clock edge loads an internal `remaining` register with `CYCLES`; `pulse := not (remaining eq 0)` stays high for `CYCLES` registered cycles while `remaining` decrements toward `0`, and reasserting `trigger` mid-pulse reloads the full `CYCLES` interval without a low glitch.
 
----
+## `std.selection` — Parallel Key Match, Tri-State-Free Muxing, and Grant Locking
 
-## 12. `std.logic`
-
-Small combinational helper maps.
+`std.selection` provides pure-CMOS associative lookup and arbitration primitives that avoid internal tri-state buses.
 
 ### Declarations
 
-- **`map bit_mux(sel: Bit, when_true: Bit, when_false: Bit) -> Bit`**: `select unique { sel => when_true, default => when_false, }`
-- **`map bit_enable(value: Bit, enable: Bit) -> Bit`**: `value and enable`
-- **`map word_increment<W: nat>(value: UInt<W>) -> UInt<W>`**: `value + 1`
+- `cell MatchVector<N: nat = 4, W: nat = 8>(enabled: in UInt<N>, keys: in [N] UInt<W>, target: in UInt<W>) -> hits: UInt<N>`: Requires `N >= 1` and `W >= 1`. Drives `hits[i] := enabled[i] and (keys[i] eq target)` across all `N` lanes in parallel (allowing multi-way hits while masking disabled lanes even if their `keys[i]` bits are unknown).
+- `cell MaskedOr4<W: nat = 32>(words: in [4] UInt<W>, enable: in UInt<4>) -> result: UInt<W>`: Two-level balanced OR-tree reduction of four `W`-bit words gated by `enable[i]`. Returns `0` when `enable == 0` and acts as a synthesizable 4-way one-hot multiplexer without tri-state `inout` nets when `enable` is one-hot.
+- `cell SelectGrant<N: nat = 4, RR: bool = false, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, req: in UInt<N>, ready: in Bit) -> grant: UInt<N>`: Requires `N >= 1`. Unifies stall-holding fixed-priority arbitration (`RR = false`, lowest index wins via `first_request<N>`, locking winner while `ready == 0`) and stateful round-robin arbitration (`RR = true`, delegating to `RoundRobinArbiter<N, D>`) behind a single static boolean switch.
 
----
+## `std.logic`, `std.assert`, and `std.vendor`
 
-## 13. `std.assert`
+The remaining three utility modules provide pure combinational expression maps, read-only stream handshake taps, and external black-box IP prototypes.
 
-Source-only stream observation and vendor assertion boundary helpers.
+### `std.logic` — Combinational Helper Maps
 
-### Declarations
+- `map bit_mux(sel: Bit, when_true: Bit, when_false: Bit) -> Bit`: Evaluates `select unique { sel => when_true, default => when_false, }`.
+- `map bit_enable(value: Bit, enable: Bit) -> Bit`: Evaluates `value and enable`.
+- `map word_increment<W: nat>(value: UInt<W>) -> UInt<W>`: Evaluates modular wrapping addition `value + 1`.
 
-- **`map assert_pass(condition: Bit) -> Bit`**: Returns `condition`.
-- **`cell observe_stream<T>(stream: in Stream<T>.tap) -> observed: Bit`**: Drives `observed := stream.valid and stream.ready`.
-- **`cell vendor_assert_stream_fire<T, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, stream: in Stream<T>.tap)`**: Computes `fire := stream.valid and stream.ready` and instantiates `std.vendor.VendorAssertBit<D>`.
+### `std.assert` and `std.vendor` — Observation Taps and Black-Box Boundaries
 
-### Limits
+- `map assert_pass(condition: Bit) -> Bit`: Identity helper returning `condition`.
+- `cell observe_stream<T>(stream: in Stream<T>.tap) -> observed: Bit`: Passively observes a `Stream<T>.tap` view and drives `observed := stream.valid and stream.ready`.
+- `cell vendor_assert_stream_fire<T, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, stream: in Stream<T>.tap)`: Computes `fire := stream.valid and stream.ready` and routes it into `std.vendor.VendorAssertBit<D>`.
+- `extern cell VendorReadyValidSlice<W: nat, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, in_payload: in UInt<W>, in_valid: in Bit, in_ready: out Bit, out_payload: out UInt<W>, out_valid: out Bit, out_ready: in Bit)`: External black-box ready/valid slice declaration without a Syl body.
+- `extern cell VendorAssertBit<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, condition: in Bit)`: External black-box single-bit assertion sink.
 
-- These cells are ordinary source-only Syl declarations subject to normal view and read-capability checks; they do not introduce dedicated formal property syntax.
-
----
-
-## 14. `std.vendor`
-
-External black-box declarations for vendor IP and verification hooks.
-
-### Declarations
-
-- **`extern cell VendorReadyValidSlice<W: nat, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, in_payload: in UInt<W>, in_valid: in Bit, in_ready: out Bit, out_payload: out UInt<W>, out_valid: out Bit, out_ready: in Bit)`**
-- **`extern cell VendorAssertBit<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, condition: in Bit)`**
-
-### Limits
-
-- `extern cell` declarations provide public Syl signatures without an implementation body. You can overlay trusted latency and driver metadata on them via `[paths] opaque_summaries` in `syl.toml`.
-
----
-
-## Summary of Combinational, Memory, and CDC Limits
-
-| Area | Key Constraints |
-| --- | --- |
-| **Combinational paths** | `FallThroughBuffer` passes `down.ready` to `up.ready` and bypasses empty slots combinationally; use `SkidBuffer` for registered backpressure. `stage_link` registers `down.valid`/`down.payload`, but `up.ready` and `up.cancel` still depend combinationally on `down.ready`/`down.cancel`. `SimpleBusDecoder` exposes `rsp_ready` before `accept` to allow same-cycle targets without loops. |
-| **Tri-state mux lowering** | `OneHotMux` (used in `StreamPriorityArbiter`, `StreamRoundRobinArbiter`, and `SimpleBusDecoder`) uses internal `inout` tri-state drivers (`z<T>()`) and requires a zero or one-hot `grant`. In Yosys, run `proc; flatten; tribuf -logic` to lower it to ordinary logic. |
-| **Memory inference** | All RAM contents and sync read outputs start uninitialized; addresses must stay in range. `DistributedRam` and `SyncFifo` use combinational reads (LUTRAM/registers, not sync BRAM). `SinglePortRam`, `SimpleDualPortRam`, and `DualClockSdpRam` use `mem_read_sync`. `ByteMaskedRam` requires flattening before memory inference so Yosys folds disabled-byte feedback into byte write enables. |
-| **CDC & reset** | Digital simulation checks latency and ordering only, not metastability. `TwoStageBitSync` / `Sync2FFAsyncLow` require inputs stable across two destination edges. `PulseSynchronizer` requires 3 destination edges between pulses and coupled resets. `GraySync` and `AsyncFifo` require registered Gray pointers, bus skew less than one source period, colocated flip-flop pairs, and coupled dual-domain resets (`AsyncFifo`). `ResetSynchronizer` asserts asynchronously on `Reset<D, Async, ActiveHigh>` and releases synchronous `Reset<D>` after two destination clock edges. |
+Declarations in `std.assert` are ordinary source-level Syl cells checked under standard `.tap` view read capabilities, while `extern cell` signatures in `std.vendor` establish typed port and domain boundaries whose latency class, driven/consumed fields, and synthesis constraints can be annotated via `paths.opaque_summaries` in `syl.toml` (specified in [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema)).

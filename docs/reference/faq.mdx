@@ -1,33 +1,45 @@
 ---
 title: FAQ
-description: Build the Syl compiler, check a design, inspect generated SystemVerilog and choose the right tool for a hardware question.
+description: Build the Syl toolchain from source, elaborate and emit synthesizable SystemVerilog, apply hardware types and layout attributes, and select native or external verification flows.
 ---
 
 # FAQ
 
-These answers cover the public preview of the [Syl repository](https://github.com/syllang/syl) at revision `58b6424`. The syntax, standard library and compiler APIs can change. Use examples from the same checkout as your tools.
+This reference answers recurring engineering questions about building the Syl compiler toolchain, elaborating `.syl` hardware descriptions into synthesizable SystemVerilog RTL, modeling sequential and combinational logic, and integrating verification tools at repository revision `58b6424` of [`syllang/syl`](https://github.com/syllang/syl).
 
-Syl is a statically typed hardware description language. You write `.syl` files and the compiler emits SystemVerilog RTL. Rust is the implementation language. You can write Syl circuits without learning Rust or Scala. If you already design hardware, start with [Migrating from Verilog](/docs/how-to/from-verilog), [Migrating from Chisel](/docs/how-to/from-chisel) or [Migrating from SpinalHDL](/docs/how-to/from-spinalhdl).
+Syl is a statically typed, cycle-accurate hardware description language whose compiler (`sylc`) and language server (`syl_lsp`) are implemented in Rust. Hardware designers author `.syl` source modules directly without writing Rust or Scala host programs; the compiler enforces port widths, signedness, single-driver completeness, and clock-domain isolation during static elaboration before emitting deterministic SystemVerilog. Engineers transitioning from existing RTL ecosystems can pair this reference with [Migrating from Verilog](/docs/how-to/from-verilog), [Migrating from Chisel](/docs/how-to/from-chisel), and [Migrating from SpinalHDL](/docs/how-to/from-spinalhdl).
 
 ## How do I build `sylc` and `syl_lsp` from source?
 
-Install Rust with `rustup`. The repository selects stable Rust in `rust-toolchain.toml` and requires at least Rust `1.88`. From the root of a fresh checkout at the revision above, run `cargo build --locked -p sylc`. The `--locked` flag keeps Cargo dependencies aligned with `Cargo.lock`. With the default Unix build layout, the executable is `target/debug/sylc`. Add the absolute path of its directory to `PATH` or use the full executable path when you change directories.
+The workspace pins stable Rust in `rust-toolchain.toml` and requires Rust `1.88` or newer installed through `rustup`. From the root of a checkout at revision `58b6424`, compile the command-line compiler and the Language Server Protocol binary with Cargo's lockfile enforcement enabled:
 
-For editor support, run `cargo build --locked -p syl_lsp` from the same root. Point your editor at `target/debug/syl_lsp` and use stdio. See [Your First Cell](/docs/tutorials/first-cell) and [LSP and Editors](/docs/how-to/lsp-and-editors). The workflow in `.github/workflows/toolchain.yml` includes packaging and installation checks on Ubuntu, macOS and Windows.
+- **Command-line compiler (`sylc`)**: Run `cargo build --locked -p sylc`. Passing `--locked` forces Cargo to resolve the exact dependency graph recorded in `Cargo.lock` without modifying lockfile entries or querying newer crate revisions. On Unix hosts with the default Cargo target layout, the resulting binary is written to `target/debug/sylc` (or `target/release/sylc` when adding `--release`). Export the directory's absolute path on `PATH`, or invoke the binary via its full path when running commands outside the repository root.
+- **Language server (`syl_lsp`)**: Run `cargo build --locked -p syl_lsp` from the same checkout root. Configure your editor client to launch `target/debug/syl_lsp` over standard input/output (`stdio`). Step-by-step editor configuration is covered in [Your First Cell](/docs/tutorials/first-cell) and [LSP and Editors](/docs/how-to/lsp-and-editors). Automated cross-platform packaging and installation verification across Ubuntu, macOS, and Windows is defined in `.github/workflows/toolchain.yml`.
 
-If the editor and terminal disagree, check which executable each one starts. Here `sylc --version` prints `sylc 0.1.0`. Several builds can share that version. Record the checkout revision separately and use `sylc capabilities --json` to see which commands and flags your installed compiler recognizes.
+When an editor session and a terminal session report different diagnostics on the same workspace, verify the exact binary path each environment spawns. Running `sylc --version` prints `sylc 0.1.0` across local development builds that share the same crate version string. Record the Git commit SHA alongside `--version` output, and query `sylc capabilities --json` to inspect the exact subcommands, CLI flags, output schemas, and explainable diagnostic codes supported by the active executable.
 
-## How do I check a design and generate RTL?
+## How do I elaborate a design and emit SystemVerilog RTL?
 
-Save each example on this page independently as `example.syl` in an empty directory outside any project. Run `sylc check example.syl` from that directory. All three examples pass silently with status `0`. The compiler parses the source, resolves imports, checks types and runs design checks during elaboration. You need to name the file here because a bare `sylc check` relies on a project manifest with workspace roots.
+Each standalone circuit listing on this page can be checked and emitted independently without creating a manifest. Place any single listing into `example.syl` inside an empty scratch directory outside an existing workspace and run `sylc check example.syl`. All three listings on this page elaborate cleanly and exit with status `0` and empty output. During `sylc check`, the compiler parses the source file, resolves `use` imports, typechecks expressions and parameter specializations, and runs hardware design-rule checks (driver completeness, bit-range overlap, and clock/reset domain validation). Supplying the explicit file path `example.syl` is required in an unconfigured directory because invoking a bare `sylc check` with no path arguments searches upward for a `syl.toml` manifest defining `workspace_roots`.
 
-Run `sylc emit example.syl` to print SystemVerilog to stdout. The shorter form `sylc example.syl` also emits RTL. For one file, use `--out` followed by its path. The shorthand `-o` causes a usage error with status `2`. For a larger design, `--out-dir` writes separate modules and a dependency-ordered file list called `filelist.f` by default.
+To lower an elaborated design into SystemVerilog, run `sylc emit example.syl` (or the subcommand-free shorthand `sylc example.syl`), which writes the generated RTL modules to `stdout`. File output is controlled by two mutually exclusive flags:
 
-Both `check` and `emit` accept multiple files and directories. Use module paths and `use` imports as shown in [Multi-File Project](/docs/tutorials/multi-file-project). If a `std.*` import resolves differently on another machine, check the explicit library roots, `SYL_STD_ROOT` and any installed library near the workspace or executable. With default settings, Syl falls back to its embedded copy when it finds no installed library. These examples need no extra library flags.
+- **Single-file emission (`--out <path>`)**: Concatenates all reachable generated modules in dependency order into one `.sv` file. Passing the short flag `-o` is rejected by the CLI parser with exit status `2`.
+- **Directory emission (`--out-dir <dir>`)**: Writes one `.sv` file per emitted module into `<dir>` and generates a dependency-ordered compilation manifest named `filelist.f` by default for downstream simulators and synthesis scripts.
 
-## What changes on a clock edge?
+Both `sylc check` and `sylc emit` accept multiple file and directory arguments for multi-module designs; see [Multi-File Project](/docs/tutorials/multi-file-project) for module hierarchy and `use` path conventions. When a design imports `std.*` modules, the compiler locates the standard library in deterministic priority order:
 
-Suppose a request is waiting when `req` is high and `ready` is low. We want `busy` to remember whether the request was waiting at the most recent rising edge, even if the inputs have since changed.
+| Priority | Resolution source | Controlling flag or variable | Behavior when configured or present |
+| --- | --- | --- | --- |
+| `1` | Disabled implicit lookup | `--no-std` | Suppresses all automatic standard library discovery; only explicitly passed source paths are loaded. |
+| `2` | Explicit CLI or manifest roots | `--std-root <dir>` / `std_roots` | Searches CLI `--std-root` paths first, followed by root-project `syl.toml` `std_roots` entries in declaration order. |
+| `3` | Environment override | `SYL_STD_ROOT` | Uses the directory named by `SYL_STD_ROOT` when no explicit CLI or manifest standard library root is provided. |
+| `4` | Installed or workspace layout | Filesystem discovery | Checks relative installed toolchain paths (`share/syl/std`) and repository ancestors (`examples/std`) near the executable or workspace. |
+| `5` | Embedded compiler snapshot | Built-in fallback | Materializes the standard library bundled directly inside the `sylc` binary when no external directory is found. |
+
+## What updates immediately versus on a clock edge?
+
+Syl separates combinational dataflow from edge-triggered state through distinct declaration keywords (`let`, `signal`, and `reg`) and distinct assignment forms (`:=` versus `next ... := ...`). Consider `BusyDelay`, which detects a stalled handshake (`req` asserted while `ready` is deasserted) and records whether the stall was present on the most recent rising edge of `clk`:
 
 ```syl
 cell BusyDelay(clk: in Clock, rst: in Reset, req: in Bit, ready: in Bit) -> busy: Bit {
@@ -39,17 +51,35 @@ cell BusyDelay(clk: in Clock, rst: in Reset, req: in Bit, ready: in Bit) -> busy
 }
 ```
 
-In `BusyDelay`, `let` names the expression `blocked` without adding a driver. The `signal` declaration creates `waiting` and gives it a continuous `:=` driver. It follows the current inputs. The `reg` declaration makes `saved` a register. At each rising edge of `clk`, an asserted `rst` clears `saved` to zero. Otherwise `next` loads the current value of `waiting`. The final assignment continuously drives `busy` from `saved`. A register needs a clock context. The reset clause is optional.
+Each statement in `BusyDelay` plays a specific structural role during elaboration and SystemVerilog lowering:
 
-Try predicting three edges. Hold `req` high and `ready` low. Assert reset at the first edge, release reset for the second and raise `ready` before the third. The settled values of `busy` are `0`, `1` and `0`. Changing `ready` between the second and third edges clears `waiting` immediately, while `busy` holds its previous value until the third edge.
+- **`let blocked = req and not ready`** binds an immutable local name to a hardware expression without allocating a separate drivable net or adding an extra driver site.
+- **`signal waiting: Bit := blocked`** declares an explicit combinational net `waiting` of type `Bit` and attaches a continuous `:=` driver. Whenever `req` or `ready` changes, `waiting` updates within the same combinational delta cycle.
+- **`reg saved: Bit reset(rst, 0)`** allocates a 1-bit sequential storage element bound to the enclosing clock context `clk` with synchronous active-high reset `rst` initializing the state to `0`. A register always requires an unambiguous clock context; the `reset(...)` clause is optional when power-on or explicit next-state initialization suffices.
+- **`next saved := waiting`** specifies the next-state value sampled at each active edge of `clk` whenever `rst` is deasserted. Driving a `reg` directly with `saved := ...` is rejected at compile time.
+- **`busy := saved`** continuously drives the cell's output port `busy` from the current state of `saved`, isolating downstream logic from mid-cycle glitches on `req` and `ready`.
 
-Run `sylc emit example.syl --top BusyDelay --source-comments --out busy.sv`. Look for the continuous assignments and the `always @(posedge clk)` block. Source comments point back to the Syl lines. To find the driver directly, run `sylc inspect example.syl --top BusyDelay --signal busy --json`. The output identifies `BusyDelay.saved` and reports a structural latency of one cycle.
+Tracing `BusyDelay` across three consecutive rising clock edges illustrates the exact timing boundary between `waiting` and `busy`. Hold `req = 1` and `ready = 0` initially, assert `rst` across Edge `1`, deassert `rst` before Edge `2`, and raise `ready = 1` mid-cycle between Edge `2` and Edge `3`:
 
-Declare a hardware unit with `cell`. Use `place` for a hierarchical instance and `inplace` for inline expansion. You will see `module` in the generated SystemVerilog. Writing it as a Syl declaration causes a parse error.
+| Clock event | `rst` at edge | `req` at edge | `ready` at edge | Combinational `waiting` just before edge | Settled `busy` (`saved`) after edge |
+| --- | --- | --- | --- | --- | --- |
+| Edge `1` | `1` | `1` | `0` | `1` | `0` |
+| Edge `2` | `0` | `1` | `0` | `1` | `1` |
+| Between `2` and `3` | `0` | `1` | `1` | `0` | `1` |
+| Edge `3` | `0` | `1` | `1` | `0` | `0` |
 
-## When should I use `map`, `fn` and explicit enum encodings?
+Raising `ready` between Edge `2` and Edge `3` drives `waiting` to `0` immediately, whereas `busy` retains `1` until Edge `3` samples `waiting` into `saved`.
 
-Consider an interface whose specification reserves three bits for a phase code. The controller sends the value three while busy. A second circuit needs to decode that value.
+You can inspect both the generated RTL and the compiler's structural graph directly from the command line:
+
+1. Run `sylc emit example.syl --top BusyDelay --source-comments --out busy.sv`. In `busy.sv`, `waiting` and `busy` lower to continuous assignments, while `saved` lowers to an `always @(posedge clk)` block with synchronous reset priority and inline comments tracing back to the `.syl` line numbers.
+2. Run `sylc inspect example.syl --top BusyDelay --signal busy --json`. The JSON structural report identifies `BusyDelay.saved` as the immediate driver of `busy` and reports a sequential path latency of `1` clock cycle from the inputs.
+
+Note the keyword boundary between Syl and SystemVerilog: hardware building blocks in Syl are declared with `cell`, instantiated hierarchically with `place`, or expanded inline into the parent scope with `inplace`. The keyword `module` exists only in the emitted SystemVerilog output and raises a parse error if written as a Syl declaration.
+
+## When should I use `map`, `fn`, and explicit enum encodings?
+
+Syl distinguishes pure combinational hardware projections (`map`), compile-time parameter functions (`fn`), and stateful or structural hardware units (`cell`). When an external bus protocol assigns specific binary codes to a 3-bit phase field—such as `3` for an active transfer—pair an explicitly typed `enum` with a `map` decoder:
 
 ```syl
 enum Phase: UInt<3> { Idle = 1, Busy = 3, Done = 7 }
@@ -61,13 +91,19 @@ cell Decode(phase: in Phase) -> active: Bit {
 }
 ```
 
-The `map` named `is_busy` describes combinational logic that operates on a hardware input. The generated module has a three-bit `phase` input and compares it with `3`. A `fn` computes compile-time values, for example a width derived from a fixed number of entries.
+Understanding how `enum`, `map`, and `fn` interact prevents mixing compile-time metaprogramming with runtime hardware logic:
 
-The `Phase` encoding declares `UInt<3>` explicitly. Its values `1`, `3` and `7` all fit. Ordinary implicit enum values start at zero and increment from the preceding value. Use the qualified name `Phase.Busy` in the comparison. Inside a `match` with a known enum type, a pattern can also use the shorthand `.Busy`. See `examples/minimal_features.syl` for a decoder using this form.
+| Construct | Evaluation phase | Permitted inputs and operations | Lowered SystemVerilog representation |
+| --- | --- | --- | --- |
+| `fn` | Compile-time elaboration | `nat`, `bool`, and constant bitvectors; computes derived bit widths, table sizes, and static bounds. | Erased completely during elaboration; results appear as concrete widths or literal constants. |
+| `map` | Hardware combinational time | Typed hardware values (`Bit`, `UInt<W>`, `SInt<W>`, `enum`, `bundle`); no registers, clocks, or `place` instances. | Inlined or emitted as pure combinational Boolean/arithmetic RTL expressions. |
+| `cell` | Hardware structural & sequential time | Directional ports (`in`, `out`), `Clock`/`Reset` domains, `reg`, `mem`, `place`, and `inplace`. | Emitted as a synthesizable SystemVerilog `module` (or flattened when instantiated via `inplace`). |
 
-## How do I test a single permission in a bitmask?
+In the `Phase` declaration, annotating `: UInt<3>` fixes the underlying packed hardware representation to three bits and verifies at compile time that every discriminant (`1`, `3`, and `7`) fits within `0..=7`. When an `enum` omits explicit discriminants, variants start at `0` and increment by `1` from the preceding variant. In value expressions such as `p eq Phase.Busy`, write the type-qualified variant name `Phase.Busy`; inside a `match` arm whose scrutinee already has known static type `Phase`, you may also write the contextual shorthand `.Busy` (demonstrated in `examples/minimal_features.syl`). Lowering `Decode` produces a SystemVerilog module with a 3-bit input `phase` and a continuous equality comparison against `3'd3`.
 
-A permission word can hold several flags at once. Testing the entire word for equality with the execute flag would miss a user who has both read and execute permission.
+## How do I test individual permissions in a bitmask enum?
+
+Protocol control registers and memory-protection descriptors frequently pack orthogonal capability bits into a single word where multiple flags can be active simultaneously. Comparing the entire word for equality against `Access.Exec` would evaluate to `0` whenever a principal holds both `Read` and `Exec` permissions. Marking the enum with `@layout(flags)` enables bitmask semantics and bitwise hardware masking:
 
 ```syl
 @layout(flags)
@@ -78,24 +114,39 @@ cell Permit(mode: in Access) -> can_exec: Bit {
 }
 ```
 
-Here `@layout(flags)` assigns `Read`, `Write`, `Exec` and `Admin` the values `1`, `2`, `4` and `8`. The hardware operator `and` selects the execute bit before `eq` compares the result with `Access.Exec`. Both `4` and `5` produce `can_exec` equal to `1`. With `8` the execute bit is clear and the output is `0`.
+Applying `@layout(flags)` changes both variant assignment and permitted hardware operators on `Access`:
 
-Use `and` and `or` in hardware expressions. Raw `&` and `|` cause syntax errors here. A flags enum can also declare an explicit zero member. For a state machine, `@layout(onehot)` requires each declared value to have exactly one bit set. See `examples/mvp/job_controller.syl` for a controller that handles unused state encodings and `crates/syl_sema/src/tir/enum_layout.rs` for the encoding checks.
+- **Power-of-two encoding**: Unless overridden with explicit power-of-two discriminants (or an explicit `0` empty-mask member), `@layout(flags)` assigns consecutive single-bit weights `1` (`4'b0001`), `2` (`4'b0010`), `4` (`4'b0100`), and `8` (`4'b1000`) to `Read`, `Write`, `Exec`, and `Admin`, sizing `Access` to `UInt<4>`.
+- **Bitwise isolation**: In `(mode and Access.Exec) eq Access.Exec`, the hardware operator `and` masks out all bits except bit `2`, and `eq` tests whether that bit is set. Passing `4` (`Exec` alone) or `5` (`Read` combined with `Exec`) yields `can_exec = 1`, whereas passing `8` (`Admin` alone) clears bit `2` after masking and yields `can_exec = 0`.
+- **Lexical operator keywords**: Hardware bitwise and logical operations in Syl always use keyword operators (`and`, `or`, `xor`, `not`). Writing C-style `&` or `|` in hardware expressions produces a lexical/syntax diagnostic.
+- **Contrast with `@layout(onehot)`**: Whereas `@layout(flags)` models arbitrary combinations of bits, `@layout(onehot)` models mutually exclusive finite-state-machine states where every declared variant has a Hamming weight of `1`. See `examples/mvp/job_controller.syl` for safe handling of unreachable state encodings in a one-hot controller, and `crates/syl_sema/src/tir/enum_layout.rs` for the compiler's layout validation rules.
 
-## Which checks need external tools?
+## Which verification flows run natively and which require external EDA tools?
 
-The native `sim` command runs a design with inputs, `test` runs test cells or a plan, and `trace` reads VCD waveforms. To use an existing SystemVerilog or UVM testbench, compile the emitted RTL in your testbench environment. An `extern cell` describes the port signature of existing IP. Supply its implementation for the RTL flow and a behavior model for native simulation.
+Syl includes built-in engines for static design-rule checking, four-state and accelerated two-state simulation, declarative test execution, and VCD waveform comparison, while delegating RTL synthesis, formal model checking, and foreign Verilog parsing to established open-source EDA tools:
 
-The `import-sv` command requires Verilator to create bindings. Yosys performs synthesis for `sylc synth`. The formal commands `prove` and `cover` require SymbiYosys and a solver. Passing `check` and `emit` alone leaves synthesis, timing and hardware behavior to be verified. For designs with multiple clocks, review the crossings and reset scheme against the actual hardware.
+| Workflow goal | Command or construct | External tool dependency | Execution scope |
+| --- | --- | --- | --- |
+| Static type, width, driver, and CDC checks | `sylc check` | None (built-in) | Full front-end, TIR, and EIR hardware DRC across all reachable cells. |
+| Native cycle simulation and test plans | `sylc sim` / `sylc test` | None (built-in; `nvcc` optional for `gpu-cuda`) | Four-state reference simulation, two-state batch/JIT runs, and JSON v1 test plans. |
+| Waveform inspection and VCD diffing | `sylc trace` | None (built-in) | Source-mapped signal queries and single-pass `X`/`Z`-aware VCD comparison. |
+| Existing SV/UVM testbench integration | `sylc emit` + `extern cell` | Downstream SV simulator | Emits synthesizable SystemVerilog; `extern cell` binds IP ports in RTL and host models in `sylc sim`. |
+| Importing existing Verilog/SV modules | `sylc import-sv` | Verilator | Parses standalone `.v`/`.sv` files in compilation order to generate typed `extern cell` bindings. |
+| RTL logic synthesis and resource reports | `sylc synth` / `sylc report` | Yosys | Runs technology-independent or target-mapped Yosys synthesis passes and compares utilization. |
+| Assertion proof and reachability cover | `sylc prove` / `sylc cover` | SymbiYosys + Yices or Z3 | Unbounded k-induction (`prove`), bounded model checking (`prove --bmc`), and witness generation (`replay`). |
 
-## Where should I look when a check fails?
+When integrating multi-clock subsystems, pair `sylc check` and `sylc inspect` CDC reports with physical timing constraints (SDC), synchronizer cell placement rules, and target-specific reset release analysis in your downstream implementation flow.
 
-| Symptom | First step |
+## How should I triage a failing compiler check or unexpected waveform?
+
+Use the symptom table below to isolate the root cause before modifying RTL structure:
+
+| Observed symptom | Primary investigation step |
 | --- | --- |
-| Type or width mismatch | Compare the actual port types after applying parameters. Decide which bits the receiver needs before slicing. |
-| Multiple drivers | Look for assignments to overlapping bits. If one condition chooses the source, express that choice in a single driver. |
-| Unknown name | Check the spelling, the file's module path, its imports and the workspace root used for this run. |
-| Unexpected result after a reset | Compare the clock edge, reset polarity and sample point before changing the next-state expression. |
-| A slow check on a larger design | Record the command, input set and elapsed time. Separate CLI timings from incremental analysis during an editor session. |
+| Type, signedness, or width mismatch | Inspect the specialized port types after substituting generic parameters (`Bit` and `UInt<1>` are distinct types, as are `UInt<W>` and `SInt<W>`). Determine from the interface specification which bit slice or explicit sign/zero extension matches architectural intent. |
+| Duplicate or overlapping hardware drivers | Inspect both the primary assignment span and all related driver spans reported by the diagnostic, including partial bit slices and `place` output bindings. Consolidate mutually exclusive conditional branches into a single `select` or `match` driver expression. |
+| Unresolved identifier or module path | Verify identifier case and spelling against its declaration, check the file's module hierarchy and visible `use` statements, and confirm the active `syl.toml` `workspace_roots` and `--std-root` search paths. |
+| Unexpected register state after reset | Check active clock edge alignment, synchronous versus asynchronous reset mode, reset polarity (`active_high` vs `active_low`), and stimulus sampling timestamps in `sylc trace` before altering the `next` expression. |
+| Elevated check latency on a large workspace | Record the exact CLI invocation, input set, and wall-clock time separately from `syl_lsp` incremental edit latency so cold-cache batch elaboration is distinguished from Salsa query recomputation. |
 
-See [Project Status](/docs/reference/project-status) for the scope of existing checks and [Diagnostics](/docs/reference/diagnostics) for error codes. [Support](/docs/reference/support) explains how to report a reproducible bug, propose a feature or contribute a change.
+Consult [Project Status](/docs/reference/project-status) for the current implementation matrix, [Diagnostics](/docs/reference/diagnostics) for structured error codes and offline `sylc explain` usage, and [Support](/docs/reference/support) for minimizing a failure into a self-contained reproduction.

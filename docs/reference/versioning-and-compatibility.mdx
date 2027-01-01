@@ -1,25 +1,25 @@
 ---
 title: Versioning and Compatibility
-description: Identify a Syl build, compare diagnostics and simulated behavior, and check dependencies and generated SystemVerilog before upgrading.
+description: Build provenance identification, 0.x compatibility semantics, structured JSON diagnostic and RTL diffing walkthroughs, and toolchain upgrade protocols.
 ---
 
 # Versioning and Compatibility
 
-At preview revision `58b6424`, `sylc --version` prints `sylc 0.1.0`. Several revisions can share this version string. For an upgrade, record the Git revision of each source build or the checksum of each distributed artifact. This gives you a way to reproduce a difference even when both compilers print the same version.
+At `syllang/syl` revision `58b6424`, invoking `sylc --version` prints `sylc 0.1.0`. That identifier reflects `[workspace.package]` in the root `Cargo.toml`, which declares Syl workspace version `0.1.0` alongside Rust `edition = "2024"` and minimum supported Rust toolchain `rust-version = "1.88"`. While `edition` and `rust-version` specify the host Rust compiler requirements needed to build `sylc` from source, `0.1.0` identifies the installed Syl language and CLI toolchain series.
 
-The workspace `Cargo.toml` declares version `0.1.0`, Rust edition `2024` and minimum Rust version `1.88`. The latter two describe the Rust sources and the toolchain needed to build them. An installed compiler reports its Syl version. For release procedures and available change notes, see [Release Policy](/docs/reference/release-policy) and the [Changelog](/docs/reference/changelog).
+Because consecutive commits on `main` share the `0.1.0` version string between formal release bumps, uniquely identifying a Syl compiler build always pairs `sylc --version` with concrete artifact provenance: the full Git commit SHA for source checkouts, or the `SHA256SUMS` archive digest and `manifest.json` payload hashes for prebuilt binary distributions. Recording this provenance before an upgrade makes any behavioral, diagnostic, or code-generation delta deterministically reproducible. For release packaging and historical changes across `0.1.0`, see [Release Policy](/docs/reference/release-policy) and the [Changelog](/docs/reference/changelog).
 
-## Version numbers during preview
+## Semantic Versioning Rules During `0.x` Evolution
 
-In a stable series, the conventional reading of `MAJOR.MINOR.PATCH` is that a major change can break compatibility, a minor change adds compatible features and a patch supplies compatible fixes. During `0.x`, evaluate every upgrade, including a patch, against your project. A new keyword could affect an existing identifier, stricter checking could expose a driver conflict and a change to a library parameter could alter an interface.
+In a `1.y.z` stable release train, `MAJOR.MINOR.PATCH` transitions partition incompatible changes (`MAJOR`), backward-compatible feature additions (`MINOR`), and backward-compatible defect fixes (`PATCH`). During Syl's `0.x` series, language semantics, static driver/domain analyses, standard library interfaces, and emitted SystemVerilog idioms evolve actively across minor and patch revisions alike:
 
-Review migration notes and deprecation warnings where available. Avoid depending on a fixed warning period or release schedule. If you encounter an alpha, beta or release candidate build, try it in a separate workspace before changing shared development machines or CI. These labels alone tell you little about the features your design relies on.
+- **Lexical and static-analysis refinements**: Introducing a new reserved keyword can collide with an existing user identifier, and tightening static driver-overlap, `match` exhaustiveness, or clock-domain crossing (`@cdc_sync`) checks can reject previously accepted source files that harbored latent hardware hazards.
+- **Standard library and parameter ABI updates**: Modifying parameter defaults, domain bounds, or bundle field widths in `std.*` cells alters elaborated port interfaces and generated SystemVerilog module signatures.
+- **Multi-layer repository tracking**: The compiler repository audits changes across three distinct layers. First, `CONTRIBUTING.md` requires every pull request to document user-observable language, CLI, and compatibility effects. Second, while `release-plz.toml` sets `semver_check = false` for workspace release automation, `scripts/check_public_api.py` enforces explicit snapshot review against `api/public-surface.txt` and `api/public-api-consumers.md` whenever public Rust crate signatures change. Third, because internal elaboration or lowering rules can change even when every public Rust function signature stays identical, qualifying a new Syl build (including alpha, beta, or candidate artifacts tested in an isolated workspace) always verifies static diagnostics, simulated cycle behavior, and emitted SystemVerilog directly against your design.
 
-The repository tracks several different kinds of change. `CONTRIBUTING.md` asks contributors to describe user-visible effects and compatibility impacts. The release configuration in `release-plz.toml` sets `semver_check` to `false`. Separately, `scripts/check_public_api.py` checks the Rust API against `api/public-surface.txt` and `api/public-api-consumers.md`. A Rust signature can stay the same while the compiler changes how it interprets a Syl expression. Use source checks, simulations and emitted RTL to test those effects directly.
+## Verifying Static Diagnostic Schemas and Source Spans
 
-## Compare static diagnostics
-
-Use an empty directory outside any project tree so that `syl.toml` in a parent directory cannot supply project settings. Save this example by itself as `example.syl`. Keep the indentation and line breaks for the position checks below.
+To compare static analysis behavior cleanly across two compiler builds, create an empty scratch directory outside any existing repository tree so no ancestor `syl.toml` manifest injects package roots or compiler settings. Save the following conflicting-driver cell verbatim as `example.syl`, preserving Unix (`LF`) line endings and four-space indentation so byte and column coordinates match exactly:
 
 ```syl
 cell Inc8(x: in UInt<8>, y: out UInt<8>) {
@@ -28,17 +28,22 @@ cell Inc8(x: in UInt<8>, y: out UInt<8>) {
 }
 ```
 
-Both assignments claim the entire output `y`. They describe simultaneous hardware drivers. Moving one assignment below the other gives it no priority and leaves the conflict in place.
+In Syl's structural hardware semantics, continuous `:=` statements declare concurrent hardware drivers rather than imperative sequential variable overwrites. Both `y := x + 1` and `y := x` drive all `8` bits of output port `y` simultaneously; swapping their lexical line order grants neither assignment priority and leaves the multi-driver conflict intact.
 
-Run `sylc check example.syl` for the human-readable diagnostic. Run `sylc --diagnostics-format json check example.syl` to capture the structured document on `stderr`. Both commands exit with status `1`. The JSON document has one entry in `diagnostics`, with code `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`. The primary location starts at line `3`, column `5`. The `related` array includes the earlier claim at line `2`, column `5` and the conflicting claim on line `3`.
+Run `sylc check example.syl` to inspect terminal human-readable rendering, and run `sylc --diagnostics-format json check example.syl` to capture the schema `v1` structured JSON payload emitted on `stderr`. Both invocations exit with status `1`. Inside the JSON document, the `diagnostics` array contains exactly one object carrying diagnostic code `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`:
 
-The fields `start_line` and `start_column` count from one. A column counts Unicode scalar values, so a tab takes one position even when your editor displays several spaces. The fields `byte_start` and `byte_end` count from zero. The end of a range is exclusive. Keep the same line endings in both copies if you compare byte offsets.
+| JSON Coordinate Field | Indexing Convention | Value on `example.syl` and Architectural Semantics |
+| --- | --- | --- |
+| `start_line`, `end_line` | `1`-based line number | Primary diagnostic starts at line `3` (`y := x`) |
+| `start_column`, `end_column` | `1`-based Unicode scalar count | Primary diagnostic starts at column `5` (a tab `\t` counts as `1` scalar value regardless of editor display width) |
+| `byte_start`, `byte_end` | `0`-based UTF-8 byte offset `[start, end)` | Half-open byte span selecting `y := x`; exact offsets require identical `LF` vs `CRLF` line endings across compared files |
+| `related` | Ordered array of secondary spans | Lists the initial driver claim at line `2`, column `5` (`y := x + 1`) alongside the conflicting claim on line `3` |
 
-Compare the exit status, code and source ranges across both builds. When you use separate directories, compare positions relative to the file because the absolute URI changes. A change in wording may leave these details intact. Losing the related location affects tools that take you to the original driver, while accepting the source changes which designs pass checking. See [Driver Overlap](/docs/explanation/driver-overlap) and [Diagnostics](/docs/reference/diagnostics).
+When diffing diagnostics across two compiler builds stored in separate scratch directories, compare exit statuses, diagnostic `code` identifiers, and file-relative line/column/byte coordinates (ignoring the directory prefix in absolute file URIs). Each class of diff carries a specific engineering meaning: message wording refinements leave codes and spans unchanged; omitting the `related` span breaks IDE "jump to original driver" navigation in `syl_lsp`; and returning exit status `0` indicates a change in language validity rules. See [Driver Overlap](/docs/explanation/driver-overlap) and [Diagnostics](/docs/reference/diagnostics) for complete driver-completeness and schema specifications.
 
-## Check behavior and emitted ports
+## Verifying Cycle Behavior, Dual-Stream Telemetry, and Emitted RTL
 
-Replace the entire contents of `example.syl` with the next example. Each example defines its own `Inc8`, so compile them separately.
+Next, replace the entire contents of `example.syl` with the single-driver `Inc8` cell paired with a synchronous hardware verification wrapper `TestWrap` (compile the two versions of `example.syl` separately rather than concatenating them, as each defines `Inc8`):
 
 ```syl
 cell Inc8(x: in UInt<8>, y: out UInt<8>) {
@@ -52,43 +57,42 @@ cell TestWrap(clk: in Clock) {
 }
 ```
 
-Run `sylc check example.syl` and `sylc --diagnostics-format json check example.syl` again. Both exit with status `0`. The JSON command still writes a document to `stderr`, with `schema_version` set to `1` and an empty `diagnostics` array.
+Execute a four-step differential check across static checking, modular arithmetic simulation, SystemVerilog emission, and failure telemetry:
 
-Run `sylc test example.syl --cycles 2 --reset-cycles 0`. The test runner reports two cycles for `TestWrap`, one test passed and zero failed. With no reset cycles requested, the assertion checks that incrementing `255` on this eight-bit unsigned interface produces `0`. The input stays at `255` for both cycles. To check values away from the wraparound boundary, supply additional input and expected output pairs.
+1. **Zero-error JSON diagnostic envelope**: Re-run `sylc check example.syl` and `sylc --diagnostics-format json check example.syl`. Both exit with status `0`. Even when compilation succeeds without warnings or errors, `--diagnostics-format json` writes a complete schema `v1` JSON document to `stderr` with `"schema_version": 1` and `"diagnostics": []`, giving automation scripts a uniform parser contract.
+2. **Unsigned wraparound simulation**: Run `sylc test example.syl --cycles 2 --reset-cycles 0`. With `0` reset cycles requested, the native test runner evaluates `TestWrap` across `2` active rising edges of `clk`, reporting `1` test passed and `0` failed. Holding `x` at `255` verifies `8`-bit unsigned modular addition (`(255 + 1) mod 256 == 0` on `UInt<8>`) on every cycle; production unit suites pair boundary vectors like `255` with interior operand pairs to cover full datapath bit-slices.
+3. **Leaf SystemVerilog port and logic inspection**: Run `sylc emit example.syl --top Inc8` to emit synthesizable SystemVerilog for `Inc8` independently of its `TestWrap` testbench. Verify both the module header (`input [7:0] x` and `output [7:0] y`) and the internal combinational assignment expression: identical port names and `[7:0]` bit ranges confirm interface ABI compatibility, while inspecting the lowered continuous assignment confirms functional equivalence.
+4. **Controlled fault injection and dual-stream capture**: Temporarily edit `Inc8` from `y := x + 1` to `y := x`. Static `sylc check` continues to exit with `0` because types, widths, and single-driver completeness remain satisfied, whereas `sylc test example.syl --cycles 2 --reset-cycles 0` now fails on cycle `1` (`y` settles to `255` instead of `0`), naming `TestWrap.assert[0]` on `stdout`, reporting `E_TEST` on `stderr`, and exiting with status `1`.
 
-Run `sylc emit example.syl --top Inc8`. Selecting `Inc8` lets you inspect the incrementer independently of its test wrapper. The SystemVerilog declares `input [7:0] x` and `output [7:0] y`. Check the assignment as well as the widths. Two designs with identical ports can implement different functions.
+Before restoring `y := x + 1`, run `sylc --diagnostics-format json test example.syl --cycles 2 --reset-cycles 0 --json` and inspect `stdout` and `stderr` separately. The structured test report on `stdout` records `"failure_cycle": 1` alongside the failing cell and assertion index, whereas the summary `E_TEST` diagnostic object on `stderr` carries `"location": null`. Capturing both streams independently ensures CI harnesses retain exact cycle-level failure telemetry alongside compiler diagnostic codes. Restore `y := x + 1` and re-run `sylc test` to confirm a clean pass. See the [CLI Reference](/docs/reference/cli) and [SystemVerilog Emission](/docs/how-to/systemverilog-emission) for emission and test-runner flags.
 
-To see the difference, temporarily change the sole assignment in `Inc8` from `y := x + 1` to `y := x`. The static check still succeeds. The same test now fails on cycle `1` because `y` is `255`. The test report on `stdout` identifies `TestWrap.assert[0]`, the diagnostic on `stderr` reports `E_TEST` and the process exits with status `1`.
+## Seven-Step Toolchain Upgrade Protocol
 
-Before restoring the increment, run `sylc --diagnostics-format json test example.syl --cycles 2 --reset-cycles 0 --json`. Keep both output streams. The result on `stdout` gives `failure_cycle` for the failed test. The diagnostic on `stderr` summarizes the failure and has a null `location`. A script that keeps only diagnostics loses the cycle number.
+When qualifying a new Syl revision across developer workstations and CI runners, execute the following seven checks in order:
 
-Restore the increment and rerun the test to confirm it passes again. See the [CLI Reference](/docs/reference/cli) and [SystemVerilog Emission](/docs/how-to/systemverilog-emission) for more options.
+1. **Synchronize `sylc`, `syl_lsp`, and the VS Code extension atomically**: Deploy all three binaries/packages from the exact same build archive. Whenever editor squiggles diverge from terminal `sylc check` output, verify the active `syl_lsp` binary path (`syl.lsp.path` vs `PATH`), confirm both tools resolved the same `syl.toml` workspace root, and flush unsaved editor buffers to disk.
+2. **Diff the machine-readable CLI contract (`sylc capabilities --json`)**: Compare the schema `v1` JSON output of `sylc capabilities --json` between the baseline and candidate `sylc` binaries to detect added, renamed, or retired subcommands, flags, output schemas, and diagnostic codes. Because `capabilities` describes the compiler's static CLI contract without probing host executables, validate external simulators and synthesis tools (`verilator`, `yosys`, `sby`, `nextpnr-*`) in a separate preflight step.
+3. **Capture `stdout`, `stderr`, and exit status as three distinct channels**: Pre-execution command-line usage errors exit with status `2` and print plain-text clap usage messages before the JSON diagnostic handler initializes, whereas compilation and verification failures exit with status `1` and emit structured JSON on `stderr`. When diffing `sylc test --json` payloads on `stdout`, compare test identifiers, verdicts, `cycles`, and `failure_cycle` while excluding wall-clock telemetry fields such as `elapsed_us`.
+4. **Audit effective [Standard Library](/docs/reference/standard-library) resolution**: As implemented in `crates/syl_session/src/stdlib.rs`, explicit `--std-root` flags or `syl.toml` root declarations take highest precedence. When default discovery is active, a non-empty `SYL_STD_ROOT` environment variable overrides adjacent on-disk `share/syl/std` or `examples/std` directories, which in turn shadow the compiler's embedded standard library snapshot. Log the resolved stdlib source explicitly so stale on-disk directories never mask updates to `std.*` cells.
+5. **Back up `syl.lock` and verify exact dependency pins**: Preserve the existing `syl.lock` before updating package snapshots or opaque IP bindings. Per `crates/sylc/README.md` and `crates/syl_session/src/manifest/dependencies/graph.rs`, the root manifest's `version` and `edition` fields serve as descriptive package metadata, whereas every dependency package declares an exact semantic version string and any optional version pin in a consuming manifest must match that declared version verbatim. Review [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) before regenerating lock digests.
+6. **Run side-by-side elaboration, RTL diffs, and downstream simulation**: Compile your project's top cells with identical `--param` overrides, reset polarities, and stimulus vectors under both builds. Diff warnings, elaborated port widths, native four-state simulation outputs, and emitted SystemVerilog modules, then run your Verilator or Icarus Verilog testbenches against the newly emitted RTL. If two runs with identical inputs ever diverge, re-run with fixed `--seed` and single-threaded settings to isolate determinism.
+7. **Cross-reference repository conformance snapshots**: When isolating an unexpected semantic or codegen change, inspect `crates/sylc/tests/conformance_test.rs` and `conformance/README.md`. The conformance runner asserts exact ordered diagnostic code sequences (preserving duplicate occurrences) alongside byte-identical golden SystemVerilog snapshots, while functional simulations execute in dedicated test suites. Report unexpected discrepancies with a minimal self-contained `.syl` file, both build commit SHAs or `SHA256SUMS` digests, exact commands, exit codes, and observed vs expected outputs.
 
-## Upgrade checklist
+## Compatibility and Provenance Reference Matrix
 
-1. Keep `sylc`, `syl_lsp` and the editor extension from a matching build together. If editor and terminal diagnostics differ, check which server the editor started, which manifest each tool selected and whether the editor has unsaved changes.
-2. Compare `sylc capabilities --json` on builds that support it. Check the commands, flags and output modes your scripts use. The inventory describes the CLI without probing installed tools. Run the external simulators or synthesis tools required by your project separately.
-3. Capture `stdout`, `stderr` and the exit status separately. Argument errors can produce plain text before JSON diagnostic handling starts. When comparing `sylc test` results with `--json`, compare test names, statuses, cycle counts and failure cycles. Timing fields such as `elapsed_us` vary between runs.
-4. Check the effective [Standard Library](/docs/reference/standard-library). Explicit `--std-root` or manifest roots override implicit discovery. With default discovery enabled, a nonempty `SYL_STD_ROOT` takes precedence over nearby `share/syl/std` or `examples/std` directories. These disk sources can hide differences in the embedded library. Record the selected sources when testing `std.*` interfaces and parameter values.
-5. Preserve `syl.lock` before refreshing dependency or IP digests. As described in `crates/sylc/README.md`, the root project's `version` and `edition` are informational. Each dependency declares an exact semantic version. An optional version pin in the consuming project must match it exactly. Review the [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) before changing these inputs.
-6. Run both compilers on the same source with the same top cell, parameters, reset sequence and test vectors. Compare warnings, port widths and simulation results. Review generated RTL differences and simulate the emitted design against the same expectations. Repeat a run with identical inputs to investigate unexpected output variation.
-7. Consult the repository's conformance cases when isolating a change. `crates/sylc/tests/conformance_test.rs` compares ordered diagnostic codes, including repetitions, and selected SystemVerilog snapshots byte for byte. Functional simulation runs separately. For an unexplained difference, report a minimal example, both build identifiers, exact commands, exit statuses and expected and observed results.
-
-## Compatibility reference
-
-| Item | What to check |
+| Artifact or Interface | Authoritative Compatibility Contract to Verify |
 | --- | --- |
-| `Cargo.toml` | Workspace version `0.1.0`, Rust edition `2024` and minimum Rust `1.88` |
-| `sylc --version` | Reported version `sylc 0.1.0` alongside a revision or checksum |
-| `MAJOR.MINOR.PATCH` | Version components to record when assessing a `0.x` upgrade |
-| `release-plz.toml` | Release automation setting `semver_check = false` |
-| `scripts/check_public_api.py` | Changes to the public Rust API |
-| `sylc capabilities --json` | Schema `v1` inventory on `stdout`, defined in `crates/sylc/src/capabilities.rs` |
-| `--diagnostics-format json` | Schema `v1` diagnostics document on `stderr` after argument parsing |
-| Exit `0`, `1`, `2` | Success, command failure and usage error, respectively |
-| `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` | Competing claims on the same output in the first example |
-| `E_TEST` | Summary diagnostic for the failed hardware test after changing the incrementer |
-| `conformance/README.md` | Coverage of diagnostic sequences and exact RTL snapshots |
-| `SYL_STD_ROOT` | Standard library selection in `crates/syl_session/src/stdlib.rs` |
-| `syl.lock` | Dependency and IP digests to compare before and after an update |
-| `crates/syl_session/src/manifest/dependencies/graph.rs` | Dependency version checks, including exact matches for consumer pins |
+| `Cargo.toml` | Workspace version `0.1.0`, Rust edition `2024`, and minimum Rust compiler `1.88` |
+| `sylc --version` | Prints `sylc 0.1.0`; pair with Git commit SHA or distribution `SHA256SUMS` digest |
+| `MAJOR.MINOR.PATCH` | Semantic version components audited across every `0.x` minor or patch upgrade |
+| `release-plz.toml` | Workspace release automation setting `semver_check = false` |
+| `scripts/check_public_api.py` | Enforces Rust crate API parity against `api/public-surface.txt` and `api/public-api-consumers.md` |
+| `sylc capabilities --json` | Emits schema `v1` CLI and diagnostic inventory on `stdout` (`crates/sylc/src/capabilities.rs`) |
+| `--diagnostics-format json` | Emits schema `v1` structured diagnostic document on `stderr` once CLI argument parsing succeeds |
+| Exit status `0`, `1`, `2` | `0` indicates command success, `1` indicates compilation/test/verification failure, `2` indicates CLI usage error |
+| `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` | Static multi-driver conflict reported on line `3`, column `5` (`y := x`) in the first `Inc8` example |
+| `E_TEST` | Summary diagnostic emitted on `stderr` (`location: null`) when `TestWrap.assert[0]` fails in `sylc test` |
+| `conformance/README.md` | Specification of ordered diagnostic-sequence assertions and byte-exact SystemVerilog golden snapshots |
+| `SYL_STD_ROOT` | Environment override governing standard library discovery order in `crates/syl_session/src/stdlib.rs` |
+| `syl.lock` | Cryptographic dependency and external IP digest lockfile diffed across package updates |
+| `crates/syl_session/src/manifest/dependencies/graph.rs` | Dependency graph resolver enforcing verbatim version-string equality on consumer dependency pins |

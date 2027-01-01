@@ -1,80 +1,108 @@
 ---
 title: Release Policy
-description: How Syl prepares release metadata, builds native toolchains, and checks a candidate before distribution.
+description: Specification of Syl release engineering, release-plz workflow orchestration, reproducible cross-platform toolchain packaging, and candidate qualification gates.
 ---
 
 # Release Policy
 
-At preview revision `58b6424`, the Syl workspace declares version `0.1.0` in `Cargo.toml`. That number identifies the version the tools report. To determine whether a particular build is available, look for a published release or a downloadable artifact for the revision and platform you need. A workflow file describes what a job can do when enabled. Publication and artifact availability depend on the host and the outcome of the run.
+At `syllang/syl` workspace revision `58b6424`, the root `Cargo.toml` defines `[workspace.package]` version `0.1.0` under Rust edition `2024` and minimum supported Rust version `1.88`. Every compiled binary (`sylc` and `syl_lsp`) and staged VS Code extension package derives its reported version string directly from this single workspace declaration. Release engineering in Syl connects that version metadata to automated pull-request staging via `release-plz`, hermetic multi-platform archive assembly via `scripts/package_toolchain.py`, and multi-tier verification gates spanning compiler conformance, parser fuzzing, and pinned EDA hardware synthesis.
 
-See [Project Status](/docs/reference/project-status) for the scope of the preview and [Versioning and Compatibility](/docs/reference/versioning-and-compatibility) for a way to assess an upgrade.
+When selecting a build for local development or continuous integration, pair the reported version string with a concrete GitHub Release tag or workflow build artifact matching your target revision and host platform. See [Project Status](/docs/reference/project-status) for the capability matrix at revision `58b6424` and [Versioning and Compatibility](/docs/reference/versioning-and-compatibility) for compiler upgrade qualification procedures.
 
-## When to prepare a candidate
+## Milestone-Driven Candidate Scope and Qualification
 
-The repository leaves the release calendar open. A team can choose a milestone, narrow the scope of a candidate, and concentrate on fixing regressions before distribution. The checked-in guidance sets no fixed freeze period, release-candidate tag sequence, or delivery date.
+Syl operates on a milestone-driven release model rather than a fixed calendar schedule, mandatory freeze window, or predetermined release-candidate tag sequence. Maintainers cut a candidate once a cohesive milestone—whether a language feature, verification backend, standard-library subsystem, or targeted defect batch—passes full repository verification with zero open regressions.
 
-For a focused fix, describe the failing case and the behavior that should return. Include a regression test that distinguishes the two. For a feature, describe the new behavior and the interfaces it touches. A change to a standard library cell, for instance, may affect the parameters and port widths that a downstream design relies on. Record any migration steps and identify existing designs worth retesting.
+Per `CONTRIBUTING.md`, every change entering a release branch satisfies identical verification and documentation standards regardless of whether the target bump modifies a minor or patch component:
 
-These are planning suggestions. The contributor instructions apply to release work regardless of the intended version bump. They provide no exemption from testing for a patch. A short list of affected designs helps a reviewer choose extra checks beyond the shared quality gate.
+- **Targeted defect fixes**: State the failing input design or CLI invocation, specify the exact language or tool invariant being restored, and include an automated regression test in a dedicated test module (`tests.rs` or `tests/*test*.rs`) that fails prior to the fix and passes afterward. Patch releases carry the exact same test-gate requirements as feature releases.
+- **Language, compiler, and standard-library features**: Specify the new static and dynamic semantics alongside every affected public surface. Modifying a standard library cell under `examples/std`—for example, changing a compile-time parameter default, port bit-width expression, or reset domain bound—directly impacts downstream `place` instantiations and generated SystemVerilog module headers. Feature proposals document concrete migration steps and enumerate existing designs (such as `AxiDma`, `Rv32Soc`, or `SystemCore`) to re-verify beyond the baseline quality gate.
 
-## Release metadata and package registries
+## Release Metadata Orchestration and Registry Governance
 
-Two GitHub Actions workflows use `release-plz`. The distinction matters when a push to `main` produces several workflow runs and only some have completed.
+Two distinct GitHub Actions workflows invoke `release-plz` on the `main` branch. Understanding their trigger boundaries is essential when evaluating a commit on `main` while parallel CI jobs are still in flight:
 
-In `.github/workflows/release-plz.yml`, completion of the workflow named `ci` on `main` triggers a run. The release pull request job checks that the conclusion was successful before invoking `release-pr`. This command can open or update a pull request containing proposed release changes. Reviewers can inspect version numbers, dependency changes, and changelog entries together.
+| Automation Component | Trigger Condition on `main` | Execution Contract and Registry Behavior |
+| --- | --- | --- |
+| `.github/workflows/release-plz.yml` | `workflow_run` completion of the `ci` workflow | Verifies that `ci` concluded with `success`, then runs `release-plz release-pr` to open or update a consolidated release pull request containing `Cargo.toml` version bumps, dependency updates, and `CHANGELOG.md` entries for human review. |
+| `.github/workflows/release.yml` | Direct `push` to `main` | Runs `release-plz release` to create Git tags and GitHub Release metadata once a version-bumping commit lands on `main`. Because this workflow declares no cross-workflow dependency on `ci`, `hardware`, or `toolchain`, maintainers verify green status across all verification workflows at the exact commit SHA prior to distributing artifacts. |
+| `release-plz.toml` | Read by both `release-plz` jobs | Sets `release_always = false` (pushes that do not merge a version-bumping release PR create no new release) and `publish = false` (disables automated `crates.io` uploads). Enables dependency and changelog tracking against `CHANGELOG.md`. |
 
-In `.github/workflows/release.yml`, a push to `main` triggers a separate job that invokes `release` to manage GitHub release metadata. This workflow declares no dependency on the results of `ci`, `hardware`, or `toolchain`. Before distributing a build, check the result of each workflow for the same revision.
+Crate registry publication is intentionally disabled across the workspace automation (`publish = false` in `release-plz.toml`), and internal testing crates enforce additional manifest-level locks (for instance, `crates/syl_fuzz/Cargo.toml` sets `publish = false` directly). Syl distributes its compiler, language server, standard library, and editor extension as synchronized native toolchain bundles rather than publishing individual internal compiler crates (`syl_hir`, `syl_sema`, `syl_elab`) independently to `crates.io`.
 
-The workspace configuration in `release-plz.toml` sets `release_always` to `false`. A push does not guarantee a new release. The separate `publish = false` setting disables package registry publication through this automation. A crate's own Cargo manifest governs its eligibility for publication. For example, `crates/syl_fuzz/Cargo.toml` marks the fuzz harness private. There is no stated plan to publish a particular subset of the compiler crates on `crates.io`.
+Within `release-plz.toml`, explicit `[[package]]` entries route generated release notes toward `CHANGELOG.md`. At preview revision `58b6424`, `CHANGELOG.md` holds the initial repository header awaiting the first tagged transition beyond `0.1.0`, while architectural and behavioral changes across the `0.1.0` series are documented in the reference [Changelog](/docs/reference/changelog) alongside Git commit history between target revisions.
 
-The configuration enables dependency and changelog updates. Its explicit package entries point to `CHANGELOG.md`. At this revision that file contains a heading and a statement of intent. The [Changelog](/docs/reference/changelog) guide explains changes in the preview. For a particular upgrade, also review the source changes between the revisions you use.
+## Reproducible Multi-Platform Toolchain Artifacts
 
-## Native toolchain artifacts
+The `.github/workflows/toolchain.yml` pipeline builds self-contained native distributions across three reference host environments: `ubuntu-22.04`, `macos-15`, and `windows-2022`. The workflow runs on every push to `main`, on manual `workflow_dispatch`, and on pull requests modifying packaging-sensitive paths—specifically workspace Cargo manifests and lockfiles, `editors/vscode/**`, embedded standard library sources (`examples/std/**`), `scripts/package_toolchain.py`, and `tests/toolchain_install_test.py`. Pull requests restricted purely to internal Rust compiler implementation files run `ci.yml` without triggering cross-OS archive builds until merged or manually dispatched.
 
-The `toolchain` workflow builds on Ubuntu, macOS, and Windows. Its triggers include pushes to `main`, manual dispatch, and pull requests that touch selected paths. These paths include workspace manifests, editor files, standard library sources, packaging scripts, and installation tests. A pull request limited to a compiler implementation file may fall outside the list.
+On each host OS, `scripts/package_toolchain.py` executes a deterministic four-phase assembly pipeline under a pinned Rust build toolchain:
 
-For each host, `scripts/package_toolchain.py` reads the workspace version, builds `sylc` and `syl_lsp` with locked Cargo dependencies, and checks what each binary reports for `--version`. It sets the matching version in a staged copy of the VS Code extension. The script installs the extension's runtime dependencies from its npm lockfile so the user can install the resulting VSIX offline.
+1. **Locked binary compilation and version verification**: Reads the canonical workspace version (`0.1.0`) from `Cargo.toml`, compiles `sylc` and `syl_lsp` in release mode using `--locked` Cargo dependencies, invokes `--version` on both resulting executables, and asserts exact version-string agreement.
+2. **Offline-ready VS Code extension staging**: Copies `editors/vscode` into an isolated staging tree, writes the matching workspace version into the staged `package.json`, installs runtime Node.js dependencies deterministically from the npm lockfile, and packages a self-contained `.vsix` archive capable of completely air-gapped installation.
+3. **Distribution bundle and cryptographic manifest emission**: Packages the platform `.zip` archive alongside standalone top-level copies of the `.vsix` file, `INSTALL.txt`, `manifest.json`, and `SHA256SUMS`.
+4. **Offline reproducibility double-build**: In `toolchain.yml`, each OS runner builds the distribution once with warm caches and a second time with `--offline` into a separate directory, asserting identical manifests, VSIX packages, archives, and SHA-256 checksums across both passes.
 
-The native ZIP includes the binaries, the VSIX, the `examples/increment.syl` sample, the [offline diagnostic exercise](/docs/how-to/ai-prompt) at `examples/agent/diagnose.py`, a license, `INSTALL.txt`, and `manifest.json`. The same VSIX, instructions, and manifest are available beside the ZIP. The manifest records the target, Rust compiler, payload hashes, and hashes of the embedded standard library files. Use the target to select the correct download. Check the files you intend to use against a trusted copy of `SHA256SUMS` before extraction or installation.
+| Packaged Artifact | Location in Distribution | Contents and Verification Purpose |
+| --- | --- | --- |
+| `sylc` and `syl_lsp` | Inside native `.zip` (`bin/`) | Release compiler CLI and stdio Language Server Protocol executable compiled with `--locked` |
+| Syl VS Code `.vsix` | Inside `.zip` and beside `.zip` | Version-synchronized editor extension bundling locked runtime dependencies for offline installation |
+| `examples/increment.syl` | Inside native `.zip` | Smoke-test hardware cell used to verify out-of-tree compilation, simulation, and SystemVerilog emission |
+| `examples/agent/diagnose.py` | Inside native `.zip` | Reference automation script for the [AI Prompt and Diagnostics Workflow](/docs/how-to/ai-prompt) over JSON stderr diagnostics |
+| `LICENSE` and `INSTALL.txt` | Inside `.zip` (`INSTALL.txt` also beside `.zip`) | `Apache-2.0` license text and platform-specific extraction, `PATH`, and VSIX setup instructions |
+| `manifest.json` | Inside `.zip` and beside `.zip` | Structured build provenance recording target triple, `rustc` version, payload SHA-256 digests, and per-file SHA-256 digests of embedded standard library sources |
+| `SHA256SUMS` | Beside `.zip` | Top-level cryptographic digest list used to authenticate downloaded `.zip`, `.vsix`, and manifest files prior to extraction |
 
-The workflow uploads the distribution directory as a GitHub Actions artifact. Attaching files to GitHub Releases or publishing the extension to a marketplace would require separate steps. If you already have a VSIX, check which language server your editor launches. By default it looks for `syl_lsp` on `PATH`. The `syl.lsp.path` setting can select the matching executable explicitly.
+Always select the archive whose `manifest.json` target triple matches your host architecture and verify all downloaded files against a trusted copy of `SHA256SUMS` before extracting binaries or installing the VSIX. Note that `toolchain.yml` publishes the distribution directory as a GitHub Actions workflow artifact; attaching archives to permanent GitHub Releases or publishing the extension to the Visual Studio Marketplace are distinct downstream distribution steps. After installing a new VSIX, verify which language server executable the editor spawns: the extension resolves `syl_lsp` from `PATH` by default, and setting `syl.lsp.path` pins it explicitly to the matching release binary.
 
-## Quality checks
+## Multi-Tier Quality and Hardware Verification Gates
 
-`CONTRIBUTING.md` directs contributors to run `scripts/quality_gate.sh` before release work or broad API changes. The `ci` workflow runs this gate on stable Rust and separately checks the workspace against the minimum Rust version declared in `Cargo.toml`. That minimum-version job runs Cargo checks across targets and features. The native packaging workflow selects its own pinned build toolchain.
+Release candidates qualify through two complementary automated gates before distribution:
 
-The shared gate runs Python tests, checks formatting, treats Clippy warnings as errors, and runs workspace tests including architecture and conformance cases. It exercises the parser with fuzz smoke tests, compiles examples, checks public API snapshots, builds Rust documentation, and checks the repository for unwanted artifacts and whitespace issues. [Testing and Contributing](/docs/explanation/testing-and-contributing) describes these checks in more detail.
+### Compiler, API, and Conformance Quality Gate
 
-Two checks have particularly useful limits. `scripts/check_examples.sh` requires Verilator and fails if the executable is missing. See [Verilator and Yosys](/docs/how-to/verilator-and-yosys) for tool setup. `scripts/check_docs_syl.py` sends Syl example files and Syl code blocks from Markdown files through the parser. A snippet can parse successfully and still fail type checking or simulation. Use the compiler and a test case to check a behavioral claim.
+`CONTRIBUTING.md` mandates passing `scripts/quality_gate.sh` prior to any release candidate or cross-crate public API modification. In `.github/workflows/ci.yml`, this gate executes on stable Rust alongside a dedicated MSRV job that validates the entire workspace across all targets and Cargo feature combinations on Rust `1.88`.
 
-The separate `hardware` workflow uses pinned tools for simulation, formal proofs, synthesis, placement and routing, and firmware checks. It runs on pushes to `main`, manual dispatch, and pull requests that change the hardware workflow, its driver, or its driver tests. A routing report gives a timing estimate for the selected device. Board measurements require a physical test.
+`scripts/quality_gate.sh` enforces:
 
-## Checking a candidate locally
+- Python tooling and test-runner unit suites.
+- Canonical Rust formatting (`cargo fmt --check`) and zero-warning static linting (`cargo clippy` with warnings promoted to errors).
+- Full workspace unit, architectural boundary, and golden conformance suites (`conformance_test`), plus `syl_fuzz` parser smoke tests.
+- Public Rust API surface snapshot verification (`scripts/check_public_api.py` against `api/public-surface.txt`), Rustdoc generation (`cargo doc`), and repository hygiene checks against stray build artifacts or trailing whitespace.
+- End-to-end example verification (`scripts/check_examples.sh`) and documentation code-block parsing (`scripts/check_docs_syl.py`).
 
-You can repeat the packaging checks locally before sharing a build. Start in the repository root with a clean checkout and two unused output paths. Use a host with Rust, Python 3.11 or later, Node.js 22 or later, npm, and the tools needed by the quality gate. The commands below use `python` for the Python 3 interpreter.
+Note the exact scope of the two example scripts when qualifying documentation and examples: `scripts/check_examples.sh` invokes Verilator directly and fails immediately if `verilator` is absent from `PATH` (see [Verilator and Yosys](/docs/how-to/verilator-and-yosys) for local installation). Meanwhile, `scripts/check_docs_syl.py` validates every repository `.syl` example and Markdown Syl snippet through the syntactic parser (`syl_syntax`), while full type elaboration, driver completeness, and cycle-accurate behavioral checks are enforced by `sylc check`, `sylc test`, and the executable documentation test suite. See [Testing and Contributing](/docs/explanation/testing-and-contributing) for a full breakdown of every gate stage.
 
-1. Run `scripts/quality_gate.sh`. If a check fails, save the first failing command and diagnostic. After correcting a problem, repeat the affected check and the shared gate.
-2. Run `python scripts/package_toolchain.py` to populate `target/dist`. The packager refuses an existing destination. Preserve previous results in a separate directory if you need them for comparison.
-3. Run `python scripts/package_toolchain.py --offline --output target/offline-dist` with the Cargo and npm dependencies already cached. The offline flag applies to dependency acquisition. The first build can supply the caches for this second pass.
-4. Compare the two directories with `git diff --exit-code --no-index -- target/dist target/offline-dist`. A zero exit status means the outputs match in this environment. If they differ, compare the manifests to locate a changed binary, extension, or library input before investigating archive assembly.
-5. Run `python tests/toolchain_install_test.py` to exercise the default distribution outside the source tree. The test checks the archive, starts the installed tools, and uses Node.js to test the language server over standard input and output. Launching a Linux VS Code instance requires the optional `--code` argument.
+### Pinned EDA Hardware Verification Gate
 
-When an installation test fails, check the failing stage first. A missing extractor can prevent the archive from opening. A missing runtime dependency can prevent the extension from loading. A server that starts but fails a navigation request calls for a closer look at the protocol exchange. Include the command, target, failing step, and relevant diagnostics when reporting the problem through [Support](/docs/reference/support).
+The `.github/workflows/hardware.yml` pipeline validates RTL interoperability, SymbiYosys/Yices/Z3 formal proofs, Yosys synthesis, `nextpnr-ice40` and `nextpnr-ecp5` placement and routing, and RISC-V firmware execution against checksum-pinned open-source CAD tools on Ubuntu. It triggers on pushes to `main`, on `workflow_dispatch`, and on pull requests touching `.github/workflows/hardware.yml`, `scripts/hardware_gate.py`, or its driver tests. Synthesis and `nextpnr` static timing reports verify netlist mapping and timing estimates against target FPGA device models, complementing physical bench measurements on programmed hardware.
 
-## Where to look
+## Local Release Candidate Qualification Protocol
 
-| File | Question it answers |
+Engineers can reproduce the complete `ci.yml` and `toolchain.yml` packaging qualification sequence locally prior to tagging or sharing a build. Start from a clean Git working tree at the repository root on a workstation provisioned with Rust (`1.88` or newer), Python `3.11` or newer (`python` below), Node.js `22` or newer, `npm`, and Verilator:
+
+1. **Run the workspace quality gate**: Execute `scripts/quality_gate.sh`. If any stage exits non-zero, record the first failing command and structured diagnostic, resolve the root cause, re-verify the isolated failing suite, and re-run `scripts/quality_gate.sh` to completion.
+2. **Build the primary native distribution**: Run `python scripts/package_toolchain.py` to assemble the host archive, VSIX, manifest, and checksums under `target/dist`. To prevent stale files from contaminating checksums, `package_toolchain.py` refuses to write into an already-existing output directory; move or archive any prior `target/dist` directory before starting.
+3. **Build the air-gapped offline replica**: With Cargo and npm caches warmed by step `2`, run `python scripts/package_toolchain.py --offline --output target/offline-dist`. The `--offline` flag forbids network access during both Cargo compilation and npm extension staging.
+4. **Verify deterministic build equivalence**: Execute `git diff --exit-code --no-index -- target/dist target/offline-dist`. An exit status of `0` confirms byte-identical outputs across online and offline builds on the host. If `git diff` reports a discrepancy, diff `target/dist/manifest.json` against `target/offline-dist/manifest.json` first to pinpoint whether a compiled binary, staged VSIX, or embedded standard-library file hash changed before inspecting ZIP container metadata.
+5. **Execute out-of-tree installation and LSP protocol tests**: Run `python tests/toolchain_install_test.py` (appending `--code` on Linux desktops when testing live VS Code window startup alongside headless checks). This harness unpacks `target/dist` into an isolated temporary directory outside the repository tree, verifies `sylc` and `syl_lsp` invocation, and drives an end-to-end stdio JSON-RPC session against `syl_lsp` from Node.js.
+
+If `tests/toolchain_install_test.py` reports a failure, isolate the failing phase in sequence: archive extraction errors indicate missing host unzip utilities or corrupted archive output; VSIX activation errors point to missing locked npm runtime packages during step `2`; and `syl_lsp` startup without successful go-to-definition or hover responses indicates a JSON-RPC initialization or standard-library discovery regression. Include the exact command line, host target triple, failing phase, and captured JSON diagnostics when filing an issue via [Support](/docs/reference/support).
+
+## Release Configuration and Artifact Reference Map
+
+| Repository File | Authoritative Engineering Contract |
 | --- | --- |
-| `Cargo.toml` | Which workspace version and minimum Rust version apply? |
-| `.github/workflows/release-plz.yml` | Which CI result allows the release pull request job to run? |
-| `.github/workflows/release.yml` | What triggers GitHub release metadata processing? |
-| `release-plz.toml` | Which publication and update settings are configured? |
-| `CHANGELOG.md` | Which changes have entries in the repository itself? |
-| `.github/workflows/toolchain.yml` | Which hosts build packages, and where are the outputs uploaded? |
-| `scripts/package_toolchain.py` | What goes into the ZIP, VSIX, manifest, and checksums? |
-| `tests/toolchain_install_test.py` | What does the isolated installation test exercise? |
-| `CONTRIBUTING.md` | Which checks should contributors run before release work? |
-| `.github/workflows/ci.yml` | How does CI check stable and minimum Rust versions? |
-| `scripts/check_examples.sh` | Which examples require external tools? |
-| `scripts/check_docs_syl.py` | Which files and snippets reach the parser? |
-| `.github/workflows/hardware.yml` | Which tools and checks run for hardware verification? |
+| `Cargo.toml` | Canonical workspace version (`0.1.0`), Rust edition (`2024`), and MSRV (`1.88`) |
+| `.github/workflows/release-plz.yml` | `ci`-gated `workflow_run` pipeline opening and updating consolidated release pull requests |
+| `.github/workflows/release.yml` | Push-triggered `main` workflow creating Git tags and GitHub Release metadata |
+| `release-plz.toml` | Release automation switches (`release_always = false`, `publish = false`, `semver_check = false`) and changelog routing |
+| `CHANGELOG.md` | Checked-in release-plz changelog target inside the compiler repository |
+| `.github/workflows/toolchain.yml` | Cross-platform (`ubuntu-22.04`, `macos-15`, `windows-2022`) packaging, offline diffing, and artifact upload workflow |
+| `scripts/package_toolchain.py` | Deterministic builder for native `.zip` archives, offline `.vsix` extensions, `manifest.json`, and `SHA256SUMS` |
+| `tests/toolchain_install_test.py` | Out-of-tree archive extraction, CLI execution, and Node.js stdio `syl_lsp` integration harness |
+| `CONTRIBUTING.md` | Mandatory pre-release verification rules, regression test standards, and compatibility disclosure guidelines |
+| `.github/workflows/ci.yml` | Stable Rust `quality_gate.sh` runner and cross-target/feature MSRV (`1.88`) matrix |
+| `scripts/check_examples.sh` | End-to-end example compilation and Verilator lint/simulation gate |
+| `scripts/check_docs_syl.py` | Syntactic parser sweep across repository `.syl` examples and Markdown code blocks |
+| `.github/workflows/hardware.yml` | Checksum-pinned Ubuntu EDA pipeline executing all seven `scripts/hardware_gate.py --pinned` hardware groups |

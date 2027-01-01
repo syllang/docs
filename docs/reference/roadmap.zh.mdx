@@ -1,103 +1,120 @@
 ---
 title: 路线图
-description: 用 8 位数据流试用 Syl，验证停顿时的行为，跟踪数据进入 RTL，再按需要选择后续集成步骤。
+description: Syl 分阶段工程落地指南：沿 8 位弹性数据流串联测试计划、SMT 归纳证明、VCD 时钟对齐比对、外部 IP 综合与离线锁包 CI。
 ---
 
 # 路线图
 
-建议从一个小问题开始试用 Syl。接收端暂停后，还能按顺序收到两个字节吗？前三个阶段使用 `syllang/syl` 公开预览版提交 `58b6424` 中的示例。后续阶段介绍如何将实验扩展到自己的硬件设计。
+评估并落地一套硬件描述语言与验证工具链，最清晰的路径是沿着一条具体数据通路建立可逐级核验的工程基线。以 8 位 Ready/Valid 弹性缓冲器（Skid Buffer）为例：当下游接收端中途拉低 `ready` 施加反压时，缓冲器能否在不引入组合逻辑直通路径的前提下吸收在途字节，并在反压解除后严格按序交付？
 
-各项结果的适用范围见[项目状态](/zh/docs/reference/project-status)，命令详情见[命令行参考](/zh/docs/reference/cli)。
+阶段一至阶段三直接基于 `syllang/syl` 提交 `58b6424` 内置的示例，依次通过声明式测试计划与四态回放、SMT 无界协议证明、网表驱动锥检视与时钟对齐 VCD 差分比对完整验证该命题；阶段四至阶段六将其扩展至外部 SystemVerilog IP 综合、定点与 CSR 数据通路以及离线锁定的持续集成门禁。各工作流边界见[项目状态](/zh/docs/reference/project-status)，命令参数见[命令行参考](/zh/docs/reference/cli)。
 
-## 沿单一数据流分阶段采用
+## 沿 8 位弹性数据流的六阶段工程演进
 
-### 阶段一 本地构建与仿真
+### 阶段一：工程初始化、测试计划与四态回放
 
-将匹配版本的 `sylc` 加入搜索路径，在编译器仓库根目录运行以下示例。确保 `skid.json` 和 `skid.vcd` 是尚未使用的输出文件名。搭建自己的项目时，可在已有目录中运行 `sylc init`，或用 `sylc new PATH` 新建项目，再运行 `sylc check` 和 `sylc fmt --check`。
+在 `syllang/syl` 提交 `58b6424` 仓库根目录下（确保匹配版本的 `sylc` 已加入 `PATH`）运行阶段一至阶段三的示例，并为 `skid.json`、`skid.vcd` 等输出选用干净文件名。自建独立工程时，可在现有目录运行 `sylc init` 或用 `sylc new PATH` 创建工程骨架，再执行 `sylc check` 与 `sylc fmt --check`。
+
+先针对 `SkidBuffer`（`examples/std/skid.syl`）运行版本 `1` JSON 测试计划，将具体激励步骤导出至 `skid.json`，再开启未知态与唯一分支守卫在四态仿真器中回放：
 
 ```sh
 sylc test examples/std/skid.syl --plan examples/verification/skid_test.json --replay skid.json --json
 sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --stimulus skid.json --vcd skid.vcd --fail-on-x --strict-unique
 ```
 
-第一条命令运行测试计划并写出具体步骤，第二条命令在四态仿真器中回放。使用种子 `42` 时，报告显示共运行七个周期，`scoreboards.received.matched` 为 2，`stall` 和 `transfer` 各命中两次。接收端先收到了 `17`，然后收到了 `34`。计划报告中的 `assertions` 为零，因为本例用记分板检查传输顺序。
+首条命令统一编排时钟复位、种子随机输入、握手监视器、FIFO 记分板与覆盖率采样点并写出逐拍步骤；第二条命令以 `T_WIDTH=8` 展开 `SkidBuffer`，录制 `skid.vcd` 并打印最终稳定输出（`SkidBuffer cycles=7`、`up_ready=1`、`down_payload=00100010`、`down_valid=0`）。
 
-参阅 [sylc 命令行入门](/zh/docs/how-to/sylc)与[示例总览](/zh/docs/how-to/examples)。
+| 测试计划报告字段 | 实测值 | 种子 `42` 下的运行时语义 |
+| --- | --- | --- |
+| `seed` | `42` | 驱动输入时序与握手节奏的确定性伪随机种子 |
+| `cycles` | `7` | 计划运行器执行的总有效时钟周期数 |
+| `assertions` | `0` | 裸 `SkidBuffer` 内置硬件 `assert` 数（顺序由计划记分板核验） |
+| `scoreboards.received.matched` | `2` | 按序匹配两笔载荷：十进制 `17`（`00010001`）与十进制 `34`（`00100010`） |
+| `coverage.stall.hits` | `2` | `valid` 有效且 `ready` 拉低的停顿周期数（阈值 `min_hits` 为 `2`） |
+| `coverage.transfer.hits` | `2` | 下游成功握手的字节传输次数（阈值 `min_hits` 为 `2`） |
 
-### 阶段二 计划、协议、RTL 与形式化验证
+基础命令用法见 [sylc 命令行入门](/zh/docs/how-to/sylc)与[示例总览](/zh/docs/how-to/examples)。
 
-复制一份计划，将第二个预期字节从 `34` 改为 `35`。重新测试，检查第 5 周期是否出现 `E_TEST_SCOREBOARD`。用 `--failure-vcd FILE` 可以保留失败时的波形。遇到 `replay.kind` 为 `plan_only` 的失败时，请用同一种子重新运行失败的计划。导出的步骤没有包含计划中的观察逻辑。
+### 阶段二：观察器故障注入、SMT 证明与 RTL 交叉核验
 
-要观察一项必须用计划复现的失败，请再复制一份原始计划，将 `coverage.stall.min_hits` 从 `2` 提高到 `3`。保留种子 `42`，用新的 `--replay` 文件名导出步骤。两个字节仍然匹配，但数据流只停顿了两次，因此测试以 `E_TEST_COVERAGE` 退出。用 `sylc sim` 回放这些步骤时仍会成功。步骤中保留了具体的输出预期，覆盖阈值则由计划检查。
+测试计划将逐拍引脚期望与全局观察器（记分板和覆盖率阈值）解耦。在 `skid_test.json` 的副本上注入两类变更可直观验证其诊断与回放边界：
 
-接着试用 `CheckedSkid`。它为 8 位缓冲器加上了 `StreamStable` 断言。安装 SymbiYosys、Yosys、SMTBMC 和 Yices 后，运行以下两项检查。
+1. **记分板失配（`E_TEST_SCOREBOARD`）**：复制计划并将 `scoreboards.received.expected` 第二个字节从 `34` 改为 `35`，配合 `--failure-vcd failure.vcd` 重跑测试。进程在第 `5` 周期报出 `E_TEST_SCOREBOARD`（预期 `00100011`，实测 `00100010`）并写出失败波形。
+2. **计划级覆盖率未达标（`E_TEST_COVERAGE` 与 `plan_only`）**：另建原始计划副本，保留种子 `42`，将 `coverage.stall.min_hits` 从 `2` 提高到 `3` 并用新文件名导出 `--replay steps.json`。两笔字节依然匹配，但因流仅停顿两次，测试以 `E_TEST_COVERAGE` 退出且标记 `replay.kind` = `plan_only`。导出的步骤只含引脚驱动与输出期望，不含计划级覆盖率阈值，因此用 `sylc sim` 回放 `steps.json` 会通过；复现 `plan_only` 失败需用原种子重跑 `sylc test --plan`。
+
+接着验证封装了 `StreamStable` 协议断言的 `CheckedSkid`（`examples/formal/checked_skid.syl`）。安装 SymbiYosys、Yosys、SMTBMC 与 Yices 后执行：
 
 ```sh
 sylc prove examples/formal/checked_skid.syl --top CheckedSkid --assume-stream up --depth 8 --json
 sylc cover examples/formal/checked_skid.syl --top CheckedSkid --assume-stream up --depth 8 --cover-stream down --json
 ```
 
-`--assume-stream up` 要求上游发送端在停顿后保持有效信号和载荷。检查输出稳定性断言的结果是否为 `proved`，以及输出停顿后紧接着在下一个时钟沿传输的目标是否为 `covered`。接收端仍可能永久停顿。给 `prove` 加上 `--bmc` 时，只检查指定深度，其中包含复位沿。若断言失败并生成可回放的 `counterexample.json`，可用 `sylc replay` 配合 `--top` 和 `--witness` 核对首个失败的断言及其周期。
+`--assume-stream up` 约束上游发送端在反压停顿后保持 `up_valid` 与 `up_payload` 不变。在此假设下，`sylc prove` 在深度 `8` 通过 k-归纳无界证明下游两条稳定性断言（`status: "proved"`）；附加 `--bmc` 则仅检查含复位沿在内的指定深度；若断言失败并产出可回放的 `counterexample.json`，可用 `sylc replay --top CheckedSkid --witness counterexample.json` 在原生仿真器中核对首个违例周期。`sylc cover --cover-stream down` 则构造出下游停顿后紧接下一拍完成传输的可达见证（`status: "covered"`，`goal.kind: "stall_then_transfer"`）：安全性断言允许下游无限期拉低 `down_ready`，而覆盖搜索正向证实释放反压后数据通路即可恢复传输。
 
-如需单独对比 RTL，运行 `sylc emit examples/std/skid.syl --top SkidBuffer --out skid.sv`。生成的模块默认载荷宽度为 1 位。在 Icarus Verilog 或 Verilator 测试平台中设置 `T_WIDTH=8`，驱动相同的事务并比较采样输出。使用 `--out-dir` 可导出带文件清单的 RTL 包。参阅[形式化验证](/zh/docs/how-to/formal-verification)。
+如需在第三方仿真器中比对 RTL，执行 `sylc emit examples/std/skid.syl --top SkidBuffer --out skid.sv`（或 `--out-dir` 导出带 `filelist.f` 的目录）。生成模块默认位宽为 `1` 位，在 Icarus Verilog 或 Verilator 测试平台中覆盖参数 `T_WIDTH=8` 并驱动相同事务即可比对输出。详见[形式化验证](/zh/docs/how-to/formal-verification)。
 
-### 阶段三 硬件索引、VCD 与编辑器调试
+### 阶段三：结构化网表索引、VCD 溯源与时钟对齐比对
 
-回到最初的缓冲器。两项查询都使用逻辑路径 `SkidBuffer.down.payload`。
+利用逻辑路径 `SkidBuffer.down.payload` 对原始缓冲器执行静态驱动锥查询与 VCD 跳变提取：
 
 ```sh
 sylc inspect examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --signal SkidBuffer.down.payload --json
 sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --vcd skid.vcd --signal SkidBuffer.down.payload --changes --json
 ```
 
-驱动源为 `SkidBuffer.head`。复位后，查找 `00010001` 和 `00100010`。要比较两段波形，另行调用命令并使用 `--compare`。指定 `--clock` 后，时钟沿按出现顺序配对。即使比较范围不完整，报告仍可能列出此前发现的差异。
+`sylc inspect` 解析出该 `8` 位信号由内部寄存器 `SkidBuffer.head` 驱动；`sylc trace` 核实波形头 `vcd.provenance.status` 为 `verified`，并列出四次跳变：
 
-检查 `vcd.provenance.status`，确认源码、顶层和参数是否一致。若提供 `emit --source-map` 生成的文件，`trace` 会对照内存中重新生成的 RTL 校验映射。跳转到编辑器中的对应区间前，请先核对实际 RTL 文件的 SHA-256 摘要。参阅[硬件调试](/zh/docs/how-to/hardware-debugging)和 [AI 提示与诊断工作流](/zh/docs/how-to/ai-prompt)。
+| VCD 时间刻度（`time`） | 四态采样值 | 对应的硬件事件 |
+| --- | --- | --- |
+| `0` | `xxxxxxxx` | 复位生效前的四态未初始化值 |
+| `1` | `00000000` | 同步复位将 `SkidBuffer.head` 清零 |
+| `4` | `00010001` | 首字节（`17`）锁存并输出至 `down.payload` |
+| `15` | `00100010` | 反压解除后，第二字节（`34`）推进至 `down.payload` |
 
-**在同一设计上尝试两组不同的输入。** 将 `skid.json` 复制为 `changed.json`。在副本中把两处 `00100010` 都替换为 `00100011`，使第二个输入字节和对应的预期输出一起改变。保留原波形，另写一份新波形。
+传入 `emit --source-map` 映射文件时，`trace` 会对照内存重生成的 RTL 校验映射；跳转编辑器区间前请核对磁盘实际 `.sv` 文件的 SHA-256 摘要。详见[硬件调试](/zh/docs/how-to/hardware-debugging)与 [AI 提示与诊断工作流](/zh/docs/how-to/ai-prompt)。
+
+**同一设计下比对两组激励：** 将 `skid.json` 复制为 `changed.json`，把副本中两处 `00100010`（输入驱动与预期输出）均改为 `00100011`，录制新波形并按时钟沿比对：
 
 ```sh
 sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --stimulus changed.json --vcd changed.vcd --fail-on-x --strict-unique
 sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --vcd skid.vcd --signal SkidBuffer.down.payload --compare changed.vcd --clock SkidBuffer.clk --json
 ```
 
-比较命令应以状态码 1 退出并报告 `E_TRACE_MISMATCH`。所选路径的首次差异发生在第 5 个上升沿，两段波形中均为第 15 个时间刻度。两份源码摘要仍为 `verified`。自动检查时，请同时检查 `comparison.coverage.complete` 和 `comparison.equal`。时钟沿数量不一致时，比较无法通过。
+指定 `--clock SkidBuffer.clk` 后，有效上升沿按出现序号配对。两份波形溯源均为 `verified` 且全部 `7` 个上升沿完整对齐（`comparison.coverage.complete: true`）。命令以退出码 `1` 报告 `E_TRACE_MISMATCH`，定位首次差异在第 `5` 个上升沿（两段波形均为刻度 `15`，左值 `00100010`，右值 `00100011`）。自动化脚本应同时检查 `comparison.coverage.complete` 与 `comparison.equal`，防止时钟沿数量不等的不完整比对被误判通过。
 
-**换一个实例试试。** 对原波形只把查询参数改为 `T_WIDTH=16`，就会得到 `E_TRACE_STALE`。可恢复原参数，或重新记录波形。切换到 `CheckedSkid` 时，由于封装后的单元具有相同的输入和输出，可以复用原先导出的步骤。封装中已经指定了位宽。
+**参数陈旧性防护与封装层次追溯：** 对原 `skid.vcd` 仅将查询参数改为 `T_WIDTH=16` 会立即触发 `E_TRACE_STALE`；恢复参数或重录波形即可解决。切换至固定 8 位且端口一致的 `CheckedSkid` 时，可直接复用 `skid.json`：
 
 ```sh
 sylc sim examples/formal/checked_skid.syl --top CheckedSkid --stimulus skid.json --vcd checked.vcd --fail-on-x --strict-unique
 sylc trace examples/formal/checked_skid.syl --top CheckedSkid --vcd checked.vcd --signal CheckedSkid.down.payload --changes --json
 ```
 
-检查是否出现相同的两个载荷值。对新顶层运行 `sylc inspect`，沿 `CheckedSkid.buffered.payload` 追溯驱动源。若局部寄存器与返回信号同名，请保留完整路径。这里 `CheckedSkid.buffered.valid` 指返回信号，`CheckedSkid.buffered.$local.valid` 指寄存器。在 POSIX shell 中，请用单引号包住含美元符号的路径。
+波形呈现相同的两次有效载荷。对新顶层运行 `sylc inspect` 可沿 `CheckedSkid.buffered.payload` 追溯驱动源。当局部寄存器与返回端口同名时，保留完整路径区分：`CheckedSkid.buffered.valid` 指返回信号，`CheckedSkid.buffered.$local.valid` 指内部寄存器（POSIX shell 中请用单引号包裹含 `$` 的路径）。
 
-### 阶段四 外部互操作与综合交接
+### 阶段四：外部 SystemVerilog IP 互操作与综合
 
-用 `extern cell` 替换其中一级。要绑定已有模块，请按编译顺序将独立的 Verilog 或 SystemVerilog 文件传给 `sylc import-sv`，按需指定整数参数、时钟角色与复位极性。可在 `sylc sim` 中用可信的 `--extern-model` 运行相同向量，或用可信的 `--reference-model` 比较顶层输出。
+按编译顺序将独立 `.v`/`.sv` 文件传给 `sylc import-sv`，指定整数参数、时钟域与复位极性以生成强类型 `extern cell` 与 `--binding` 清单。在 `sylc sim` 中通过 `--extern-model` 或 `--reference-model` 协同验证行为后，将 `--binding` 传给 `sylc build` 与 `sylc synth`，并用 `sylc report --compare` 对比映射资源增量。针对 iCE40 板卡可传入 `--board` 生成引脚与时序约束，再配合 `--place-route` 调用 `nextpnr-ice40`。详见[外部单元与 IP](/zh/docs/how-to/extern-and-ip)和 [FPGA 外设](/zh/docs/how-to/fpga-peripherals)。
 
-通过 `--binding` 将生成的绑定传给 `sylc build` 和 `sylc synth`。用 `sylc report --compare` 比较相同顶层和目标下映射后的资源用量。对于受支持的 iCE40 板卡，可提供 `--board`，检查生成的引脚和时序约束，再运行带 `--place-route` 的综合命令。参阅[外部单元与 IP](/zh/docs/how-to/extern-and-ip)和 [FPGA 外设](/zh/docs/how-to/fpga-peripherals)。
+### 阶段五：流水线、定点算术与 CSR 控制面
 
-### 阶段五 控制器、流水线数据通路、定点算术与 CSR
+串联 `ElasticDelay` 验证最早交付拍数与反压保持，或通过 `Delay` 统计推进时钟沿与 `flush` 冲刷边界。使用 `SFixedAdd` 和 `SFixedMul` 保留全精度结果，再配置 `SFixedRescale` 的 `ROUND_EVEN` 与 `SATURATE` 验证舍入边界。用 `sylc csr` 生成软件可见寄存器，并结合 `AxiDma` 研习 AXI4-Lite 控制面与 AXI4 数据面分离架构。详见[定点算术](/zh/docs/how-to/fixed-point)、[寄存器表](/zh/docs/how-to/register-maps)和 [AXI DMA](/zh/docs/how-to/axi-dma)。
 
-增加一级处理逻辑。对 `ElasticDelay`，先测最早能交付数据的时刻，再加入反压复测。对 `Delay`，统计推进流水线的时钟沿，检查冲刷会丢弃哪些数据。尝试用 `SFixedAdd` 或 `SFixedMul` 保留完整结果位宽，再给 `SFixedRescale` 设置 `ROUND_EVEN` 和 `SATURATE`，测试舍入边界附近的值。
+### 阶段六：离线依赖锁定、SoC 联调与 CI 门禁
 
-使用 `sylc csr` 生成软件可见的控制寄存器。可参考 `AxiDma` 控制器如何用 AXI4-Lite 访问寄存器、用 AXI4 传输数据。参阅[定点算术](/zh/docs/how-to/fixed-point)、[寄存器表](/zh/docs/how-to/register-maps)和 [AXI DMA](/zh/docs/how-to/axi-dma)。
+将可复用单元封装入 `syl.toml` 包，用 `sylc deps fetch` 补齐快照、审查 `syl.lock` 并执行 `sylc deps check --offline`。通过 `Rv32Soc`、`Rv32Pins`、多语言 `syltest` SDK 与 64 位 Linux C AOT 引擎扩展至固件与系统级测试，并在 CI 中接入 `python3 scripts/hardware_gate.py --group logic --group protocol` 等自动化门禁。详见[包管理与 IP 锁](/zh/docs/how-to/packages-and-ip)和 [RV32IM SoC](/zh/docs/how-to/rv32im-soc)。
 
-### 阶段六 离线依赖锁、系统集成与可重复 CI
+## 开放工程前沿与可复现提案规范
 
-将可复用的单元移到含有 `syl.toml` 的包中。审查 `syl.lock`，用 `sylc deps fetch` 补齐缺失的锁定快照，再运行 `sylc deps check --offline`。通过 `Rv32Soc` 和 `Rv32Pins` 尝试固件驱动的测试。将相关测试组加入 CI，可先运行 `python3 scripts/hardware_gate.py --group logic --group protocol`。参阅[包管理与 IP 锁](/zh/docs/how-to/packages-and-ip)和 [RV32IM SoC](/zh/docs/how-to/rv32im-soc)。
+| 工程演进方向 | 建议采集的可复现构件与实测数据 |
+| --- | --- |
+| 非 Ubuntu 平台 EDA 门禁 | 操作系统、外部 EDA 工具精确版本、`PATH` 布局与 `scripts/hardware_gate.py` 各分组完整结果 |
+| 实体 FPGA 板卡上电实测 | 板卡修订号、引脚/时序约束、布线报告、烧录日志、实测工作频率及 UART/GPIO 采集波形 |
+| 外部 SystemVerilog 接口扩展 | 按序排列的最小复现源码、参数、预期端口映射、`E_IMPORT_SV` 诊断及一组正常工作的对照案例 |
+| 二态批量与 AOT 吞吐基准 | 提交号、CPU/GPU 型号、种子、批大小、与 `cpu-ref` 的输出等价校验以及多次运行耗时与 PMU 分布 |
 
-## 开放工程问题与所需证据
+提交小型可复现改进提案时请遵循四项检查清单：
 
-- **哪些硬件检查能在其他操作系统上运行？** 记录操作系统、工具、版本、路径和各组完整结果。固定工具版本的硬件任务运行于 Ubuntu。跨平台打包测试覆盖另一套流程。
-- **实体板卡上表现如何？** 除布线报告外，保留板卡修订号、约束、烧录日志、实测频率以及 UART 或 GPIO 采集记录。
-- **哪些外部接口需要更多支持？** 将导入失败的案例精简为按序排列的源码、参数、预期端口映射和诊断，并附上可正常工作的对照案例。
-- **什么情况下批量后端有优势？** 选择受支持的二态负载，使用相同输入，与 `cpu-ref` 逐项核对输出。记录提交、CPU 或 GPU、种子、批大小、状态模式和重复运行的耗时分布。
-
-## 小型可复现提案贡献检查清单
-
-1. 提供能复现问题的最小源码、清单、依赖与输入。
-2. 附上命令、预期退出状态、实测结果和相关 JSON 字段。针对诊断问题，用 `--diagnostics-format json` 捕获标准错误流，并通过 `sylc capabilities --json` 和 `sylc explain CODE --json` 查阅受支持的诊断码。
-3. 控制提案的改动范围以便审查。增加一项修改前失败、修改后通过的回归测试。
-4. 记录验证过的性质、种子、工具版本与目标。附上 `sylc fmt --check` 和适用的离线依赖检查结果。
+1. 提供复现行为所需的最小源码、`syl.toml` 清单、锁定依赖与输入激励。
+2. 附上完整命令、预期退出码、实测输出与 JSON 字段；诊断问题请用 `--diagnostics-format json` 捕获 `stderr`，并结合 `sylc capabilities --json` 与 `sylc explain CODE --json` 核对诊断码。
+3. 保持改动内聚可审阅，在独立 `*test*.rs` 测试文件中补齐修改前失败、修改后通过的回归测试。
+4. 记录已核验的性质、随机种子、外部工具版本与目标平台，并附上 `sylc fmt --check` 与 `sylc deps check --offline` 结果。

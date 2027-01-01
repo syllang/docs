@@ -1,17 +1,33 @@
 ---
 title: Hardware Semantics
-description: Determine which side of a port can drive it, trace a signal bit by bit, and check selection, tri-state and clock-domain behavior in Syl.
+description: Specification of port capabilities, bit-precise single-driver rules, combinational selection, tri-state resolution, and clock-domain crossing contracts in Syl.
 ---
 
 # Hardware Semantics
 
-A request encoder has two inputs, `a` and `b`. The two-bit output `code` identifies the winning request and `busy` indicates whether either request is present. Can the cell read back `code` to compute `busy`? Can it drive the whole vector and then change just the high bit? The first question concerns port direction. The second concerns overlapping drives.
+Syl models combinational and structural hardware as a statically verified dataflow graph of directional endpoints and bit-precise continuous drivers. Unlike procedural hardware description languages where sequential assignments overwrite earlier assignments inside a process block, every continuous drive (`:=`) in Syl exists concurrently in the elaborated netlist. Before emitting SystemVerilog or executing four-state simulation, the semantic analyzer verifies four structural invariants across every elaborated cell:
 
-These examples use preview revision `58b6424`. Save each block separately as `example.syl` in a clean directory and run `sylc check example.syl`. The first two encoders illustrate errors. The repaired encoder, pad and synchronizer pass the check. Use `sylc emit example.syl` on those files to see the generated SystemVerilog.
+1. **Endpoint Capability Compliance**: Every port, local signal, register, `let` binding, and interface view field exposes an explicit read/drive capability determined by its declaration context.
+2. **Bit-Level Single-Driver Partitioning**: Every scalar net and every bit index of a vector or aggregate destination has exactly one active continuous driver (or mutually exclusive tri-state drivers on an `inout` net).
+3. **Acyclic Combinational Dataflow**: Combinational expressions (`select`, `match`, operators, and `map` invocations) form a directed acyclic graph without unclocked feedback loops.
+4. **Domain-Typed Clock Crossing**: Signals launched by registers in one clock domain cannot be sampled by logic in another clock domain except across a preserved `@cdc_sync` cell boundary.
 
-For source locations and related diagnostics, run `sylc --diagnostics-format json check example.syl`. The `diagnostics.explainable_codes` field of `sylc capabilities --json` lists the codes supported by `sylc explain`. The compiler can also report codes outside that list. See [Diagnostics](/docs/reference/diagnostics).
+All standalone examples on this page target compiler revision `58b6424`. To verify an example locally, save a single `syl` block as `example.syl` in an empty directory and run `sylc check example.syl` (or `sylc --diagnostics-format json check example.syl` for machine-readable byte spans and related driver locations). Blocks 1 and 2 demonstrate static capability and driver-overlap rejections; blocks 3, 4, and 5 pass semantic analysis and lower cleanly to synthesizable SystemVerilog via `sylc emit example.syl`. Query `sylc capabilities --json` under `diagnostics.explainable_codes` to inspect which diagnostic codes include interactive explanations via `sylc explain`; see [Diagnostics](/docs/reference/diagnostics) for the complete diagnostic schema.
 
-## Port direction inside and outside a cell
+## Port Directionality and Endpoint Capabilities
+
+Every named hardware object inside a `cell` carries an access capability that governs whether expressions may read its value and whether continuous assignments (`:=`) or clocked updates (`next ... :=`) may target it. Capabilities invert across a cell boundary: an `in` port is a read-only source inside the declaring cell and a drive obligation for the instantiating parent, whereas an `out` port (or an arrow result declared after `->`) is a write-only sink inside the declaring cell and a readable value in the parent.
+
+| Endpoint Declaration | Capability Inside Declaring Cell | Capability at Parent Placement Site | Violation Diagnostic |
+| --- | --- | --- | --- |
+| `in T` | Read-only source | Required drive argument | `E_MIDDLE_NOT_DRIVABLE` (internal drive) |
+| `out T` or `-> name: T` | Write-only continuous sink | Readable result / output binding | `E_MIDDLE_NOT_READABLE` (internal read) |
+| `inout T` | Bidirectional (read and tri-state drive) | Bidirectional net connection | Formal commands reject `inout` |
+| `signal s: T` | Read and single continuous drive (`:=`) | Private to declaring cell | `E_MIDDLE_UNDRIVEN_SIGNAL` (if undriven) |
+| `let b = expr` | Read-only alias to `expr` capability | Private to declaring cell | `E_MIDDLE_NOT_DRIVABLE` (on `b := ...`) |
+| `reg r: T` | Readable state; writable only via `next` | Private to declaring cell | `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` |
+
+Attempting to read back an `out` port inside the cell that declares it violates endpoint directionality, regardless of statement ordering:
 
 ```syl
 cell Encode(a: in Bit, b: in Bit, code: out UInt<2>, busy: out Bit) {
@@ -20,13 +36,13 @@ cell Encode(a: in Bit, b: in Bit, code: out UInt<2>, busy: out Bit) {
 }
 ```
 
-The assignment to `code` is legal. Computing `busy` requires a read of `code` in `not (code eq 0)`. The checker reports `E_MIDDLE_NOT_READABLE` at line 3, column 18.
+In `Encode`, driving `code` on line 2 satisfies its write-only sink capability, but evaluating `not (code eq 0)` on line 3 reads `code` inside its declaring cell. The compiler rejects the read at line 3, column 18 with `E_MIDDLE_NOT_READABLE`. Conversely, driving an input port such as `a := 0` triggers `E_MIDDLE_NOT_DRIVABLE`. Because continuous assignments execute concurrently rather than sequentially, reordering lines 2 and 3 has no effect on capability checking. Whenever an internal expression and an output port both depend on the same computed value, bind that computation to an internal `signal` or `let` alias and fan it out to each output sink.
 
-Inside the declaring cell, a plain `out` port is a destination. A plain result declared after `->` has the same restriction. A plain `in` port supplies a value, so driving `a` here would give `E_MIDDLE_NOT_DRIVABLE`. Reordering the statements cannot change these permissions. To use a result twice inside a cell, give the computation a local name and drive both outputs from it.
+For composite ports typed with an `interface` view, capabilities are assigned per field rather than uniformly across the port. In `examples/std/stream.syl`, a cell returning `Stream<T>.source` drives `valid` and `payload` outward while reading `ready` inward. When a parent binds that placement result with `let`, the returned view preserves its directional obligations: the parent reads `valid` and `payload` and must supply the reverse continuous driver for `ready`. Pairing the endpoint with `Stream<T>.sink` inverts all three field capabilities; see [Interfaces and Views](/docs/reference/interfaces-and-views).
 
-A parent can read a placed child's result. For an interface, check the view of each field. In `examples/std/stream.syl`, the cell returning a `Stream<T>.source` drives `valid` and `payload` and reads `ready`. The parent reading the result must arrange a driver for `ready` in the opposite direction. The `Stream<T>.sink` view reverses those three directions. See [Interfaces and Views](/docs/reference/interfaces-and-views).
+## Bit-Precise Single-Driver Partitioning
 
-## Check each bit for overlapping drives
+Syl enforces single-assignment hardware semantics at individual bit granularity. For a vector of type `UInt<W>`, `SInt<W>`, or `[N] T`, the elaborator tracks coverage and driver ownership independently for every bit position from `0` (least significant bit) through `W - 1`. Every bit of an output port or read local signal must have an unambiguous, non-overlapping continuous driver.
 
 ```syl
 cell Encode(a: in Bit, b: in Bit) -> code: UInt<2> {
@@ -35,11 +51,15 @@ cell Encode(a: in Bit, b: in Bit) -> code: UInt<2> {
 }
 ```
 
-The whole-vector drive on line 2 already supplies both `code[1]` and `code[0]`. Even its `default => 0` arm drives a value on both bits. The second drive overlaps bit 1. The checker reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at line 3, column 5. The JSON diagnostic points back to line 2 under `related`.
+In this rejected revision of `Encode`, the whole-vector assignment `code := select priority { ... }` on line 2 drives all bits of `code`, covering both `code[0]` and `code[1]` across every arm (including `default => 0`, which drives `2'b00`). The subsequent bit-slice assignment `code[1] := a` on line 3 introduces a second concurrent driver on bit `1`. The compiler reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at line 3, column 5, and attaches the conflicting line 2 driver in the `related` array of the JSON diagnostic payload.
 
-Ordinary continuous drives coexist. The last one has no special priority, and two identical drives of a scalar still conflict. Either drive the entire vector once or split it into disjoint parts that cover every bit. The checker accounts for mutually exclusive elaboration branches such as the two sides of an `if` on a `bool` parameter. Only one side contributes hardware for a given parameter value. For requests that can change while the circuit runs, choose the value within a single drive. See [Driver Overlap](/docs/explanation/driver-overlap).
+Unlike procedural RTL variables where a later assignment overrides an earlier default, concurrent continuous drives have no textual precedence—even two syntactically identical drives (`y := a` followed by `y := a`) constitute a duplicate-driver error. Valid designs partition a vector across disjoint constant indices or slices that collectively cover every bit, or compute the entire vector inside a single `select` or `match` expression.
 
-## Share a selection through a local signal
+The overlap analyzer operates after compile-time branch selection. Mutually exclusive arms of an elaboration `if` conditioned on a static `bool` parameter may each drive the same destination port because only one branch survives elaboration for any concrete specialization. By contrast, runtime variation controlled by a hardware `Bit` must be expressed inside a single driver's right-hand expression; see [Driver Overlap](/docs/explanation/driver-overlap).
+
+## Local Signals, `select` Semantics, and Four-State Merging
+
+Introducing a local `signal` separates internal dataflow fanout from external port sinks while preserving bit-level coverage checks:
 
 ```syl
 cell Encode(a: in Bit, b: in Bit, code: out UInt<2>, busy: out Bit) {
@@ -54,36 +74,45 @@ cell Encode(a: in Bit, b: in Bit, code: out UInt<2>, busy: out Bit) {
 }
 ```
 
-The `:=` in the declaration of `chosen` supplies its continuous drive. Both output bits and the expression for `busy` read that signal. Bit 0 is the least significant bit. Removing `code[0] := chosen[0]` leaves a gap, so `E_MIDDLE_UNDRIVEN_OUT` points to the declaration of `code`. See [Missing Drivers](/docs/explanation/missing-drivers).
+Here `chosen` is declared and continuously driven in a single `signal` statement, and its value fans out to `code[1]`, `code[0]`, and `busy`. Partitioning `code` into `code[1]` and `code[0]` covers the full two-bit width `[1:0]`; omitting `code[0] := chosen[0]` leaves bit `0` undriven and raises `E_MIDDLE_UNDRIVEN_OUT` at the declaration of `code` (see [Missing Drivers](/docs/explanation/missing-drivers)). Running `sylc inspect example.syl --top Encode --signal chosen` reports the two `condition` fan-in arcs (`a` and `b`), the three downstream consumers (`code[1]`, `code[0]`, and `busy`), and a structural register latency of `0` cycles, confirming a purely combinational path.
 
-Run `sylc inspect example.syl --top Encode --signal chosen`. The two input paths marked `condition` feed one selection. The three consumers are the two output bits and `busy`. The reported structural latency of zero cycles means there is no register on this path. A physical timing analysis still has to account for combinational delay.
+### Selection Modes: `select priority`, `select unique`, and `match`
 
-Plain `select` defaults to `priority`. With known inputs the first true `Bit` guard wins. All results must fit a compatible type. Removing `default` gives `E_MIDDLE_SELECT_REQUIRES_DEFAULT`, even if the guards appear to cover every input. The default specifies what to drive when every guard is false.
+Syl provides two guarded multiplexer constructs and one algebraic pattern-matching construct for combinational value selection:
 
-To exercise the encoder, save this array as `stimulus.json` beside the repaired file.
+- **`select priority` (and bare `select`)**: Evaluates `Bit` guards strictly in source order. The first guard evaluating to `1` selects its corresponding arm expression. All arm expressions must coerce to a common hardware type, and a `default => expr` fallback arm is mandatory; omitting `default` raises `E_MIDDLE_SELECT_REQUIRES_DEFAULT` even when earlier guards appear logically exhaustive. During SystemVerilog emission, `select priority` lowers to a right-nested chain of ternary conditional operators (`a ? 2'd2 : (b ? 2'd1 : 2'd0)`).
+- **`select unique`**: Asserts the dynamic contract that at most one guard evaluates to `1` at any settled evaluation point, while retaining the mandatory `default` arm for the all-zero case. Static typechecking accepts `select unique` under the exact same type and completeness rules as `select priority`, and `sylc emit` lowers the expression to the same deterministic ternary chain. During native simulation (`sylc sim`), if two or more guards evaluate to `1` simultaneously, the simulator emits warning `W_SIM_UNIQUE` by default—or halts immediately with `E_SIM` when invoked with `--strict-unique`.
+- **`match`**: Branches exhaustively over the variants of an `enum` (or discrete pattern domain). Variant patterns use leading-dot shorthand (`.Idle`), while value expressions qualify the variant with its type (`Phase.Idle`). Omitting any enum variant without providing a `_ => expr` wildcard arm raises `E_MIDDLE_INVALID_MATCH`; see `Job` in [Sequential Logic](/docs/reference/sequential-logic).
+
+### Four-State Combinational Resolution
+
+Save the following JSON test vector array as `stimulus.json` alongside the repaired `Encode` cell and execute `sylc sim example.syl --top Encode --stimulus stimulus.json`:
 
 `[{"drive":{"a":1,"b":1},"expect":{"code":2,"busy":1}},{"drive":{"a":0,"b":1},"expect":{"code":1,"busy":1}},{"drive":{"a":0,"b":0},"expect":{"code":0,"busy":0}},{"drive":{"a":"x","b":0},"expect":{"code":"x0","busy":"x"}}]`
 
-Run `sylc sim example.syl --top Encode --stimulus stimulus.json`. Each `expect` checks the settled outputs. There is no clock in this design, so all four checks take place at cycle 0.
+Because `Encode` contains no `Clock` ports, all four stimulus steps settle combinationally at cycle `0`:
 
-- With `(a, b) = (1, 1)`, the first request wins and `(code, busy) = (2, 1)`.
-- With `(0, 1)`, the second request wins and the outputs are `(1, 1)`.
-- With `(0, 0)`, the fallback gives `(0, 0)`.
-- With `a=x` and `b=0`, four-state simulation merges the possible values `10` and `00` bit by bit. Both have a low bit of `0`. The result is `code=x0` and `busy=x`.
+| Step | Driven `a` | Driven `b` | Winning Arm / Resolution | Settled `code` | Settled `busy` |
+| --- | --- | --- | --- | --- | --- |
+| `0` | `1` | `1` | First guard (`a => 2`) pre-empts `b` under `priority` | `2` (`2'b10`) | `1` |
+| `1` | `0` | `1` | First guard false; second guard (`b => 1`) wins | `1` (`2'b01`) | `1` |
+| `2` | `0` | `0` | Both guards false; `default => 0` selected | `0` (`2'b00`) | `0` |
+| `3` | `x` | `0` | Bitwise X-merge across `2'b10` (`a=1`) and `2'b00` (`a=0`) | `x0` | `x` |
 
-Change `priority` to `unique` and repeat the check and simulation. Static checking accepts the expression. The first step now violates the promise that at most one guard is true. Native simulation issues `W_SIM_UNIQUE` by default. Adding `--strict-unique` to the simulation command makes that step fail with `E_SIM`. Simulation checks only the input combinations exercised. The generated expression here is a chain of multiplexers in source order. The keyword gives no guarantee about parallelism in the final circuit.
+Step `3` illustrates Syl's non-optimistic four-state multiplexer semantics. When guard `a` is unknown (`x`) and `b` is `0`, `chosen` could take `2'b10` (if `a` were `1`) or fall through to `default` `2'b00` (if `a` were `0`). Rather than collapsing the entire vector to `xx`, the evaluator merges both candidate outcomes bit by bit: bit `1` differs (`1` vs `0`) and resolves to `x`, whereas bit `0` is `0` on both paths and resolves deterministically to `0`, yielding `code = x0` and `busy = x`. If you replace `select priority` with `select unique` and re-run the same stimulus, step `0` (`a=1, b=1`) triggers `W_SIM_UNIQUE` (or fails with `E_SIM` under `--strict-unique`) because both guards are active simultaneously.
 
-For an enum, `match` names the cases directly. Write a pattern as `.Idle` and a value as `Phase.Idle`. Omitting a variant without a catch-all arm gives `E_MIDDLE_INVALID_MATCH`. See `Job` in [Sequential Logic](/docs/reference/sequential-logic).
+## Hierarchical Driver Ownership and Combinational Cycles
 
-## Find the driver across cell boundaries
+A local `signal` declaration may omit an inline initializer (`signal s: Bit`) and receive its continuous drive later in the same block (`s := ...`). If no driver covers `s`, the compiler reports `E_MIDDLE_UNDRIVEN_SIGNAL`; if downstream logic reads an uncovered bit of a partially driven signal, the checker additionally reports `E_MIDDLE_UNDRIVEN_READ`. Tracing continuous dependencies across signals, `let` bindings, and combinational expressions must always terminate at primary inputs, constant literals, register outputs, or memory reads. Any combinational path whose value depends on itself without passing through a `reg` state element or synchronous memory port is rejected statically with `E_MIDDLE_COMBINATIONAL_CYCLE`.
 
-A local `signal` can be declared separately from its drive. An undriven local signal gives `E_MIDDLE_UNDRIVEN_SIGNAL`. Reading an uncovered bit can also give `E_MIDDLE_UNDRIVEN_READ`. Follow the dependencies back to their sources. If the value depends on itself through combinational logic, the checker can report `E_MIDDLE_COMBINATIONAL_CYCLE`. To retain a value across clock edges, use `reg` and `next`.
+Driver ownership also crosses structural cell placements:
 
-A plain `let` binds a value without allocating writable storage. For example, after `let s = a`, a drive `s := 1` gives `E_MIDDLE_NOT_DRIVABLE`. A `let` can also name a placement result, as in `Cross` below. The result keeps the field directions of its interface.
+- **`let` Aliases vs Storage**: A `let` binding (`let s = a`) introduces an immutable expression or port-view alias without allocating a new writable signal. Attempting to drive `s := 1` raises `E_MIDDLE_NOT_DRIVABLE`. When `let` binds the result of a `place` or `inplace` expression, each field of the bound result retains the directional capability defined by the callee's return type or interface view.
+- **Child Instance Outputs**: Connecting a parent `signal` or `out` port to an `out` port of a placed child cell establishes that child instance as the continuous driver of those bits. This rule applies equally to `extern cell` declarations, whether or not the external declaration carries an opaque timing/dataflow summary: adding a second continuous drive in the parent triggers `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`. While `sylc check` and `sylc emit` verify structural connectivity against the `extern cell` signature alone, native simulation (`sylc sim`) requires an executable model for external instances and exits with `E_SIM` if none is registered; see [External Cells and IP](/docs/how-to/extern-and-ip).
 
-A child output connected to a parent signal already drives that signal. This includes a declared `extern cell` output even without an opaque summary. Adding another ordinary parent drive creates a conflict. Linking the RTL requires an external implementation. Native simulation needs a model and fails with `E_SIM` if the external instance has none. See [External Cells and IP](/docs/how-to/extern-and-ip).
+## Bidirectional Pins and Tri-State Resolution
 
-## Resolve a bidirectional pin
+Ports declared with `inout` represent shared physical nets—such as off-chip I/O pads—that permit both local tri-state driving and resolved net sensing within the same cell:
 
 ```syl
 cell Pad(d: in Bit, oe: in Bit, pin: inout Bit) -> sense: Bit {
@@ -95,13 +124,22 @@ cell Pad(d: in Bit, oe: in Bit, pin: inout Bit) -> sense: Bit {
 }
 ```
 
-An `inout` port permits both a drive and a read. With `oe=0`, `z<Bit>()` releases the local driver. The read observes the resolved pin, so an external device can still supply its value.
+Inside `Pad`, `pin` acts simultaneously as a drive target and a readable net expression. When output enable `oe` is `1`, the cell drives `d` onto `pin`; when `oe` is `0`, the built-in high-impedance constructor `z<Bit>()` disconnects the local output buffer, allowing an external device connected to `pin` to establish the resolved logic level read back onto `sense`.
 
-Hold `d=1`. In native four-state simulation, with the external driver at `z`, switching `oe` from `0` to `1` changes `sense` from `z` to `1`. Now drive the external pin low while the cell drives high. The conflict produces `sense=x`.
+In four-state resolution, multiple tri-state drivers attached to the same `inout` net combine bit by bit according to standard digital strength lattice rules:
 
-The checker can accept two tri-state drives whose enables it can prove mutually exclusive, for example `oe` and `not oe` with both inactive arms driving `z<Bit>()`. External contention remains a board-level concern. Check whether the target supports tri-state logic at that location. The `sylc prove` and `sylc cover` commands reject `inout` and high-impedance values.
+| Local Pad Drive (`oe ? d : z`) | External Pin Drive | Resolved `pin` & `sense` | Resolution Outcome |
+| --- | --- | --- | --- |
+| `z` (`oe = 0`, `d = 1`) | `z` | `z` | Floating high-impedance bus |
+| `1` (`oe = 1`, `d = 1`) | `z` | `1` | Single active driver (`1` dominates `z`) |
+| `z` (`oe = 0`, `d = 1`) | `0` | `0` | External active driver (`0` dominates `z`) |
+| `1` (`oe = 1`, `d = 1`) | `0` | `x` | Active driver contention (`1` vs `0`) |
 
-## Cross a clock domain with a stable level
+Statically, Syl permits multiple tri-state continuous drives to the same `inout` net inside a design only when the analyzer can prove their active enable conditions are mutually exclusive (for example, one driver enabled by `oe` and a second enabled by `not oe`, with both inactive arms returning `z<T>()`). Formal verification commands (`sylc prove` and `sylc cover`) operate strictly over two-valued synchronous state transition models and reject designs containing `inout` ports or `z<T>()` high-impedance values.
+
+## Clock-Domain Crossing and `@cdc_sync` Boundaries
+
+Syl tracks clock domains in the type system through `Domain` parameters bound to `Clock<D>` and `Reset<D>` ports. Every register inherits the domain of its associated clock/reset, and every combinational cone inherits the union of domains present in its transitive register fan-in. Sampling a signal launched in domain `A` directly inside a register clocked by domain `B` fails static verification with `E_MIDDLE_CDC_VIOLATION` unless the signal traverses an explicit `@cdc_sync` synchronizer cell:
 
 ```syl
 @cdc_sync(level, synced, dst_clk)
@@ -125,8 +163,11 @@ cell Cross<A: Domain, B: Domain>(
 }
 ```
 
-The `Reset<A>` on `held` selects `ca`. The two stages in `LevelSync<B>` use `cb`. For a digital simulation, assert `ra` and `rb` high and pulse both clocks. Release both resets, drive `d=1` and pulse `ca`. Keep `held` stable through the next two rising edges of `cb`. The first captures `1` in `stage1` and the old `0` in `stage2`. The second transfers `1` to `stage2`, so `y` rises.
+The `@cdc_sync(level, synced, dst_clk)` attribute binds three ports of `LevelSync` in positional order: the asynchronous crossing input (`level`), the synchronized output (`synced`), and the destination domain clock (`dst_clk`). Rather than blindly trusting the attribute, the compiler verifies the internal structure of `LevelSync` and the instantiation site in `Cross`:
 
-The arguments of `@cdc_sync(level, synced, dst_clk)` name the input, output and destination clock in that order. For this level synchronizer, the checked path must pass through at least two destination registers. A shortcut such as `synced := level` fails the structural check. Removing the attribute gives `E_MIDDLE_CDC_VIOLATION` at the placement. Replacing `place` with `inplace` gives `E_MIDDLE_INPLACE_ON_CDC_SYNC` at line 17, column 20. Keep the cell boundary so the checker can identify the crossing.
+1. **Multi-Stage Destination Retiming**: The internal path from `level` to `synced` must pass sequentially through at least two registers clocked by `dst_clk` (`stage1` followed by `stage2`) without combinational bypasses. Short-circuiting the path (such as `synced := level` or `synced := stage1`) fails the structural `@cdc_sync` audit.
+2. **Preserved Hierarchical Instance Boundary**: A `@cdc_sync` cell must be instantiated with `place` so its module boundary remains intact in the emitted SystemVerilog netlist for downstream SDC/XDC timing constraint attachment (`ASYNC_REG`, false-path, or `set_max_delay` rules). Attempting to inline the synchronizer with `inplace LevelSync<B>(...)` is rejected at line 17, column 20 with `E_MIDDLE_INPLACE_ON_CDC_SYNC`; removing `@cdc_sync` altogether raises `E_MIDDLE_CDC_VIOLATION` at the placement site.
 
-Run `sylc inspect example.syl --top Cross --signal held` to trace the launch clock and the path into the first stage. The simulation demonstrates digital latency. A short pulse may fall between destination edges, and independently synchronizing changing data bits can mix parts of different words. Review the event-spacing requirements of `PulseSynchronizer` in `examples/std/cdc.syl` or the word transfer protocol of `AsyncFifo` in `examples/std/fifo.syl`. Physical metastability and timing margins require separate analysis. See [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) and [CDC and Async Reset](/docs/how-to/cdc-and-async-reset).
+In `Cross<A, B>`, `held` belongs to domain `A` (inferred via `ra: Reset<A>`, which selects `ca: Clock<A>`), while `stage1` and `stage2` inside `LevelSync<B>` belong to domain `B` (`cb: Clock<B>`). During cycle-accurate simulation, pulsing `ca` with `ra=1` and `cb` with `rb=1` initializes `held`, `stage1`, and `stage2` to `0`. After deasserting both resets, driving `d=1` and pulsing `ca` latches `1` into `held`. Holding `held` stable across two rising edges of `cb` shifts `1` into `stage1` on the first `cb` edge (while `stage2` still outputs `0`) and commits `1` into `stage2`—and therefore `y`—on the second `cb` edge.
+
+Running `sylc inspect example.syl --top Cross --signal held` displays the launch clock `ca` and traces the crossing arc directly into `stage1` inside the placed `LevelSync` instance. Because a two-flop level synchronizer samples an asynchronous level, single-cycle source pulses narrower than the destination sampling window require a toggle-based handshake (`PulseSynchronizer` in `examples/std/cdc.syl`), and multi-bit words require Gray-coded pointers or credit-based framing (`AsyncFifo` in `examples/std/fifo.syl`) rather than independent per-bit `LevelSync` lanes. See [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) and [CDC and Async Reset](/docs/how-to/cdc-and-async-reset) for complete multi-domain architecture patterns.

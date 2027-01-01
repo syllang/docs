@@ -1,84 +1,89 @@
 ---
 title: CLI 参考
-description: 完整的 sylc 子命令清单、全局标志、输出选择、外部工具接口、机器可读输出流与退出码。
+description: sylc 命令行编译器技术规范，涵盖子命令契约、全局选项、实例参数特化、外部 EDA 工具接口、机器可读流与退出码。
 ---
 
 # CLI 参考
 
-当构建脚本猜测命令行标志、解析面向人工阅读的文本，或意外触发网络拉取时，硬件自动化流程就会中断。`syllang/syl` 修订版本 `58b6424` 中的命令行编译器 `sylc` 提供涵盖 22 个子命令的自描述接口，具备显式依赖获取、带版本号的 JSON 输出以及严格的退出码规范。
+`sylc` 是 Syl 硬件工具链的命令行编译器，统一驱动工程发现、语义分析、展开期设计规则检查（DRC）、SystemVerilog 生成、原生仿真、形式化验证、综合打包与波形追踪。在 `syllang/syl` 修订版 `58b6424` 中，`sylc` 提供涵盖 22 个子命令的自描述接口，严格隔离 `stdout` 主输出与 `stderr` 诊断流，采用显式离线优先的依赖获取机制，并提供带版本号的 JSON 契约。
 
-在不在现有工程中的空目录中先直接查询已安装的可执行文件。下面两条命令均独立于工程清单运行，可在磁盘上尚未建立任何源码文件时确认当前 CLI 契约。
+可在无 `syl.toml` 或源文件的任意空目录直接查询可执行文件内置的能力清单：
 
 ```bash
 sylc --help
 sylc capabilities --json
 ```
 
-`sylc --help` 打印命令摘要与用法说明。`sylc capabilities --json` 向标准输出写入单个架构版本 `1` 的 JSON 文档，包含 `schema_version`、`name`、`version`、`default_command`、`argument_rules`、`arguments`、`global_arguments`、`commands`、`diagnostics`、`machine` 与 `exit_codes`。自动化脚本与智能体可直接消费这份清单，详见 [AI 提示工作流](/zh/docs/how-to/ai-prompt)。
+`sylc --help` 向 `stdout` 输出命令摘要与参数语法。`sylc capabilities --json` 输出架构版本 `1` 的 JSON 文档，包含 `schema_version`、`name`、`version`、`default_command`、`argument_rules`、`arguments`、`global_arguments`、`commands`、`diagnostics`、`machine` 与 `exit_codes`。自动化脚本与智能体可直接解析该清单，详见 [AI 提示工作流](/zh/docs/how-to/ai-prompt)。
 
-## 从空目录开始的可复现演练
+## 工程生命周期演练
 
-在同一个空目录中运行 `sylc check`。该命令以退出码 `1` 失败，因为不带 `FILE_OR_DIR` 参数的 `sylc check` 要求存在已配置的工程（`syl.toml`）。运行 `sylc init` 可在当前目录创建 `syl.toml`、`.gitignore` 与 `src/top.syl`。若要在指定路径创建工程，运行 `sylc new demo`。
+在无祖先 `syl.toml` 的空目录运行 `sylc check` 会以退出码 `1`（`E_CLI`）失败，因为省略 `FILE_OR_DIR` 时要求存在工程清单。运行 `sylc init` 会在当前目录创建 `syl.toml`、`.gitignore` 与 `src/top.syl`（含 `Counter` 与 `TestCounter`）；在指定新路径创建工程可运行 `sylc new demo`。
 
-进入初始化后的工程，运行 `sylc check` 执行类型检查与展开期 DRC，且不生成 SystemVerilog。检查通过时以退出码 `0` 结束且标准输出为空。运行 `sylc fmt --check` 可在不改写文件的前提下检查代码格式。运行 `sylc emit` 会把 SystemVerilog 输出到标准输出，运行 `sylc emit --out-dir build` 则会按模块写入独立的 SystemVerilog 文件，并生成按依赖排序的 `build/filelist.f`。要查阅 `sylc capabilities --json` 列出的任意可解释诊断码，运行 `sylc explain E_MIDDLE_UNDRIVEN_OUT`，或追加 `--json` 获取包含 `summary`、`suggestion` 与已校验 `example` 的架构版本 `1` 文档。日常操作指南请参阅 [使用 sylc](/zh/docs/how-to/sylc)。
+进入工程后，核心命令通过分离的标准流协同工作：
+
+- **静态检查**：`sylc check` 执行类型检查与展开期 DRC 而不生成 RTL，通过时返回退出码 `0` 且 `stdout` 为空。
+- **格式校验**：`sylc fmt --check` 在不改写文件的前提下检查格式（违规报 `E_FMT`，退出码 `1`）；省略 `--check` 就地格式化 `.syl` 文件。
+- **RTL 生成**：`sylc emit` 向 `stdout` 输出合并的 SystemVerilog；`sylc emit --out-dir build` 按模块拆分写出 `.sv` 文件与依赖序 `build/filelist.f`。
+- **诊断解释**：对 `diagnostics.explainable_codes` 列出的任意诊断码，运行 `sylc explain E_MIDDLE_UNDRIVEN_OUT`（追加 `--json` 返回含 `summary`、`suggestion` 与已校验 `example` 的架构版本 `1` JSON）。日常流程见 [使用 sylc](/zh/docs/how-to/sylc)。
 
 ## 子命令清单
 
-下表按 CLI 顺序一次列出全部 22 个 `sylc` 子命令的用法、前提条件、主要输出与副作用。
+下表按 CLI 注册顺序列出全部 22 个 `sylc` 子命令的语法、前置条件、`stdout` 主输出与副作用。
 
-| 命令 | 用法 | 前提条件 | 输出 | 副作用 |
+| 命令 | 用法 | 前置条件 | 主输出 | 副作用 |
 | --- | --- | --- | --- | --- |
-| `csr` | `sylc csr <MAP.toml> (--check 或 --out-dir <DIR> [--wiring])` | 版本 1 的 TOML 寄存器表，且提供 `--check` 或 `--out-dir` 之一（`--wiring` 与 `--check` 互斥） | 校验通过时标准输出为空。生成模式写出 `<name>.syl`、`<name>.h`、`<name>.rs` 与 `<name>.md`（加 `--wiring` 时另写出 `<name>Wiring.syl`） | `--check` 无副作用。`--out-dir` 在 `<DIR>` 写入四至五个生成文件 |
-| `deps` | `sylc deps [check、fetch 或 update] [--json] [--offline]` | 已配置 `syl.toml`。默认 `ACTION` 为 `check` | 标准输出文本或带 SHA-256 摘要的架构 v1 JSON 图 | `check` 无副作用。未加 `--offline` 时 `fetch` 写入 `<manifest-dir>/.syl/deps`。`update` 还会写入 `<manifest-dir>/syl.lock` |
-| `capabilities` | `sylc capabilities [--json]` | 无。不加载工程 | 标准输出文本或架构 v1 JSON 命令清单 | 无 |
-| `explain` | `sylc explain <CODE> [--json]` | `<CODE>` 位于 `diagnostics.explainable_codes`。不加载工程 | 标准输出文本或含已校验 `example` 的架构 v1 JSON | 无 |
-| `check` | `sylc check [FILE_OR_DIR]...` | 显式 `FILE_OR_DIR` 或已配置工程 | 标准输出为空。诊断写入标准错误 | 无 |
-| `instance` | `sylc instance --top <NAME> [OPTIONS] [FILE_OR_DIR]...` | `--top` 与输入或工程。`--param` 与 `--template` 互斥 | 向标准输出或 `--out <PATH>` 写出含输入与资源摘要的架构 v1 具体或模板实例 JSON | 指定 `--out <PATH>` 时写文件 |
-| `fix` | `sylc fix [OPTIONS] [FILE_OR_DIR]...` | 显式输入或工程。`--verify <CANDIDATE>`（或 `-` 读取标准输入）依赖 `--plan <FILE>` | 标准输出文本或架构 v1 候选修复与校验报告 JSON | 无。绝不改写源文件 |
-| `import-sv` | `sylc import-sv --top <MODULE> --out-dir <DIR> [OPTIONS] <SOURCE>...` | `PATH` 中具备 `Verilator`，按编译顺序提供 `.v` 或 `.sv` 文件。`--reset` 与 `--domain` 依赖 `--clock` | `--check` 要求目录已存在且内容匹配，成功时标准输出为空。生成模式写出 `<cell>.syl`、`<cell>.sv` 和 v1 格式的 `<cell>.json` | `--check` 无副作用。无 `--check` 时在 `<DIR>` 写入绑定文件 |
-| `inspect` | `sylc inspect [OPTIONS] [FILE_OR_DIR]...` | 显式输入或工程。单根时可推断 `--top`。`--max-depth` 为 `1..=256`，`--max-paths` 为 `1..=1024`，配合 `--focus` 时 `--page-size` 为 `1..=256` | 标准输出文本、架构 v1 JSON（`api/inspect-v1.schema.json`）或带 `--focus` 与 `--cursor` 的架构 v2 聚焦分页 JSON | 无 |
-| `init` | `sylc init [PATH]` | 目标目录 `PATH`（默认 `.`） | 在 `PATH` 生成工程文件 | 创建 `syl.toml`、`.gitignore` 与 `src/top.syl` |
-| `new` | `sylc new <PATH>` | 必填目标路径 `<PATH>` | 在 `<PATH>` 生成工程文件 | 创建 `syl.toml`、`.gitignore` 与 `src/top.syl` |
-| `fmt` | `sylc fmt [--check] [FILE_OR_DIR]...` | 显式输入、已配置工程，或两者皆无时默认当前目录 | `--check` 报告待格式化文件（`E_FMT`） | `--check` 无副作用。无 `--check` 时就地改写 `.syl` 文件 |
-| `test` | `sylc test [OPTIONS] [FILE_OR_DIR]...` | 显式输入或工程。`--plan` 与 `--cycles`、`--reset-cycles`、`--filter` 互斥 | 标准输出文本、旧版 JSON（原生测试 cell）、架构 v1 原生 JSON（`--machine --json`）或架构 v1 计划 JSON（`--plan --json`） | `--replay <FILE>` 导出步骤，`--case-out <FILE>` 导出可移植失败用例，`--failure-vcd <FILE>` 保存失败时的波形 |
-| `prove` | `sylc prove (--top <TOP> 或 --instance <PATH>) [OPTIONS] [FILE_OR_DIR]...` | `PATH` 中具备 `SymbiYosys` 与 `yices` 或 `z3`，提供 `--top` 或 `--instance`，若指定 `--out-dir` 须为新目录 | 标准输出文本或架构 v1 JSON，另写出 `result.json` | 创建 SBY 目录（默认 `target/syl-formal/<module>-<mode>-<index>`），复现失败时写出回放文件 |
-| `cover` | `sylc cover (--top <TOP> 或 --instance <PATH>) (--goal <OUTPUT> 或 --cover-stream <SOURCE>) [OPTIONS] [FILE_OR_DIR]...` | `PATH` 中具备 `SymbiYosys` 与 `yices` 或 `z3`。提供 `--top` 或 `--instance` 和一个目标标志。可选的 `--out-dir` 需要指定新目录 | 标准输出文本或架构 v1 JSON，另写出 `result.json` | 创建 SBY 目录，原生回放复现见证时写出 `counterexample.json` 与 `stimulus.json` |
-| `replay` | `sylc replay (--case <PATH> 或 --witness <PATH>) [OPTIONS] [FILE_OR_DIR]...` | 可移植 `--case`（与 `--instance` 互斥）或带 `--top` / `--instance` 的形式验证 `--witness`，及对应源码 | 复现时输出文本，或标准输出架构 v1 JSON（`--compare-source` 可将编辑后的源码与 `--case` 对比） | 复现时可选写出 `--stimulus-out <PATH>` 与 `--vcd <PATH>` |
-| `sim` | `sylc sim [OPTIONS] (--top <TOP> 或 --instance <JSON>) [INPUT]` | `--top` 或 `--instance`，可传入可选 `[INPUT]` 或通过 `syl.toml` / `--manifest` 使用工程根目录。直接跟踪选项与批处理选项互斥 | 标准输出文本摘要 | 可选写出 `--vcd`、`--replay-vcd`、CUDA 缓存目录，并启动子模型进程 |
-| `build` | `sylc build (--top <NAME> 或 --instance <PATH>) [OPTIONS] [FILE_OR_DIR]...` | `--top` 或 `--instance` 与输入或工程。可选 `--binding` 与 `--board` | 标准输出文本或架构 v1 JSON 硬件报告 | 在 `--out-dir`（默认 `build`）写入 RTL、`filelist.f`、`interface.md`、`report.json` 及可选 `--source-map` 与板级文件 |
-| `synth` | `sylc synth (--top <NAME> 或 --instance <PATH>) [OPTIONS] [FILE_OR_DIR]...` | `PATH` 中具备 `Yosys`，提供 `--top` 或 `--instance` 与输入或工程。`--place-route` 依赖 `--board` 与 `nextpnr-ice40` | 标准输出文本或架构 v1 JSON 硬件报告 | 写入特化 `build` 产物、`Yosys` 日志与网表，以及可选 `nextpnr` 文件 |
-| `report` | `sylc report [PATH] [--compare <PATH>] [--json]` | 已保存的报告或所在目录（默认 `build/report.json`）。对比要求两份兼容的综合报告 | 标准输出文本或架构 v1 JSON 报告（`--compare` 附加 `delta`） | 无 |
-| `trace` | `sylc trace --vcd <PATH> [OPTIONS] [FILE_OR_DIR]...` | `--vcd` 指向四态 VCD。`--compare` 与 `--at`、`--changes` 互斥。源码关联可使用 `--top`、`--instance` 或 `--case` | 标准输出文本或架构 v1 `syl.trace` JSON（`api/trace-v1.schema.json`） | 无。绝不打开 `--source-map` 内部引用的文件 |
-| `emit` | `sylc emit [OPTIONS] [FILE_OR_DIR]...` | 显式输入或工程。`--out` 与 `--out-dir` 互斥。`--filelist` 依赖 `--out-dir` | 将 SystemVerilog 写至标准输出、`--out` 或 `--out-dir` | 即使 RTL 写入标准输出，`--source-map` 仍会写文件。分文件输出还会写入 `<out-dir>/filelist.f` 或 `--filelist` 指定的文件 |
+| `csr` | `sylc csr <MAP.toml> (--check 或 --out-dir <DIR> [--wiring])` | 版本 1 TOML 寄存器表，指定 `--check` 或 `--out-dir`（`--wiring` 与 `--check` 互斥） | `--check` 通过时 `stdout` 为空；生成 `<name>.syl`、`<name>.h`、`<name>.rs`、`<name>.md`（`--wiring` 另加 `<name>Wiring.syl`） | `--check` 无副作用；`--out-dir` 在 `<DIR>` 写入四至五个文件 |
+| `deps` | `sylc deps [check、fetch 或 update] [--json] [--offline]` | 已配置 `syl.toml`；默认动作为 `check` | 文本或带 SHA-256 摘要的架构 v1 JSON 依赖图 | `check` 无副作用；非 `--offline` 时 `fetch` 填充 `.syl/deps`；`update` 另写 `syl.lock` |
+| `capabilities` | `sylc capabilities [--json]` | 无；不加载工程 | 文本或架构 v1 JSON 能力清单 | 无 |
+| `explain` | `sylc explain <CODE> [--json]` | `<CODE>` 位于 `diagnostics.explainable_codes`；不加载工程 | 文本或含已校验 `example` 的架构 v1 JSON | 无 |
+| `check` | `sylc check [FILE_OR_DIR]...` | 显式 `FILE_OR_DIR` 或已配置 `syl.toml` | `stdout` 为空；诊断写入 `stderr` | 无 |
+| `instance` | `sylc instance --top <NAME> [OPTIONS] [FILE_OR_DIR]...` | `--top` 及输入或工程（`--param` 与 `--template` 互斥） | 向 `stdout` 或 `--out <PATH>` 输出含摘要的架构 v1 具体或模板实例 JSON | 指定 `--out` 时写文件 |
+| `fix` | `sylc fix [OPTIONS] [FILE_OR_DIR]...` | 输入或工程；`--verify <CANDIDATE>`（`-` 为 `stdin`）依赖 `--plan <FILE>` | 文本或架构 v1 候选修复与验证 JSON | 无；不改写源文件 |
+| `import-sv` | `sylc import-sv --top <MODULE> --out-dir <DIR> [OPTIONS] <SOURCE>...` | `PATH` 含 `Verilator`，按序传入 `.v`/`.sv`（`--reset` 与 `--domain` 依赖 `--clock`） | `--check` 通过时为空；生成 `<cell>.syl`、`<cell>.sv` 与架构 v1 `<cell>.json` | `--check` 无副作用；生成模式写入 `<DIR>` |
+| `inspect` | `sylc inspect [OPTIONS] [FILE_OR_DIR]...` | 输入或工程；单根可推断 `--top`；`--max-depth` `1..=256`，`--max-paths` `1..=1024`，`--focus` 下 `--page-size` `1..=256` | 文本、架构 v1 JSON（`api/inspect-v1.schema.json`）或带 `--focus`/`--cursor` 的架构 v2 JSON | 无 |
+| `init` | `sylc init [PATH]` | 目标 `PATH`（默认 `.`） | 初始化确认信息 | 创建 `syl.toml`、`.gitignore`、`src/top.syl` |
+| `new` | `sylc new <PATH>` | 必填 `<PATH>` | 创建确认信息 | 在 `<PATH>` 创建 `syl.toml`、`.gitignore`、`src/top.syl` |
+| `fmt` | `sylc fmt [--check] [FILE_OR_DIR]...` | 输入、工程，皆无时默认 `.` | `--check` 报告未格式化文件（`E_FMT`） | `--check` 无副作用；否则就地改写 `.syl` |
+| `test` | `sylc test [OPTIONS] [FILE_OR_DIR]...` | 输入或工程（`--plan` 与 `--cycles`、`--reset-cycles`、`--filter` 互斥） | 文本、旧版原生 JSON、架构 v1 原生 JSON（`--machine --json`）或计划 JSON（`--plan --json`） | 可选导出 `--replay`、`--case-out` 与 `--failure-vcd` |
+| `prove` | `sylc prove (--top <TOP> 或 --instance <PATH>) [OPTIONS] [FILE_OR_DIR]...` | `PATH` 含 `SymbiYosys` 及 `yices`/`z3`，`--top` 或 `--instance`，新建 `--out-dir` | 文本或架构 v1 JSON，另写 `result.json` | 创建 SBY 目录（默认 `target/syl-formal/<module>-<mode>-<index>`）及反例文件 |
+| `cover` | `sylc cover (--top <TOP> 或 --instance <PATH>) (--goal <OUTPUT> 或 --cover-stream <SOURCE>) [OPTIONS] [FILE_OR_DIR]...` | `PATH` 含 `SymbiYosys` 及 `yices`/`z3`，`--top` 或 `--instance` 与目标标志，新建 `--out-dir` | 文本或架构 v1 JSON，另写 `result.json` | 创建 SBY 目录；复现见证时写出 `counterexample.json` 与 `stimulus.json` |
+| `replay` | `sylc replay (--case <PATH> 或 --witness <PATH>) [OPTIONS] [FILE_OR_DIR]...` | `--case`（与 `--instance` 互斥）或带 `--top`/`--instance` 的 `--witness`，及源码 | 复现文本或架构 v1 JSON（`--compare-source` 对比修改后源码与 `--case`） | 可选写出 `--stimulus-out` 与 `--vcd` |
+| `sim` | `sylc sim [OPTIONS] (--top <TOP> 或 --instance <JSON>) [INPUT]` | `--top` 或 `--instance` 及可选 `[INPUT]` 或工程根；交互与批处理选项互斥 | 仿真摘要与输出端口终值 | 可选写出 `--vcd`、`--replay-vcd`、CUDA 缓存并拉起子模型进程 |
+| `build` | `sylc build (--top <NAME> 或 --instance <PATH>) [OPTIONS] [FILE_OR_DIR]...` | `--top` 或 `--instance` 及输入或工程；可选 `--binding` 与 `--board` | 文本或架构 v1 JSON 构建报告 | 在 `--out-dir`（默认 `build`）写入 RTL、`filelist.f`、`interface.md`、`report.json` 等 |
+| `synth` | `sylc synth (--top <NAME> 或 --instance <PATH>) [OPTIONS] [FILE_OR_DIR]...` | `PATH` 含 `Yosys`，`--top` 或 `--instance` 及输入或工程（`--place-route` 需 `--board` 与 `nextpnr-ice40`） | 文本或架构 v1 JSON 综合报告 | 写入具体化 `build` 包、`Yosys` 日志网表及可选 `nextpnr` 产物 |
+| `report` | `sylc report [PATH] [--compare <PATH>] [--json]` | 已保存报告或目录（默认 `build/report.json`）；`--compare` 需两份兼容综合报告 | 文本或架构 v1 JSON 报告（`--compare` 含 `delta`） | 无 |
+| `trace` | `sylc trace --vcd <PATH> [OPTIONS] [FILE_OR_DIR]...` | 四态 `--vcd`（`--compare` 与 `--at`、`--changes` 互斥）；`--top`、`--instance` 或 `--case` 关联源码 | 文本或架构 v1 `syl.trace` JSON（`api/trace-v1.schema.json`） | 无；内存中重生成 RTL 校验 `--source-map`，不打开映射内路径 |
+| `emit` | `sylc emit [OPTIONS] [FILE_OR_DIR]...` | 输入或工程（`--out` 与 `--out-dir` 互斥；`--filelist` 依赖 `--out-dir`） | SystemVerilog 输出至 `stdout`、`--out` 或 `--out-dir` 分模块文件 | `--source-map` 独立写文件；分模块模式写出 `<out-dir>/filelist.f` 或 `--filelist` |
 
-## 全局标志、默认生成与参数化
+## 全局选项、参数分派与实例特化
 
-八个全局标志均可置于子命令前后。`--manifest <PATH>` 指定 `syl.toml`。`--instance <PATH>` 在执行前校验已保存的 `sylc instance` 绑定（顶层、参数、源码 SHA-256 及声明资源）。可重复的 `--resource <DECLARED=PATH>` 将 `@mem_init_file` 映射到工作目录相对路径，并校验清单 SHA-256 约束（`E_RESOURCE`）。可重复的 `--std-root <PATH>` 与 `--package-root <PATH>` 按顺序先于清单根目录检索。`--no-std` 关闭隐式标准库发现，显式 `--std-root` 仍有效。`--diagnostics-format <human|json>` 控制标准错误诊断格式（默认 `human`）。`--machine` 覆盖 `--diagnostics-format`，每次调用（含用法错误）都在标准错误输出架构版本 `1` 的状态 JSON（`api/cli-result-v1.schema.json`）。`--help`（`-h`）显示帮助，顶层 `sylc --version`（`-V`）查询版本，而 `sylc check --version` 退出码为 `2`。带值选项会绑定下一参数，故 `sylc --manifest check emit` 将 `check` 视为清单路径。
+八个全局选项可置于子命令前后：`--manifest <PATH>` 显式指定 `syl.toml`；`--instance <PATH>` 在执行前核验 `sylc instance` 保存的顶层路径、特化参数、源码与资源 SHA-256 摘要；可重复的 `--resource <DECLARED=PATH>` 将 `@mem_init_file` 映射至工作目录相对路径并校验清单摘要（`E_RESOURCE`）；可重复的 `--std-root <PATH>` 与 `--package-root <PATH>` 按序先于清单根目录检索；`--no-std` 禁用隐式标准库发现（显式 `--std-root` 仍生效）；`--diagnostics-format <human|json>` 控制 `stderr` 诊断格式（默认 `human`）；`--machine` 覆盖 `--diagnostics-format`，将含命令行解析错误在内的每次调用封装为 `stderr` 上的架构版本 `1` 状态 JSON（`api/cli-result-v1.schema.json`）。`--help`（`-h`）全局可用，而 `--version`（`-V`）仅限顶层调用（`sylc check --version` 返回退出码 `2`）。带值选项绑定紧随参数，故 `sylc --manifest check emit` 将 `check` 视为清单路径并执行 `emit`。仅 `sylc fmt` 在无输入且无 `syl.toml` 时默认扫描 `.`。
 
-省略子命令时默认执行 `emit`。旧版输出标志（`--top`、`--out`、`--out-dir`、`--filelist`、`--source-map`、`--source-comments`）仅归属 `emit`，置于其他子命令前会被拒绝。未传 `--out` 或 `--out-dir` 时，`emit` 写至标准输出，`--out <OUTPUT>` 写单文件，`--out-dir <DIR>` 按模块分文件输出并写出依赖序 `<out-dir>/filelist.f`（可用 `--filelist <PATH>` 覆盖）。`--source-comments` 嵌入源码位置，`--source-map <PATH>` 写出版本 `1` 的 `syl.sourceMap` JSON。仅 `sylc fmt` 在无输入且无 `syl.toml` 时默认扫描当前目录。注意标志位置：`sylc --out bad.sv check` 报 `E_CLI`（退出码 `1`），`sylc check --out bad.sv` 则在解析期退出（退出码 `2`）。
+省略子命令默认执行 `emit`。顶层兼容输出标志（`--top`、`--out`、`--out-dir`、`--filelist`、`--source-map`、`--source-comments`）严格归属 `emit`：无 `--out`/`--out-dir` 时写 `stdout`，`--out` 写合并文件，`--out-dir` 按模块拆分并写出依赖序 `<out-dir>/filelist.f`（可用 `--filelist` 覆盖），`--source-comments` 嵌入源码行注释，`--source-map` 写出版本 `1` 的 `syl.sourceMap` JSON。注意标志位置差异：`sylc check --out bad.sv` 在 `clap` 语法层失败（退出码 `2`），而 `sylc --out bad.sv check` 进入应用层校验报 `E_CLI`（退出码 `1`，不创建 `bad.sv`）。
 
-默认模板模式下，`emit` 或 `build` 传入 `--top <NAME>` 会保留参数化 SystemVerilog（`mode: "template"`）。若需跨命令锁定具体参数，先运行 `sylc instance --top <NAME> [--param <K=V>]... --out <PATH>`（或 `--template`），再向 `check`、`inspect`、`sim`、`prove`、`cover`、`replay --witness`、`emit`、`build`、`synth` 或 `trace` 传 `--instance <PATH>`。具体实例 RTL 直接写出 `localparam`，并以规范模块路径（如 `std.skid.SkidBuffer`）记录顶层与波形作用域。`check --top`、`instance`、`sim`、`inspect`、`prove`、`cover`、`replay`、`synth` 与 `trace --top` 支持重复 `--param <K=V>`（`nat` 或 `bool`），`import-sv` 支持整型 `--param <NAME=INTEGER>`。
+向 `emit` 或 `build` 传 `--top <NAME>` 会保留参数化 `parameter` 模块头（`mode: "template"`）。若需跨命令锁定具体参数，先运行 `sylc instance --top <NAME> [--param <K=V>]... --out <PATH>`（或 `--template`），再向 `check`、`inspect`、`sim`、`prove`、`cover`、`replay --witness`、`emit`、`build`、`synth` 或 `trace` 传 `--instance <PATH>`：具体实例直接生成 `localparam`（`mode: "concrete"`）并以规范路径（如 `std.skid.SkidBuffer`）记录顶层与波形作用域。`check --top`、`instance`、`sim`、`inspect`、`prove`、`cover`、`replay`、`synth` 与 `trace --top` 亦支持重复传入 `--param <K=V>`（`nat` 或 `bool`），`import-sv` 支持整型 `--param <NAME=INTEGER>`。
 
-## 包管理、外部工具与报告溯源
+## 包隔离、外部 EDA 工具与报告溯源
 
-`syl.toml` 中声明的本地路径包或 `--package-root` 提供的本地包均离线解析，不会访问 Git。显式依赖获取统一归属 `sylc deps`。`sylc deps check` 在离线状态下校验完整依赖图且不修改任何文件。`sylc deps fetch` 仅为 `syl.lock` 已锁定的修订版本在 `<manifest-dir>/.syl/deps` 填充缺失的 Git 快照。`sylc deps update` 获取新的 Git 锁定版本、接受审阅后的本地变更并写入 `<manifest-dir>/syl.lock`。传入 `--offline` 可确保绝不启动 `Git`。目录布局请参阅 [包与 IP 管理](/zh/docs/how-to/packages-and-ip)。
+`syl.toml` 本地路径包与 `--package-root` 完全离线解析。Git 依赖操作隔离在 `sylc deps`：`check` 离线校验依赖图；`fetch` 仅按 `syl.lock` 已锁定修订填充 `<manifest-dir>/.syl/deps`；`update` 解析新修订并更新 `syl.lock`；`--offline` 确保绝不启动 `git`。详见 [包与 IP 管理](/zh/docs/how-to/packages-and-ip)。
 
-仅在特定子命令明确需要时才调用外部工具。`import-sv` 调用 `Verilator` 展开独立的 `.v` 或 `.sv` 源文件，针对 `--clock` 与 `--reset`（`SV:sync-high`、`SV:sync-low`、`SV:async-high`、`SV:async-low`）校验顶层事件边沿，支持 `--port <SV=SYL>` 与 `--domain` 共享 `Domain`，并将源文件的 SHA-256 指纹写入 `<cell>.json`。`prove` 与 `cover` 调用 `SymbiYosys` 配合 `yices`（`yices-smt2`，默认）或 `z3`，支持 `--depth`、`--reset-cycles`、`--timeout` 以及对输入 `Stream` 端口重复施加 `--assume-stream` 约束，详见 [形式化验证](/zh/docs/how-to/formal-verification)。`synth` 调用 `Yosys` 映射 `generic`、`xc7`、`ecp5` 或 `ice40`，并在同时提供 `--place-route` 与 `--board`（写出 `board.toml`、`board.pcf`、`board.sdc`）时调用 `nextpnr-ice40`。`sim` 运行原生后端（`auto`、`cpu-ref`、`cpu-simd`、`cpu-jit`、`gpu-cuda`），支持 `--mem-init`、`--strict-unique`、`--fail-on-x`，并可在 `auto` 或 `cpu-ref` 下通过 `--extern-model` 与 `--reference-model` 经由子进程标准输入输出绑定受信任的 JSON Lines v1 可执行文件或 Python 3 `.py` 脚本，超时由 `--model-timeout-ms`（默认 `5000` 毫秒）控制。端到端示例请参阅 [原生仿真](/zh/docs/how-to/native-simulation) 与 [AXI DMA 指南](/zh/docs/how-to/axi-dma)。 只有 `prove` 接受 `--bmc` 来执行有界检查。
+仅特定子命令按需调用外部工具：`import-sv` 调用 `Verilator` 提取端口与 `--clock`/`--reset` 边沿（`sync-high`、`sync-low`、`async-high`、`async-low`），支持 `--port <SV=SYL>` 与 `--domain`，并在 `<cell>.json` 中记录 SHA-256 指纹（过期报 `E_IMPORT_SV`）；`prove` 与 `cover` 调用 `SymbiYosys` 配合 `yices`（默认 `yices-smt2`）或 `z3`，支持 `--depth`、`--reset-cycles`、`--timeout` 与 `--assume-stream`（仅 `prove` 支持 `--bmc`），详见 [形式化验证](/zh/docs/how-to/formal-verification)；`synth` 调用 `Yosys` 映射 `generic`、`xc7`、`ecp5` 或 `ice40`，配合 `--place-route` 与 `--board`（生成 `board.toml`、`board.pcf`、`board.sdc`）时调用 `nextpnr-ice40`；`sim` 运行内置后端（`auto`、`cpu-ref`、`cpu-simd`、`cpu-jit`、`gpu-cuda`），支持 `--mem-init`、`--strict-unique`、`--fail-on-x`，并可在 `auto`/`cpu-ref` 下经子进程管道（JSON Lines v1）挂载外部程序或 Python 3 `.py` 模型（`--extern-model`、`--reference-model`、`--model-timeout-ms` 默认 `5000` 毫秒），详见 [原生仿真](/zh/docs/how-to/native-simulation) 与 [AXI DMA 指南](/zh/docs/how-to/axi-dma)。
 
-`build` 与 `synth` 均会生成按依赖排序的 `filelist.f`、`interface.md` 以及架构版本 `1` 的 `report.json`。报告溯源信息包含 `mode`（未绑定实例的 `build --top` 为 `template`，绑定具体 `--instance` 或执行 `synth` 时为 `concrete`）、顶层字符串 `parameters`、`top`、`modules`、`filelist`、`interface`（特化端口含数值 `effective_width`）、可选的 `bindings` 与 `memory_images`，以及可为空的 `board`、`synthesis` 与 `place_route` 节，完整记录 `yosys` 与 `nextpnr` 工具信息、数值 `synthesis.parameters` 与 `port_widths`、`memories`、`rtl_path`、`resources`、`cells`、`timing` 与 `warnings`。`sylc report [PATH]` 可在不加载工程的情况下读取已保存报告，配合 `--compare <PATH>` 要求两份综合报告的顶层、规范路径、综合目标和板卡映射器一致，才能计算 `delta`（`previous_yosys`、`previous_parameters`、`resources`、`memory_bits`、`changed_cells`）。`sylc trace --vcd <PATH>` 用于检查来自 `sylc sim` 或外部仿真器的四态 VCD，支持按稳定时间戳、`--by-tick` 或指定 `--clock` 与 `--edge`（`rising` 或 `falling`）比对录制结果，通过 `--top`、`--instance` 或 `--case` 关联源码，并在内存中重新生成 RTL 以校验 `--source-map`，且绝不打开映射文件内记录的路径。单独的构建报告参与对比时会得到 `E_REPORT`。
+`build` 与 `synth` 写出 `filelist.f`、`interface.md` 与架构版本 `1` 的 `report.json`，记录 `mode`、`parameters`、`top`、`modules`、`filelist`、`interface`（含特化整型 `effective_width`）、可选 `bindings`/`memory_images`，以及可空的 `board`、`synthesis` 与 `place_route` 节（工具信息、整型 `synthesis.parameters` 与 `port_widths`、`memories`、`rtl_path`、`resources`、`cells`、`timing`、`warnings`）。`sylc report [PATH]` 离线读取报告，`--compare <PATH>` 对顶层、规范路径、目标工艺与板卡映射一致的两份综合报告计算 `delta`（`previous_yosys`、`previous_parameters`、`resources`、`memory_bits`、`changed_cells`；未综合的 `build` 报告对比报 `E_REPORT`）。`sylc trace --vcd <PATH>` 分析四态 VCD，支持按稳定时间戳、`--by-tick` 或 `--clock` 加 `--edge`（`rising`/`falling`）比对波形，通过 `--top`、`--instance` 或 `--case` 关联源码，并在内存中重生成 RTL 校验 `--source-map`。
 
 ## 测试 JSON 模式、退出码与机器输出流
 
-`sylc test` 根据 `--plan` 与 `--machine` 在标准输出上提供三种 JSON 结构。默认 `sylc test --json` 运行原生 `Test*` 与 `test_*` cell（自动排除外部模块与依赖源码中的私有测试），接受 `--cycles`（默认 `16`）、`--reset-cycles`（默认 `1`）与 `--filter`，输出不带版本号的旧版 JSON，字段为 `tests`、`passed`、`failed` 与 `reset_cycles`（失败诊断码 `E_TEST`）。启用 `--machine`（`sylc --machine test --json`）时，原生测试输出架构版本 `1` 的 JSON（`api/native-test-v1.schema.json`），包含 `schema_version`、`status`（`PASS`、`FAIL` 或 `NO_TESTS`）、`tests`、`passed`、`failed` 与 `reset_cycles`，并将空选择 `NO_TESTS` 作为独立的退出码 `1` 与 `E_TEST` 状态，同时在标准错误状态文档中记录 `test_status`。`sylc test --plan <FILE> --json` 运行版本 1 的 JSON 测试计划，输出架构版本 `1` 的 JSON，包含 `schema_version`、`top`、`params`、`seed`、`status`、`ticks`、`cycles`、`checks`、`assertions`、`monitors`、`scoreboards`、`coverage`、`logs`、`omitted_logs`、`failure`（含 `failure.code`）与 `replay`。测试计划模式同时启用 `--seed`、`--replay <FILE>`（导出供 `sim --stimulus` 使用的步骤）、`--case-out <FILE>`（导出供 `replay --case` 与 `trace --case` 使用的可移植用例）、`--minimize`（配合 `--replay` 或 `--case-out`）与 `--failure-vcd <FILE>`。计划通过时 `failure` 为 `null`。仅当存在失败对象时才读取 `failure.code`。
+`sylc test --json` 提供三种 `stdout` JSON 结构：默认 `sylc test --json` 运行原生 `Test*` 与 `test_*` 单元（排除外部单元与依赖私有测试，支持 `--cycles` 默认 `16`、`--reset-cycles` 默认 `1` 与 `--filter`），输出无版本号的 `{ tests, passed, failed, reset_cycles }`（失败报 `E_TEST`）；`sylc --machine test --json` 切换为架构版本 `1`（`api/native-test-v1.schema.json`），增加 `schema_version: 1` 与 `status`（`"PASS"`、`"FAIL"` 或 `"NO_TESTS"`）并在 `stderr` 记录 `test_status`；`sylc test --plan <FILE> --json` 执行版本 1 测试计划，输出含 `schema_version`、`top`、`params`、`seed`、`status`、`ticks`、`cycles`、`checks`、`assertions`、`monitors`、`scoreboards`、`coverage`、`logs`、`omitted_logs`、可空 `failure`（非空时含 `failure.code`）与 `replay` 的架构版本 `1` 报告，并启用 `--seed`、`--replay`、`--case-out`、`--minimize` 与 `--failure-vcd`。
 
-退出码 `0` 表示成功，`1` 表示编译、工程、验证或运行时错误，`2` 表示 `clap` 参数用法错误。命令主输出写入标准输出，诊断写入标准错误。`--diagnostics-format json` 在参数解析通过后对所有命令生效，在标准错误写出单个架构版本 `1` 文档（`schema_version` 与 `diagnostics`），而默认模式下退出码 `2` 的用法错误在进入诊断格式化之前以纯文本输出。传入 `--machine` 会把包括命令行解析失败在内的每次调用都封装为标准错误上的单个架构版本 `1` 状态 JSON（含 `schema_version`、`status`、`exit_code`、`diagnostics`，以及参数错误时的 `usage` / `E_USAGE` 和原生测试结束时的 `test_status`）。带 `--json` 的命令在失败时仍可能向标准输出写出结构化报告，同时在标准错误输出失败诊断。诊断位置采用从 1 开始的行号、从 1 开始的 Unicode 标量列号以及从 0 开始的左闭右开字节偏移，而 `syl.sourceMap` 采用从 0 开始的行号与从 0 开始的 UTF-16 列号。完整代码说明请参阅 [诊断码参考](/zh/docs/reference/diagnostics)。参数解析器会在输出 JSON 诊断之前处理帮助和版本请求。
+退出码 `0` 表示成功（含仅警告），`1` 表示编译、工程、验证或运行失败，`2` 表示 `clap` 参数语法错误。主结果写 `stdout`，诊断写 `stderr`。`--diagnostics-format json` 在参数解析后向 `stderr` 输出单个版本 `1` 诊断对象（默认模式退出码 `2` 及帮助/版本请求在此阶段前直接返回），而 `--machine` 将含语法错误在内的所有调用统一封装为 `stderr` 状态 JSON（含 `schema_version`、`status`、`exit_code`、`diagnostics` 及退出码 `2` 时的 `usage`/`E_USAGE`）。诊断位置采用 `1` 起始行列（Unicode 标量列）与 `0` 起始左闭右开字节偏移，`syl.sourceMap` 采用 `0` 起始行列（UTF-16 列），详见 [诊断码参考](/zh/docs/reference/diagnostics)。
 
-## 实践练习与排错策略
+## 可复现验证与排错流程
 
-下面的练习从另一个空目录开始，请确保它的祖先目录中也没有 `syl.toml`。
+在祖先目录不含 `syl.toml` 的空目录中依次验证：
 
-1. 在空目录运行 `sylc check --diagnostics-format json`，确认退出码为 `1` 且标准错误仅包含单个 JSON 文档。随后运行 `sylc init` 与 `sylc check`，确认退出码为 `0` 且标准输出为空。
-2. 在工程目录运行 `sylc check --out bad.sv`，确认退出码为 `2` 且标准错误输出纯文本提示，因为 `--out` 仅归属 `emit`。接着运行 `sylc --machine check --out bad.sv`，确认退出码仍为 `2`、标准输出为空，且标准错误返回 JSON `usage_error` 状态报告（含 `E_USAGE` 与 `unknown_argument`）。
-3. 在新项目中执行 `sylc deps check --offline --json` 与 `sylc emit --out-dir build --source-map build/map.json`。依赖图的 `schema_version` 为 `1`，`dependencies` 和 `ip_files` 是空对象，`packages` 为空列表。此时没有需要计算摘要的依赖。检查 `build` 下的 `Counter.sv`、`TestCounter.sv`、`filelist.f` 和 `map.json`。
+1. 运行 `sylc check --diagnostics-format json`，确认退出码为 `1` 且 `stderr` 输出单个 JSON 信封；再运行 `sylc init` 与 `sylc check`，确认退出码为 `0` 且 `stdout` 为空。
+2. 在工程内运行 `sylc check --out bad.sv`，确认因 `--out` 仅归属 `emit` 而返回退出码 `2` 与纯文本 `stderr`；再运行 `sylc --machine check --out bad.sv`，确认退出码 `2`、`stdout` 为空且 `stderr` 返回 `usage_error` JSON（`E_USAGE`、`unknown_argument`）。
+3. 运行 `sylc deps check --offline --json` 与 `sylc emit --out-dir build --source-map build/map.json`，确认依赖图 `schema_version` 为 `1` 且 `dependencies`、`ip_files`、`packages` 为空，同时检查 `build` 下已生成 `Counter.sv`、`TestCounter.sv`、`filelist.f` 与 `map.json`。
 
-发生错误时先检查退出码，分别保存标准输出和标准错误。退出码为 `2` 时，对照 `sylc --help` 和子命令帮助核对参数。退出码为 `1` 时，使用 `--diagnostics-format json`，在调用 `sylc explain` 前先查询 `diagnostics.explainable_codes`。对于匹配的形式验证见证，使用 `sylc replay --top <TOP> --witness counterexample.json --vcd fail.vcd`。对于失败的测试计划，使用 `sylc test --plan <FILE> --replay steps.json --minimize --failure-vcd fail.vcd`。生成 VCD 后即可用 `sylc trace --vcd fail.vcd` 查看。
+自动化排错时先分支判断退出码并分离捕获双流：查询解释前先核对 `diagnostics.explainable_codes`；形式化反例用 `sylc replay --top <TOP> --witness counterexample.json --vcd fail.vcd` 复现，失败测试计划用 `sylc test --plan <FILE> --replay steps.json --minimize --failure-vcd fail.vcd` 收缩激励，最后以 `sylc trace --vcd fail.vcd` 分析波形。

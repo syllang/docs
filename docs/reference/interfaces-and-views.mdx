@@ -1,23 +1,27 @@
 ---
 title: Interfaces and Views
-description: Define directional views, check which fields a cell can use, and trace handshake signals through arrays and a registered stream stage.
+description: Specification of Syl interface and view declarations, per-field directional capabilities, partial projection views, endpoint arrays, registered stream stages, and SystemVerilog port flattening.
 ---
 
 # Interfaces and Views
 
-A ready/valid connection carries data and `valid` toward the consumer and `ready` back toward the producer. An `interface` gives these signals names and types. A `view` selects the fields visible at one endpoint and specifies which ones the cell reads or drives. Two cells can use the same interface with different views.
+Bidirectional hardware protocols such as ready/valid streams, memory request/response channels, and monitoring taps bundle wires that travel in opposite directions across a single logical connection: `payload` and `valid` flow from producer to consumer, while `ready` flows back from consumer to producer. Whereas a `bundle` groups unidirectional value fields that move together in a single direction, an `interface` defines the shared wire schema of a multi-signal channel and pairs it with one or more named `view` blocks that select visible subsets of fields and assign each field an explicit hardware direction (`in`, `out`, or `inout`).
 
-Each example stands alone. Save one block as `example.syl` in an empty directory and run `sylc check example.syl` there. On preview revision `58b6424`, examples 1, 2, 4 and 5 pass without diagnostics. Example 3 demonstrates a field access error. Line and column numbers start at one and refer to the individual file.
+All five standalone examples on this page are verified against `sylc` at revision `58b6424`. Save any single fenced block as `example.syl` in an empty directory and run `sylc check example.syl`; examples 1, 2, 4, and 5 pass static verification and lower cleanly to synthesizable SystemVerilog via `sylc emit`, while example 3 demonstrates static projection enforcement (`E_MIDDLE_MISSING_AGGREGATE_FIELD`). All 1-based line and column coordinates refer to the standalone file for that block.
 
-## Declaring fields and views
+## Syntax and Static Formation Rules
 
-In an interface declaration, write each field name followed by its type. In a view, give each selected field a direction and use the same name, as in `out payload`. Declare the type once on the interface. A view can omit fields. Each name it includes must refer to a declared field and appear at most once in that view.
+An `interface` item declares a nominal protocol schema optionally parameterized by type parameters (`T`) and compile-time natural parameters (`W: nat`), followed by one or more `view` definitions:
 
-Commas are optional after individual fields and view entries. Adjacent `view` blocks have no comma between them. In `Link<T>`, `T` is a type parameter. Supply the actual type before selecting the view, as in `Link<UInt<8>>.source`. For a width or length parameter, use lowercase `nat`.
+1. **Single-point field typing:** Every protocol signal is declared once in the body of the `interface` as `field_name: FieldType` (trailing commas are optional). Field types may be scalars (`Bit`, `UInt<W>`), composite types (`bundle`, `[N] T`, `enum`), or type parameters (`T`).
+2. **View projection and directionality:** Each `view <name> { ... }` lists zero or more `<dir> <field_name>` entries (`in`, `out`, or `inout`), optionally separated by commas, with no commas between adjacent `view` blocks. Every field referenced by a view must exist on the enclosing `interface` and appear at most once in that view.
+3. **Instantiation and view selection:** Type and `nat` arguments bind to the interface constructor before selecting the view with dot notation—for example, `Link<UInt<8>>.source` or `Stream<Packet>.sink`.
+4. **Outer port qualifiers vs. field directions:** Cell port lists retain an outer port qualifier (`up: in Link<UInt<8>>.sink`, `down: out Link<UInt<8>>.source`, or return syntax `-> lanes: [2] Lane<UInt<4>>.source`), while the **selected view** governs the actual per-wire RTL direction and read/drive capabilities of every member field inside the cell.
+5. **Nominal type identity:** Two `interface` declarations with identical field lists and view names remain distinct nominal types and cannot be connected interchangeably (`E_MIDDLE_TYPE_MISMATCH`).
 
-## Reading the directions of a handshake
+## Bidirectional Handshakes and Observer Views
 
-The three names `source`, `sink` and `tap` describe roles chosen by the interface author. The entries under each name determine the field directions. Ordinary cell ports still need an outer direction such as `in`, `out` or `inout`. To find the direction of a particular RTL wire, look up the field in the selected view.
+An interface typically defines complementary views for each participant role on a bus: a producer (`source`), a consumer (`sink`), and optionally a passive observer (`tap`).
 
 ```syl
 interface Link<T> {
@@ -40,21 +44,27 @@ cell Monitor(bus: in Link<UInt<8>>.tap) -> fire: Bit {
 }
 ```
 
-Run `sylc emit --top Forward example.syl`. The emitted module splits the two grouped ports into six signals. The eight-bit input `up_payload` drives the eight-bit output `down_payload`, and the input `up_valid` drives the output `down_valid`.
+### Capability Rules and SystemVerilog Port Flattening
 
-Readiness goes the other way. The input `down_ready` drives the output `up_ready`. The declaration `up: in Link<UInt<8>>.sink` selects a view that explicitly gives `ready` the direction `out`. This is why `Forward` assigns to a field of `up`.
+Inside a `cell` body, the capability checker (`syl_sema`) assigns per-field read and drive permissions strictly from the selected `view`:
 
-All three paths are combinational. With an upstream payload of `90`, `up.valid` high and `down.ready` low, the downstream side sees `90` with `down.valid` high. The upstream side sees `up.ready` low. The producer must keep the offered payload and `valid` stable until the consumer accepts the transfer.
+| View Entry Direction | Cell Port Capability | Local `signal` Capability | Emitted SystemVerilog Port Direction |
+| --- | --- | --- | --- |
+| `in <field>` | Readable only (driving raises `E_MIDDLE_NOT_DRIVABLE`) | Readable and drivable as internal net | `input` port `<port>_<field>` |
+| `out <field>` | Drivable only, must be driven (`E_MIDDLE_UNDRIVEN_OUT` if omitted; reading raises `E_MIDDLE_NOT_READABLE`) | Drivable and readable locally | `output` port `<port>_<field>` |
+| `inout <field>` | Both readable and drivable | Both readable and drivable | `inout` port `<port>_<field>` |
 
-Inside the cell, an `in` field is readable, an `out` field is drivable and an `inout` field permits both. Assigning to `up.valid` in `Forward` gives `E_MIDDLE_NOT_DRIVABLE`. Removing the assignment to `up.ready` leaves the output `up_ready` without a driver and gives `E_MIDDLE_UNDRIVEN_OUT`.
+Running `sylc emit --top Forward example.syl` flattens each interface view port into scalar/vector SystemVerilog ports prefixed by the Syl port identifier (`<port>_<field>`):
 
-Run `sylc emit --top Monitor example.syl` to inspect the observer separately. Its `tap` view makes all three fields inputs. `Monitor` reads `bus.valid` and `bus.ready` and raises `fire` when both are high. It leaves `bus.payload` unused and drives no handshake wire. A transfer occurs on a sampling edge with both handshake signals high.
+- `up: in Link<UInt<8>>.sink` expands to `input logic [7:0] up_payload`, `input logic up_valid`, and `output logic up_ready`. Because `view sink` declares `out ready`, `Forward` is both permitted and required to drive `up.ready` even though `up` carries the outer `in` port marker.
+- `down: out Link<UInt<8>>.source` expands to `output logic [7:0] down_payload`, `output logic down_valid`, and `input logic down_ready`.
+- Attempting to drive `up.valid := 0` violates `in valid` in `view sink` and triggers `E_MIDDLE_NOT_DRIVABLE`; deleting `up.ready := down.ready` leaves an exposed `out` view member undriven and triggers `E_MIDDLE_UNDRIVEN_OUT`; reading `down.valid` back inside `Forward` triggers `E_MIDDLE_NOT_READABLE` (read the internal source expression or register driving that output instead).
 
-A local `signal` with a view can read back the fields it drives. An `out` field on a cell port has different permissions. For example, to use the value driving `down.valid` elsewhere inside the cell, read its local source. The final example reads a register for this purpose.
+Running `sylc emit --top Monitor example.syl` lowers `bus: in Link<UInt<8>>.tap` into three `input` ports (`bus_payload`, `bus_valid`, `bus_ready`). Because all three fields in `view tap` are `in`, `Monitor` non-intrusively computes the handshake transfer strobe `fire := bus.valid and bus.ready` without driving any bus wire and without being required to read `bus.payload`.
 
-## Partial views and hidden fields
+## Partial Views and Field Visibility Isolation
 
-A status indicator may need only a validity bit. The interface can still describe the associated status code. Here the `brief` view exposes just `valid`.
+A `view` does not need to expose every field declared on its parent `interface`. Omitting irrelevant fields from a specialized view narrows both the static namespace visible to the `cell` and the physical port list emitted during SystemVerilog lowering:
 
 ```syl
 interface Status {
@@ -68,9 +78,11 @@ cell Indicator(bus: in Status.brief) -> active: Bit {
 }
 ```
 
-Run `sylc emit --top Indicator example.syl`. The port list contains the input `bus_valid` and the output `active`. The omitted field `code` contributes no `bus_code` port. This lets a cell use a narrow view even when the interface carries more information.
+When lowered via `sylc emit --top Indicator example.syl`, the generated SystemVerilog module contains only `input logic bus_valid` and `output logic active`. The unprojected 3-bit `code` field is completely elided from `Indicator`'s hardware boundary.
 
-The next cell needs the status code but selects the same narrow view. Check this block in its own directory.
+### Static Enforcement of Hidden Fields (`E_MIDDLE_MISSING_AGGREGATE_FIELD`)
+
+View projection is a strict static capability boundary: a cell cannot reach past its chosen view to read or drive fields declared on the underlying interface. Saving and checking the standalone `Decode` cell below demonstrates this check:
 
 ```syl
 interface Status {
@@ -84,13 +96,16 @@ cell Decode(bus: in Status.brief) -> code: UInt<3> {
 }
 ```
 
-At line `8`, column `13`, `E_MIDDLE_MISSING_AGGREGATE_FIELD` points to `bus.code`. The field exists on `Status`, but `Decode` cannot see it through `Status.brief`. Add `in code` inside `view brief` in this example and rerun `sylc check example.syl`. The check passes. Running `sylc emit --top Decode example.syl` now shows a three-bit input named `bus_code`.
+Running `sylc check example.syl` fails at line `8`, column `13` (spanning `bus.code`) with `E_MIDDLE_MISSING_AGGREGATE_FIELD`. Although `code: UInt<3>` exists on `interface Status`, `Status.brief` projects only `{ in valid }`.
 
-If other cells should keep the smaller port list, define another view for decoders and select that view on `Decode`. Review connections whenever you expand a view, since adding a field can change the generated ports of every cell using it.
+Two architectural options resolve this mismatch depending on how widely `Status.brief` is shared:
 
-## Connecting arrays of endpoints
+- **Dedicated decoder view (preserves narrow ports elsewhere):** Add a second view `view full { in valid in code }` to `Status` and change `Decode`'s parameter to `bus: in Status.full`, keeping `Indicator`'s 1-bit port signature untouched.
+- **Expanding the existing view:** Change `view brief` to `{ in valid in code }`, which updates `sylc emit --top Decode example.syl` (and every other cell using `Status.brief`) to emit the additional 3-bit input `bus_code`.
 
-An array of views gives every lane the same field types and directions. In `[2] Lane<UInt<4>>.source`, each lane carries four data bits forward and one readiness bit back. The example focuses on those two paths. This interface has no `valid` field.
+## Arrays of Interface Endpoints and Structural Wiring
+
+Fixed-length array constructors compose directly with interface views (`[N] Iface<T>.view`) to model multi-lane crossbars, parallel SERDES channels, and banked memory ports where every lane carries bidirectional handshake wires:
 
 ```syl
 interface Lane<T> {
@@ -117,17 +132,18 @@ cell Pair(x: in [2] UInt<4>, en: in [2] Bit, r: out [2] Bit) -> y: [2] UInt<4> {
 }
 ```
 
-`Send` drives `lanes.data` from `x` and reads `lanes.ready` to produce `r`. In `Pair`, `bus` is the array returned by `Send`. The caller can read the fields that `Send` drives and must arrange a driver for the returning readiness bits. Passing `bus` directly to `Take` connects both directions. `Take` drives `lanes.ready` from `en` and sends the incoming data to `y`.
+### Field-Vectorized Projection and Back-Pressure Routing
 
-Inspect `sylc emit --top Pair example.syl`. The generated RTL groups the lanes by field. The two data elements share the eight-bit vector `bus_data` and the two readiness bits share `bus_ready`. With `x = 0xAB` and `en = 0b01`, the circuit produces `y = 0xAB` and `r = 0b01`. Data passes through even when a readiness bit is low because these assignments contain no gating or storage.
+Notice how Syl lifts field projection seamlessly across endpoint arrays and pairs complementary views across `place` instantiations:
 
-Check the interface declaration, type arguments and lane count at both ends. A mismatch can give `E_MIDDLE_TYPE_MISMATCH`. Independent interface declarations remain distinct types even when their field lists look identical. Direction checking also depends on the connection. A parent can expose its child's outgoing `source` port through its own `source` port. Connecting two independent producers to drive the same field creates a driver conflict.
+- **Bulk field projection across lanes:** On `lanes: [2] Lane<UInt<4>>.source`, projecting `lanes.data` yields a `[2] UInt<4>` drivable array destination, and projecting `lanes.ready` yields a `[2] Bit` readable array value.
+- **Bidirectional binding via `let` and `place`:** In `Pair`, `let bus = place Send(x: x, r: r)` binds `bus` to the 2-lane `.source` endpoint array returned by `Send`. Passing `lanes: bus` into `place Take(...)` connects complementary `.source` and `.sink` endpoints simultaneously in both directions—forwarding `Send`'s outgoing `data` into `Take` while routing `Take`'s outgoing `ready` (`en`) back into `Send` (`r`).
+- **Structure-of-arrays RTL emission:** Running `sylc emit --top Pair example.syl` packs each projected field across all lanes into a contiguous vector net: `bus_data` is emitted as an 8-bit vector (`2 * 4` bits) and `bus_ready` as a 2-bit vector (`2 * 1` bits). Driving `x = 0xAB` and `en = 0b01` produces `y = 0xAB` and `r = 0b01` combinationally.
+- **Payload composition rule:** When a channel needs multiple structured data fields (such as address, byte strobes, and burst flags), group those unidirectional payload fields inside a `bundle` and pass that bundle as the type argument `T` to a flat `interface` (e.g., `Stream<WriteReq>`). Nesting an interface or nested `.source` view inside another aggregate and driving deep paths like `p.stream.payload` fails hardware lowering with `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`.
 
-For structured payloads, put related data fields in a `bundle` and use that bundle as the payload type. Keep the directional fields in the enclosing interface. Driving a path such as `p.stream.payload` through a nested interface or nested source view can produce `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` during hardware lowering. [Interfaces and Bundles](/docs/how-to/interfaces) shows how to carry packed payloads through separate channels.
+## Registered Single-Slot Stream Stage (`ByteStage`)
 
-## A registered stream stage
-
-`ByteStage` imports the standard `Stream` interface and adds one storage slot. The register `full` records whether the slot holds a valid byte, and `data` holds the byte. The local expression `not full or down.ready` allows a load whenever the slot is empty or the consumer can accept the current byte.
+Real pipelined datapaths decouple producer arrival timing from consumer stalls by inserting sequential register stages between `.sink` and `.source` views of `std.stream.Stream`:
 
 ```syl
 use std.stream.Stream
@@ -154,38 +170,44 @@ cell ByteStage<D: Domain>(
 }
 ```
 
-Run `sylc emit --top ByteStage example.syl`. The two registers update on the rising edge. `down.valid` comes from `full` and `down.payload` comes from `data`. Reading `full` in the readiness calculation avoids reading the output field `down.valid` locally. The path from `down.ready` to `up.ready` remains combinational.
+### Cycle-by-Cycle Handshake Mechanics
 
-After a reset edge, deassert `rst`. With the slot empty, the stage can accept `42` even if `down.ready` is low. On the next cycle, let the producer offer `99` while the consumer remains stalled. The stage keeps `up.ready` low and holds `42` with `down.valid` high. The producer keeps `99` valid until the consumer raises `down.ready`.
+`ByteStage<D>` binds both `reg full` and `reg data` to clock domain `D` (`clk: in Clock<D>`, `rst: in Reset<D>`) and computes the load enable signal `can_load := not full or down.ready`:
 
-At the next rising edge of `clk`, the consumer takes `42` and the stage stores `99`. If `down.ready` stays high and the producer clears `up.valid`, the next edge transfers `99` and clears `full`. The data register can still contain `99` after the transfer. Downstream logic should ignore the payload while `down.valid` is low.
+1. **Avoiding output readback:** Driving `down.valid := full` while computing `can_load` from the internal register `full` (rather than reading the `out` port field `down.valid`) satisfies Syl's strict port capability rules without triggering `E_MIDDLE_NOT_READABLE`.
+2. **Bubble absorption and stall holding:** Compare the four canonical cycle transitions starting from synchronous reset:
 
-## Terms and diagnostics
+| Cycle State Before `clk` Edge | Upstream (`up.valid`, `up.payload`) | `down.ready` | Derived `can_load` (`up.ready`) | Post-Edge (`full`, `data`) | Downstream Observation Next Cycle |
+| --- | --- | --- | --- | --- | --- |
+| Reset asserted (`rst = 1`) | Any | `0` | `1` (after reset clears `full`) | `full = 0`, `data = 0` | Idle (`down.valid = 0`) |
+| Empty slot (`full = 0`, `rst = 0`) | `up.valid = 1`, `42` | `0` | `1` (`not 0 or 0`) | `full = 1`, `data = 42` | Offers `42` (`down.valid = 1`) |
+| Full & stalled (`full = 1`, `data = 42`) | `up.valid = 1`, `99` | `0` | `0` (`not 1 or 0`) | `full = 1`, `data = 42` | Holds `42`; producer holds `99` |
+| Full & streaming (`full = 1`, `data = 42`) | `up.valid = 1`, `99` | `1` | `1` (`not 1 or 1`) | `full = 1`, `data = 99` | Consumer accepts `42`; offers `99` |
+| Draining (`full = 1`, `data = 99`) | `up.valid = 0`, any | `1` | `1` (`not 1 or 1`) | `full = 0`, `data = 99` | Consumer accepts `99`; `down.valid = 0` |
 
-| Construct or code | What to check |
+Note two hardware engineering properties of `ByteStage`: first, when draining on the final row, `full` clears to `0` while `data` retains `99` to avoid unnecessary register toggling (downstream receivers only sample `down.payload` when `down.valid` is `1`); second, the back-pressure wire `up.ready := not full or down.ready` forms a combinational path from `down.ready` to `up.ready`. Breaking the `ready` combinational path as well requires a two-slot skid buffer, while zero-cycle bypass through an empty stage is provided by `FallThroughBuffer` in `examples/std/stream.syl`.
+
+## Interface Capabilities and Diagnostics Reference
+
+| Construct or Diagnostic Code | Static Rule and Verification Guidance |
 | --- | --- |
-| `interface` | Identify the field names and their declared types. |
-| `view` | Look up the visible fields and their directions. |
-| `source`, `sink`, `tap` | Check the producer, consumer and observer roles defined by the interface. |
-| `T` and `nat` | Supply a type for a type parameter and a natural number for a width or length. |
-| `bundle` | Group data that travels together in the payload. |
-| `[N] Type` | Check that the connected arrays have the same length and compatible elements. |
-| `std.stream.Stream` | Import this standard interface for a ready/valid channel. |
-| `E_MIDDLE_NOT_DRIVABLE` | Look for a local assignment to an input field. |
-| `E_MIDDLE_UNDRIVEN_OUT` | Find the missing driver for an exposed output field. |
-| `E_MIDDLE_MISSING_AGGREGATE_FIELD` | Check whether the selected view exposes the requested field. |
-| `E_MIDDLE_TYPE_MISMATCH` | Compare the interface identity, lane count and payload type. |
-| `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` | Check the path being lowered, especially a nested interface member. |
-| `E_MIDDLE_NOT_READABLE` | Read the internal source of a locally driven output. |
-| `sylc capabilities --json` | Find the codes supported by `sylc explain` in `diagnostics.explainable_codes`. |
+| `interface Name<T>` | Declares a nominal multi-signal channel schema; distinct declarations never alias even with identical fields |
+| `view role { <dir> <field> ... }` | Projects a visible field subset and assigns `in`, `out`, or `inout` per field |
+| `source` / `sink` / `tap` | Conventional view names for producer, consumer, and read-only monitor endpoints |
+| `[N] Iface<T>.view` | Homogeneous array of directional endpoints; supports bulk field projection (`lanes.data`) |
+| `std.stream.Stream<T>` | Bundled standard library ready/valid interface carrying `payload: T`, `valid: Bit`, and `ready: Bit` |
+| `E_MIDDLE_NOT_DRIVABLE` | Attempted assignment (`:=`) to an `in` field of an interface view port |
+| `E_MIDDLE_UNDRIVEN_OUT` | One or more `out` fields exposed by a port's selected `view` lack a hardware driver |
+| `E_MIDDLE_NOT_READABLE` | Attempted read of an `out` field on a cell port; read the internal `signal` or `reg` driver instead |
+| `E_MIDDLE_MISSING_AGGREGATE_FIELD` | Accessed a field absent from the interface or omitted by the port's selected `view` |
+| `E_MIDDLE_TYPE_MISMATCH` | Incompatible interface types, type arguments `T`, array lane counts `N`, or conflicting endpoint directions |
+| `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` | Attempted to lower a drive through a nested interface member; wrap composite payloads in a `bundle` instead |
 
-## Source examples and related guides
+Run `sylc explain E_MIDDLE_UNDRIVEN_OUT` (or inspect `diagnostics.explainable_codes` via `sylc capabilities --json`) for interactive remediation examples. Within the `syl` compiler repository, interface grammar is defined in `crates/syl_syntax/src/parser/type_expr.rs`, view capability enforcement lives in `crates/syl_sema/src/capability/view.rs` and `crates/syl_sema/src/capability/field_schema.rs`, and end-to-end SystemVerilog golden outputs appear in `conformance/backend/positive/interface_views.syl` alongside `crates/sylc/tests/interface_regression_test.rs`.
 
-Run `sylc explain E_MIDDLE_UNDRIVEN_OUT` for a worked example of incomplete output coverage. For the declaration grammar, see `crates/syl_syntax/src/parser/type_expr.rs`. The field access rules are implemented in `crates/syl_sema/src/capability/view.rs` and `crates/syl_sema/src/capability/field_schema.rs`.
+## Related References
 
-Compare `conformance/backend/positive/interface_views.syl` with its paired `.sv` file. Array and local signal examples appear in `crates/sylc/tests/interface_regression_test.rs`. The standard definition in `examples/std/stream.syl` also includes `FallThroughBuffer`, which can pass a byte through an empty slot without waiting for a register update.
-
-- [Structural Constructs](/docs/reference/structural-constructs) covers cell signatures and result bindings.
-- [Interfaces and Bundles](/docs/how-to/interfaces) connects several independent channels.
-- [Composite Types](/docs/reference/composite-types) explains bundles and array layout.
-- [Capability Violations](/docs/explanation/capability-violations) explains how to diagnose invalid reads and drives.
+- [Composite Types](/docs/reference/composite-types) — Packing multi-field payloads into `bundle` records, arrays, and `enum` state encodings.
+- [Structural Constructs](/docs/reference/structural-constructs) — `cell` port signatures, `place` instantiation, and hierarchical endpoint forwarding.
+- [Interfaces and Bundles](/docs/how-to/interfaces) — Multi-channel subsystem wiring patterns (such as split address/data/response buses).
+- [Capability Violations](/docs/explanation/capability-violations) — Formal model behind Syl's read, drive, and sequential `next` capability checks.

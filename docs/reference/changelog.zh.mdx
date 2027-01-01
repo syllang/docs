@@ -1,43 +1,32 @@
 ---
 title: 更新日志
-description: 从 Wave 0 至 Wave 3 基线迁移到当前 Syl 预览签出的工程变更指南。
+description: 从 Wave 0–3 编译器基线迁移至 Syl 仓库修订 58b6424 的架构与源码变更参考。
 ---
 
 # 更新日志
 
-这份工程变更指南说明 `syllang/syl` 公开预览修订 `58b6424` 与此前文档记录的 Wave 0 至 Wave 3 基线之间的具体变化。当前签出属于演进中的公开预览版本，语言特性、CLI 工作流与 Rust crate 接口仍会继续调整。从源码构建工具链需要通过 `rustup` 安装 Rust `1.88` 或更高版本。迁移现有设计前，请先查阅[项目状态](/zh/docs/reference/project-status)、[发布策略](/zh/docs/reference/release-policy)与[版本与兼容性](/zh/docs/reference/versioning-and-compatibility)，明确当前已实现范围与兼容边界。
+本参考详述 [`syllang/syl`](https://github.com/syllang/syl) 仓库修订 `58b6424` 相较于 Wave 0–3 基线在编译器架构、静态语义、CLI 子命令、依赖锁模型及仿真验证引擎方面的工程变更。从源码构建工具链要求通过 `rustup` 安装 Rust `1.88` 或更高版本。迁移现有工程前可结合 [项目状态](/zh/docs/reference/project-status)、[发布策略](/zh/docs/reference/release-policy) 与 [版本与兼容性](/zh/docs/reference/versioning-and-compatibility) 核对兼容边界。
 
-## 保留的 Wave 0 至 Wave 3 基线
+## 延续的 Wave 0 至 Wave 3 架构基线
 
-Wave 0 至 Wave 3 建立的核心语言与验证基础在本签出中继续保留，同时修正了部分 crate 名称、标准库范围与能力限制说明，使其与当前工作区一致。
+Wave 0 至 Wave 3 建立的前端语法语义、增量数据库与展开期硬件设计规则检查在修订 `58b6424` 中完整保留，并统一了 crate 边界与标准库范围：
 
-### Wave 0 与 Wave 1 核心编译器
+- **Wave 0 与 Wave 1 核心编译器**：保留 `cell`、`extern cell`、`interface`、`view`、`bundle`、`enum`、`reg`、`next`、`place`、`select`、`match` 与 `use` 核心构造，涵盖 `fn` 函数体检查、`map` 返回一致性、`struct`/`bundle` 递归类型检测与常量循环检测。工作区加载、`syl.toml` 发现、不可变快照与私有 Salsa 数据库位于 `syl_session`，`syl_query` 提供协议无关的编辑器查询。`conformance/README.md` 与 Verilator 检查验证生成行为；详见 [仓库结构映射](/zh/docs/explanation/repository-map)。
+- **Wave 2 标准库与工具链**：在 `std.stream`、`std.stage`、`std.pipeline`、`std.skid`、`std.fifo`、`std.mem`、`std.cdc`、`std.arbiter` 与 `std.bundle` 基础上，新增验证契约（`std.contract`）、总线与 AXI 组件、串行控制器和定点库（`std.fixed`）。`sylc check`、`sylc emit`（支持 `--out-dir`、`filelist.f` 与 `--source-comments`）以及增量语言服务 `syl_lsp` 继续作为核心入口。
+- **Wave 3 时序域与不透明摘要**：跨时钟域隔离、同步器边界、同步/异步 `Reset` 极性规则及可综合存储原语（`mem`、`mem_write`、`mem_read_sync`）在展开阶段强制生效。受信任的 JSON 或 TOML 不透明摘要要求 `schema_version = 1`，经 `syl_session` 的 `AnalysisHost::load_manifest_opaque_summaries()` 加载，非法输入报告 `E_OPAQUE_SUMMARY_PARSE` 或 `E_OPAQUE_SUMMARY_INVALID`。
 
-核心硬件构造继续涵盖 `cell`、`extern cell`、`interface`、`view`、`bundle`、`enum`、`reg`、`next`、`place`、`select`、`match` 与 `use`，同时包含 `fn` 函数体类型检查、`map` 返回一致性检查、`struct` 与 `bundle` 递归类型检测以及常量循环检测。工作区加载、`syl.toml` 根目录发现、不可变快照以及缓存编译器查询的私有 Salsa 数据库位于 `syl_session`，而 `syl_query` 提供与协议无关的编辑器查询能力。`conformance/README.md` 中的一致性用例与 Verilator 检查继续用于验证编译器行为。架构分层细节见[仓库结构映射](/zh/docs/explanation/repository-map)。
+## 源码级语言语义收紧与常量求值
 
-### Wave 2 标准库与工具链
+升级早期 Wave 0–3 源码时，先运行 `sylc check` 核查以下收紧后的静态规则：
 
-Wave 2 引入了 `std.*` 标准库模块、`sylc check` 和 `sylc emit`。生成器可输出目录、文件清单和源码注释。当前标准库在 `std.stream`、`std.stage`、`std.pipeline`、`std.skid`、`std.fifo`、`std.mem`、`std.cdc`、`std.arbiter` 与 `std.bundle` 基础上增加了验证契约、总线与 AXI 模块、串行控制器和定点工具。语言服务器的 crate 与可执行文件名都是 `syl_lsp`，支持增量同步与后台诊断。
+- **显式绑定 `place` 与 `map`**：`place` 实例的每个必需输入端口与 `map` 调用的每个必需实参均须显式传入，不再隐式捕获调用方作用域内的同名信号。
+- **具名与位置参数混合绑定**：具名实参先绑定对应形参，随后的位置实参从左到右填入首个未绑定槽位。对返回 `a` 的 `fn first(a: nat, b: nat) -> nat`，调用 `first(a: 1, 8)` 的结果为 `1`，升级时需复核相关参数化端口位宽。
+- **聚合初始化与部分视图**：聚合字面量必须将全部字段恰好初始化一次，缺失时按声明顺序报告首个缺省字段；部分接口 `view` 的字段名与方向必须与原接口一致。
+- **数组边界与有符号常量**：当参数缩减数组长度或流水级数时，需同时检查固定下标访问、零级旁路与非零延迟线。`nat` 减法在零处饱和；负常量须显式标注有符号类型，如 `const K: SInt<8> = 1 - 3`。
 
-### Wave 3 硬件语义与不透明摘要
+### 除法前的常量位宽传播与模回绕规则
 
-跨时钟域隔离检查、同步器边界约束、同步与异步 `Reset` 极性规则以及可综合存储器原语（`mem`、`mem_write` 与 `mem_read_sync`）在展开阶段继续生效。受信任的 JSON 或 TOML 不透明摘要文件要求设置 `schema_version = 1`，统一通过 `syl_session` 中的 `AnalysisHost::load_manifest_opaque_summaries()` 加载，格式或内容非法时会报告 `E_OPAQUE_SUMMARY_PARSE` 或 `E_OPAQUE_SUMMARY_INVALID`。
-
-## 更新现有 Syl 源码
-
-此前能够通过的源码可能存在连线错误。请先运行 `sylc check`，再检查选定的顶层 RTL 并测试参数覆盖。
-
-使用 `place` 实例化单元时，须显式连接每个必需输入。调用 `map` 时也要传入全部必需参数。旧版本可能把调用方的同名信号当作缺失的实参。
-
-具名实参会绑定对应的形参，随后的位置实参填入第一个空位。对于返回 `a` 的函数 `first(a: nat, b: nat) -> nat`，调用 `first(a: 1, 8)` 的结果为 `1`，因此请核对所有生成的端口位宽。
-
-每个聚合字段都要初始化，且只能初始化一次。不完整的字面量会按声明顺序报告第一个缺失字段。部分接口视图仍然受支持，同时其中的字段名称与方向必须有效。
-
-当参数缩减数组长度时，请检查固定索引处的读写操作，并对零级旁路与非零延迟线都进行测试。`nat` 减法的结果最低为零。若要将负值保存为具名常量，请显式标注有符号类型，例如 `const K: SInt<8> = 1 - 3`。
-
-### 在除法前检查位宽
-
-请将这段代码保存为空目录中的 `constants.syl`，然后运行下方命令完成检查、仿真 `CheckConstants` 并生成 `constants.sv`。
+将以下代码保存为空目录中的 `constants.syl`，执行下方命令完成检查、仿真与 RTL 生成：
 
 ```syl
 fn keep(v: SInt<8>) -> SInt<8> {
@@ -65,48 +54,62 @@ sylc sim constants.syl --top CheckConstants
 sylc emit constants.syl --out constants.sv
 ```
 
-这个电路没有时钟，仿真输出 `cycles=0`。端口 `n` 为 `00000000`，因为 `nat` 减法的结果最低为零。端口 `k` 为 `11111110`，表示八位有符号数 `-2`。调用 `keep(K)` 后，这个值保持不变。端口 `raw` 为 `10000000`，即 `128`，因为 `255 + 1` 中的字面量没有指定位宽，求和得到 `256` 后才做除法。端口 `wrapped` 为 `00000000`，因为 `A` 用 `UInt<8>` 存储 `255`，加一时八位结果会回绕到零，之后才做除法。
+该组合单元无时钟，仿真输出 `cycles=0`，四个端口的求值结果如下：
 
-## 新增命令与 CLI 兼容性
+| 输出端口 | 常量来源 | 8 位二进制输出 | 求值与位宽传播语义 |
+| --- | --- | --- | --- |
+| `n` | `N`（`nat`） | `00000000` | `nat` 减法 `1 - 3` 在下界 `0` 饱和，再赋给 `UInt<8>`。 |
+| `k` | `Saved`（`SInt<8>`） | `11111110` | `1 - 3` 按 8 位补码求值为 `-2`（`0xfe`），经 `keep(K)` 原样保留。 |
+| `raw` | `Raw`（`UInt<8>`） | `10000000` | 无类型字面量先在无界整数域相加得 `256`，除以 `2` 得 `128`（`0x80`）。 |
+| `wrapped` | `Wrapped`（`UInt<8>`） | `00000000` | `A` 为 `UInt<8>`（`255`），加一先发生 8 位模回绕至 `0`，随后再除以 `2`。 |
 
-直接调用 `sylc` 且省略子命令时，仍保持传统的 `emit` 默认行为。`sylc check` 执行词法语法分析、导入解析、语义检查与展开设计规则检查，并拒绝任何输出参数。无输入参数的 `sylc check` 要求自动发现或显式指定带有工作区根目录配置的 `syl.toml`，在未配置的目录中应传入明确的文件或目录路径，例如 `sylc check examples/std/cdc.syl`。共享参数（`--manifest`、`--instance`、`--no-std`、可重复指定的 `--resource`、`--std-root` 与 `--package-root`、`--diagnostics-format` 以及 `--machine`）可放在任意子命令之前或之后，同类根目录中 CLI 传入的路径优先于清单配置，并按首次出现顺序去重。仅产生警告时退出码为 `0`，编译器或运行时错误退出码为 `1`，Clap 参数用法错误以状态码 `2` 退出，默认模式下输出纯文本，启用 `--machine` 时则在标准错误输出结构化 `E_USAGE` JSON。
+## 扩展的 CLI 子命令体系与退出契约
 
-`sylc init` 与 `sylc new` 创建项目，`sylc fmt --check` 检查格式，`sylc fix` 在不写源文件的条件下预览或配合 `--verify` 与 `--plan` 验证重复输出驱动的删除方案，`sylc instance` 导出带源码与资源摘要的具体或模板顶层绑定。`sylc build` 生成包含 `interface.md` 和 `report.json` 的 RTL 输出包，`sylc synth` 调用 Yosys 综合。`sylc report` 读取已有报告，配合 `--compare` 可比较同一顶层与目标下的映射资源。`sylc inspect` 与 `sylc trace` 用于分析层级结构、分页信号连接（`--focus`、`--page-size`、`--cursor`）、跨时钟域与波形，而 `sylc sim`、`sylc test`、`sylc prove`、`sylc cover` 与 `sylc replay` 负责仿真与形式验证。`sylc import-sv`、`sylc csr`、`sylc deps`、`sylc capabilities` 与 `sylc explain` 分别处理 SystemVerilog 绑定、寄存器映射、依赖锁管理与自动化能力查询。完整说明见[CLI 参考](/zh/docs/reference/cli)与[SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)。
+省略子命令调用 `sylc` 保持传统 `emit` 行为。`sylc check` 执行解析、导入、类型检查与展开 DRC 并拒绝输出参数；无路径参数的 `sylc check` 要求存在含 `workspace_roots` 的 `syl.toml`，单文件检查则显式传入路径（如 `sylc check examples/std/cdc.syl`）。共享参数（`--manifest`、`--instance`、`--no-std`、可重复 `--resource`、`--std-root`、`--package-root`、`--diagnostics-format` 与 `--machine`）可置于子命令前后，同类根目录中 CLI 优先于清单并按首次出现去重。仅含警告时退出 `0`，编译或运行失败退出 `1`，参数错误退出 `2`（默认纯文本，`--machine` 下向 `stderr` 输出 `E_USAGE` JSON）。
 
-## 生成 RTL 位宽、源码映射与 VCD 校验
+- **脚手架、格式化与修复**：`sylc init`、`sylc new` 初始化工程；`sylc fmt --check` 校验格式；`sylc fix` 预览或配合 `--verify`、`--plan` 验证重复输出驱动删除而不覆写源文件。
+- **实例绑定、综合与报告**：`sylc instance` 保存带摘要的具体或模板顶层绑定；`sylc build` 生成含 `interface.md` 与 `report.json` 的 RTL 包；`sylc synth` 调用 Yosys；`sylc report` 读取报告并支持 `--compare` 对比资源。
+- **层级探查、波形与验证**：`sylc inspect`、`sylc trace` 分析层级、分页连接（`--focus`、`--page-size`、`--cursor`）、CDC 与波形；`sylc sim`、`sylc test`、`sylc prove`、`sylc cover`、`sylc replay` 驱动仿真与形式化验证。
+- **IP 导入、CSR 与依赖**：`sylc import-sv`、`sylc csr`、`sylc deps`、`sylc capabilities`、`sylc explain` 覆盖 SV 绑定、寄存器生成、锁管理与自动化查询；见 [CLI 参考](/zh/docs/reference/cli) 与 [SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)。
 
-在未绑定具体 `--instance` 的默认模板模式下，执行 `sylc emit --top` 会输出可达的模块定义，同时在生成的 SystemVerilog 中保留泛型单元的参数化形式。例如仿真 `examples/std/skid.syl` 时会传入 `--param T_WIDTH=8`，而模板 `skid.sv` 仍保留默认位宽 `1`，下游 SystemVerilog 实例化该模板时需显式覆写 `T_WIDTH` 等泛型参数，才能与仿真及综合配置一致。传入由 `sylc instance` 生成的具体 `--instance` 时，生成的 RTL 会直接写出 `localparam` 位宽，并以规范模块路径（如 `std.skid.SkidBuffer`）记录实例顶层与波形作用域。使用 `sylc sim` 时，需要显式绑定没有默认值的参数。测试所需配置与默认值不同时，请用 `--param` 覆写。
+## 参数特化模式、源码映射与 VCD 比对
 
-为 `sylc emit` 传入 `--source-map` 可将生成的 RTL 名称映射回 Syl 源码声明，供 `sylc trace` 与 VS Code 导航使用。VCD 文件支持写入 `syl.trace.source` 的 SHA-256 源码摘要元数据，在 `sylc trace --vcd` 中同时传入 Syl 源码时必须指定 `--top`。修改源码或顶层参数后，应同步重新生成 RTL、源码映射与 VCD 波形，防止引用过时映射。`sylc trace --compare` 可在单次扫描中比对两个 VCD 文件，严格区分 `X` 与 `Z`，默认按稳定时间戳对齐（也支持 `--by-tick` 或 `--clock`），一旦出现数值差异或未配对尾部即以状态码 `1` 退出。详见[硬件调试](/zh/docs/how-to/hardware-debugging)。
+默认模板模式下，`sylc emit --top` 保留泛型单元的 SystemVerilog 参数定义：如仿真 `examples/std/skid.syl` 传入 `--param T_WIDTH=8`，而模板 `skid.sv` 默认位宽仍为 `1`，下游实例化该模板时需显式覆写 `T_WIDTH`。传入 `sylc instance` 生成的 `--instance` 时，RTL 直接写出 `localparam` 具体位宽，并以规范路径（如 `std.skid.SkidBuffer`）记录顶层与波形作用域。`sylc sim` 必须显式绑定无默认值的参数，非默认配置通过 `--param` 覆写。
 
-## 传统工程与显式依赖锁
+`sylc emit --source-map` 建立生成标识符到 Syl 声明的映射；VCD 可携带 `syl.trace.source` SHA-256 摘要，`sylc trace --vcd` 配合源码时需指定 `--top`，修改源码或参数后应同步重生成。`sylc trace --compare` 单遍比对两份 VCD，区分 `X` 与 `Z`，默认按稳定时间戳对齐（可选 `--by-tick` 或 `--clock`），存在差异或未配对尾部时退出 `1`；见 [硬件调试](/zh/docs/how-to/hardware-debugging)。
 
-仅包含 `[project]` 与 `[paths]` 表的传统清单仍可在缺少 `schema_version = 1` 与 `syl.lock` 的情况下离线加载。省略 `workspace_roots` 时默认指向清单所在目录，显式设置 `[]` 则保持为空。声明包依赖、列出被动第三方 `ip.files` 或配置 `project.exports` 时，必须在 `syl.toml` 任意表之前声明 `schema_version = 1`。每个依赖必须给出包名与精确语义版本号，且只有根工程可以配置 `std_roots`、`package_roots` 或受信任的 `opaque_summaries`。
+## 清单 Schema v1 与离线依赖锁模型
 
-常规编译与 `sylc deps check --offline` 会在不启动 Git 的前提下离线校验已锁定的清单、Syl 源码与被动 IP 文件。只有显式执行 `sylc deps fetch` 或 `sylc deps update` 才会拉取 Git 依赖，且由 `sylc deps update` 写入更新后的 `syl.lock`。执行 `sylc import-sv` 与 `sylc csr` 时应在消费方工程目录运行或显式传入 `--manifest`，因为只要消费方锁文件过期，即使依赖方自身锁文件是最新的也会阻止操作。显式 `--std-root` 或清单 `std_roots` 优先于隐式标准库发现（依次检查 `SYL_STD_ROOT`、上级目录中的 `share/syl/std` 或 `examples/std` 以及内嵌快照），传入 `--no-std` 可关闭隐式查找。详见[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)、[配置 syl.toml](/zh/docs/how-to/configure-syl-toml)与[包管理与第三方 IP](/zh/docs/how-to/packages-and-ip)。
+仅含 `[project]` 与 `[paths]` 的传统清单无需 `schema_version = 1` 或 `syl.lock` 即可离线加载；省略 `workspace_roots` 默认取清单目录，显式 `[]` 保持为空。声明依赖、被动 `ip.files` 或 `project.exports` 时必须在 `syl.toml` 首表前写出 `schema_version = 1`。依赖须指定包名与精确语义版本，仅根工程可配置 `std_roots`、`package_roots` 与 `opaque_summaries`。
 
-## 版本化诊断、测试计划与形式验证
+常规编译与 `sylc deps check --offline` 全程离线校验锁文件与源码；仅 `sylc deps fetch` 或 `sylc deps update` 会拉取 Git 依赖并由 `update` 写入 `syl.lock`。`sylc import-sv` 与 `sylc csr` 须在消费方工程运行或传入 `--manifest`，消费方锁过期会直接阻断执行。标准库优先采用 `--std-root` 或 `std_roots`，其次回退 `SYL_STD_ROOT`、上级 `share/syl/std` 或 `examples/std` 及内置快照，`--no-std` 关闭隐式查找；见 [清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)、[配置 syl.toml](/zh/docs/how-to/configure-syl-toml) 与 [包管理与第三方 IP](/zh/docs/how-to/packages-and-ip)。
 
-传入 `--diagnostics-format json` 后，所有通过参数解析的命令都会在 stderr 输出单份 schema v1 JSON 诊断文档，包括检查成功的运行，从而使 stderr 诊断与 stdout 命令结果保持分离。`sylc capabilities --json` 输出命令、参数、产物以及 `diagnostics.explainable_codes` 列表，而 `sylc explain CODE` 为受支持的错误码提供离线原因说明与校验示例（例如 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`），未知错误码则返回 `E_EXPLAIN`。结构化错误码覆盖工程清单（`E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_PROJECT`）、依赖管理（`E_DEPENDENCY`、`E_DEPENDENCY_LOCK`、`E_DEPENDENCY_CONFLICT`、`E_DEPENDENCY_CYCLE`、`E_DEPENDENCY_FETCH`）以及工具链各阶段（`E_CLI`、`E_EMIT`、`E_SIM`、`E_IO`）。详见[诊断参考](/zh/docs/reference/diagnostics)。
+## 结构化诊断、声明式测试计划与形式化验证
 
-默认的 `sylc test` 会执行名称以 `Test` 或 `test_` 开头的测试单元（默认复位 1 个周期，随后运行 16 个周期），并跳过依赖包内的私有测试单元。可选的 `sylc test --plan FILE` 执行声明式 schema v1 JSON 测试计划（如 `examples/verification/skid_test.json`），体积上限为 `4 MiB`、步数上限为 `65,536`、总刻数上限为 `1,000,000`，同时排除外部单元实例以及 `--cycles`、`--reset-cycles` 与 `--filter` 参数。可配合 `--replay`、`--minimize` 与 `--failure-vcd` 定位并缩减失败用例，其中 `plan_only` 判定需要结合原测试计划才能复现。详见[测试计划](/zh/docs/how-to/test-plans)。
+`--diagnostics-format json` 在所有通过参数解析的命令（含零错误运行）中向 `stderr` 输出单份 schema v1 JSON 报告，与 `stdout` 分离。`sylc capabilities --json` 列出命令与 `diagnostics.explainable_codes`；`sylc explain <CODE>` 返回离线成因与示例（如 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`），未知编码返回 `E_EXPLAIN`。错误码覆盖清单（`E_MANIFEST_PARSE`、`E_MANIFEST_INVALID`、`E_PROJECT`）、依赖（`E_DEPENDENCY`、`E_DEPENDENCY_LOCK`、`E_DEPENDENCY_CONFLICT`、`E_DEPENDENCY_CYCLE`、`E_DEPENDENCY_FETCH`）及工具阶段（`E_CLI`、`E_EMIT`、`E_SIM`、`E_IO`）；见 [诊断参考](/zh/docs/reference/diagnostics)。
 
-形式验证命令明确区分无界证明与有界检查。`sylc prove --top NAME` 通过 SymbiYosys 默认调用 Yices 或 `--solver z3` 对 Syl 断言执行 k-induction，以验证无界周期内的安全性。附加 `--bmc` 后，`sylc prove` 仅检查有限前缀内的有界深度。同样，`sylc cover`（`--goal` 或 `--cover-stream`）、`sylc sim` 与 `sylc test` 只检查有界轨迹或可达见证，且 `std.contract` 单元只添加安全断言而不引入形式假设。`sylc replay --top NAME --witness PATH` 可在原生仿真器中复现断言反例。详见[形式验证](/zh/docs/how-to/formal-verification)。
+默认 `sylc test` 选取 `Test` 或 `test_` 前缀单元（跳过依赖私有测试），运行 1 拍复位加 16 拍测试。`sylc test --plan <FILE>` 执行 schema v1 JSON 计划（如 `examples/verification/skid_test.json`），上限为 `4 MiB`、`65,536` 步与 `1,000,000` 刻，排除外部单元及 `--cycles`、`--reset-cycles`、`--filter`；配合 `--replay`、`--minimize`、`--failure-vcd` 定位故障（`plan_only` 需原计划回放），见 [测试计划](/zh/docs/how-to/test-plans)。形式验证中，`sylc prove --top <NAME>` 经 SymbiYosys 默认调用 Yices（或 `--solver z3`）执行无界 k-induction，附加 `--bmc` 转为有界前缀检查；`sylc cover`（`--goal` 或 `--cover-stream`）检验可达见证，`std.contract` 仅注入断言，`sylc replay --top <NAME> --witness <PATH>` 原生复现反例；见 [形式验证](/zh/docs/how-to/formal-verification)。
 
-## 仿真后端、定点数、CSR 与示例
+## 仿真后端矩阵、多语言 SDK、定点数与 CSR 生成
 
-直接执行 `sylc sim` 的单条轨迹使用四态 CPU 参考引擎，未初始化存储起始为未知态。`--strict-unique` 和 `--fail-on-x` 需要四态执行。批量运行使用确定性输入，默认采用二态模式，将未初始化存储和 `X`、`Z` 投影为零。显式指定 `--backend` 时，即使只有一条通道也会选用确定性输入，除非用 `--stimulus`、`--vcd`、`--extern-model` 或 `--reference-model` 请求直接轨迹。直接轨迹允许指定 `--backend auto` 或 `--backend cpu-ref`。`--backend auto` 会在 `cpu-ref`、`cpu-simd`（`--cpu-mode batch` 或 `family`）、`cpu-jit`（面向 `1,000` 周期及以上的兼容单轨迹采用 Cranelift 本地编译）以及可选 `gpu-cuda`（`--gpu-mode batch` 或 `family`，通过 `nvcc` 编译并受 `--gpu-cache-dir`、`SYL_CUDA_CACHE_DIR`、`--no-gpu-cache` 与 `SYL_CUDA_ARCH` 控制）之间路由。加速二态后端不支持 `--strict-unique`、`--fail-on-x`、外部单元、动态打包索引、宽位除法以及直接轨迹参数（`--stimulus`、`--vcd`、`--extern-model`、`--reference-model`）。传入 `--replay-vcd` 可为失败的批量通道导出参考波形。在 64 位 Linux 上，`syl_sim` 还新增可选的 AOT C 后端（`--features aot`）与通过 `JitStepper::run_batch_v1`（`AotBatchBindingV1`、`AotBatchTotalsV1`、`AotBatchExitV1`、`AotBatchProgressV1`）提供的多周期融合批执行，并由 `cpu-lab/native-sim`（`syl-linux-board`）中的 64 位 RISC-V `SystemCore` Linux 差分验证平台直接驱动。详见[原生仿真](/zh/docs/how-to/native-simulation)、[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)与[仿真与 GPU 后端](/zh/docs/explanation/simulation-and-gpu)。
+| 仿真后端 | 状态模型 | 启用与兼容规则 |
+| --- | --- | --- |
+| `cpu-ref` | 四态（`0`、`1`、`X`、`Z`） | 直接单轨迹（`--stimulus`、`--vcd`、`--extern-model`、`--reference-model`）默认引擎，未初始化初值为 `X`；`--strict-unique` 与 `--fail-on-x` 必需。 |
+| `cpu-simd` | 二态（`0`、`1`） | 确定性输入批量/参数族运行（`--cpu-mode batch` 或 `family`），`X`/`Z` 投影为 `0`。 |
+| `cpu-jit` | 二态（`0`、`1`） | 兼容单轨迹达 `1,000` 周期及以上时由 `--backend auto` 或 `cpu-jit` 启用 Cranelift 编译。 |
+| `gpu-cuda` | 二态（`0`、`1`） | 可选 `nvcc` CUDA 后端（`--gpu-mode batch` 或 `family`），受 `--gpu-cache-dir`、`SYL_CUDA_CACHE_DIR`、`--no-gpu-cache`、`SYL_CUDA_ARCH` 控制。 |
+| Linux AOT C（`--features aot`） | 二态融合批执行 | 64 位 Linux 可选后端，经 `JitStepper::run_batch_v1`（`AotBatchBindingV1`、`AotBatchTotalsV1`、`AotBatchExitV1`、`AotBatchProgressV1`）驱动 `cpu-lab/native-sim`（`syl-linux-board`）中的 64 位 RISC-V `SystemCore` 差分验证。 |
 
-位于 `bindings/` 的多语言 `syltest` 验证 SDK（Python、Rust 与 Scala 3）通过共享 JSON Lines 验证协议驱动 `sylc sim --interactive` 与形式化求解任务，并由 `scripts/test_bindings.py` 与 `tests/bindings/interop_test.py` 覆盖跨 SDK 会话回放。详见[使用 Python、Rust 与 Scala 验证设计](/zh/docs/how-to/multilang-verification)。
+显式指定 `--backend` 默认采用确定性输入，直接轨迹仅允许 `auto` 或 `cpu-ref`；二态加速后端排除 `--strict-unique`、`--fail-on-x`、外部单元、动态打包索引、宽位除法与直接轨迹参数，`--replay-vcd` 可为失败批量通道导出参考波形。见 [原生仿真](/zh/docs/how-to/native-simulation)、[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation) 与 [仿真与 GPU 后端](/zh/docs/explanation/simulation-and-gpu)。
 
-有符号整数类型 `SInt<W>` 现已实现，取代了此前文档中的限制。`std.fixed` 提供打包定点类型 `SFixed<W, F>`（要求 `F` 小于 `W`）与 `UFixed<W, F>`（要求 `F` 不超过 `W`）、全精度算术单元 `SFixedAdd`、`UFixedAdd`、`SFixedMul`、`UFixedMul`，以及支持静态舍入与饱和控制的 `SFixedRescale` 和 `UFixedRescale`。硬件浮点类型仍未实现。详见[数值字类型](/zh/docs/reference/numeric-word-types)与[定点算术](/zh/docs/how-to/fixed-point)。
+- **多语言 `syltest` SDK**：`bindings/` 下的 Python、Rust 与 Scala 3 SDK 通过 JSON Lines 协议驱动 `sylc sim --interactive` 与求解任务，由 `scripts/test_bindings.py` 与 `tests/bindings/interop_test.py` 校验跨语言回放；见 [使用 Python、Rust 与 Scala 验证设计](/zh/docs/how-to/multilang-verification)。
+- **有符号数与 `std.fixed`**：`SInt<W>` 已实现；`std.fixed` 提供 `SFixed<W, F>`（`F < W`）、`UFixed<W, F>`（`F <= W`）、全精度 `SFixedAdd`/`UFixedAdd`/`SFixedMul`/`UFixedMul` 及静态舍入饱和 `SFixedRescale`/`UFixedRescale`（硬件浮点尚未实现）；见 [数值字类型](/zh/docs/reference/numeric-word-types) 与 [定点算术](/zh/docs/how-to/fixed-point)。
+- **CSR 与示例**：`syl_csr` 与 `sylc csr` 校验 TOML 寄存器表（`--check`）并输出 `SimpleBus` 外设、C 头文件、Rust 常量与文档（`--out-dir`）。示例覆盖 `examples/std`、`examples/csr`、`examples/dsp`、`examples/dma`、`examples/models`（超时 `5000 ms` 的 JSON Lines v1 模型）、`examples/boards/icebreaker`、`examples/rv32`（遇陷阱停机、无特权与中断的五级 RV32IM SoC）及 `examples/agent/diagnose.py`；见 [寄存器映射](/zh/docs/how-to/register-maps)、[示例工程](/zh/docs/how-to/examples) 与 [标准库参考](/zh/docs/reference/standard-library)。
 
-`syl_csr` 与 `sylc csr` 可校验版本化 TOML 寄存器映射（`--check`），并生成 `SimpleBus` 风格的 Syl 外设单元、C 头文件、Rust 常量与 Markdown 参考文档（`--out-dir`）。仓库示例涵盖 `examples/std`、`examples/csr`、`examples/dsp`、`examples/dma`、`examples/models`（默认超时 `5000 ms` 的受信任宿主 JSON Lines v1 可执行模型）、`examples/boards/icebreaker`、`examples/rv32`（遇陷阱停机且省略特权模式与中断的五级流水线 RV32IM SoC）以及 `examples/agent/diagnose.py`。详见[寄存器映射](/zh/docs/how-to/register-maps)、[示例工程](/zh/docs/how-to/examples)与[标准库参考](/zh/docs/reference/standard-library)。
+## 编辑器能力、展开规模上限与迁移核验步骤
 
-## 编辑器状态、硬件限制与升级前检查
+执行 `cargo build --locked -p syl_lsp` 或 `cargo install --path crates/syl_lsp` 可配合 `editors/vscode` 提供 `stdio` 诊断、信号与 RTL 跳转、重命名与签名帮助（LSP 代码动作尚未实现）；见 [LSP 参考](/zh/docs/reference/lsp) 与 [LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。
 
-可通过 `cargo build --locked -p syl_lsp` 构建或 `cargo install --path crates/syl_lsp` 安装 `syl_lsp`，配合 `editors/vscode` 提供 stdio 语言服务以及信号与 RTL 跳转。编辑器重命名与签名帮助现已可用，LSP 代码动作仍未实现。详见[LSP 参考](/zh/docs/reference/lsp)与[LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。
+`syl_sim` 特化上限为 `512` 层深度与 `1,000,000` 工作单元，`HardwareIndex` 路径查询默认 `max_depth` `32`（`1` 至 `256`）、`max_paths` `64`（`1` 至 `1024`）并标记 `truncated`。Yosys 综合中 `OneHotMux` 需依次运行 `proc`、`flatten`、`tribuf -logic`，`ByteMaskedRam` 需先展平再推断存储；`AsyncFifo` 仿真仅校验顺序与延迟，`I2cController` 不含多主控仲裁与清总线，`sylc import-sv` 需 Verilator 并按编译顺序传入独立 `.v`/`.sv` 文件；见 [标准库存储模块](/zh/docs/reference/standard-library-storage)、[标准库协议模块](/zh/docs/reference/standard-library-protocols) 与 [Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。
 
-升级设计前应核对硬件特化与 EDA 工具边界。`syl_sim` 将特化上限约束在 `512` 层实例深度与 `1,000,000` 工作单元，`HardwareIndex` 路径查询默认 `max_depth` 为 `32`（范围 `1` 至 `256`）、`max_paths` 为 `64`（范围 `1` 至 `1024`），并通过 `truncated` 标记是否截断。在 Yosys 中，`OneHotMux` 需要依次运行 `proc`、`flatten` 与 `tribuf -logic`，`ByteMaskedRam` 在存储器推断前需要先展平。`AsyncFifo` 数字仿真仅检查顺序与延迟，`I2cController` 省略多主控仲裁与总线清除流程，`sylc import-sv` 需要 Verilator 并按编译顺序传入独立 `.v` 或 `.sv` 文件。详见[标准库存储模块](/zh/docs/reference/standard-library-storage)、[标准库协议模块](/zh/docs/reference/standard-library-protocols)与[Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。
-
-迁移工程前，建议先执行 `cargo build --locked -p sylc` 构建编译器，运行 `sylc capabilities --json` 确认命令清单，对包含锁文件的工程运行 `sylc deps check --offline`，再执行 `sylc check` 与 `sylc test`，重新生成带 `--source-map` 的 SystemVerilog 并核查顶层参数覆写，同时运行 `python3 scripts/hardware_gate.py --preflight` 或 `scripts/quality_gate.sh` 核验本地 EDA 工具环境。可运行演练请参考[第一个硬件单元](/zh/docs/tutorials/first-cell)与[时序计数器仿真](/zh/docs/tutorials/sequential-counter-sim)，复现与反馈问题请查阅[支持渠道](/zh/docs/reference/support)。
+迁移前请依次执行 `cargo build --locked -p sylc`、核对 `sylc capabilities --json`、运行 `sylc deps check --offline`、`sylc check` 与 `sylc test`、带 `--source-map` 重生成 RTL 核查顶层参数覆写，并运行 `python3 scripts/hardware_gate.py --preflight` 或 `scripts/quality_gate.sh` 校验本地 EDA 环境。实操指南见 [第一个硬件单元](/zh/docs/tutorials/first-cell) 与 [时序计数器仿真](/zh/docs/tutorials/sequential-counter-sim)，反馈问题请查阅 [支持渠道](/zh/docs/reference/support)。

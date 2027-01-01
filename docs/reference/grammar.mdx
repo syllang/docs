@@ -1,19 +1,21 @@
 ---
 title: Grammar
-description: Accepted item declarations, type forms, statement syntax, and operator precedence in Syl.
+description: Top-level declarations, generic parameters, type expressions, hardware driver statements, control-flow forms, and operator precedence in Syl.
 ---
 
 # Grammar
 
-A Syl source file consists of declarations. Use `fn` for compile-time functions, `map` for expression-based mappings and `cell` for hardware units with ports. Their signatures look similar, but their parameters, result forms and bodies follow different rules.
+A Syl compilation unit is a flat sequence of top-level declarations without file-level `package` or `module` wrappers. The language grammar separates three callable abstractions by evaluation phase and port discipline: `fn` defines compile-time procedural functions over static values, `map` defines pure expression-level hardware or value transformations, and `cell` (or `extern cell`) defines structural hardware modules with directional ports, sequential state, and physical hierarchy. Similarly, statement syntax distinguishes local value bindings and mutable variable updates (`=`) from continuous hardware drives and clocked register updates (`:=`).
 
-This reference covers preview revision `58b6424`. A complete program must parse, pass type checks and have a supported hardware implementation. For example, the parser recognizes `place` as an expression, yet the hardware compiler restricts where you can use its result.
+This specification defines the concrete phrase grammar, contextual type-argument restrictions, and operator precedence hierarchy of Syl at compiler revision `58b6424` (`syllang/syl`), implemented under `crates/syl_syntax/src/parser/` and `crates/syl_syntax/src/angles.rs`.
 
-## Five examples
+## Worked Examples Across Grammatical Forms
 
-Save each block on its own as `example.syl` in an empty directory. Run `sylc check example.syl` for terminal diagnostics or `sylc --diagnostics-format json check example.syl` for structured errors. Only the first version of `Hold` should fail. On the other four files, `sylc fmt --check example.syl` verifies formatting and `sylc emit example.syl` writes SystemVerilog to standard output.
+Save each of the five `.syl` blocks separately as `example.syl` in an empty directory. Run `sylc check example.syl` for human-readable diagnostics or `sylc --diagnostics-format json check example.syl` for JSON output. The third block contains a deliberate driver-syntax error (`E_SYNTAX_PARSE`); the other four pass static checking, verify cleanly under `sylc fmt --check example.syl`, and lower to SystemVerilog via `sylc emit example.syl`.
 
-`Pick` selects one half of a byte. The enum `Half` chooses the branch, the bundle `Nibbles` names the two fields, and the map `choose` returns the selected value.
+### Enums, Bundles, Pure Maps, and Inclusive Bit Slices
+
+`Pick` decomposes an 8-bit input into upper and lower nibbles using an inclusive slice, packs them into a `bundle`, and selects a half via an `enum`-driven `map`:
 
 ```syl
 enum Half {
@@ -38,11 +40,11 @@ cell Pick(which: in Half, x: in UInt<8>) -> y: UInt<4> {
 }
 ```
 
-Both ends of each slice are inclusive. The named fields `hi` and `lo` receive four bits each. The call `choose(which, parts)` passes its arguments by position. With input `0xB6`, the `Upper` choice returns `0xB` and the `Lower` choice returns `0x6`.
+Bit slices `[hi:lo]` are inclusive at both endpoints, so `x[7:4]` and `x[3:0]` each have type `UInt<4>`. Aggregate construction uses `Nibbles { hi: ..., lo: ... }`, and `choose(which, parts)` passes positional arguments to the expression body of `map choose`. Given `x = 0xB6`, selecting `Half.Upper` yields `0xB` and `Half.Lower` yields `0x6`. Notice the grammatical asymmetry between value expressions and match patterns: constructing an enum value writes the qualified path `Half.Upper`, whereas `match` arms use leading-dot shorthand patterns `.Upper` and `.Lower` (omitting the leading dot triggers `E_MIDDLE_INVALID_MATCH`, while writing `Half.Upper` as a pattern fails parsing).
 
-Use `Half.Upper` when constructing a value of type `Half`. In a `match` arm, `.Upper` selects the variant of the enum being matched. Replacing `.Upper` with bare `Upper` triggers `E_MIDDLE_INVALID_MATCH`. Writing `Half.Upper` in the pattern position fails during parsing.
+### Compile-Time Functions, Elaboration Loops, and Generic Placement
 
-`Bank` calculates its lane count before it instantiates any hardware. Compare the assignment to a mutable variable inside `twice` with the assignment to `result[i]` in the cell.
+`Bank` computes an array dimension through a compile-time `fn` before unrolling a `for` loop of parameterized `Invert` cell instances:
 
 ```syl
 fn twice(x: nat) -> nat {
@@ -65,11 +67,11 @@ cell Bank(words: in [LANES] UInt<8>) -> result: [LANES] UInt<8> {
 }
 ```
 
-`twice(2)` starts with a local value of `2`, adds another `2` and returns `4`. This fixes the length of both arrays. The range `0..LANES` excludes the upper bound, so `i` takes the values `0`, `1`, `2` and `3`. Each iteration connects `words[i]` to the input named `x` and drives the corresponding element of `result`. Look for four `Invert` instances in the emitted `Bank` module.
+Inside `fn twice`, `var value: nat = x` initializes a mutable compile-time variable and `value = value + x` reassigns it with `=`, evaluating `twice(2)` to `4` for `const LANES`. Inside `cell Bank`, the elaboration loop `for i in 0..LANES` iterates over the half-open interval `0`, `1`, `2`, `3`. On each iteration, `place Invert<8>(x: words[i])` supplies the generic parameter `<8>` in angle brackets (matching the default `W: nat = 8`) and binds the named port `x:` in parentheses. The local immutable binding `let inverted = ...` uses `=`, whereas driving element `i` of the output port array uses `result[i] := inverted`, lowering to four distinct `Invert` module instances in SystemVerilog.
 
-In `Invert<8>(x: words[i])`, the argument in angle brackets sets the generic width. The argument in parentheses connects a port. Omitting the explicit width here would use the declared default of `8`.
+### Binding Assignment (`=`) Versus Hardware Drive (`:=`)
 
-In the first version of `Hold`, the register declaration and the update are valid. Check the last statement in the body.
+Sequential cells combine `reg` storage, `next` edge updates, and continuous output drivers. Compare the final statement of this invalid version of `Hold` against the register update above it:
 
 ```syl
 cell Hold<D: Domain>(
@@ -81,9 +83,9 @@ cell Hold<D: Domain>(
 }
 ```
 
-The checker reports one `E_SYNTAX_PARSE` at line 6, column 7, on the `=` in `y = saved`. The output `y` needs a hardware driver. The parser permits `=` for local initializers such as `let inverted = ...` inside `Bank` and for assignments to mutable locals.
+`sylc check example.syl` rejects `y = saved` at line 6, column 7 with `E_SYNTAX_PARSE` on `=`. Inside a `cell` body, bare `target = expr` is permitted only for mutable compile-time locals declared with `var`; ports, `signal` wires, and `next` register targets are hardware sinks and require the drive operator `:=`.
 
-Changing `=` to `:=` on the output line is the only edit needed.
+Replacing `=` with `:=` produces the valid sequential unit:
 
 ```syl
 cell Hold<D: Domain>(
@@ -95,9 +97,11 @@ cell Hold<D: Domain>(
 }
 ```
 
-`next saved := ...` specifies the value to store at the next rising clock edge. Reset takes priority and clears `saved`. Otherwise, the register loads `x` if `en` is high and retains its current value if `en` is low. The last line continuously drives `y` from the stored bit. It does not add another clock cycle.
+On each active edge of `clk`, `reset(rst, 0)` clears `saved` when `rst` is asserted; otherwise `next saved := ...` loads `x` when `en` is `1` and holds `saved` when `en` is `0`. The continuous drive `y := saved` wires the register output directly to `y` with zero additional cycle latency.
 
-`Receiver` connects a local interface to a separately implemented hardware unit. Keep the `interface`, `extern cell` and `cell` declarations together in this example.
+### Directional Interface Views and External Cells
+
+`Receiver` pairs a parameterized `interface` view with a bodyless `extern cell` signature:
 
 ```syl
 interface WirePair<T> {
@@ -118,64 +122,79 @@ cell Receiver(src: in WirePair<UInt<8>>.sink) -> y: Bit {
 }
 ```
 
-The `sink` view gives `Receiver` permission to read `src.data` and drive `src.ready`. The generated module exposes `src_data` as an input and `src_ready` as an output. `Parity` ends at its signature. The emitted RTL contains an instance connected to `src_data` and `odd`. Supply the external module implementation to the downstream simulator or synthesis tool.
+Applying the view projection `WirePair<UInt<8>>.sink` on port `src` grants read capability on `src.data` and drive capability on `src.ready`, which lower to SystemVerilog ports `input logic [7:0] src_data` and `output logic src_ready`. Because `extern cell Parity` terminates immediately after its port and result signature without a `{ ... }` body, `sylc emit` emits an instantiation of `Parity` inside `Receiver` without emitting a module definition for `Parity`, delegating the blackbox implementation to downstream simulation or synthesis filesets.
 
-## Declarations and types
+## Top-Level Item Productions
 
-A file can contain zero or more top-level items. Neither `package` nor `module` starts a Syl declaration. A `use` item names a dotted path. The words `struct` and `bundle` can appear as path segments. A `const` item binds a name to an expression with `=`. The compiler can infer the type when you omit the `: Type` annotation. Both `use` and `const` accept a trailing `;`.
+A `.syl` source file accepts zero or more top-level items, optionally preceded by `@attr(...)` annotations (`crates/syl_syntax/src/parser/item.rs`). In the grammar summary below, `?` marks an optional clause:
 
-An enum can use an explicit representation, as in `enum Code: UInt<2> { Zero = 0, One = 1 }`. After the colon, supply a type. A bare `2` in that position yields `E_MIDDLE_UNKNOWN_TYPE`. A variant can supply a discriminant with `= expression`.
-
-`struct`, `bundle` and `interface` declarations take a name, optional generic parameters and a braced list of `name: Type` fields. Use `bundle` for the hardware aggregate in `Pick`. Changing only that declaration to `struct` prevents hardware generation. An `interface` can also declare views whose entries put a direction before a field name.
-
-A function declared with `fn` takes a parenthesized parameter list and a block. A value return needs a matching `-> Type`. The parser expects `(` after the name, so `fn identity<T>` fails with `expected LParen`. A `map` permits generics and uses `= expression` as its body. A receiver such as `this item: Item` must be the first parameter and cannot have a direction. A map on a bundle or interface view can use receiver syntax. For `map invert(this x: Bit) -> Bit = not x`, call `invert(x)`. The form `x.invert()` fails during hardware generation in this revision.
-
-A `cell` has one parenthesized port list. Each port has the form `name: direction Type` with `in`, `out` or `inout`. A cell accepts an empty port list but no `this` receiver. The optional result binds a name using `-> name: Type`. A second port list, a missing direction or an unnamed `-> Bit` result fails to parse.
-
-Inside a generic declaration, `T` is a type parameter, `N: nat = 8` supplies a default value, and `D: Domain` names a domain parameter. Given parameters `<N: nat = 8, D: Domain>`, an application `<_, D>` selects the default for `N` while passing the required domain. Port lists and generic parameter declarations accept trailing commas. The type application `UInt<8,>` fails to parse.
-
-Types include paths, `UInt<W>`, arrays such as `[N] T`, and interface views such as `Bus<T>.sink`. The type parser accepts a restricted set of functions inside type arguments. For example, `UInt<clog2(N)>` parses. In `UInt<N + 1>`, the parser expects the closing `>` after `N` and reports `expected Gt` on `+`.
-
-Attributes precede their targets and take positional arguments. The parser reads `@layout(packed)` as an attribute with one argument. Each attribute has its own restrictions on targets and argument types.
-
-## Statements and expressions
-
-A braced block can contain statements and a final expression. `let`, `var` and `const` use `=` for initialization. A mutable local can be reassigned with `=`. In a function, `while` takes a condition and a braced body. Use `return value` to return a result. For a return without a value, write `return;`.
-
-Hardware drives and updates are statements. A signal declaration needs an explicit type and may include a driver, as in `signal mask: UInt<8> := 15`. Omitting the type yields `E_MIDDLE_SIGNAL_REQUIRES_TYPE`. A register needs a matching `Clock` port. Its optional `reset(reset_input, value)` clause can include one mode, `sync` or `async`, and one polarity, `active_high` or `active_low`. A memory declaration can include an initializer, as in `mem rom: [2] UInt<8> = [0, 1]`.
-
-A hardware `if` chooses structure during elaboration. Its condition must be a `bool`. A `Bit` condition yields `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`. Both branches require braces. When chaining decisions, put the next `if` inside the `else` block. Writing `else if` directly gives `expected LBrace`.
-
-To choose a hardware value, use `select`, `select priority` or `select unique`. The default mode is `priority`. Include a `default => value` arm to avoid `E_MIDDLE_SELECT_REQUIRES_DEFAULT`. A `match` can use enum patterns, integers including negative literals, booleans and the wildcard `_`, subject to type and coverage checks. Both arm parsers accept `=>` and `->`. These examples use `=>` for arms and `->` for results.
-
-A call takes positional arguments or named arguments written `name: value`. Bind a placed cell result with `let v = place C(...)`, then drive `y := v`. Direct `y := place C(...)` can fail with `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`. `inplace` requests inline placement. A synchronizer with `@cdc_sync` requires `place` to preserve its boundary.
-
-Expressions can select a field with `.field`, an element with `[i]`, an inclusive slice with `[hi:lo]`, or a part of a given width starting at a base index with `[base +: width]`.
-
-Binary operators associate to the left within each precedence level. From weakest to strongest, the groups are `||` and `or`, then `&&` and `and`, then `==`, `eq` and `!=`, then `<`, `<=`, `>` and `>=`, then `+`, `-` and `xor`, then `<<`, `>>`, `>>>`, `*`, `/` and `%`. Prefix `-`, `!` and `not` bind more tightly. Calls and projections bind most tightly.
-
-For example, `x + 1 << 2` groups as `x + (1 << 2)`. Shift and multiplication share a level, so `x << 1 * 2` groups as `(x << 1) * 2`. Use parentheses when the order matters to your design.
-
-## Declaration patterns
-
-These are grammar fragments. A trailing `?` marks an optional part in this table only. Names such as `params` and `ports` stand for the lists described above.
-
-| Item | Pattern | Constraint |
+| Construct | Concrete Syntax Pattern | Grammatical and Semantic Rules |
 | --- | --- | --- |
-| Import | `use path` | Separate path segments with dots. |
-| Constant | `const name annotation? = expr` | An annotation starts with `:`. |
-| Enum | `enum Name annotation? { variants }` | Each variant can set its value. |
-| Aggregate | `bundle Name generics? { fields }` | `struct` has the same field syntax. |
-| Interface | `interface Name generics? { members }` | Members include fields and views. |
-| Function | `fn name(params) result? { body }` | A value result uses `-> Type`. |
-| Map | `map name generics? (params) result? = expr` | An optional receiver comes first. |
-| Cell | `cell Name generics? (ports) result? { body }` | A result uses `-> name: Type`. |
-| External cell | `extern cell Name generics? (ports) result?` | The signature ends the declaration. |
+| Import | `use path ;?` | Dot-separated module path ending in a single item identifier (`bundle` and `struct` allowed as intermediate segments). |
+| Constant | `const NAME (: Type)? = expr ;?` | Evaluates `expr` at compile time; type is inferred when `: Type` is omitted. |
+| Enum | `enum Name (: Type)? { Variant (= expr)?, ... }` | Optional underlying hardware type after `:` (e.g., `: UInt<2>`; writing bare `: 2` triggers `E_MIDDLE_UNKNOWN_TYPE`). |
+| Bundle / Struct | `bundle Name <generics>? { field: Type, ... }` | Hardware bit-packable aggregate (`bundle`) or compile-time-only record (`struct`). |
+| Interface | `interface Name <generics>? { fields_and_views }` | Declares undirected member fields alongside `view name { dir field ... }` blocks (`in`, `out`, `inout`). |
+| Function | `fn name(params) (-> Type)? { stmts }` | Compile-time procedural function; does not accept `<generics>` (`fn id<T>` fails with `expected LParen`). |
+| Map | `map name <generics>? (params) (-> Type)? = expr` | Expression-bodied transformation; optional receiver `this x: T` must be first parameter without port direction. |
+| Cell | `cell Name <generics>? (ports) (-> name: Type)? { stmts }` | Hardware unit; every port requires `name: dir Type` (`in`, `out`, `inout`), and any result requires a bound name. |
+| External Cell | `extern cell Name <generics>? (ports) (-> name: Type)?` | Signature-only hardware blackbox declaration with no `{ ... }` body. |
 
-## Related references
+Two callable rules deserve attention:
+1. **Map receiver call syntax**: Although `map invert(this x: Bit) -> Bit = not x` declares a `this` receiver parameter, hardware elaboration requires function-style invocation `invert(x)` rather than method-call dot syntax `x.invert()`.
+2. **Named cell results**: Unlike `fn` and `map` (which write `-> UInt<4>`), a `cell` or `extern cell` result port is driven by name inside the cell body and therefore must bind an identifier: `-> y: UInt<4>`. Omitting the result identifier (`-> UInt<4>`) or omitting a port's `in` / `out` / `inout` direction fails parsing.
 
-See [Lexical Syntax](/docs/reference/lexical-syntax) for token boundaries and [Attributes](/docs/reference/attributes) for metadata. [Structural Constructs](/docs/reference/structural-constructs), [Sequential Logic](/docs/reference/sequential-logic), [Interfaces and Views](/docs/reference/interfaces-and-views) and [Compile-Time Constructs](/docs/reference/compile-time-constructs) cover the corresponding semantic rules.
+## Generic Parameters and Type Expressions
 
-For a parser diagnostic, try `sylc explain E_SYNTAX_PARSE`. The [Diagnostics](/docs/reference/diagnostics) page describes the output. `sylc capabilities --json` lists the codes with explanations under `diagnostics.explainable_codes`.
+Generic parameter lists `<...>` appear on `bundle`, `struct`, `interface`, `map`, `cell`, and `extern cell` declarations (`crates/syl_syntax/src/parser/type_expr.rs`):
+- **Type parameters**: Bare identifiers such as `T`.
+- **Compile-time value parameters**: Typed parameters with optional defaults, such as `W: nat = 8`.
+- **Clock-domain parameters**: Domain variables written `D: Domain`.
 
-The parser implementation is in `crates/syl_syntax/src/parser/`. See `item.rs` for declarations, `type_expr.rs` for parameters and types, `stmt.rs` for assignments, and `expr.rs` for precedence. Generic delimiter classification is in `crates/syl_syntax/src/angles.rs`.
+At instantiation sites, `<_>` or `<_, D>` explicitly selects the declared default value for the corresponding parameter position while supplying remaining required arguments. Trailing commas are accepted in generic parameter declarations `<W: nat, D: Domain,>` and cell port lists, whereas trailing commas inside type applications (`UInt<8,>`) are rejected by the parser.
+
+Type expressions comprise:
+- **Primitive and parameterized bit vectors**: `Bit`, `UInt<W>`, `SInt<W>`, `Bits<W>`, `Clock`, `Clock<D>`, `Reset`, `Reset<D>`, `nat`, `int`, `bool`.
+- **Fixed-length prefix arrays**: `[N] ElementType` (for example, `[LANES] UInt<8>` or `[4] [8] Bit`).
+- **User-defined paths and interface views**: `Half`, `Nibbles`, `Stream<UInt<8>>.sink`.
+
+To keep `<` and `>` unambiguous without lookahead backtracking (`crates/syl_syntax/src/angles.rs`), type-argument positions `<...>` accept literals, paths, `_`, and prefix function calls such as `UInt<clog2(DEPTH)>` or `UInt<max(1, W)>`, rather than arbitrary infix arithmetic expressions. Writing `UInt<N + 1>` fails parsing at `+` with `expected Gt`; bind computed widths in a `const` (such as `const W1: nat = N + 1`) or call a helper `fn` inside `<...>`.
+
+## Statements, Selection Forms, and Placement
+
+Braced blocks `{ ... }` contain sequential statements and an optional trailing value expression (`crates/syl_syntax/src/parser/stmt.rs`):
+
+- **Compile-time and local bindings**: `let name (: Type)? = expr`, `var name (: Type)? = expr`, `const NAME (: Type)? = expr`, and mutable reassignment `name = expr`. Inside `fn` bodies, `while cond { ... }`, `return expr`, and void `return;` provide procedural control flow.
+- **Hardware storage declarations**:
+  - `signal name: Type (:= expr)?` declares an internal combinational wire. The `: Type` annotation is mandatory (`E_MIDDLE_SIGNAL_REQUIRES_TYPE` if omitted).
+  - `reg name: Type (reset(rst_expr, init_expr (, mode)? (, polarity)?))?` declares sequential state associated with the enclosing cell's `Clock`, optionally specifying `sync` or `async` mode and `active_high` or `active_low` polarity.
+  - `mem name: [DEPTH] WordType (= [init, ...])?` declares an addressable memory array.
+- **Hardware drive statements**: `lhs := expr` drives an `out` port, `inout` port, `signal`, or interface output field continuously; `next reg_lhs := expr` specifies the synchronous next-state value for a `reg`.
+- **Elaboration `if` and `for`**: Inside a `cell`, `if cond { ... } else { ... }` evaluates a static `bool` condition during elaboration to include or omit hardware structure (`Bit` conditions fail with `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`). Both branches require explicit `{ ... }` braces; chained conditions must nest inside braces as `else { if next_cond { ... } }` because bare `else if` fails with `expected LBrace`. `for i in lo..hi { ... }` unrolls hardware across `[lo, hi)`.
+- **Hardware multiplexers (`select` and `match`)**:
+  - `select`, `select priority`, and `select unique` evaluate `Bit` guards (`guard => expr, ...`) and require a `default => expr` fallback arm (`E_MIDDLE_SELECT_REQUIRES_DEFAULT`). Omitting the qualifier defaults to `priority`.
+  - `match scrutinee { pattern => expr, ... }` branches on enum shorthand variants (`.Upper`), integer literals (including negative integers), `true` / `false`, or wildcard `_`, enforcing exhaustiveness. Both `=>` and `->` parse as arm separators; idiomatic Syl uses `=>` for arms and `->` for callable return signatures.
+- **Cell placement (`place` and `inplace`)**: Arguments in `place Cell<...>(...)` or `inplace Cell<...>(...)` may be positional or named (`port: expr`). Bind placed results to a local name first (`let out_val = place Sub(...)` followed by `y := out_val`) rather than embedding `place` directly on the right-hand side of `:=` (`E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`). `@cdc_sync` synchronizers must always be instantiated with `place` so hierarchy boundaries remain intact.
+
+## Operator Precedence and Associativity
+
+Expression grammar (`crates/syl_syntax/src/parser/expr.rs`) orders operators into eight precedence tiers from highest (tightest binding) to lowest. All binary operators are left-associative within their tier.
+
+| Tier | Category | Operators / Forms | Associativity |
+| --- | --- | --- | --- |
+| `1` | Postfix Calls & Projections | `f(...)`, `x.field`, `x[i]`, `x[hi:lo]`, `x[base +: width]` | Left |
+| `2` | Prefix Unary | `-x`, `!x`, `not x` | Right (prefix) |
+| `3` | Multiplicative & Shifts | `*`, `/`, `%`, `<<`, `>>`, `>>>` | Left |
+| `4` | Additive & Bitwise XOR | `+`, `-`, `xor` | Left |
+| `5` | Relational Ordering | `<`, `<=`, `>`, `>=` | Left |
+| `6` | Equality | `==`, `eq`, `!=` | Left |
+| `7` | Conjunction (Logical & Bitwise AND) | `&&`, `and` | Left |
+| `8` | Disjunction (Logical & Bitwise OR) | `\|\|`, `or` | Left |
+
+Two precedence relationships differ from C and SystemVerilog conventions and warrant explicit parentheses whenever mixed:
+- **Shifts share Tier `3` with multiplication**: `x + 1 << 2` parses as `x + (1 << 2)` because Tier `3` binds tighter than Tier `4` (`+`), while `x << 1 * 2` parses left-to-right as `(x << 1) * 2`.
+- **Bitwise `xor` shares Tier `4` with `+` and `-`**, whereas `and` (Tier `7`) and `or` (Tier `8`) bind looser than comparisons (`==`, `<`). Always parenthesize mixed bitwise masks and comparisons, as in `(x and 0x0F) eq 0x0A`.
+
+## Further Reference
+
+See [Lexical Syntax](/docs/reference/lexical-syntax) for token rules and [Attributes](/docs/reference/attributes) for `@` declaration annotations. Semantic and elaboration invariants for each grammatical construct are detailed in [Structural Constructs](/docs/reference/structural-constructs), [Sequential Logic](/docs/reference/sequential-logic), [Interfaces and Views](/docs/reference/interfaces-and-views), and [Compile-Time Constructs](/docs/reference/compile-time-constructs). Run `sylc explain E_SYNTAX_PARSE` or see [Diagnostics](/docs/reference/diagnostics) for syntax error structure.

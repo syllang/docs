@@ -1,17 +1,19 @@
 ---
 title: Support
-description: Reproduce a compiler diagnostic, test a repair and prepare a useful issue or pull request for Syl.
+description: Isolate and reproduce Syl compiler diagnostics, validate behavioral fixes, capture structured JSON error spans, and prepare actionable bug reports or pull requests.
 ---
 
 # Support
 
-This guide covers the Syl public preview at revision `58b6424`. If a command fails, keep the original input, command line and output together. Try to reproduce the same symptom with a smaller design. A single cell often suffices for a type error. An import or dependency problem may require a small project that preserves the directory layout.
+This reference specifies the engineering workflow for isolating compiler diagnostics, verifying behavioral repairs, capturing machine-readable diagnostic payloads, and submitting reproducible issues or code contributions against [`syllang/syl`](https://github.com/syllang/syl) at revision `58b6424`.
 
-The two examples below are independent versions of the same cell. Save each one as `example.syl` in its own empty directory outside any project. Run the commands from the directory containing the version you want to check. See the [FAQ](/docs/reference/faq) and [Using sylc](/docs/how-to/sylc) to put the matching compiler on `PATH`.
+Whenever a compiler, simulator, or language-server invocation produces an unexpected result, archive the exact `.syl` input, command-line arguments, working directory, and `stderr`/`stdout` streams before modifying the design. Next, reduce the failure to the smallest self-contained reproduction that preserves the original diagnostic code or waveform divergence. Type-system, driver-overlap, and sequential-domain errors typically reduce to a single standalone `cell`, whereas module-visibility and package-lock failures reduce to a minimal directory tree preserving the relevant `syl.toml` layout.
 
-## Reproduce a width mismatch
+The two circuit listings below represent the failing and repaired revisions of the same standalone hardware unit. Place each listing in its own empty scratch directory outside any existing Syl workspace as `example.syl` and invoke `sylc` from that directory. Refer to the [FAQ](/docs/reference/faq) and [Using sylc](/docs/how-to/sylc) to confirm that your `PATH` points to the binary built from revision `58b6424`.
 
-Suppose the `HighNibble` cell should return the upper four bits of an eight-bit input. The first version connects the entire input word to the output.
+## Reproducing and Analyzing a Width Mismatch
+
+Suppose an interface specification requires `HighNibble` to extract the upper four bits (`[7:4]`) of an 8-bit unsigned input `data`, while an initial implementation wires the full 8-bit port directly to the 4-bit output `tag`:
 
 ```syl
 cell HighNibble(data: in UInt<8>) -> tag: UInt<4> {
@@ -19,15 +21,23 @@ cell HighNibble(data: in UInt<8>) -> tag: UInt<4> {
 }
 ```
 
-Run `sylc check example.syl`. The command exits with status `1` and leaves stdout empty. On stderr you should see one error, `E_MIDDLE_TYPE_MISMATCH`, with the message `type mismatch: expected UInt<4>, got UInt<8>`. The source location `example.syl:2:12` points to the start of `data` on the right side of the assignment.
+Checking this source with `sylc check example.syl` terminates with exit status `1`, writes nothing to `stdout`, and emits a single diagnostic on `stderr`:
 
-Read the diagnostic from the receiving end. The declared output `tag` sets the expected type to `UInt<4>`. The input `data` supplies a `UInt<8>` value. The compiler caught a direct connection between incompatible widths. The interface specification tells you which bits to keep.
+- **Diagnostic code**: `E_MIDDLE_TYPE_MISMATCH`
+- **Diagnostic message**: `type mismatch: expected UInt<4>, got UInt<8>`
+- **Primary source span**: `example.syl:2:12`, anchored at the identifier `data` on the right-hand side of `tag := data`
 
-When several diagnostics point to the same expression, investigate the first one and rerun the check after a small change. Some later messages may disappear. If the error moves to a different expression, make sure your reproduction still demonstrates the original problem.
+Unlike Verilog, which silently truncates most-significant bits across narrower continuous assignments, Syl enforces exact width and signedness equality across every `:=` and `next ... := ...` driver. Always read a type-mismatch diagnostic from the sink back toward the source:
 
-## Test the intended repair
+1. **Expected sink type**: The output declaration `-> tag: UInt<4>` fixes the left-hand target type of `tag := ...` to `UInt<4>`.
+2. **Actual source type**: The right-hand expression `data` resolves to the input port's declared type `UInt<8>`.
+3. **Architectural decision**: Because `UInt<8>` cannot coerce implicitly to `UInt<4>`, the designer must explicitly choose whether the receiver port was undersized or which 4-bit slice of `data` carries the intended payload.
 
-Run `sylc explain E_MIDDLE_TYPE_MISMATCH`. The built-in example uses `LowNibble` and selects `[3:0]`. That slice has the right width for our output, but it extracts the lower four bits. If the receiver needs the whole word, widen its port to `UInt<8>`. For this exercise the receiver needs the upper nibble, so use `data[7:4]`.
+When a single expression triggers multiple diagnostics, resolve the earliest reported error first and rerun `sylc check`. Downstream follow-on errors caused by type recovery frequently clear once the primary mismatch is corrected. When minimizing a larger failure for a bug report, verify after every edit that the reduced file still triggers the original diagnostic code rather than a newly introduced syntax or unresolved-name error.
+
+## Verifying Behavioral Intent Beyond Static Typechecking
+
+Querying `sylc explain E_MIDDLE_TYPE_MISMATCH` prints an offline explanation alongside a canonical `LowNibble` repair that slices `[3:0]`. While both `data[3:0]` and `data[7:4]` produce a `UInt<4>` expression that satisfies the type checker—and widening `tag` to `UInt<8>` would also typecheck if the full byte were needed—only `data[7:4]` implements the upper-nibble specification of `HighNibble`:
 
 ```syl
 cell HighNibble(data: in UInt<8>) -> tag: UInt<4> {
@@ -35,53 +45,76 @@ cell HighNibble(data: in UInt<8>) -> tag: UInt<4> {
 }
 ```
 
-Run `sylc check example.syl` in the directory with the repaired version. It exits with status `0` and no output. Run `sylc emit example.syl --out checked.sv` to inspect the generated SystemVerilog. The module contains `assign tag = data[7:4];`.
+Validate both static elaboration and lowered RTL emission in the directory containing the repaired `example.syl`:
 
-Now test a value whose upper and lower halves differ. Save `[{"drive":{"data":171},"expect":{"tag":10}}]` as `steps.json` beside the repaired source. Run `sylc sim example.syl --top HighNibble --stimulus steps.json --fail-on-x`. The decimal input `171` is `0xAB`. The expected value `10` is `0xA`. The simulator prints `HighNibble cycles=0` and `tag=1010`. This combinational check uses no clock edges. The wrong slice would give `0xB`, so this input distinguishes two repairs that both satisfy the type checker.
+1. **Static elaboration**: Run `sylc check example.syl`. The compiler exits with status `0` and produces no output.
+2. **SystemVerilog lowering**: Run `sylc emit example.syl --out checked.sv`. Inspecting `checked.sv` confirms that the lowered module drives the output with `assign tag = data[7:4];`.
+3. **Asymmetric stimulus simulation**: Create `steps.json` next to `example.syl` with the single combinational vector `[{"drive":{"data":171},"expect":{"tag":10}}]` and execute `sylc sim example.syl --top HighNibble --stimulus steps.json --fail-on-x`.
 
-## Look up a diagnostic offline
+Choosing an asymmetric byte such as decimal `171` (`0xAB`, binary `1010_1011`) ensures that the upper nibble (`0xA`, decimal `10`, binary `1010`) and lower nibble (`0xB`, decimal `11`, binary `1011`) remain distinct. Because `HighNibble` is purely combinational, the native four-state simulator evaluates at delta time zero without advancing clock edges, printing `HighNibble cycles=0` followed by `tag=1010`. Had the repair erroneously selected `data[3:0]`, static checking would still succeed, yet `sylc sim` would compute `0xB` (`1011`) and fail the expectation check with exit status `1`.
 
-Run `sylc capabilities --json` and look under `diagnostics.explainable_codes`. For a code on that list, replace `CODE` in `sylc explain CODE --json` with the actual identifier. The result on stdout includes a summary, a suggested correction and an example with source before and after the change. An unsupported code produces `E_EXPLAIN`. You can still search for the original identifier in [Diagnostics](/docs/reference/diagnostics) or read [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches).
+## Offline Diagnostic Introspection and Subsystem Triage
 
-To compare a built-in example with your own case, inspect `example.file` and `example.args`. For this width error the example uses `top.syl` and checks with `--no-std`. Its `before` and `after` fields describe the same cell under those conditions. If you try the example, use a separate scratch directory. Keep the original project settings in your own reproduction, especially when the problem involves standard library imports.
+The compiler embeds structured reference documentation for common middle-end and project diagnostics so automated tools and air-gapped workstations can inspect error semantics without network access:
 
-For an unknown name, compare the spelling and case with the declaration. Check the module path and the `use` statements visible at that location. For overlapping drivers, inspect both the primary and related source locations. Include subcell connections and slices in your search. If a condition selects between two values, combine them into a single driver.
+- **Discovering supported codes**: Run `sylc capabilities --json` and read the `diagnostics.explainable_codes` array.
+- **Querying an explanation**: Run `sylc explain <CODE> --json` for any code in that list. The JSON payload written to `stdout` contains a concise architectural cause summary, concrete repair guidance, and a runnable `example` object (`example.file`, `example.args`, `example.before`, and `example.after`). Querying a code outside `explainable_codes` returns `E_EXPLAIN`; look up unindexed codes in [Diagnostics](/docs/reference/diagnostics) and [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches).
+- **Comparing built-in examples with workspace failures**: Inspect `example.file` and `example.args` before running a built-in snippet. For `E_MIDDLE_TYPE_MISMATCH`, the embedded example checks `top.syl` with `--no-std`. Run built-in snippets in a separate scratch directory while keeping your workspace's actual `syl.toml` and `std.*` configuration intact in your own reproduction.
 
-For port errors, compare directions, signedness and widths after applying parameters. Even `Bit` and `UInt<1>` are distinct types. Check that a register has a clock and that its reset, if present, belongs to the intended domain. For a conditional assignment, check which input patterns the `match` or `select` expression covers.
+Use the subsystem checklist below to triage other frequent diagnostic families:
 
-## Capture diagnostics for a script or bug report
-
-Run `sylc --diagnostics-format json check example.syl` separately on both versions. The compiler writes one JSON document with `schema_version` set to `1` to stderr. The `diagnostics` array contains one error for the original and is empty for the repair. Keep stdout separate so a command result such as emitted RTL or a JSON report stays readable.
-
-When a location is available, line numbers and Unicode scalar columns start at `1`. UTF-8 byte offsets start at `0` and exclude the end. For the failing source exactly as printed, with LF line endings, `byte_start` is `63` and `byte_end` is `67`. Reading those four bytes yields `data`. Use the original file bytes when reproducing the span. Converting line endings can change the offsets. Some diagnostics have no location, so preserve the code and message even if the tool cannot highlight a source line.
-
-Check the exit status as well as the output. Status `0` indicates success and can include warnings. Status `1` indicates a compiler or execution failure. Status `2` indicates a command-line usage error. For example, use `--out` to name a single output file with `sylc emit`. Using `-o` causes a plain-text argument error even when you request JSON diagnostics. The stream and status conventions are documented in `crates/sylc/README.md`.
-
-## Which GitHub template fits my question?
-
-Search the [Syl issue tracker](https://github.com/syllang/syl/issues) for the diagnostic code or a distinctive symptom. If you find the same problem, a smaller reproduction or an additional failing configuration can help. For a new issue, use the [issue template chooser](https://github.com/syllang/syl/issues/new/choose). The repository templates supply a title prefix for each kind of feedback.
-
-For a `[bug]` report, describe what happened and what you expected. Give the smallest input or command that reproduces the problem. Include the operating system and relevant Rust or Verilator versions. Attach the relevant diagnostics, panic output or generated SystemVerilog. For a behavior difference, identify the first value or clock edge where the result diverges.
-
-For a `[feature]` request, describe the task, proposed behavior, alternatives and compatibility concerns. For a `[design]` discussion, explain the constraints and candidate approaches. A short Syl example helps when a syntax choice or analysis rule affects the design.
-
-## What else helps reproduce the problem?
-
-Include the working directory, exact arguments, exit status and `sylc --version` output. This preview prints `sylc 0.1.0`. Record the source revision separately. For a regression, include the last revision where the same command worked if you know it.
-
-| Where the problem appears | Useful extra evidence |
+| Diagnostic family | Structural verification checklist |
 | --- | --- |
-| Import or package resolution | Relative directory layout, relevant `syl.toml` and `syl.lock` entries, and any explicit search roots |
-| Native simulation | Top cell, parameter overrides, clock and reset schedule, stimulus file or seed, and the first failed expectation |
-| Generated RTL | Top cell, emission options, relevant module and the downstream tool's command and diagnostic |
-| Editor only | Editor and language server versions, workspace folder, whether the file was saved, and the result of checking the same input from a terminal |
+| Unresolved names and imports | Match identifier spelling and exact letter case against the target declaration; verify the file's module path, visible `use` bindings, and active `workspace_roots`. |
+| Duplicate or overlapping drivers | Check both the primary assignment span and every secondary span attached to the diagnostic, including partial bit slices (`word[3:0]`), aggregate field writes, and `place` output bindings. Merge conditional assignments to the same target into one `select` or `match` driver. |
+| Port, direction, and scalar mismatches | Compare specialized port signatures after substituting generic arguments. `in` ports are read-only, `out` ports are write-only inside their declaring cell, `Bit` is distinct from `UInt<1>`, and `UInt<W>` is distinct from `SInt<W>`. |
+| Sequential clock, reset, and branch coverage | Confirm every `reg` has an explicit clock context, verify that any `reset(...)` signal belongs to the expected domain and polarity, and check that `match` and `select` expressions cover every legal input pattern (including a `default` branch for priority selects). |
 
-For a project-only failure, start with a copy and remove one unrelated source at a time. Keep a failing command that runs from a known directory. If moving a file turns a type error into an import error, restore its original relative path before simplifying further.
+## Capturing JSON Diagnostics, Byte Spans, and Exit Codes
 
-Before posting publicly, remove private sources and credentials. Check absolute paths in diagnostic URIs and generated source comments. Rerun the sanitized reproduction to confirm it still shows the same failure.
+Automated harnesses, editor integrations, and bug reports should capture structured diagnostics via `--diagnostics-format json`. Running `sylc --diagnostics-format json check example.syl` on both versions of `HighNibble` writes a single JSON document with `"schema_version": 1` to `stderr`—containing a one-element `diagnostics` array for the failing source and an empty `diagnostics` array (`[]`) for the repaired source—while keeping `stdout` strictly reserved for primary command artifacts such as emitted SystemVerilog or inspection JSON.
 
-## How can I contribute a change?
+Source locations inside JSON diagnostics follow strict indexing invariants:
 
-Read `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`. Keep each pull request focused, explain the change and its motivation, describe validation and call out user-visible or public API effects. Use scoped Conventional Commits with the narrowest scope covering the changed files. For a fix, show how the same input behaved before and after the change.
+| Coordinate or status field | Indexing or value rule | Concrete behavior on the failing `HighNibble` listing (LF line endings) |
+| --- | --- | --- |
+| `line` and `column` | `1`-based indices; columns count Unicode scalar values | `line` is `2` and `column` is `12`, pointing to `d` in `tag := data`. |
+| `byte_start` and `byte_end` | `0`-based UTF-8 byte offsets forming half-open interval `[byte_start, byte_end)` | `byte_start` is `63` and `byte_end` is `67`; slicing bytes `63..67` yields the `4`-byte token `data`. |
+| Line-ending sensitivity | Computed over exact raw file bytes | Converting `LF` (`\n`) to `CRLF` (`\r\n`) adds `1` byte per preceding newline, shifting `byte_start` and `byte_end`. Preserve raw file bytes when archiving spans. |
+| Locationless diagnostics | `location` is omitted or `null` | Manifest, lockfile, and global CLI diagnostics omit source coordinates; scripts must always retain `code` and `message`. |
 
-Use [Project Status](/docs/reference/project-status) to check current coverage, [Roadmap](/docs/reference/roadmap) for design direction and [Changelog](/docs/reference/changelog) to compare behavior across revisions.
+Scripts and CI pipelines must also inspect the process exit code documented in `crates/sylc/README.md`:
+
+- **Exit status `0`**: Command succeeded. Note that `diagnostics` may still contain non-fatal warnings.
+- **Exit status `1`**: Compilation, elaboration DRC, native simulation assertion, or formal verification failure.
+- **Exit status `2`**: Command-line argument parsing failure. For example, passing `-o checked.sv` instead of `--out checked.sv` to `sylc emit` exits with status `2` and writes a plain-text usage message by default (or a structured `E_USAGE` JSON payload on `stderr` when `--machine` is also passed).
+
+## Selecting a GitHub Issue Template and Packaging Evidence
+
+Before opening a new ticket, search the [Syl issue tracker](https://github.com/syllang/syl/issues) by diagnostic code (`E_MIDDLE_...`, `E_MANIFEST_...`) or failure signature. If an open issue already tracks the root cause, attach a smaller standalone reproduction or an affected OS/EDA configuration there. Otherwise, open a new ticket via the [issue template chooser](https://github.com/syllang/syl/issues/new/choose), which tags each submission by category:
+
+- **`[bug]` defect reports**: State the exact command executed, actual output, and expected behavior. Provide the minimal `.syl` input, operating system, `sylc --version` output (`sylc 0.1.0`), exact Git commit SHA (`58b6424` or your local build revision), and relevant tool versions (`rustc`, Verilator, Yosys, or SymbiYosys). For regressions, note the last known passing commit SHA. For simulation or RTL mismatches, pinpoint the exact input vector or first clock edge where actual and expected values diverge.
+- **`[feature]` enhancement proposals**: Describe the hardware design or verification workflow currently blocked, specify the proposed syntax, CLI flag, or standard-library contract, evaluate workarounds, and note backward-compatibility implications.
+- **`[design]` architectural discussions**: Document the language-semantics, type-system, or IR trade-offs, hardware synthesis constraints, and candidate designs illustrated with concise `.syl` examples.
+
+Include the subsystem-specific artifacts below whenever the failure involves multi-file resolution, simulation, downstream EDA tools, or editor integration:
+
+| Subsystem where failure occurs | Required supplementary evidence |
+| --- | --- |
+| Import, manifest, or package resolution | Relative directory tree, minimal `syl.toml` and `syl.lock` contents, and any `--std-root`, `--package-root`, or `SYL_STD_ROOT` settings. |
+| Native simulation (`sylc sim` / `sylc test`) | `--top` cell name, `--param` overrides, `--backend` selection, clock/reset schedule, stimulus JSON or random seed, and first failing cycle/signal. |
+| Emitted SystemVerilog RTL | `--top` cell, emission flags (`--instance`, `--out-dir`, `--source-map`), generated `.sv` module snippet, and downstream simulator or synthesis command and error log. |
+| Editor / `syl_lsp` divergence | Editor client and extension versions, `syl_lsp` binary path, workspace root folder, saved versus unsaved buffer state, and terminal `sylc check` output on the exact saved file. |
+
+To shrink a failure that only reproduces inside a multi-file workspace, duplicate the workspace into a temporary directory and delete one unrelated module or subcell instance at a time while rerunning the failing command from the same relative working directory. If moving or deleting a file converts a middle-end bug or panic into an `E_MIDDLE_UNRESOLVED_NAME` import error, restore that file's relative path under `workspace_roots` and hollow out unused declarations inside it instead.
+
+Before publishing any archive or log, strip proprietary RTL, internal hostnames, and credentials. Inspect JSON diagnostic file URIs and generated `--source-comments` headers for absolute filesystem paths, replace sensitive identifiers with neutral names, and execute the sanitized reproduction one final time to confirm it triggers the identical failure.
+
+## Contributing Code Fixes and Pull Requests
+
+Engineers contributing compiler, standard-library, simulator, or documentation changes should review `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md` before opening a pull request:
+
+- **Focused scope and Conventional Commits**: Keep each pull request scoped to one logical change. Format commit titles using scoped Conventional Commits (`feat(sema): ...`, `fix(sim): ...`, `docs(reference): ...`) choosing the narrowest scope covering the modified files.
+- **Validation and before/after proof**: Describe the root cause, architectural motivation, test suites executed, and any user-visible diagnostic, CLI, or public Rust crate API impacts. For bug fixes, demonstrate how the exact minimal `.syl` input behaved before and after the change and add a dedicated regression test module.
+
+Check [Project Status](/docs/reference/project-status) for current feature maturity, [Roadmap](/docs/reference/roadmap) for planned architectural milestones, and [Changelog](/docs/reference/changelog) for behavioral differences across workspace waves.

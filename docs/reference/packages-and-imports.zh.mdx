@@ -1,17 +1,17 @@
 ---
 title: 包与导入
-description: 在 Syl 中配置 syl.toml 模块根路径、编写显式 use 导入，并验证依赖导出边界与冻结快照。
+description: Syl 基于文件系统的模块路径映射、显式单条目 use 导入、清单根路径解析、依赖导出边界与离线锁文件校验规范。
 ---
 
 # 包与导入
 
-多文件硬件设计需要在工作区源码、标准库和已锁定依赖之间建立确定性的模块解析机制。如果搜索根路径或跨文件边界保持隐式状态，文件移动、命令行参数顺序变化或传递依赖内部模块暴露到顶层 RTL 时都会导致构建失败。
+Syl 通过清单锚定的源码根路径、由文件系统直接派生的模块路径以及显式单条目 `use` 声明组织多文件硬件工程。编译器不依赖命令行文件排列顺序、预处理器包含路径或源码内的模块包装声明，而是根据工作区根路径、标准库（`std`）以及已锁定的外部依赖确定性地定位每个 `.syl` 源文件。跨包可见性严格限定为直接依赖并受显式导出列表约束，从而防止内部辅助单元或传递依赖跨越架构边界泄漏到上层模块。
 
-本参考文档说明 Syl 在公开源码修订 `58b6424`（`syllang/syl`）中的包根路径、导入解析与锁定校验行为。文中每条规则均对应此修订版本的清单加载器与导入解析器实现。
+本规范定义 Syl 编译器修订版本 `58b6424`（`syllang/syl`）中的包清单发现、模块路径映射、导入解析、标准库查找与离线锁文件完整性校验规则。
 
-## 可复现的多文件示例
+## 多文件解析完整示例
 
-新建一个空工作目录，并在其中创建 `rtl` 子目录。将第一个代码块保存为工作目录下的 `syl.toml`，第二个代码块保存为 `rtl/gates.syl`，第三个代码块保存为 `rtl/top.syl`。
+多目录工作区通过根目录下的 `syl.toml` 清单锚定模块搜索路径。若要完整追踪模块发现与跨文件实例化流程，请新建一个包含 `rtl` 子目录的空工作目录，并将以下三个文件分别保存为 `syl.toml`、`rtl/gates.syl` 与 `rtl/top.syl`。
 
 ```toml
 schema_version = 1
@@ -42,68 +42,100 @@ cell Top(x: in UInt<8>, en: in Bit) -> y: UInt<8> {
 }
 ```
 
-在工作目录下运行检查与输出命令。
+在工作区根目录下执行静态检查与 SystemVerilog 生成命令：
 
 ```bash
 sylc check rtl/top.syl
 sylc emit --top Top --out top.sv
 ```
 
-运行 `sylc check rtl/top.syl` 时，`sylc` 会从 `rtl/top.syl` 向上查找并发现 `syl.toml`。编译器校验 `schema_version = 1`，检查所有配置键是否合法，并将 `workspace_roots = ["rtl"]` 相对于清单所在目录解析为绝对路径。
+执行 `sylc check rtl/top.syl` 时，编译器从 `rtl/top.syl` 所在目录沿父级目录向上查找，直至定位 `syl.toml`。清单加载器校验 `schema_version = 1`，确认所有配置节与键名符合模式规范，并以 `syl.toml` 所在目录为基准规范化 `workspace_roots = ["rtl"]`。
 
-在 `rtl/gates.syl` 中，`Gate` 使用小写的 `nat` 声明参数 `W: nat`，接收类型为 `UInt<W>` 的 `word` 与类型为 `Bit` 的 `en`，并通过 `select priority` 驱动类型为 `UInt<W>` 的输出 `y`。在 `rtl/top.syl` 中，`use gates.Gate` 剥离末尾条目名 `Gate`，并将模块路径 `gates` 在工作区根下映射到 `rtl/gates.syl`。`Top` 通过 `place Gate<8>(word: x, en: en)` 实例化 `Gate<8>`，再将 `UInt<8>` 结果赋给 `y`。
+在 `rtl/gates.syl` 中，`Gate` 使用内建小写类型 `nat` 声明编译期位宽参数 `W: nat`，接收输入端口 `word: in UInt<W>` 与 `en: in Bit`，并通过 `select priority` 多路选择表达式驱动具名结果 `y: UInt<W>`（`en` 为高时输出 `word`，否则输出 `0`）。在 `rtl/top.syl` 中，`use gates.Gate` 将末尾声明标识符 `Gate` 与模块前缀 `gates` 分离；解析器在 `workspace_roots` 下将 `gates` 映射为 `rtl/gates.syl`，把 `Gate` 引入 `rtl/top.syl` 的文件作用域，并在无需向命令行额外传入 `rtl/gates.syl` 的情况下完成 `place Gate<8>(word: x, en: en)` 的结构化实例化检查。
 
-检查命令通过清单解析 `rtl/gates.syl` 并成功退出，无需指定文件顺序或额外输入。只有第二条命令 `sylc emit --top Top --out top.sv` 会写入 `top.sv`，其中包含 `Gate` 和 `Top` 的模块声明。
+`sylc check rtl/top.syl` 仅在内存中完成语法解析、名称解析、类型检查与电路展开，不会向磁盘写入构建产物或修改锁文件。执行 `sylc emit --top Top --out top.sv` 则以 `Top` 为顶层展开设计层次，并将参数化模块 `Gate` 与实例化了 `Gate #(.W(8))` 的顶层模块 `Top` 一并写入 `top.sv`。
 
-## 限定条目导入与非限定本地查找
+## 显式单条目导入与作用域规则
 
-每条 `use` 语句都必须以点分隔的模块路径加上一个显式条目名结尾。在 `use gates.Gate` 中，`gates` 表示模块路径，`Gate` 表示导入的单元。在 `use std.stream.Stream` 中，`std.stream` 表示模块路径，`Stream` 表示导入的接口。
+Syl 要求在每个源文件顶部显式按条目编写导入声明。`.syl` 源码内部不存在 `package` 或 `mod` 声明；文件的模块路径完全由其相对于有效根路径的文件系统位置决定（将目录分隔符替换为点号并去掉 `.syl` 后缀）。例如在 `workspace_roots = ["rtl"]` 配置下，`rtl/arith/adder.syl` 对应模块路径 `arith.adder`。
 
-当前版本不支持通配符导入。编写 `use gates.*` 会在语法解析阶段报错 `E_SYNTAX_PARSE`。Syl 没有通配符展开机制，也没有 `mod` 声明。模块路径直接由文件相对于已配置根路径的位置决定。例如在 `workspace_roots = ["rtl"]` 下，`rtl/arith/adder.syl` 对应模块 `arith.adder`，其中的单元 `Adder` 通过 `use arith.adder.Adder` 导入。
+每条 `use` 声明至少包含两个以点号分隔的路径段：前缀为目标模块路径，末段为所要导入的单个顶层声明名称（支持 `cell`、`extern cell`、`interface`、`bundle`、`struct`、`enum`、`const`、`fn` 与 `map`）。
 
-在同一个 `.syl` 文件内部，声明通过非限定本地查找直接可见，无需编写 `use` 语句。执行 `use gates.Gate` 后，`Gate` 进入当前文件的局部作用域，因此 `place Gate<8>(word: x, en: en)` 可以直接以非限定形式引用 `Gate`。引用其他文件中的声明时若缺少 `use` 语句会触发解析失败，在当前文件中声明与导入条目同名的本地标识符则会触发名称冲突。
+| 导入语法 | 目标域 | 解析规则 |
+| --- | --- | --- |
+| `use gates.Gate` | 工作区或 `package_roots` | 在本地根路径下定位 `gates.syl`，并将 `Gate` 绑定到当前文件作用域。 |
+| `use arith.adder.Adder` | 嵌套工作区子目录 | 映射工作区根目录下的 `arith/adder.syl` 并导入 `Adder`。 |
+| `use std.stream.Stream` | 标准库（`std`） | 剥离首段 `std`，在当前生效的标准库根路径下查找 `stream.syl`。 |
+| `use std.bundle.ReadyValid` | 含关键字的路径段 | 允许将保留关键字 `bundle` 与 `struct` 用作模块路径中的中间路径段。 |
+| `use axi.channel.AwChannel` | 直接外部依赖包 | 匹配 `[dependencies]` 中的别名 `axi`，校验 `channel` 已导出并绑定 `AwChannel`。 |
+| `use gates.*` | 非法（通配符导入） | 语法分析阶段直接报错 `E_SYNTAX_PARSE`；Syl 不支持通配符批量导入。 |
 
-## 清单发现、工作区根与包根路径
+名称查找遵循三条词法作用域不变量：
 
-`sylc` 从输入文件或目录沿父级目录向上查找最近的 `syl.toml`。`[paths]` 中的所有相对路径均以该 `syl.toml` 所在目录为基准进行解析。已存在的目录会执行规范化解析，尚不存在的路径会执行词法归一化，空白路径会被拒绝，重复条目会按声明顺序去重。解析器会拒绝 `[project]`、`[paths]`、`[dependencies]` 与 `[ip]` 中的未知字段。只要清单声明了 `dependencies`、`project.exports` 或 `ip.files`，就必须显式设置 `schema_version = 1`，且 `project.name` 在提供时不能为空白。
+1. **文件内直接可见**：同一 `.syl` 文件内的所有顶层声明均可通过非限定名称相互引用，无需 `use` 语句，且不受声明先后顺序影响。
+2. **跨文件严格隔离**：其他源文件中的声明（包括同一目录下的相邻文件）默认不可见，必须通过显式 `use` 导入后方可引用。
+3. **非限定本地绑定与冲突拒绝**：执行 `use gates.Gate` 后，`Gate` 直接进入当前文件的顶层命名空间，因此实例化语句写作 `place Gate<8>(...)` 而非限定路径。若导入两个末尾标识符相同的条目，或在文件内声明与导入条目同名的本地声明，编译器会报告名称冲突诊断。
 
-`[paths]` 中的 `workspace_roots` 定义根工程的源码目录，省略时默认取 `["."]`。解析根工程文件的导入时，解析器会先检查已锁定的依赖包，再依次在每个工作区根目录下将模块段以 `/` 拼接并追加 `.syl` 来定位文件。
+## 清单发现与搜索根路径优先级
 
-检查完 `workspace_roots` 与 `std` 根路径后，解析器会为根工程文件搜索 `[paths]` 中的 `package_roots`。只有根工程清单允许配置 `package_roots`、`std_roots` 或 `opaque_summaries`，依赖清单若包含这三项中的任意一项均会校验失败。如果 `workspace_roots` 或 `package_roots` 命中的候选文件位于已锁定依赖目录内，解析器会直接拒绝，确保传统搜索根路径无法绕过依赖导出边界或校验和检查。完整配置项请参阅[配置 syl.toml](/zh/docs/how-to/configure-syl-toml)和[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)。
+当命令行指定了源文件路径时，`sylc` 从目标文件的父目录沿目录树向上搜索最近的 `syl.toml`；若未指定源文件路径（例如直接运行 `sylc check`）或显式传入 `--manifest`，编译器则从当前工作目录或指定路径加载清单。
 
-## 标准库解析
+`[paths]` 节下的所有路径列表均相对于 `syl.toml` 所在目录解析：
+- 磁盘上已存在的路径会执行规范化（解析符号链接与相对路径段）。
+- 尚不存在的路径执行纯词法归一化。
+- 空字符串或纯空白路径会在清单校验阶段被拒绝。
+- 重复路径按首次声明顺序自动去重。
 
-以 `std` 开头的导入会去掉前缀 `std`，并在当前生效的标准库根路径下查找剩余模块段。在随附的标准库示例中，`examples/std/stream.syl` 定义了包含 `payload`、`valid`、`ready` 字段以及 `source`、`sink`、`tap` 视图的 `Stream<T>`，同时定义了 `stream_fire`、`stream_connect` 与 `FallThroughBuffer`。`examples/std/skid.syl` 中的 `SkidBuffer` 同样在文件顶部编写 `use std.stream.Stream`，并使用 `Clock<D>`、`Reset<D>`、`Stream<T>.sink` 与 `Stream<T>.source`，遵循完全一致的显式条目导入规则。
+清单解析器严格拒绝 `[project]`、`[paths]`、`[dependencies]` 与 `[ip]` 中的未知字段。凡声明了 `[dependencies]`、`project.exports` 或 `ip.files` 的清单，均须显式指定 `schema_version = 1`；一旦提供 `project.name`，其内容不得为空白。
 
-标准库根路径按四个有序阶段确定。第一阶段，若根工程 `syl.toml` 配置了 `[paths]` `std_roots`，则仅使用这些显式目录并跳过自动发现。第二阶段，当 `std_roots` 为空且未启用 `no_std` 时，若环境变量 `SYL_STD_ROOT` 非空，则采用该路径。第三阶段，沿每个 `workspace_roots` 目录与编译器可执行文件路径的父级目录依次查找 `share/syl/std` 或 `examples/std`。第四阶段，当未找到已安装目录时，编译器会在本次会话期间将内嵌标准库快照解压到以 `syl-std-` 为前缀的临时目录，并通过 `syl-std:///` URI 与 SHA-256 摘要校验内嵌文件内容。标识符 `std` 为保留名，禁止用作依赖别名或包名。
+在根工程文件中解析非 `std` 导入时，导入解析器按以下固定优先级依次匹配候选根路径：
 
-## 别名、导出边界与直接传递可见性
+1. **已锁定的直接依赖包**：若导入路径首段命中 `[dependencies]` 中声明的本地依赖别名，解析器立即转入对应锁定包并核对其 `[project]` `exports` 导出列表。
+2. **工作区根路径（`[paths]` `workspace_roots`）**：省略时默认为 `["."]`。解析器将模块段以 `/` 拼接并追加 `.syl` 后依次在各工作区根目录下查找，且同一模块路径在所有根目录中只能对应唯一源文件。
+3. **传统包根路径（`[paths]` `package_roots`）**：仅对根工程文件生效，在 `workspace_roots` 与 `std` 之后搜索。
 
-`[dependencies]` 下的每个键都是本地依赖别名，当别名与依赖包的 `project.name` 不同时，可通过可选的 `package` 字段指定目标包名。别名与包名都必须是除 `std` 之外的合法 Syl 标识符。每个依赖清单必须声明与之匹配的 `project.name` 以及精确的语义化 `project.version`，且调用方指定的 `version` 约束必须完全一致。
+只有根工程的 `syl.toml` 允许设置 `package_roots`、`std_roots` 或 `opaque_summaries`；任何外部依赖清单只要包含这三项之一便会校验失败。此外，若 `workspace_roots` 或 `package_roots` 命中的候选文件落入已锁定的依赖目录内部，解析器会直接拒绝该匹配，以防搜索根路径绕过包导出边界或锁文件的 SHA-256 校验。完整清单字段规范见[配置 syl.toml](/zh/docs/how-to/configure-syl-toml)与[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)。
 
-包通过 `[project]` `exports` 声明允许依赖方导入的模块路径。跨包导入至少需要三个路径段且以本地别名开头，例如 `alias.module.Item`。导入未导出模块会报错 `"module is not exported by this dependency"`，未通过直接别名而直接使用包名导入会报错 `"use the alias of a direct dependency"`。
+## 标准库（`std`）解析机制
 
-依赖图严格执行直接可见性隔离。任意包中的文件只能看到本包模块、`std` 以及本包直接依赖所导出的模块。依赖图解析会检查循环依赖、路径或版本冲突以及超过 128 层的依赖深度，但传递依赖在未声明为直接依赖前对上游不可见。在依赖包内部，解析被限定在包本地范围内，不会回退搜索根工程的 `workspace_roots` 或 `package_roots`。若工作区模块路径的首段与某个依赖包名或别名相同，解析器会将其识别为工作区冲突。完整依赖声明流程请参阅[包与 IP 管理](/zh/docs/how-to/packages-and-ip)。
+以 `std.` 开头的导入指向 Syl 标准库。标识符 `std` 在整个包管理系统中为保留名称，不可用作 `project.name` 或 `[dependencies]` 下的依赖别名。解析 `use std.stream.Stream` 时，编译器剥离首段 `std` 并在当前生效的标准库根目录下定位 `stream.syl`。例如随附标准库 `examples/std/stream.syl` 定义了握手流接口 `Stream<T>`（含 `payload`、`valid`、`ready` 字段及 `source`、`sink`、`tap` 视图）以及 `stream_fire`、`stream_connect` 与 `FallThroughBuffer`，而 `examples/std/skid.syl` 则在文件开头通过 `use std.stream.Stream` 导入该接口并实现 `SkidBuffer`。
 
-## 冻结快照与离线校验
+编译器按四个确定性回退阶段选择标准库根目录：
 
-常规命令如 `sylc check` 与 `sylc emit` 会完全离线加载 `syl.toml` 与 `syl.lock`，绝不会写入或改写 `syl.lock`。更新 `syl.lock` 或拉取缺失的 Git 修订属于独立的显式操作。
+| 阶段 | 来源 | 启用条件与解析机制 |
+| --- | --- | --- |
+| `1` | `[paths]` `std_roots` | 根工程 `syl.toml` 显式指定的路径列表，优先级最高并跳过后续自动发现。 |
+| `2` | `SYL_STD_ROOT` | 当 `std_roots` 未配置且未开启 `no_std` 时读取该环境变量（须为非空目录路径）。 |
+| `3` | 安装目录向上扫描 | 沿各 `workspace_roots` 目录及 `sylc` 可执行文件的父目录链查找 `share/syl/std` 或 `examples/std`。 |
+| `4` | 编译器内嵌快照 | 将内置标准库快照解压至以 `syl-std-` 为前缀的会话临时目录，并通过 `syl-std:///` URI 校验 SHA-256 摘要。 |
 
-依赖加载阶段会校验所有已锁定清单与源文件的 SHA-256 摘要。如果已锁定的依赖源文件在解析后被修改，校验会报错 `"source changed after dependency resolution, reload the manifest"`，而在已锁定依赖根目录内出现未纳入锁定集合的文件会报错 `"file is outside the locked source set"`。
+## 依赖别名、导出边界与直接可见性隔离
 
-依赖源码路径同样受磁盘边界约束。Git 依赖必须同时提供 `git` 与 `rev`。Git 快照内部的路径依赖不得越出其快照目录，Git 包不得请求 `file:` 协议仓库，根工程路径依赖也不得指向 Git 缓存目录。已锁定的依赖目录会被排除在工作区扫描之外，跨源文件重复映射到同一模块路径的情况也会被拒绝。
+外部包在 `[dependencies]` 节中通过“本地别名 = 包来源（本地路径或固定 Git 修订）”的形式声明。当本地别名与目标包自身的 `project.name` 不同时，可通过可选字段 `package` 显式指明目标包名。本地别名与包名均须为除 `std` 外的合法 Syl 标识符。每个依赖包自身的清单必须声明一致的 `project.name` 与精确语义化版本号 `project.version`，并严格匹配调用方指定的 `version` 约束。
 
-## 实践练习
+跨包封装边界由两项机制共同保证：
 
-1. 将 `rtl/top.syl` 中的 `use gates.Gate` 改为 `use gates.*`，运行 `sylc check rtl/top.syl`。预期结果是语法解析报错 `E_SYNTAX_PARSE`。完成后恢复 `use gates.Gate`。
-2. 创建 `rtl/arith`，将 `rtl/gates.syl` 移动到 `rtl/arith/gates.syl`，运行 `sylc check rtl/top.syl`。预期结果是导入解析失败，因为 `rtl/gates.syl` 已不存在。将 `rtl/top.syl` 的导入改为 `use arith.gates.Gate`，再运行 `sylc check rtl/top.syl` 与 `sylc emit --top Top --out top.sv`，两条命令均正常退出并生成 `top.sv`。完成后将文件与导入恢复原状。
-3. 临时删除 `syl.toml` 中的 `schema_version = 1` 并在 `[project]` 下添加 `exports = ["gates"]`，运行 `sylc check rtl/top.syl`。预期结果是清单校验报错 `"set schema_version = 1 to declare dependencies, exports or IP"`。完成后恢复 `syl.toml`。
-4. 将 `SYL_STD_ROOT` 指向包含 `examples/std/stream.syl` 副本的目录，检查一个导入 `use std.stream.Stream` 并声明 `Stream<UInt<8>>.tap` 端口的单元。随后取消设置 `SYL_STD_ROOT` 并再次运行 `sylc check`，确认回退到已安装或内嵌的 `std` 根目录。
+- **显式导出白名单（`[project]` `exports`）**：依赖包仅对外暴露列入 `exports` 数组的模块路径。跨包 `use` 路径必须至少包含三段且以调用方本地依赖别名开头（形如 `use alias.module.Item`）。导入未导出模块会报错 `"module is not exported by this dependency"`；跳过本地别名而直接书写上游包名会报错 `"use the alias of a direct dependency"`。
+- **依赖图直接可见性隔离**：模块可见性不具传递性。任意包内的源文件仅能访问本包模块、`std` 以及本包 `[dependencies]` 直接列出的依赖导出模块。依赖加载器仍会遍历完整传递依赖图以检测循环依赖、包根或版本冲突以及深度上限（最大 `128` 层），但在未声明为直接依赖前，传递依赖对上游完全不可寻址。在依赖包内部，模块解析严格限制在该包自身作用域内，绝不回退搜索根工程的 `workspace_roots` 或 `package_roots`。同时，若工作区模块路径的首段与已声明的依赖包名或别名重名，解析器会报告工作区命名冲突。完整多包工程流程见[包与 IP 管理](/zh/docs/how-to/packages-and-ip)。
 
-## 调试策略
+## 冻结快照与离线锁文件校验
 
-1. 确认编译器从目标文件的父级目录链中发现了哪份 `syl.toml`，核对 `schema_version = 1`，并排查未知键或空白路径。
-2. 检查每条 `use` 语句是否由模块路径加单个显式条目名组成且不含 `*`，同时核对泛型位宽参数是否使用小写 `nat`。
-3. 在每个 `workspace_roots` 下将模块段以 `/` 拼接并追加 `.syl`，确认每个模块路径仅由唯一源文件提供。
-4. 遇到 `std` 导入问题时，检查 `[paths]` `std_roots` 与 `SYL_STD_ROOT`，确认当前生效的标准库根目录。
-5. 遇到外部包导入问题时，核对首段是否为 `[dependencies]` 中的直接别名、目标模块是否列在依赖包的 `[project]` `exports` 中，以及已锁定文件是否与 `syl.lock` 保持一致。
+常规编译、检查、仿真与代码生成命令（`sylc check`、`sylc sim`、`sylc emit` 与 `sylc build`）均以纯离线模式运行，将 `syl.toml` 与 `syl.lock` 视为只读输入，绝不发起网络请求，也不会自动创建或改写 `syl.lock`。拉取缺失的 Git 提交或刷新锁文件必须通过专门的依赖管理操作显式执行。
+
+从 `syl.lock` 加载已锁定依赖图时，包目录加载器会逐一核对每份锁定 `syl.toml` 清单及锁定源码集合内所有 `.syl` 文件的 SHA-256 摘要：
+
+- 若已锁定的依赖源文件在锁文件生成后被改动，加载器立即报错 `"source changed after dependency resolution, reload the manifest"`。
+- 若已锁定依赖的根目录内新增了未记录在锁定集合中的 `.syl` 文件，加载器报错 `"file is outside the locked source set"`。
+
+磁盘目录边界约束同样适用于 Git 与本地路径依赖：Git 依赖必须同时指定仓库地址 `git` 与精确提交哈希 `rev`；Git 快照内部声明的相对路径依赖不得通过 `..` 越出该快照根目录；Git 包不得引用 `file:` 协议仓库；根工程的路径依赖也不得直接指向编译器内部的 Git 缓存目录。所有已锁定的依赖目录会自动从工作区目录扫描中排除，避免依赖源码被重复映射为工作区本地模块。
+
+## 验证练习与故障排查
+
+你可以在前文创建的工作区上直接验证导入与清单检查器的各项诊断边界：
+
+1. **验证通配符导入拦截**：将 `rtl/top.syl` 中的 `use gates.Gate` 改为 `use gates.*` 并运行 `sylc check rtl/top.syl`，语法分析器会报出 `E_SYNTAX_PARSE`。验证后改回 `use gates.Gate`。
+2. **验证子目录模块路径映射**：新建 `rtl/arith` 目录并将 `rtl/gates.syl` 移至 `rtl/arith/gates.syl`，运行 `sylc check rtl/top.syl` 会因原路径缺失而触发 `E_IMPORT_RESOLVE`。将 `rtl/top.syl` 顶部更新为 `use arith.gates.Gate` 后，`sylc check rtl/top.syl` 与 `sylc emit --top Top --out top.sv` 均顺利通过。
+3. **验证清单模式版本约束**：删去 `syl.toml` 中的 `schema_version = 1` 并在 `[project]` 下添加 `exports = ["gates"]`，运行 `sylc check rtl/top.syl` 会收到清单错误 `"set schema_version = 1 to declare dependencies, exports or IP"`。
+4. **验证标准库覆盖优先级**：将 `SYL_STD_ROOT` 指向存有 `examples/std/stream.syl` 副本的目录，检查一个导入 `use std.stream.Stream` 且带 `Stream<UInt<8>>.tap` 端口的单元；随后取消 `SYL_STD_ROOT` 并重新检查，确认编译器平滑回退至已安装或内嵌的 `std` 快照。
+
+排查大型工程中的导入或清单故障时，建议按解析链路逐层核对：首先确认编译器从父目录链中发现了哪份 `syl.toml`（必要时使用 `--manifest` 显式指定），检查 `schema_version = 1` 与 `workspace_roots` 路径映射；其次确认每条 `use` 语句均以单个显式声明名结尾且不含 `*`；涉及 `std` 时核查 `std_roots` 与 `SYL_STD_ROOT`；涉及外部依赖包时确认导入首段为 `[dependencies]` 中的直接别名、目标模块已列入依赖包的 `[project]` `exports` 且磁盘文件与 `syl.lock` 摘要一致。

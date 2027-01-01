@@ -1,23 +1,27 @@
 ---
 title: 接口与视图
-description: 声明带方向的接口视图，检查单元可访问的字段，跟踪握手信号在端点数组和寄存器缓冲级中的传递。
+description: Syl 接口（interface）与方向视图（view）的语言参考规范，涵盖逐字段读写驱动能力检查、部分投影视图、端点数组矢量化连接、单级流寄存器缓冲及 SystemVerilog 端口展平语义。
 ---
 
 # 接口与视图
 
-在一次 ready/valid 握手中，数据和 `valid` 从发送端传向接收端，`ready` 则从接收端返回发送端。`interface` 声明这些信号的名称和类型。`view` 选出某一端可见的字段，并指定单元可以读取或驱动哪些字段。两个单元可使用同一个接口的不同视图。
+在 ready/valid 数据流、访存请求/响应通道及总线监听探针等双向互连协议中，同一逻辑链路包含沿相反方向传输的多根信号：`payload` 与 `valid` 从发送端流向接收端，反压信号 `ready` 从接收端返回发送端。`bundle` 用于封装同向传输的数据字段，而 `interface`（接口）用于声明多信号通道的共享字段与类型，并通过一个或多个具名 `view`（视图）投影可见字段子集、逐字段规定端口方向（`in`、`out` 或 `inout`）。
 
-每个示例都可以独立运行。请在空目录中把一个代码块保存为 `example.syl`，再执行 `sylc check example.syl`。在预览版本 `58b6424` 中，示例一、二、四、五通过检查且没有诊断，示例三演示字段访问错误。文中的行号和列号都从 `1` 开始，按单独保存的文件计算。
+本页五个独立示例均基于提交 `58b6424` 版本的 `sylc` 验证。每次将单个代码块保存为空目录中的 `example.syl` 并执行 `sylc check example.syl`：示例一、二、四、五均静默通过检查并可由 `sylc emit` 导出 SystemVerilog；示例三演示访问视图隐藏字段时的静态拦截诊断（`E_MIDDLE_MISSING_AGGREGATE_FIELD`）。文中从 `1` 起算的行列号均对应各自独立保存的文件。
 
-## 声明字段和视图
+## 语法与静态构造规则
 
-在接口声明中，字段名后面写字段类型。在视图中，选用接口里已有的字段名，在名字前标明方向，例如 `out payload`。类型只需在接口中声明一次。视图可以省略字段。列入视图的字段名必须已在接口中声明，每个名字在同一视图中至多出现一次。
+`interface` 声明一个可带类型参数（`T`）或自然数参数（`W: nat`）的名义协议结构，内部包含字段列表与若干 `view` 块：
 
-字段和单个视图项后面的逗号都可以省略。相邻两个 `view` 块之间不写逗号。`Link<T>` 中的 `T` 是类型参数。使用时先提供具体类型，再用点号选择视图，例如 `Link<UInt<8>>.source`。声明位宽或长度参数时使用小写 `nat`。
+1. **单一字段类型声明：** 每个协议字段仅在 `interface` 内按 `field_name: FieldType` 声明一次类型（行末逗号可选），类型可为标量、复合类型（`bundle`、`[N] T`、`enum`）或泛型参数 `T`。
+2. **视图投影与方向：** 每个 `view <name> { ... }` 列出零个或多个 `<dir> <field_name>` 项（`in`、`out` 或 `inout`），项间逗号可选，相邻 `view` 块之间不写逗号。视图引用的字段必须已在接口中声明，且在同一视图内至多出现一次。
+3. **特化与点选语法：** 先为接口提供泛型实参，再用点号选择视图，如 `Link<UInt<8>>.source` 或 `Stream<Packet>.sink`。
+4. **外层端口修饰符与字段方向：** `cell` 端口保留外层方向标记（如 `up: in Link<UInt<8>>.sink` 或 `-> lanes: [2] Lane<UInt<4>>.source`），而单元内部各字段的真实 RTL 方向与读写权限完全由**所选 `view` 中的方向**决定。
+5. **名义类型身份：** 两个独立声明的 `interface` 即使字段与视图完全相同也属于不同类型，混连会触发 `E_MIDDLE_TYPE_MISMATCH`。
 
-## 判断握手信号的方向
+## 双向握手通道与监听视图
 
-`source`、`sink` 和 `tap` 是接口作者为不同角色取的视图名。每个视图中的声明决定字段的方向。单元的普通端口仍然要标明 `in`、`out` 或 `inout`。要确定某根 RTL 信号线的方向，请在选定的视图中查找对应字段。
+典型握手接口会为发送端（`source`）、接收端（`sink`）与旁路监听端（`tap`）分别定义互补视图：
 
 ```syl
 interface Link<T> {
@@ -40,21 +44,27 @@ cell Monitor(bus: in Link<UInt<8>>.tap) -> fire: Bit {
 }
 ```
 
-运行 `sylc emit --top Forward example.syl`。生成的模块将两个接口端口展平为六个信号。8 位输入 `up_payload` 驱动 8 位输出 `down_payload`，输入 `up_valid` 驱动输出 `down_valid`。
+### 字段能力规则与 SystemVerilog 端口展平
 
-就绪信号沿相反方向传递。输入 `down_ready` 驱动输出 `up_ready`。在 `up: in Link<UInt<8>>.sink` 所选的视图中，`ready` 的方向明确写作 `out`。因此，`Forward` 要给 `up.ready` 赋值。
+编译器语义检查阶段（`syl_sema`）严格按所选 `view` 校验每个字段的读取与驱动权限：
 
-三条通路都是组合逻辑。假设上游提供数据 `90`，`up.valid` 为高，`down.ready` 为低。此时下游看到的数据是 `90`，`down.valid` 为高，而上游看到的 `up.ready` 为低。发送端需要保持这份数据和 `valid` 稳定，直到接收端接受这次传输。
+| 视图字段方向 | `cell` 端口字段权限 | 本地 `signal` 字段权限 | 导出 SystemVerilog 端口方向 |
+| --- | --- | --- | --- |
+| `in <field>` | 仅可读（驱动报 `E_MIDDLE_NOT_DRIVABLE`） | 作为内部网线可读可驱动 | `input` 端口 `<port>_<field>` |
+| `out <field>` | 仅可驱动且必驱（漏驱报 `E_MIDDLE_UNDRIVEN_OUT`；回读报 `E_MIDDLE_NOT_READABLE`） | 在单元内既可驱动也可回读 | `output` 端口 `<port>_<field>` |
+| `inout <field>` | 可读且可驱动 | 可读且可驱动 | `inout` 端口 `<port>_<field>` |
 
-在声明端口的单元内部，`in` 字段可读，`out` 字段可驱动，`inout` 字段既可读也可驱动。在 `Forward` 内给 `up.valid` 赋值会触发 `E_MIDDLE_NOT_DRIVABLE`。如果删去给 `up.ready` 赋值的语句，输出 `up_ready` 就缺少驱动，编译器会报 `E_MIDDLE_UNDRIVEN_OUT`。
+运行 `sylc emit --top Forward example.syl`，两个视图端口被展平为六个带前缀的 RTL 信号：
 
-运行 `sylc emit --top Monitor example.syl` 单独查看监听单元。`tap` 视图将三个字段都声明为输入。`Monitor` 读取 `bus.valid` 和 `bus.ready`，两者同时为高时拉高 `fire`。它无需读取 `bus.payload`，也不驱动任何握手信号。在采样时钟沿，两个握手信号都为高才完成一次传输。
+- `up: in Link<UInt<8>>.sink` 生成 `up_payload`（8 位输入）、`up_valid`（输入）与 `up_ready`（**输出**）。因 `view sink` 声明了 `out ready`，`Forward` 必须驱动 `up.ready` 将下游就绪态传回上游。
+- `down: out Link<UInt<8>>.source` 生成 `down_payload`（8 位输出）、`down_valid`（输出）与 `down_ready`（**输入**）。
+- 对 `up.valid` 赋值触发 `E_MIDDLE_NOT_DRIVABLE`；删去 `up.ready := down.ready` 触发 `E_MIDDLE_UNDRIVEN_OUT`；在单元内回读端口输出 `down.valid` 触发 `E_MIDDLE_NOT_READABLE`（应改为读取驱动该输出的内部寄存器或本地信号）。
 
-用视图类型声明的本地 `signal` 可以回读自己驱动的字段。单元端口上的 `out` 字段没有这项权限。例如，单元内部如果还要使用送往 `down.valid` 的值，可以读取驱动它的内部信号。最后一个示例直接读取保存该值的寄存器。
+运行 `sylc emit --top Monitor example.syl`，`tap` 视图将三个字段全部展平为输入端口。`Monitor` 仅读取 `bus.valid` 与 `bus.ready` 计算握手脉冲 `fire`，无需使用 `bus.payload`，也不驱动任何总线信号。
 
-## 部分视图与隐藏字段
+## 部分投影视图与隐藏字段隔离
 
-状态指示器可能只关心状态是否有效。接口仍然可以声明状态码，供需要详细信息的单元使用。这里的 `brief` 视图只公开 `valid`。
+`view` 可以省略父接口的部分字段，从而同时收紧单元内部的可见字段集合与生成的物理端口列表：
 
 ```syl
 interface Status {
@@ -68,9 +78,11 @@ cell Indicator(bus: in Status.brief) -> active: Bit {
 }
 ```
 
-运行 `sylc emit --top Indicator example.syl`。端口列表中只有输入 `bus_valid` 和输出 `active`。由于视图省略了 `code`，生成的模块没有 `bus_code` 端口。这样一来，即使接口描述了更多信息，单元也只需连接自己用到的字段。
+执行 `sylc emit --top Indicator example.syl`，生成模块仅含 `bus_valid` 输入与 `active` 输出，被省略的 `code` 不会生成 `bus_code` 端口。
 
-下一个单元需要读取状态码，却仍然选择了只公开有效位的视图。请把这个示例单独保存在另一个目录中检查。
+### 隐藏字段访问拦截（`E_MIDDLE_MISSING_AGGREGATE_FIELD`）
+
+单元无法穿透所选窄视图访问未投影的底层接口字段。将以下 `Decode` 示例单独保存检查：
 
 ```syl
 interface Status {
@@ -84,13 +96,11 @@ cell Decode(bus: in Status.brief) -> code: UInt<3> {
 }
 ```
 
-第 `8` 行第 `13` 列的 `E_MIDDLE_MISSING_AGGREGATE_FIELD` 指向 `bus.code`。`Status` 已经声明了 `code`，但 `Decode` 通过 `Status.brief` 看不到它。在这个示例的 `view brief` 中补上 `in code`，重新运行 `sylc check example.syl` 即可通过。此时运行 `sylc emit --top Decode example.syl`，可以看到新增的 3 位输入 `bus_code`。
+第 `8` 行第 `13` 列的 `bus.code` 触发 `E_MIDDLE_MISSING_AGGREGATE_FIELD`：`code` 虽存在于 `Status`，但未在 `Status.brief` 中公开。若希望保持 `Indicator` 的精简端口不变，可在 `Status` 中新增 `view full { in valid in code }` 供 `Decode` 使用；若直接在 `view brief` 中补入 `in code`，检查即可通过，`sylc emit --top Decode example.syl` 也会随之导出 3 位输入 `bus_code`（所有使用 `Status.brief` 的单元端口均会同步增加）。
 
-如果其他单元仍然只需要原来的端口列表，可以另建一个供解码器使用的视图，并让 `Decode` 选择它。扩充已有视图时应检查所有使用它的单元，因为多一个字段就可能改变这些单元生成的端口。
+## 接口端点数组与双向结构互连
 
-## 连接端点数组
-
-视图数组中的每条通道都有相同的字段类型和方向。对于 `[2] Lane<UInt<4>>.source`，每条通道向前传递 4 位数据，向后传递 1 位就绪信号。这个示例专门展示这两条通路，接口中没有 `valid` 字段。
+数组构造器可直接修饰接口视图（`[N] Iface<T>.view`），表达每条通道均带双向信号的多通道并行总线：
 
 ```syl
 interface Lane<T> {
@@ -117,17 +127,13 @@ cell Pair(x: in [2] UInt<4>, en: in [2] Bit, r: out [2] Bit) -> y: [2] UInt<4> {
 }
 ```
 
-`Send` 用 `x` 驱动 `lanes.data`，同时读取 `lanes.ready` 并送到 `r`。在 `Pair` 中，`bus` 直接绑定到 `Send` 返回的端点数组。调用方可以读取 `Send` 驱动的数据字段，还需要给反向传递的就绪位提供驱动。把 `bus` 直接传给 `Take` 就能接通两个方向。`Take` 用 `en` 驱动 `lanes.ready`，并将收到的数据送到 `y`。
+- **矢量化投影与双向 `place` 连接：** 对 `[2] Lane<UInt<4>>.source` 投影 `lanes.data` 直接得到 `[2] UInt<4>`，投影 `lanes.ready` 得到 `[2] Bit`。在 `Pair` 中，`let bus = place Send(...)` 捕获返回的 `.source` 端点数组，传入 `place Take(lanes: bus, ...)` 后即可一次性接通前向 `data` 与反向 `ready`。
+- **按字段合并的 RTL 向量：** `sylc emit --top Pair example.syl` 按字段把各通道合并为 8 位 `bus_data` 与 2 位 `bus_ready`；输入 `x = 0xAB`、`en = 0b01` 时组合输出 `y = 0xAB`、`r = 0b01`。
+- **结构化载荷封装原则：** 多字段业务数据应打包为 `bundle` 后作为类型参数 `T` 传入扁平接口（如 `Stream<WriteReq>`）；穿透嵌套接口或嵌套 `.source` 视图驱动 `p.stream.payload` 这类深层路径会在硬件降级时触发 `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`。
 
-查看 `sylc emit --top Pair example.syl` 的输出。生成的 RTL 按字段组合两条通道的信号。两份数据组成 8 位向量 `bus_data`，两个就绪位组成 `bus_ready`。当 `x = 0xAB`、`en = 0b01` 时，电路给出 `y = 0xAB`、`r = 0b01`。即使某一位就绪信号为低，对应的数据仍会传递，因为这里的赋值没有门控，也没有寄存器。
+## 单级寄存器流缓冲级（`ByteStage`）
 
-连接双方需要核对接口声明、类型实参和通道数。不匹配时可能触发 `E_MIDDLE_TYPE_MISMATCH`。即使字段列表相同，分别声明的两个接口仍是不同的类型。判断方向是否匹配时还要看连接关系。父单元可以用自己的 `source` 端口把子单元的 `source` 输出引到外部。若两个独立的发送端同时驱动同一字段，则会发生驱动冲突。
-
-如果一份载荷包含多个相关字段，可用 `bundle` 组合这些数据，把方向声明留在外层接口中。通过嵌套接口或嵌套的 `source` 视图驱动 `p.stream.payload` 这样的路径时，编译器在转换硬件表达式的过程中可能报出 `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`。[接口实践](/zh/docs/how-to/interfaces)演示如何通过独立通道传递打包后的载荷。
-
-## 单级寄存器缓冲
-
-`ByteStage` 导入标准库的 `Stream` 接口，提供一个字节的缓冲空间。寄存器 `full` 记录缓冲区里是否有有效数据，`data` 保存该字节。表达式 `not full or down.ready` 表示只要缓冲区为空，或下游能接收当前字节，就可以装入新数据。
+`ByteStage` 导入内置标准库 `std.stream.Stream`，在 `.sink` 与 `.source` 之间插入单字节同步寄存器槽位：
 
 ```syl
 use std.stream.Stream
@@ -154,38 +160,39 @@ cell ByteStage<D: Domain>(
 }
 ```
 
-运行 `sylc emit --top ByteStage example.syl`。两个寄存器都在时钟上升沿更新。`down.valid` 由 `full` 驱动，`down.payload` 由 `data` 驱动。计算上游是否就绪时，直接读取 `full` 就能避免在单元内部回读输出字段 `down.valid`。从 `down.ready` 到 `up.ready` 的通路仍然是组合逻辑。
+内部信号 `can_load := not full or down.ready` 直接读取寄存器 `full`（避免回读端口输出 `down.valid`），只要缓冲槽为空或下游当拍可接收即可装入新字节：
 
-让 `rst` 在一个时钟上升沿保持有效，随后解除复位。缓冲区为空时，即使 `down.ready` 为低，缓冲级也能接收 `42`。下一个周期，上游提供 `99`，下游继续停顿。此时 `up.ready` 保持为低，缓冲级保留 `42`，`down.valid` 保持为高。上游继续保持 `99` 有效，直到下游拉高 `down.ready`。
+| `clk` 上升沿前状态 | 上游（`up.valid`, `up.payload`） | `down.ready` | 组合 `can_load`（`up.ready`） | 上升沿后（`full`, `data`） | 下一拍下游观察结果 |
+| --- | --- | --- | --- | --- | --- |
+| 同步复位（`rst = 1`） | 任意 | `0` | `1`（复位清零 `full` 后） | `full = 0`, `data = 0` | 空闲（`down.valid = 0`） |
+| 空槽装入（`full = 0`, `rst = 0`） | `up.valid = 1`, `42` | `0` | `1`（`not 0 or 0`） | `full = 1`, `data = 42` | 呈现 `42`（`down.valid = 1`） |
+| 满槽停顿（`full = 1`, `data = 42`） | `up.valid = 1`, `99` | `0` | `0`（`not 1 or 0`） | `full = 1`, `data = 42` | 保持 `42`；上游保持 `99` |
+| 满槽流水（`full = 1`, `data = 42`） | `up.valid = 1`, `99` | `1` | `1`（`not 1 or 1`） | `full = 1`, `data = 99` | 下游接收 `42`；呈现 `99` |
+| 尾拍排空（`full = 1`, `data = 99`） | `up.valid = 0`, 任意 | `1` | `1`（`not 1 or 1`） | `full = 0`, `data = 99` | 下游接收 `99`；`down.valid = 0` |
 
-在随后的 `clk` 上升沿，下游接收 `42`，缓冲级同时存入 `99`。如果 `down.ready` 继续为高且上游将 `up.valid` 拉低，下一个上升沿就会送出 `99` 并清除 `full`。传输完成后，数据寄存器里可能仍是 `99`。当 `down.valid` 为低时，下游应忽略载荷。
+运行 `sylc emit --top ByteStage example.syl` 可见前向 `down.valid` 与 `down.payload` 均由寄存器直接输出，排空后 `data` 保持 `99` 不翻转（`down.valid = 0` 时下游忽略载荷），而反向 `down.ready -> up.ready` 仍为组合路径；空槽零周期直通缓冲可参阅 `examples/std/stream.syl` 中的 `FallThroughBuffer`。
 
-## 术语与诊断速查
+## 接口构造与诊断速查表
 
-| 构造或诊断码 | 核对要点 |
+| 构造或诊断码 | 静态规则与排查要点 |
 | --- | --- |
-| `interface` | 确认协议包含哪些字段及其类型。 |
-| `view` | 确认可见的字段和各自的方向。 |
-| `source`、`sink`、`tap` | 查看接口对发送端、接收端和监听端的定义。 |
-| `T` 与 `nat` | 类型参数传入具体类型，位宽或长度参数传入自然数。 |
-| `bundle` | 把一起传递的数据组织成一份载荷。 |
-| `[N] Type` | 检查相连数组的长度是否一致、元素类型是否兼容。 |
-| `std.stream.Stream` | 可导入该标准接口来声明 ready/valid 通道。 |
-| `E_MIDDLE_NOT_DRIVABLE` | 检查单元内部是否给输入字段赋了值。 |
-| `E_MIDDLE_UNDRIVEN_OUT` | 找出哪个已公开的输出字段缺少驱动。 |
-| `E_MIDDLE_MISSING_AGGREGATE_FIELD` | 检查选定的视图是否公开了要访问的字段。 |
-| `E_MIDDLE_TYPE_MISMATCH` | 对照接口声明、通道数和载荷类型。 |
-| `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` | 检查转换失败的字段路径，尤其是嵌套接口成员。 |
-| `E_MIDDLE_NOT_READABLE` | 读取驱动该输出的内部值。 |
-| `sylc capabilities --json` | 在 `diagnostics.explainable_codes` 中查看 `sylc explain` 支持的诊断码。 |
+| `interface Name<T>` | 声明名义多信号协议模型；独立声明的接口互不等价 |
+| `view role { <dir> <field> ... }` | 投影可见字段子集并逐字段指定 `in`、`out` 或 `inout` |
+| `source` / `sink` / `tap` | 惯例视图名，分别对应发送端、接收端与只读监听探针 |
+| `[N] Iface<T>.view` | 同构端点数组，支持矢量化字段投影（`lanes.data`）与 `place` 互连 |
+| `std.stream.Stream<T>` | 标准库 ready/valid 流接口，含 `payload: T`、`valid: Bit` 与 `ready: Bit` |
+| `E_MIDDLE_NOT_DRIVABLE` | 对所选视图中方向为 `in` 的端口字段执行了驱动赋值 |
+| `E_MIDDLE_UNDRIVEN_OUT` | 端口所选视图公开的 `out` 字段缺少硬件驱动源 |
+| `E_MIDDLE_NOT_READABLE` | 直接回读了端口 `out` 字段；请改为读取驱动它的内部 `reg` 或 `signal` |
+| `E_MIDDLE_MISSING_AGGREGATE_FIELD` | 访问了接口未声明或被当前窄 `view` 隐藏的字段 |
+| `E_MIDDLE_TYPE_MISMATCH` | 接口类型、泛型实参 `T`、数组长度 `N` 或端点方向不匹配 |
+| `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` | 穿透嵌套接口成员驱动深层路径；多字段载荷应改用 `bundle` 封装 |
 
-## 源码示例与延伸阅读
+执行 `sylc explain E_MIDDLE_UNDRIVEN_OUT`（或查看 `sylc capabilities --json` 的 `diagnostics.explainable_codes`）可获取离线修复示例。编译器中接口语法解析位于 `crates/syl_syntax/src/parser/type_expr.rs`，视图能力规则位于 `crates/syl_sema/src/capability/view.rs` 与 `crates/syl_sema/src/capability/field_schema.rs`，SystemVerilog 展平用例见 `conformance/backend/positive/interface_views.syl` 及 `crates/sylc/tests/interface_regression_test.rs`。
 
-运行 `sylc explain E_MIDDLE_UNDRIVEN_OUT`，可以查看输出未被完整驱动的示例。接口声明的语法见 `crates/syl_syntax/src/parser/type_expr.rs`。`crates/syl_sema/src/capability/view.rs` 与 `crates/syl_sema/src/capability/field_schema.rs` 定义了字段访问规则。
+## 延伸阅读
 
-将 `conformance/backend/positive/interface_views.syl` 与配套的 `.sv` 文件对照，可以看到接口端口的展平结果。`crates/sylc/tests/interface_regression_test.rs` 包含端点数组和本地信号的示例。标准库文件 `examples/std/stream.syl` 中还有 `FallThroughBuffer`，缓冲区为空时，数据可以直接通过，无需等待寄存器更新。
-
-- [结构构造](/zh/docs/reference/structural-constructs)介绍单元签名与结果绑定。
-- [接口实践](/zh/docs/how-to/interfaces)演示如何连接多个独立通道。
-- [复合类型](/zh/docs/reference/composite-types)介绍 `bundle` 和数组布局。
-- [能力违规](/zh/docs/explanation/capability-violations)讲解如何排查非法读取和驱动。
+- [复合类型](/zh/docs/reference/composite-types) — `bundle` 载荷打包、数组位序与 `enum` 状态编码。
+- [结构构造](/zh/docs/reference/structural-constructs) — `cell` 签名、`place` 实例化与层次化端口转发。
+- [接口实践](/zh/docs/how-to/interfaces) — 多独立握手通道的子系统互连模式。
+- [能力违规](/zh/docs/explanation/capability-violations) — 可读性、可驱动性与 `next` 时序赋值的能力验证模型。

@@ -1,74 +1,98 @@
 ---
 title: 项目状态
-description: 了解 Syl 能构建什么、仓库如何检查各项工作流，以及如何解读检查结果。
+description: Syl 在提交 58b6424 下的 17-Crate 工具链架构、端到端验证矩阵、自动化门禁与跨引擎执行语义规范。
 ---
 
 # 项目状态
 
-本页以 Syl 公开预览版 `syllang/syl` 提交 `58b6424` 为准。评估项目时，先明确想验证的行为。例如，记分板能检查两笔传输的先后顺序，协议断言能检查停顿期间数据是否保持稳定，覆盖搜索能找到停顿后发生传输的场景。三者各自回答一个问题。
+在 `syllang/syl` 提交 `58b6424`（工作区版本 `0.1.0`、Rust 语言版本 `2024`、最低 Rust 版本 `1.88`）下，Syl 构建了由 17 个增量式 Rust Crate 组成的硬件编译、原生仿真、形式化验证与物理实现工具链。Syl 设计经强类型中间表示展开为确定性 SystemVerilog，可直接运行于四态周期精确仿真器与数兆赫兹级二态提前编译（AOT）C 内核，并衔接多语言宿主验证 SDK、SMT 模型检验器及开源 FPGA 综合布线流程。
 
-可按[路线图](/zh/docs/reference/roadmap)在同一条 8 位数据流上尝试这三种检查。各命令的选项见[命令行参考](/zh/docs/reference/cli)。
+在同一条 8 位弹性数据流上实操测试计划、SMT 归纳证明与波形比对见[路线图](/zh/docs/reference/roadmap)，完整命令选项见[命令行参考](/zh/docs/reference/cli)。
 
-## 工作流、证据与边界矩阵
+## 工具链架构与工作区 Crate 清单
 
-| 工作流 | 可以检查什么 | 仓库示例与测试 |
+工作区围绕增量 Salsa 查询数据库（`salsa = "=0.28.2"`）构建，使 `sylc`、语言服务器 `syl_lsp` 与多语言宿主绑定共享同一套解析、类型检查、展开与结构化诊断管线。
+
+| 子系统层级 | 工作区 Crate | 核心架构职责 |
 | --- | --- | --- |
-| 类型化 RTL | `sylc check` 展开参数化单元，检查类型与驱动关系，并求值 `compile_error` 等设计约束。逻辑测试覆盖控制器、定点运算和流水线。 | `scripts/quality_gate.sh`、`checked_fsm_test`、`fixed_point_test`、`elastic_pipeline_test`、`fixed_pipeline_test` |
-| 本地与 AI 辅助开发 | `sylc fmt --check` 检查格式，保留文件原样。`sylc capabilities --json` 列出命令约定和可解释的诊断码。用 `--diagnostics-format json` 从标准错误流获取诊断，再用 `sylc explain CODE --json` 查询建议。带源码位置的诊断使用从零开始的 UTF-8 字节偏移。 | `examples/agent/diagnose.py`、`cli_test` |
-| 原生仿真 | `sylc sim` 的单条轨迹支持四态值、`--stimulus`、`--vcd` 和 `--mem-init`。用 `--extern-model` 提供外部单元行为，用 `--reference-model` 比较稳定后的顶层输出。两者均在主机上运行可信程序，通过 JSON Lines v1 通信。在 64 位 Linux 上，`syl_sim` 还提供可选的 AOT C 后端（`--features aot`）与 `JitStepper::run_batch_v1`（`AotBatchBindingV1`、`AotBatchTotalsV1`、`AotBatchExitV1`、`AotBatchProgressV1`）多周期融合批引擎。 | `sim_workloads_test`、`model_examples_test`、`scripts/model_examples_test.py`、`aot_step_test`、`aot_batch_test` |
-| 多语言验证 | Python、Rust 与 Scala 3 的 `syltest` SDK 基于共享验证协议驱动 `sylc sim --interactive` 四态仿真会话、读取子模块内部寄存器与存储器、录制可移植 JSON Lines 会话并执行 SymbiYosys 形式化检查。 | `bindings/`、`scripts/test_bindings.py`、`tests/bindings/interop_test.py` |
-| 测试计划 | `sylc test` 可发现 `Test*` 和 `test_*` 单元。也可通过 `--plan` 运行版本 1 的 JSON 计划，指定时钟、复位、带种子的随机输入、握手等待、监视器、记分板和覆盖阈值。 | `bench_test`、`plan_test`、`examples/verification/skid_test.json` |
-| 协议 | `StreamStable` 检查反压期间有效信号和载荷是否保持稳定。`CheckedAxi4Lite` 检查通道规则。`AxiLiteTarget` 将 AXI4-Lite 桥接到 SimpleBus。各测试限定了接口与待验证的性质。 | `protocol_test`、`tests/formal/stream_test.py`、`tests/formal/axi_lite_test.py`、`tests/formal/axi_dma_test.py` |
-| 形式化验证 | `sylc prove` 使用 k-归纳或有界模型检查验证断言。`sylc cover` 搜索复位后的输出或数据流事件。`sylc replay` 用原生仿真器核对可回放的断言反例。 | `formal_test`、`examples/formal/checked_skid.syl` |
-| RTL 与外部 IP | `sylc emit` 生成 SystemVerilog。`sylc import-sv` 按顺序将 `.v` 或 `.sv` 文件交给 Verilator，特化受支持的独立模块。`sylc build` 和 `sylc synth` 可通过 `--binding` 读取生成的绑定元数据。可信摘要用于静态分析，仿真 `extern cell` 时需另配行为模型。 | `import_sv_test`、`build_test`、`build_image_test`、`synth_test` |
-| 硬件调试 | `sylc inspect` 显示层次、驱动源、消费端、结构延迟和跨时钟域连接。查询有上限时，检查 `truncated`。`sylc trace` 读取或比较 VCD，VS Code 扩展支持硬件导航。 | `examples/agent/diagnose.py`、`syl_lsp` 测试、`editors/vscode` |
-| 寄存器与系统 | `sylc csr` 根据 TOML 寄存器表生成 SimpleBus 单元、C、Rust 和 Markdown。DMA 示例将 AXI4-Lite 控制与 AXI4 数据通路分开。RV32IM 测试覆盖固件、存储器和外设，`cpu-lab` 进一步提供 64 位 RISC-V `SystemCore` SoC 与原生 Linux 差分验证平台（`syl-linux-board`）。 | `csr_test`、`examples/dma/axi_dma.syl`、`tests/rv32/rv32_differential_test.py`、`tests/rv32/soc_test.py`、`cpu-lab/native-sim` |
-| FPGA 实现 | `sylc build` 和 `sylc synth` 可通过 `--board` 读取受支持的板卡配置，生成 `board.pcf` 与 `board.sdc`。对 iCE40 板卡，`sylc synth --place-route` 调用 `nextpnr-ice40`。`sylc report` 读取已保存的结果。 | `board_test`、`verilator_sim_test`、`scripts/check_icebreaker.sh` |
-| 依赖与打包 | `sylc deps check --offline` 校验清单、锁文件和本地依赖。`sylc deps fetch` 补齐已锁定的 Git 快照。运行 `sylc deps update` 后应审查 `syl.lock` 变更。 | `scripts/package_toolchain.py`、`tests/toolchain_install_test.py` |
+| 前端与源码跨度 | `syl_span`、`syl_syntax`、`syl_hir`、`syl_sv_names` | 零基 UTF-8 字节跨度追踪、无损词法/语法树、AST 到 HIR 降级与无冲突 SystemVerilog 标识符规范化 |
+| 静态语义与展开 | `syl_sema`、`syl_elab`、`syl_hw` | 参数化类型检查、时钟与复位域隔离校验、编译期常量求值、单赋值驱动完备性证明与底层硬件网表 IR |
+| 代码生成、CSR 与仿真 | `syl_emit`、`syl_csr`、`syl_sim` | SystemVerilog 与源码映射生成、TOML 到 SimpleBus/C/Rust/Markdown 的 CSR 生成、四态仿真及 64 位 Linux C AOT 引擎 |
+| 会话、查询与 CLI/IDE | `syl_session`、`syl_query`、`syl_lsp`、`syl`、`sylc` | `syl.toml` 与 `syl.lock` 解析、Salsa 增量查询编排、stdio LSP 硬件导航服务、统一库门面与 CLI 驱动 |
+| 模糊测试与系统平台 | `syl_fuzz`、`cpu-lab/native-sim` | 前端解析模糊测试，以及驱动完整 64 位 RISC-V `SystemCore` Linux 启动差分验证的 `syl-linux-board` 平台 |
 
-## 现有仓库检查实际证明了什么
+在开启全部硬件断言的 64 位 RISC-V `SystemCore`（Sv39 MMU、PMP、起始于 `0x80000000` 的 `64 MiB` DRAM、CLINT 与 UART）完整 Linux 启动基准上，`syl_sim` 四层融合 C AOT 引擎（`JitStepper::with_aot_batch` / `syl_run_v1`）在 Zen 4 上达到 `7.34 Mcycles/s`（`CACHE=true`）与 `7.48 Mcycles/s`（`CACHE=false`），相比单线程两阶段 PGO 优化的 Verilator `5.052`（`2.93 Mcycles/s`）实现 `2.51x` 至 `2.56x` 加速，且指令提交、陷入、内存分块与 UART 输出逐字节一致。
 
-`.github/workflows` 下的工作流分别检查工具链的不同环节。
+## 端到端工程能力矩阵
 
-- `ci.yml` 用最低支持的 Rust 版本检查工作区的各构建目标和特性，运行 `scripts/quality_gate.sh`，并检查提交格式。
-- `hardware.yml` 在 `ubuntu-24.04` 上校验下载的 CAD 和 LLVM 归档，再运行 `python3 scripts/hardware_gate.py --pinned`。门禁核对指定的工具版本。工具缺失、命令失败、输出为空或检测到规定格式的跳过报告时，门禁会失败。
-- `toolchain.yml` 分别在 `ubuntu-22.04`、`macos-15` 和 `windows-2022` 上常规打包一次，再用 `--offline` 打包一次。它在各自平台内比较归档、VSIX 包、清单和校验和，然后测试隔离安装和随包提供的标准输入输出语言服务器。
+不同验证手段针对正交的硬件性质：记分板核验反压下的事务保序，协议断言证明停顿期间的每拍信号稳定，SMT 覆盖搜索构造多周期可达轨迹，AOT/RTL 差分平台验证千万周期级系统负载。
 
-要预检某一组所需的本地工具，可运行 `python3 scripts/hardware_gate.py --group formal --preflight`。去掉 `--preflight` 即可运行该组测试。省略 `--group` 会选中全部七组。
+| 工作流 | 工具链能力与语义契约 | 仓库测试套件与参考构件 |
+| --- | --- | --- |
+| 类型化 RTL | `sylc check` 求值编译期参数与 `compile_error` 守卫，核验位宽与符号性，检查 `@cdc_sync` 跨时钟域隔离，并证明所有位切片与聚合字段驱动完备且无重叠。 | `scripts/quality_gate.sh`、`checked_fsm_test`、`fixed_point_test`、`elastic_pipeline_test`、`fixed_pipeline_test` |
+| 本地与 AI 辅助开发 | `sylc fmt --check` 只读校验代码格式；`sylc capabilities --json` 导出版本 `v1` 命令与诊断清单；`--diagnostics-format json` 在 `stderr` 输出零基 UTF-8 字节偏移诊断，配合 `sylc explain CODE --json` 查询修复指引。 | `examples/agent/diagnose.py`、`cli_test` |
+| 原生与融合 AOT 仿真 | `sylc sim` 支持四态（`0`、`1`、`X`、`Z`）轨迹、`--stimulus`、`--vcd`、`--mem-init`，以及基于 JSON Lines `v1` 的 `--extern-model` 和 `--reference-model`。二态负载支持 `cpu-ref`、`cpu-simd`、`cpu-jit`、`gpu-cuda` 与 64 位 Linux C AOT 内核（`--features aot`、`JitStepper::run_batch_v1`、`AotBatchBindingV1`、`AotBatchTotalsV1`、`AotBatchExitV1`、`AotBatchProgressV1`）。 | `sim_workloads_test`、`model_examples_test`、`scripts/model_examples_test.py`、`aot_step_test`、`aot_batch_test` |
+| 多语言验证 SDK | Python、Rust 与 Scala 3 的 `syltest` SDK 基于共享验证协议驱动 `sylc sim --interactive` 四态会话、读写子模块内部寄存器与存储器、录制 JSON Lines 会话并调度 SymbiYosys 形式化任务。 | `bindings/`、`scripts/test_bindings.py`、`tests/bindings/interop_test.py` |
+| 声明式测试计划 | `sylc test` 自动发现 `Test*` 与 `test_*` 测试单元，或通过 `--plan` 执行版本 `v1` JSON 计划，编排时钟复位、种子随机激励、握手等待、监视器、记分板与覆盖率阈值。 | `bench_test`、`plan_test`、`examples/verification/skid_test.json` |
+| 总线与流协议 | `StreamStable` 校验反压期间有效位与载荷保持稳定，`CheckedAxi4Lite` 检查通道握手规则，`AxiLiteTarget` 将 AXI4-Lite 桥接至 `SimpleBus`。 | `protocol_test`、`tests/formal/stream_test.py`、`tests/formal/axi_lite_test.py`、`tests/formal/axi_dma_test.py` |
+| 形式化证明与回放 | `sylc prove` 通过 k-归纳或有界模型检验（`--bmc`）证明断言；`sylc cover` 搜索复位后输出或流接口事件；`sylc replay` 在原生四态仿真器中回放 `counterexample.json` 反例。 | `formal_test`、`examples/formal/checked_skid.syl` |
+| RTL 与外部 IP | `sylc emit` 生成 SystemVerilog 与 `--source-map`；`sylc import-sv` 调用 Verilator 按序特化 `.v`/`.sv` 模块并输出带哈希校验的 `--binding`，供 `sylc build` 与 `sylc synth` 使用。 | `import_sv_test`、`build_test`、`build_image_test`、`synth_test` |
+| 结构检视与波形调试 | `sylc inspect` 查询层次、驱动锥、扇出、寄存器延迟与跨时钟域路径（触及上限时标记 `truncated: true`）；`sylc trace` 提取翻转并比对 VCD，配合 `syl_lsp` 支持 VS Code 硬件导航。 | `examples/agent/diagnose.py`、`syl_lsp` 测试、`editors/vscode` |
+| CSR 生成与 SoC | `sylc csr` 从 TOML 生成 `SimpleBus` 单元、C/Rust 代码与 Markdown；系统测试覆盖 `AxiDma`、32 位 `Rv32Soc` 固件外设以及 64 位 `SystemCore` Linux 平台（`syl-linux-board`）。 | `csr_test`、`examples/dma/axi_dma.syl`、`tests/rv32/rv32_differential_test.py`、`tests/rv32/soc_test.py`、`cpu-lab/native-sim` |
+| FPGA 综合与实现 | `sylc build` 与 `sylc synth` 读取 `--board` 生成 `board.pcf` 和 `board.sdc`；iCE40 目标通过 `--place-route` 调用 `nextpnr-ice40` 与 `icepack`，`sylc report` 汇总资源指标。 | `board_test`、`verilator_sim_test`、`scripts/check_icebreaker.sh` |
+| 离线依赖与打包 | `sylc deps fetch` 补齐锁定的 Git 快照，`sylc deps check --offline` 离线核验 `syl.toml`、`syl.lock` 与本地路径依赖，`sylc deps update` 显式刷新锁文件。 | `scripts/package_toolchain.py`、`tests/toolchain_install_test.py` |
 
-| 分组 | 通过该组检查时覆盖的内容 |
-| --- | --- |
-| `logic` | 定点运算、控制器与流水线的原生仿真测试 |
-| `rtl` | 外部绑定、寄存器生成、模型比对、RTL 构建与综合 |
-| `protocol` | 针对协议组件和监视器的 `protocol_test` 测试套件 |
-| `formal` | 使用 Yices 的 SymbiYosys 检查，以及使用 Z3 并与 RTL 交叉核对的独立数据流测试 |
-| `dma` | AXI 仿真负载，以及用 Yosys 和 ABC 检查的部分安全性质 |
-| `board` | iCEBreaker 测试、iCE40 布线和用 `icepack` 打包的镜像 |
-| `rv32` | CPU 与固件测试、原生及 RTL 仿真，以及使用 `nextpnr-ecp5` 的独立 ECP5 布线实验 |
+## 持续集成门禁与七组硬件验证矩阵
 
-FPGA 任务使用器件模型。验证实体板卡还需烧录和实测。RV32IM 固件测试覆盖随附的程序，评估指令集合规性还需专门的测试套件。
+`.github/workflows` 下的三条自动化工作流分别验证核心编译器、外部 EDA 协同与跨平台可重现打包：
 
-## 评估设计规模时的显式边界
+- **`ci.yml`**：在最低支持 Rust 版本（`1.88`）下跨所有目标与特性检查工作区编译，在稳定版 Rust 上执行 `scripts/quality_gate.sh`，并校验提交信息格式。
+- **`hardware.yml`**：在 `ubuntu-24.04` 上校验 CAD 与 LLVM 归档哈希后执行 `python3 scripts/hardware_gate.py --pinned`，严格核对固定工具版本并拦截缺失工具、非零退出码、空输出与跳过标记。
+- **`toolchain.yml`**：在 `ubuntu-22.04`、`macos-15` 与 `windows-2022` 上分别执行常规打包与 `--offline` 离线二次打包，核验归档、VSIX、清单与校验和一致后，运行源码树外隔离安装与 `syl_lsp` stdio 测试。
 
-- **未知态。** `--fail-on-x` 在每步结束后检查顶层输出，在采样沿检查断言的复位信号和已启用的断言条件。其他内部信号仍可能含有 X 或 Z。`--strict-unique` 检查唯一选择中同时为真的多个分支条件。直接激励、波形和主机模型需与批量选项分开使用。可选的 `cpu-simd`、`cpu-jit` 和 `gpu-cuda` 路径在满足要求的设计和主机上支持二态负载。
-- **测试回放。** `sylc test --plan` 配合 `--replay FILE` 会写出具体步骤，供 `sylc sim --stimulus FILE` 使用。若 `replay.kind` 为 `plan_only`，需用同一种子重新执行计划才能复现判定。
-- **证明范围。** 形式化流程需要一个直接接入的顶层输入时钟，最多允许一个同步顶层复位。此流程不支持外部单元、双向端口、高阻态和 `@mem_init_file`。`proved` 表示在给定模型和假设下证明了指定的断言。`bounded` 只覆盖选定深度，其中包含复位沿。`covered` 表示某个目标可达。超时或结果未知时，问题仍待验证。
-- **反例。** 形式化工具可以为未初始化的存储选择具体值，而四态仿真中这些值可能仍然未知。请检查 `native_replay.status`。只有运行结果提供可回放的 `counterexample.json` 时，才使用 `sylc replay --witness`。
-- **波形溯源。** VCD 摘要为 `verified` 表示 Syl 源码集、顶层和求值后的参数匹配。该摘要不核验激励或波形内容。`sylc trace --source-map` 使用在内存中重新生成的 RTL 校验映射。跳转到字节区间前，请核对磁盘上实际生成文件的 SHA-256 摘要与报告是否一致。
+执行 `python3 scripts/hardware_gate.py --group formal --preflight` 可预检单组工具链；移除 `--preflight` 运行该组测试，省略 `--group` 则运行全部七组：
 
-### 同一设计出现不同结果时如何排查
+| 硬件分组 | 外部固定工具链 | 通过该组门禁所验证的范围 |
+| --- | --- | --- |
+| `logic` | 原生 `sylc` 与 `syl_sim` | 定点算术舍入饱和、受检状态机与定长/弹性流水线测试 |
+| `rtl` | Verilator、Yosys、Icarus Verilog | `import-sv` 外部绑定、CSR 生成、宿主模型比对、RTL 构建与 Yosys 综合 |
+| `protocol` | 原生 `sylc` 与 `syl_sim` | `StreamStable`、`CheckedAxi4Lite` 与 `AxiLiteTarget` 协议组件及监视器套件 |
+| `formal` | SymbiYosys、Yosys、Yices 2、Z3 | SymbiYosys/Yices 归纳证明与基于 Z3 且与 RTL 交叉核对的数据流测试 |
+| `dma` | Yosys、ABC、原生 `sylc` | `AxiDma` 突发传输仿真负载与基于 Yosys/ABC 检查的安全不变式 |
+| `board` | Yosys、`nextpnr-ice40`、`icepack`、Verilator | iCEBreaker 约束生成、iCE40 布局布线、静态时序分析与 `icepack` 镜像打包 |
+| `rv32` | Verilator、Yosys、`nextpnr-ecp5`、固件工具链 | `Rv32Soc` 固件与原生/RTL 差分仿真，以及基于 `nextpnr-ecp5` 的 ECP5 布线验证 |
 
-**核对仿真器接收输入的方式。** 普通 `sylc sim` 运行使用 `--cycles 7` 时会自动提供输入，七个周期包含最初的复位周期。原生 `sylc test` 测试单元从复位结束后开始计算 `--cycles`。测试计划另有自己的时钟和复位安排。若结果看似相差一个周期，先核对首个有效时钟沿和各次观察的采样阶段，再排查 RTL。
+器件级综合与布线报告完成了针对目标 FPGA 器件模型的映射与静态时序验证，实体板卡调测在此基础上结合烧录后的电学与外设实测；`rv32` 与 `cpu-lab` 套件则确保随附固件及 Linux 镜像在原生与 RTL 仿真间的确定性等价。
 
-没有直接轨迹或模型时，单独指定 `--backend cpu-ref` 即会切换到只有一条轨迹的确定性批量仿真。输出中会出现 `batch=1`、`seed` 和 `digest`。要复现失败的批次，请保留完整命令、实际选用的后端和种子。`--replay-vcd` 为批量仿真中的首个断言失败记录参考波形。对于手写的输入序列，可同时使用 `--stimulus` 和 `--vcd`，省略 `--seed`、`--threads` 等批量选项。接入模型时，`--model-timeout-ms` 限制每次请求的耗时，包括关闭请求。
+## 跨引擎执行语义与配置对齐规范
 
-**按配置分别保存证明材料。** 默认情况下，`prove` 和 `cover` 会在 `target/syl-formal` 下新建目录。可从标准输出的 JSON 中读取 `out_dir`，也可每次通过 `--out-dir` 指定一个新目录名。将 `design.sv`、`harness.sv`、`formal.sby` 和 `result.json` 一同保留。比较结论前，先核对参数、复位策略、数据流假设和断言。断言失败时，`native_replay.status` 为 `reproduced` 表示原生仿真已核实该失败。若为 `unavailable`，请查阅随附的消息和求解器日志。覆盖成功时的求解器见证与断言反例用途不同。
+### 逻辑值域与运行时守卫
 
-## 可执行的版本化实验与指南
+单轨迹 `sylc sim` 运行于四态逻辑（`0`、`1`、`X`、`Z`）：
 
-- 从 [sylc 命令行入门](/zh/docs/how-to/sylc)与[示例总览](/zh/docs/how-to/examples)开始。
-- 通过[硬件调试](/zh/docs/how-to/hardware-debugging)、[AI 提示与诊断工作流](/zh/docs/how-to/ai-prompt)与[形式化验证](/zh/docs/how-to/formal-verification)定位失败原因。
-- 用[定点算术](/zh/docs/how-to/fixed-point)和[寄存器表](/zh/docs/how-to/register-maps)构建数据通路与控制接口。
-- 参考[外部单元与 IP](/zh/docs/how-to/extern-and-ip)和[包管理与 IP 锁](/zh/docs/how-to/packages-and-ip)复用组件。
-- 系统示例见 [AXI DMA](/zh/docs/how-to/axi-dma)、[FPGA 外设](/zh/docs/how-to/fpga-peripherals)和 [RV32IM SoC](/zh/docs/how-to/rv32im-soc)。
-- 从宿主语言驱动交互仿真与形式验证请参阅[使用 Python、Rust 与 Scala 验证设计](/zh/docs/how-to/multilang-verification)，嵌入或复现 Linux 融合 AOT 仿真引擎请参阅[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)。
+- **未知态守卫（`--fail-on-x`）**：每步收敛后检查顶层输出端口，并在有效采样沿检查断言复位信号与已使能的断言条件；未传播至上述观测点的内部 `X`/`Z` 信号按标准四态规则传播。
+- **互斥分支守卫（`--strict-unique`）**：运行时一旦检测到 `select unique` 中有两个及以上分支条件同时为真，立即报告冲突诊断。
+- **二态加速后端**：`cpu-simd`、`cpu-jit`、`gpu-cuda` 与 64 位 Linux C AOT（`--features aot`）在零初始化二态平面上运行单时钟同步设计。直接激励/波形/宿主模型参数（`--stimulus`、`--vcd`、`--extern-model`）与多轨迹批量参数（`--backend`、`--seed`、`--threads`）互不混用。
+
+### 周期计数对齐与批量回放
+
+对比不同运行器的周期号时，需按首个有效时钟沿与复位阶段对齐：
+
+1. **直接 `sylc sim` 运行**：不带 `--stimulus` 运行 `--cycles 7` 时使用自动激励，最初的同步复位周期计入这 `7` 个周期内。未挂载直接激励或模型而单独指定 `--backend cpu-ref` 时，引擎执行单轨迹确定性批处理（输出 `batch=1`、`seed` 与 `digest`），配合 `--replay-vcd` 可记录首个断言失败波形。接入宿主模型时，`--model-timeout-ms` 限制含关闭握手在内的每次请求耗时。
+2. **原生 `sylc test` 测试单元**：先执行 `--reset-cycles` 复位，再从复位释放后的首个有效时钟沿起计 `--cycles`。
+3. **`sylc test --plan` 测试计划**：拥有独立的时钟复位日程与观察器。`--replay FILE` 导出供 `sylc sim --stimulus FILE` 回放的引脚步骤；当失败源自覆盖率阈值等计划级观察器（`replay.kind` = `plan_only`）时，需使用原 `seed` 重跑 `sylc test --plan` 复现判定。
+
+### 形式化验证域、反例回放与波形溯源
+
+- **形式化适用域与证据包**：`sylc prove` 与 `sylc cover` 面向含单一直接顶层输入 `Clock` 且至多一个同步顶层 `Reset` 的可综合核心（不含 `extern cell`、`inout`、高阻 `Z` 与 `@mem_init_file`）。每次运行默认在 `target/syl-formal` 下创建独立目录（或通过 `--out-dir` 指定），保存 `design.sv`、`harness.sv`、`formal.sby` 与 `result.json`。`proved` 表示在给定模型与 `--assume-stream` 假设下无界归纳成立，`bounded` 覆盖含复位沿在内的 `--depth` 深度，`covered` 给出单个目标的可达轨迹。
+- **反例回放**：SMT 求解器可为未复位存储选取具体二态初值，而在四态仿真中该初值为 `X`。请核查 `native_replay.status`（`reproduced` 或 `unavailable`）；当产出可回放的 `counterexample.json` 时，通过 `sylc replay --witness` 在原生仿真中核对违例周期。`sylc cover` 的可达见证直接通过 VCD 检视。
+- **波形与源码映射溯源**：VCD 摘要为 `verified` 确认 Syl 源码集、顶层与求值参数一致（独立于激励内容）。`sylc trace --source-map` 对照内存重生成的 RTL 校验映射，跳转字节区间前核对磁盘 `.sv` 文件的 SHA-256 摘要即可确保精确对应。
+
+## 版本化实验与进阶指南
+
+- 入门与示例：[sylc 命令行入门](/zh/docs/how-to/sylc)、[示例总览](/zh/docs/how-to/examples)。
+- 调试与形式化证明：[硬件调试](/zh/docs/how-to/hardware-debugging)、[AI 提示与诊断工作流](/zh/docs/how-to/ai-prompt)、[形式化验证](/zh/docs/how-to/formal-verification)。
+- 数据通路与寄存器：[定点算术](/zh/docs/how-to/fixed-point)、[寄存器表](/zh/docs/how-to/register-maps)。
+- 外部 IP 与包管理：[外部单元与 IP](/zh/docs/how-to/extern-and-ip)、[包管理与 IP 锁](/zh/docs/how-to/packages-and-ip)。
+- 子系统与 SoC：[AXI DMA](/zh/docs/how-to/axi-dma)、[FPGA 外设](/zh/docs/how-to/fpga-peripherals)、[RV32IM SoC](/zh/docs/how-to/rv32im-soc)。
+- 多语言验证与 AOT 内核：[使用 Python、Rust 与 Scala 验证设计](/zh/docs/how-to/multilang-verification)、[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)。

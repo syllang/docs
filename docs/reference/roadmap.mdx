@@ -1,103 +1,147 @@
 ---
 title: Roadmap
-description: Try Syl on an 8-bit stream, verify a stall, follow the data into RTL and decide which integration steps to take next.
+description: Progressive engineering adoption track for Syl across test plans, SMT formal proofs, VCD differential tracing, external IP synthesis, and package-locked CI.
 ---
 
 # Roadmap
 
-This suggested path for trying Syl starts with a small question. If a receiver pauses, will it still receive two bytes in order? The first three stages use examples from `syllang/syl` public preview commit `58b6424`. The remaining stages show how to extend the experiment for your own hardware.
+Adopting a hardware description language and verification toolchain in production works best as a progressive sequence of verifiable milestones along a single hardware datapath. Consider a foundational microarchitectural invariant on an 8-bit ready/valid elastic buffer: when the downstream receiver stalls mid-burst, does the buffer absorb the in-flight transfer without combinational ready feedthrough and subsequently deliver every byte in exact FIFO order?
 
-Use [Project Status](/docs/reference/project-status) to check the scope of each result and the [CLI Reference](/docs/reference/cli) for command details.
+Stages 1 through 3 answer this question end-to-end using checked-in designs from `syllang/syl` revision `58b6424`, moving from declarative test plans and four-state replay to unbounded SMT protocol proofs, netlist cone inspection, and clock-aligned VCD differential comparison. Stages 4 through 6 then scale that verified pipeline stage into mixed-language SystemVerilog IP integration, fixed-point and CSR-controlled datapaths, and offline-locked continuous integration gates.
 
-## Staged Adoption Along One Data Stream
+Consult [Project Status](/docs/reference/project-status) for workspace capabilities and engine preconditions, and refer to the [CLI Reference](/docs/reference/cli) for complete command options.
 
-### Stage 1 Local Build and Simulation
+## Staged Engineering Progression Along an 8-Bit Elastic Stream
 
-Run these examples from the compiler repository root with a matching `sylc` on your path. Choose fresh output names for `skid.json` and `skid.vcd`. For your own project, use `sylc init` in an existing directory or `sylc new PATH` for a new one, then run `sylc check` and `sylc fmt --check`.
+### Stage 1: Project Initialization, Declarative Test Plans, and Four-State Replay
+
+Run the Stage 1 through Stage 3 commands from the root of a `syllang/syl` checkout at revision `58b6424` with the matching `sylc` executable on `PATH`, writing fresh output artifacts (`skid.json`, `skid.vcd`, `changed.json`, `changed.vcd`, and `checked.vcd`) in a clean working directory. When bootstrapping a standalone hardware repository of your own, run `sylc init` inside an existing directory or `sylc new PATH` to scaffold a fresh package manifest, then establish baseline static and formatting hygiene with `sylc check` and `sylc fmt --check`.
+
+Start by executing the version `1` declarative JSON test plan (`examples/verification/skid_test.json`) against the parameterized elastic buffer `SkidBuffer` (`examples/std/skid.syl`), exporting concrete step vectors to `skid.json`, and replaying those exact steps in four-state native simulation with strict X-propagation and unique-selection guards enabled:
 
 ```sh
 sylc test examples/std/skid.syl --plan examples/verification/skid_test.json --replay skid.json --json
 sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --stimulus skid.json --vcd skid.vcd --fail-on-x --strict-unique
 ```
 
-The first command runs the plan and writes concrete steps. The second replays them in four-state simulation. With seed `42`, the plan reports seven cycles, two matches in `scoreboards.received.matched` and two hits each for `stall` and `transfer`. The receiver accepted `17` followed by `34`. The plan's `assertions` count is zero because this example checks the sequence with a scoreboard.
+The first command schedules clocks, synchronous reset, seeded stimulus generation, protocol monitors, an ordered FIFO scoreboard, and functional coverage points inside `sylc test`, while serializing every cycle's resolved input drives and settled pin expectations into `skid.json`. The second command loads `skid.json` into `sylc sim`, instantiates `SkidBuffer` with compile-time parameter `T_WIDTH=8`, records every four-state net transition into `skid.vcd`, and prints the terminal settled outputs (`SkidBuffer cycles=7`, `up_ready=1`, `down_payload=00100010`, `down_valid=0`).
 
-See [CLI Basics with sylc](/docs/how-to/sylc) and [Examples Overview](/docs/how-to/examples).
+| Plan Report Field | Observed Value | Semantic Meaning Under Seed `42` |
+| --- | --- | --- |
+| `seed` | `42` | Deterministic PRNG seed driving input timing and ready/valid handshakes |
+| `cycles` | `7` | Total scheduled active clock cycles executed by the plan runner |
+| `assertions` | `0` | Hardware `assert` count inside bare `SkidBuffer` (ordering is checked by the plan scoreboard) |
+| `scoreboards.received.matched` | `2` | Ordered payload matches: decimal `17` (`00010001`) followed by decimal `34` (`00100010`) |
+| `coverage.stall.hits` | `2` | Observed cycles where `valid` asserted against deasserted `ready` (`min_hits`: `2`) |
+| `coverage.transfer.hits` | `2` | Completed downstream ready/valid byte handshakes (`min_hits`: `2`) |
 
-### Stage 2 Verification with Plans, Protocols, RTL, and Formal Checks
+For command fundamentals and a tour of the standard examples catalog, see [CLI Basics with sylc](/docs/how-to/sylc) and [Examples Overview](/docs/how-to/examples).
 
-In a copy of the plan, change the second expected byte from `34` to `35`. Rerun the test and look for `E_TEST_SCOREBOARD` at cycle 5. Use `--failure-vcd FILE` to capture the failing sample. For failures marked `replay.kind` = `plan_only`, rerun the failing plan with its seed. The exported steps alone omit the plan's observers.
+### Stage 2: Observer Fault Injection, SMT Formal Proofs, and RTL Cross-Checking
 
-To see a plan-only failure, make a fresh copy of the original plan and raise `coverage.stall.min_hits` from `2` to `3`. Keep seed `42` and export the steps using a new `--replay` filename. Both bytes still match. The test now exits with `E_TEST_COVERAGE` because the stream stalled twice. Replaying those steps with `sylc sim` succeeds. The steps contain specific output expectations, while the coverage threshold belongs to the plan.
+Declarative test plans separate pin-level waveform expectations from transaction-level observers (scoreboards and functional coverage thresholds). Injecting two controlled faults into copies of `examples/verification/skid_test.json` illustrates how `sylc` classifies and replays each failure category:
 
-Next, try `CheckedSkid`. It wraps the 8-bit buffer with `StreamStable` assertions. With SymbiYosys, Yosys, SMTBMC and Yices installed, run both checks.
+1. **Scoreboard ordering mismatch (`E_TEST_SCOREBOARD`)**: Copy `skid_test.json` to a temporary plan file and change the second expected byte in `scoreboards.received.expected` from `34` to `35`. Running `sylc test` with `--failure-vcd failure.vcd --json` exits with diagnostic code `E_TEST_SCOREBOARD` at cycle `5`, reporting expected bit pattern `00100011` (`35`) against observed bit pattern `00100010` (`34`) while writing a complete waveform dump up to the failing sample into `failure.vcd`.
+2. **Plan-level coverage deficit (`E_TEST_COVERAGE` and `plan_only` replay)**: Create a second copy of the original plan, keep seed `42` and the original `[17, 34]` scoreboard expectations, and raise `coverage.stall.min_hits` from `2` to `3` while exporting `--replay steps.json`. Both bytes transfer in order (`scoreboards.received.matched` = `2`), yet the stream experiences only `2` stall cycles against the required `3`, causing `sylc test` to exit with `E_TEST_COVERAGE` and tag the report with `replay.kind` = `plan_only`. Because exported `--replay` stimulus files encode per-cycle pin drives and settled output checks without plan-level coverage aggregators, replaying `steps.json` directly in `sylc sim` passes cleanly; reproducing any `plan_only` failure uses `sylc test --plan` with the recorded `seed`.
+
+While seeded plans test finite trajectories, formal verification proves protocol compliance across every legal upstream arrival and downstream backpressure schedule. `CheckedSkid` (`examples/formal/checked_skid.syl`) wraps an 8-bit `SkidBuffer` instance named `buffered` with synthesizable `StreamStable` protocol assertions on the downstream `down` port. With SymbiYosys, Yosys, SMTBMC, and Yices installed on `PATH`, run both unbounded proof and reachability cover queries:
 
 ```sh
 sylc prove examples/formal/checked_skid.syl --top CheckedSkid --assume-stream up --depth 8 --json
 sylc cover examples/formal/checked_skid.syl --top CheckedSkid --assume-stream up --depth 8 --cover-stream down --json
 ```
 
-`--assume-stream up` requires the producer to hold valid and payload after a stall. Look for `proved` on the output stability assertions and `covered` for an output stall followed by a transfer on the next edge. The receiver can still stall forever. Adding `--bmc` to `prove` checks only the selected depth, including reset. For a failed assertion with a replayable `counterexample.json`, use `sylc replay` with `--top` and `--witness` to check the first failure and its cycle.
+Passing `--assume-stream up` constrains the solver's environment model so the upstream producer holds `up_valid` and `up_payload` stable whenever `up_valid && !up_ready` (`environment.hold_valid_and_payload_after_stall: ["up"]`). Under that assumption:
 
-For a separate RTL comparison, run `sylc emit examples/std/skid.syl --top SkidBuffer --out skid.sv`. The emitted module defaults to a one-bit payload. Set `T_WIDTH=8` in your Icarus Verilog or Verilator testbench, drive the same transactions and compare sampled outputs. Use `--out-dir` for a bundle with a file list. See [Formal Verification](/docs/how-to/formal-verification).
+- `sylc prove` verifies both downstream `StreamStable` assertions by k-induction at depth `8` (`status: "proved"`, `assertions.length: 2`), establishing that `CheckedSkid` never drops or mutates an advertised payload across arbitrary stall durations. Appending `--bmc` switches `prove` from k-induction to bounded model checking across the exact `--depth` window (including reset cycles). Whenever an assertion fails and emits a replayable `counterexample.json`, running `sylc replay --top CheckedSkid --witness counterexample.json` validates the failure cycle directly in four-state native simulation.
+- `sylc cover` with `--cover-stream down` synthesizes a concrete multi-cycle witness (`status: "covered"`, `goal.kind: "stall_then_transfer"`, `goal.stream: "down"`) demonstrating a downstream stall cycle immediately followed by a completed payload handshake on the next rising clock edge. Note how safety and reachability divide responsibility: safety assertions permit a downstream receiver to hold `down_ready = 0` indefinitely without violating stability, whereas `--cover-stream down` constructively proves that the datapath recovers and transfers data once `down_ready` asserts.
 
-### Stage 3 Debugging via Hardware Index, VCD, and Editor
+To cross-check the native and formal models against an external SystemVerilog simulator, emit standalone RTL with `sylc emit examples/std/skid.syl --top SkidBuffer --out skid.sv` (or `--out-dir rtl_bundle` to generate per-module `.sv` files alongside `filelist.f`). Because `SkidBuffer` declares a default template width of `1` bit in emitted SystemVerilog, instantiate `SkidBuffer #(.T_WIDTH(8))` in your Verilator or Icarus Verilog testbench and drive the same byte sequence. See [Formal Verification](/docs/how-to/formal-verification) for full solver and witness options.
 
-Return to the original buffer. Use its logical path `SkidBuffer.down.payload` for both queries.
+### Stage 3: Structural Netlist Indexing, VCD Provenance, and Clock-Aligned Differential Tracing
+
+Once simulation and formal artifacts exist, `sylc inspect` and `sylc trace` let engineers and automated IDE/agent workflows query the elaborated netlist graph and recorded waveforms using logical Syl signal paths rather than mangled netlist names. Query the downstream payload bus `SkidBuffer.down.payload` across both the static design and `skid.vcd`:
 
 ```sh
 sylc inspect examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --signal SkidBuffer.down.payload --json
 sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --vcd skid.vcd --signal SkidBuffer.down.payload --changes --json
 ```
 
-The driver is `SkidBuffer.head`. After reset, look for `00010001` and `00100010`. To compare two recordings, use `--compare` in a separate invocation. With `--clock`, edges are paired by ordinal. An incomplete comparison can still report an earlier mismatch.
+`sylc inspect` resolves `SkidBuffer.down.payload` to an `8`-bit net driven structurally by internal register `SkidBuffer.head`. `sylc trace --changes` verifies the waveform's embedded cryptographic header against the current source graph, top cell, and `T_WIDTH=8` specialization (`vcd.provenance.status: "verified"`), then extracts the four value transitions on `SkidBuffer.down.payload`:
 
-Check `vcd.provenance.status` for agreement on sources, top and parameters. If you supply an `emit --source-map` file, `trace` checks it against RTL regenerated in memory. Verify the actual RTL file's SHA-256 digest before navigating to a range in your editor. See [Hardware Debugging](/docs/how-to/hardware-debugging) and [AI Prompt and Diagnostics Workflow](/docs/how-to/ai-prompt).
+| VCD Timestamp (`time`) | Sampled 4-State Value | Hardware Event |
+| --- | --- | --- |
+| `0` | `xxxxxxxx` | Pre-reset four-state initialization prior to the first active clock edge |
+| `1` | `00000000` | Synchronous reset clears `SkidBuffer.head` to zero |
+| `4` | `00010001` | First byte (`17`) latches into `head` and appears on `down.payload` |
+| `15` | `00100010` | After stall recovery, second byte (`34`) advances onto `down.payload` |
 
-**Try two different inputs on the same design.** Copy `skid.json` to `changed.json`. In the copy, replace both occurrences of `00100010` with `00100011` to change the second input byte and its expected output together. Keep the original waveform and write a new one.
+When `--source-map` is supplied alongside emitted SystemVerilog, `sylc trace` validates the map against RTL regenerated in memory; comparing the on-disk `.sv` file's SHA-256 digest against the map's recorded digest ensures exact byte-offset alignment in editors. See [Hardware Debugging](/docs/how-to/hardware-debugging) and [AI Prompt and Diagnostics Workflow](/docs/how-to/ai-prompt).
+
+#### Clock-Aligned Differential Waveform Comparison Across Stimuli
+
+To localize behavioral divergence between two test runs on the same hardware design, copy `skid.json` to `changed.json` and replace both occurrences of `00100010` (`34`)—one in `drive.up_payload` and one in `expect.down_payload`—with `00100011` (`35`). Simulate the modified vector into `changed.vcd` while keeping `skid.vcd` intact, then run a clock-aligned comparison on `SkidBuffer.down.payload`:
 
 ```sh
 sylc sim examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --stimulus changed.json --vcd changed.vcd --fail-on-x --strict-unique
 sylc trace examples/std/skid.syl --top SkidBuffer --param T_WIDTH=8 --vcd skid.vcd --signal SkidBuffer.down.payload --compare changed.vcd --clock SkidBuffer.clk --json
 ```
 
-Expect the comparison to exit with status 1 and report `E_TRACE_MISMATCH`. The first difference on the selected path is at rising edge 5, tick 15 in both recordings. Both source digests are still `verified`. In an automated check, inspect `comparison.coverage.complete` as well as `comparison.equal`. Unequal edge counts prevent a successful comparison.
+Supplying `--clock SkidBuffer.clk` pairs rising clock edges by ordinal index rather than raw VCD picosecond/tick timestamps, isolating logical cycle behavior from timescale variations. Both waveforms pass provenance verification (`verified`) and align across all `7` rising clock edges (`comparison.coverage.complete: true`, `left_edges: "7"`, `right_edges: "7"`). The command exits with status `1` and diagnostic code `E_TRACE_MISMATCH`, pinpointing the first divergence at `rising_edge` ordinal `5` (`left_tick: "15"`, `right_tick: "15"`, `left: "00100010"`, `right: "00100011"`). Automated regression scripts should check both `comparison.coverage.complete` and `comparison.equal`: if one recording terminates early with fewer clock edges, `complete` evaluates to `false` even when all shared prefix edges match (and an earlier mismatch within the shared prefix is still reported immediately).
 
-**Try a different instance.** Changing just the trace query to `T_WIDTH=16` against the original waveform produces `E_TRACE_STALE`. Restore the original parameters or record a new run. When switching to `CheckedSkid`, reuse the original exported steps because the wrapper has the same inputs and outputs. The wrapper already specifies the width.
+#### Parameter Provenance Guards and Hierarchical Wrapper Inspection
+
+VCD provenance prevents silent misinterpretation when design parameters drift after a waveform is recorded. Re-running the `sylc trace` query against `skid.vcd` while changing `--param` from `T_WIDTH=8` to `T_WIDTH=16` immediately aborts with diagnostic `E_TRACE_STALE` because the elaborated 16-bit parameter digest mismatches the 8-bit provenance digest stored in `skid.vcd`.
+
+Conversely, switching the top-level design from `SkidBuffer` (`T_WIDTH=8`) to the formal wrapper `CheckedSkid` preserves the exact external port ABI while fixing the payload width to `8` internally. As a result, `CheckedSkid` can directly consume the original `skid.json` replay file to generate `checked.vcd`:
 
 ```sh
 sylc sim examples/formal/checked_skid.syl --top CheckedSkid --stimulus skid.json --vcd checked.vcd --fail-on-x --strict-unique
 sylc trace examples/formal/checked_skid.syl --top CheckedSkid --vcd checked.vcd --signal CheckedSkid.down.payload --changes --json
 ```
 
-Look for the same two payloads. Use `sylc inspect` on the new top to follow the driver through `CheckedSkid.buffered.payload`. If a local register shares a name with a returned signal, keep the full path. Here `CheckedSkid.buffered.valid` names the returned signal and `CheckedSkid.buffered.$local.valid` names the register. Quote paths containing a dollar sign with single quotes in a POSIX shell.
+Tracing `CheckedSkid.down.payload` yields `vcd.provenance.status: "verified"` and reproduces the exact same four transitions (`xxxxxxxx`, `00000000`, `00010001`, `00100010`). Running `sylc inspect` on `CheckedSkid.down.payload` traces its structural driver through the child instance port `CheckedSkid.buffered.payload`. Whenever a subcell declares an internal local register with the same identifier as an output port, Syl's hierarchical path syntax keeps them unambiguous: `CheckedSkid.buffered.valid` addresses the subcell's returned output signal, whereas `CheckedSkid.buffered.$local.valid` addresses the internal flip-flop (enclose paths containing `$local` in single quotes when invoking from a POSIX shell).
 
-### Stage 4 Interoperable Externs and Synthesis
+### Stage 4: External SystemVerilog IP Binding, Co-Simulation, and FPGA Synthesis
 
-Replace one stage with an `extern cell`. To bind an existing module, give `sylc import-sv` standalone Verilog or SystemVerilog files in compilation order. Specify integral parameters, clock roles and reset polarity as needed. Try the same vectors with a trusted `--extern-model` or compare the top against a trusted `--reference-model` in `sylc sim`.
+Production subsystems frequently combine native Syl logic with vendor SRAM macros, PLLs, or legacy SystemVerilog IP cores:
 
-Pass the generated `--binding` to `sylc build` and `sylc synth`. Compare mapped resource counts for the same top and target with `sylc report --compare`. For a supported iCE40 board, supply `--board` and inspect the generated pin and timing constraints before running synthesis with `--place-route`. See [Extern Cells and IP](/docs/how-to/extern-and-ip) and [FPGA Peripherals](/docs/how-to/fpga-peripherals).
+- **Typed IP specialization (`sylc import-sv`)**: Pass standalone `.v` or `.sv` files in compilation order to `sylc import-sv`, specifying concrete integer parameter overrides (`--param`), clock domain membership (`--domain`, `--clock`), and reset synchronicity/polarity (`--reset`). Verilator elaborates the target module's interface so `sylc` can emit a typed `extern cell` declaration, a SystemVerilog parameterization wrapper, and a SHA-256-locked `--binding` JSON manifest.
+- **Host co-simulation (`--extern-model` and `--reference-model`)**: Supply behavioral functionality for an `extern cell` during `sylc sim` runs via `--extern-model`, or validate an entire Syl top module cycle-by-cycle against a golden software model via `--reference-model` over JSON Lines `v1`.
+- **Mixed-IP synthesis and FPGA routing**: Pass `--binding` to `sylc build` and `sylc synth` so external sources are verified against their locked SHA-256 digests and packaged into `filelist.f` and Yosys synthesis scripts. Use `sylc report --compare` to track LUT, flip-flop, and memory-bit deltas across design revisions. For supported iCE40 targets such as iCEBreaker, pass `--board` to generate `board.pcf` and `board.sdc` constraints and run `sylc synth --place-route` to invoke `nextpnr-ice40` and `icepack`. See [Extern Cells and IP](/docs/how-to/extern-and-ip) and [FPGA Peripherals](/docs/how-to/fpga-peripherals).
 
-### Stage 5 Controllers, Pipelined Datapaths, Fixed-Point, and CSR
+### Stage 5: Pipeline Controllers, Fixed-Point Datapaths, CSRs, and Bus Bridges
 
-Add a processing stage. For `ElasticDelay`, test the earliest delivery and repeat under backpressure. For `Delay`, count advancing edges and check what a flush discards. Try `SFixedAdd` or `SFixedMul` with full-width results, then set `ROUND_EVEN` and `SATURATE` on `SFixedRescale` and test values around a rounding boundary.
+Expand the verified single-stage stream into a complete processing and control subsystem:
 
-Generate software-visible controls with `sylc csr`. Look at `AxiDma` for a controller that uses AXI4-Lite for registers and AXI4 for transfers. See [Fixed-Point Arithmetic](/docs/how-to/fixed-point), [Register Maps](/docs/how-to/register-maps) and [AXI DMA](/docs/how-to/axi-dma).
+- **Elastic vs. fixed-latency pipelines**: Compose `ElasticDelay` stages to verify minimum pipeline latency and lossless stalling under backpressure, or instantiate `Delay` shift stages to verify exact advancing clock-edge counts and synchronous `flush` discard semantics.
+- **Precision-tracked fixed-point arithmetic**: Compute full-precision intermediate sums and products with `SFixedAdd` and `SFixedMul`, then quantize outputs through `SFixedRescale` configured with convergent rounding (`ROUND_EVEN`) and symmetric/two's-complement saturation (`SATURATE`), focusing test vectors directly on half-way rounding boundaries and overflow rails.
+- **Generated CSRs and split control/data DMA**: Author a declarative TOML register map and run `sylc csr` to generate a synthesizable `SimpleBus` register file alongside matching C headers, Rust types, and Markdown register tables. Study `AxiDma` (`examples/dma/axi_dma.syl`) to see how `AxiLiteTarget` isolates software configuration writes on AXI4-Lite from high-throughput AXI4 burst memory transfers. See [Fixed-Point Arithmetic](/docs/how-to/fixed-point), [Register Maps](/docs/how-to/register-maps), and [AXI DMA](/docs/how-to/axi-dma).
 
-### Stage 6 Offline Package Locks, Systems, and Repeatable CI
+### Stage 6: Offline Package Locks, Full-System SoCs, and Repeatable CI Gates
 
-Move reusable cells into a package with `syl.toml`. Review `syl.lock`, fetch any missing locked snapshots with `sylc deps fetch`, then run `sylc deps check --offline`. Use `Rv32Soc` and `Rv32Pins` to explore firmware-driven tests. Add relevant groups to CI, starting with `python3 scripts/hardware_gate.py --group logic --group protocol`. See [Packages and IP Locks](/docs/how-to/packages-and-ip) and [RV32IM SoC](/docs/how-to/rv32im-soc).
+Consolidate reusable IP blocks and system tests into an air-gapped, reproducible continuous integration pipeline:
 
-## Open Engineering Questions and Needed Evidence
+- **Cryptographically locked packages**: Extract shared stream, arithmetic, and bus components into standalone packages governed by `syl.toml`. Populate local dependency caches with `sylc deps fetch`, audit digest changes in `syl.lock`, and enforce hermetic builds in CI via `sylc deps check --offline`.
+- **Firmware-driven SoC and multi-language/AOT scaling**: Exercise processor-peripheral interactions using `Rv32Soc` and `Rv32Pins`, drive interactive four-state or SymbiYosys sessions from Python, Rust, or Scala 3 via `syltest`, and compile large single-clock synchronous SoCs through the 64-bit Linux fused C AOT backend (`syl_sim --features aot`) for multi-megahertz software bring-up.
+- **Automated hardware gate integration**: Wire `python3 scripts/hardware_gate.py --group logic --group protocol` (and additional groups such as `formal`, `rtl`, `dma`, `board`, and `rv32` as pinned EDA tools are provisioned) directly into repository CI. See [Packages and IP Locks](/docs/how-to/packages-and-ip) and [RV32IM SoC](/docs/how-to/rv32im-soc).
 
-- **Which hardware checks run on another OS?** Record the OS, tools, versions, paths and complete group results. The pinned hardware job runs on Ubuntu. Cross-platform packaging tests exercise a different workflow.
-- **What happens on a physical board?** Save board revision, constraints, programming logs, measured frequency and UART or GPIO captures alongside routing reports.
-- **Which external interfaces need more support?** Reduce a failing import to ordered sources, parameters, expected port mappings and a diagnostic. Include a working case for comparison.
-- **When does a batch backend help?** Compare an eligible two-state workload against `cpu-ref` with identical inputs and checked outputs. Record the revision, CPU or GPU, seed, batch size, state mode and timing spread across repeated runs.
+## Active Engineering Frontiers and Empirical Telemetry
 
-## Contribution Checklist for a Small Reproducible Proposal
+As teams deploy Syl across diverse host platforms, vendor IP libraries, and physical FPGA targets, structured empirical reports accelerate toolchain expansion across four active engineering areas:
 
-1. Share the smallest sources, manifest, dependencies and inputs that reproduce the behavior.
-2. Include the command, expected exit status, observed result and relevant JSON fields. For diagnostics, capture stderr with `--diagnostics-format json` and look up supported codes using `sylc capabilities --json` and `sylc explain CODE --json`.
-3. Keep the proposed change small enough to review. Add a regression that fails before the change and passes afterward.
-4. Record which properties, seeds, tool versions and targets you checked. Include `sylc fmt --check` and any applicable offline dependency checks.
+| Engineering Frontier | Required Reproducibility Artifacts and Telemetry |
+| --- | --- |
+| Non-Ubuntu EDA host portability | Host OS and architecture, exact CAD binary versions (`verilator`, `yosys`, `sby`, `yices`, `z3`, `nextpnr-*`), `PATH` layout, and complete per-group `scripts/hardware_gate.py` logs (complementing the pinned Ubuntu `hardware.yml` runner and cross-OS `toolchain.yml` packaging matrix) |
+| Physical FPGA board characterization | Board revision, `board.pcf` and `board.sdc` constraints, `nextpnr` timing reports, programmer logs, oscilloscope/logic-analyzer clock frequency measurements, and captured UART or GPIO waveforms |
+| External SystemVerilog ABI expansion | Minimal compilation-ordered `.v`/`.sv` reproduction, `sylc import-sv` flags and parameter bindings, expected Syl port/domain types, structured `E_IMPORT_SV` JSON diagnostic, and a contrasting minimal passing module |
+| Two-state batch and AOT benchmarking | Git commit SHA, host CPU/GPU topology, compiler toolchain (`rustc` and `clang`/`gcc`), seed, batch or chunk size, two-state stimulus equivalence check against `cpu-ref`, and multi-run wall-clock/PMU variance |
+
+## Specification for Reproducible Engineering Proposals
+
+When proposing a compiler enhancement, diagnostic refinement, or standard library addition, structure the submission as a self-contained, verifiable engineering patch:
+
+1. **Minimal self-contained reproduction**: Provide the smallest Syl source files, `syl.toml` manifest, locked dependencies, and stimulus JSON inputs required to exhibit the target behavior.
+2. **Exact CLI contract and structured diagnostics**: Record the exact command invocation, expected exit code (`0`, `1`, or `2`), observed `stdout` payload, and structured `stderr` JSON captured with `--diagnostics-format json`, referencing registered diagnostic codes from `sylc capabilities --json` and `sylc explain CODE --json`.
+3. **Atomic diff paired with a red-to-green regression test**: Scope each pull request to a single cohesive semantic or tooling change, accompanied by an automated test file (named `*test*.rs` in a dedicated `tests.rs` submodule or `tests/` directory) that fails prior to the change and passes with it applied.
+4. **Verification provenance**: Document the tested invariants, PRNG seeds, external EDA tool versions, target platforms, `sylc fmt --check` status, and `sylc deps check --offline` verification results.

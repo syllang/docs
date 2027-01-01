@@ -1,17 +1,17 @@
 ---
 title: Packages and Imports
-description: Configure syl.toml module roots, write explicit use imports, and verify dependency exports and frozen snapshots in Syl.
+description: Filesystem-mapped module paths, explicit single-item use declarations, manifest root resolution, dependency export boundaries, and offline lockfile verification in Syl.
 ---
 
 # Packages and Imports
 
-Multi-file hardware designs require deterministic module resolution across workspace files, the standard library, and pinned dependencies. When search roots or cross-file boundaries are left implicit, builds break whenever files move, command-line ordering shifts, or internal modules from transitive dependencies become reachable from top-level RTL.
+Syl organizes multi-file hardware designs through manifest-anchored source roots, filesystem-derived module paths, and explicit single-item `use` declarations. Rather than relying on command-line file ordering, preprocessor include paths, or explicit in-file module wrappers, the compiler maps every `.syl` source file deterministically from configured workspace roots, the standard library (`std`), and locked external dependencies. Cross-package visibility is strictly direct and governed by explicit export lists, preventing internal helper cells or transitive dependencies from leaking across architectural boundaries.
 
-This reference specifies package roots, imports, and lock verification in Syl at public source revision `58b6424` (`syllang/syl`). Every rule reflects the manifest loader and import resolver in that revision.
+This specification defines package discovery, module path mapping, import resolution, standard library lookup, and offline lockfile integrity verification in Syl compiler revision `58b6424` (`syllang/syl`).
 
-## Reproducible Multi-File Walkthrough
+## Multi-File Resolution Walkthrough
 
-Create an empty working directory and an `rtl` subdirectory inside it. Save the first file as `syl.toml` in the working directory, the second as `rtl/gates.syl`, and the third as `rtl/top.syl`.
+A workspace requires a `syl.toml` manifest at its root directory to anchor module search paths across subdirectories. To trace module discovery and cross-file instantiation end to end, create an empty working directory with an `rtl` subdirectory, then save the following three files as `syl.toml`, `rtl/gates.syl`, and `rtl/top.syl`.
 
 ```toml
 schema_version = 1
@@ -42,68 +42,100 @@ cell Top(x: in UInt<8>, en: in Bit) -> y: UInt<8> {
 }
 ```
 
-Run the check and emission commands from the working directory.
+Run static verification and SystemVerilog emission from the workspace root directory:
 
 ```bash
 sylc check rtl/top.syl
 sylc emit --top Top --out top.sv
 ```
 
-When `sylc check rtl/top.syl` runs, `sylc` walks upward from `rtl/top.syl` and discovers `syl.toml`. It validates `schema_version = 1`, confirms that every key is recognized, and resolves `workspace_roots = ["rtl"]` relative to the manifest directory.
+When `sylc check rtl/top.syl` executes, the compiler walks upward from `rtl/top.syl` through ancestor directories until it locates `syl.toml`. The manifest loader validates `schema_version = 1`, verifies that every section and key conforms to the schema, and canonicalizes `workspace_roots = ["rtl"]` relative to the directory containing `syl.toml`.
 
-In `rtl/gates.syl`, `Gate` declares `W: nat` using lowercase `nat`, takes `word` of type `UInt<W>` and `en` of type `Bit`, and drives `y` of type `UInt<W>` with `select priority`. In `rtl/top.syl`, `use gates.Gate` strips the trailing item name `Gate` and resolves module `gates` to `rtl/gates.syl` under the workspace root. `Top` instantiates `Gate<8>` via `place Gate<8>(word: x, en: en)` and drives `y` with the `UInt<8>` result.
+Inside `rtl/gates.syl`, `Gate` declares a compile-time width parameter `W: nat` (using the built-in lowercase `nat` type), accepts inputs `word: in UInt<W>` and `en: in Bit`, and drives the named result `y: UInt<W>` through a `select priority` multiplexer that passes `word` when `en` is high and `0` otherwise. Inside `rtl/top.syl`, `use gates.Gate` separates the trailing declaration identifier `Gate` from the module prefix `gates`. The resolver maps `gates` against `workspace_roots` to locate `rtl/gates.syl`, binds `Gate` into the local file scope of `rtl/top.syl`, and checks the structural instantiation `place Gate<8>(word: x, en: en)` without requiring `rtl/gates.syl` on the command line.
 
-The check resolves `rtl/gates.syl` from the manifest and exits successfully. No filename order or extra input is required. Only the second command, `sylc emit --top Top --out top.sv`, writes `top.sv` with the declarations for `Gate` and `Top`.
+Running `sylc check rtl/top.syl` performs full parse, name-resolution, type, and elaboration checks in memory without modifying the filesystem or writing lockfiles. Executing `sylc emit --top Top --out top.sv` elaborates the hierarchy rooted at `Top` and writes `top.sv` containing both the parameterized `Gate` module and the `Top` wrapper instantiating `Gate #(.W(8))`.
 
-## Qualified Item Imports and Unqualified Local Lookup
+## Explicit Item Imports and Scope Rules
 
-Every `use` statement names a dot-separated module path followed by one explicit item identifier. In `use gates.Gate`, `gates` identifies the module and `Gate` names the imported cell. In `use std.stream.Stream`, `std.stream` identifies the module and `Stream` names the imported interface.
+Syl enforces explicit, per-item imports at the top of each source file. There are no `package` or `mod` declarations inside `.syl` source text; a file's module path is determined solely by its relative path beneath an active root directory, with directory separators replaced by dots and the `.syl` extension stripped. For example, under `workspace_roots = ["rtl"]`, the file `rtl/arith/adder.syl` defines module `arith.adder`.
 
-Wildcard imports are unsupported. Writing `use gates.*` fails parsing with `E_SYNTAX_PARSE`. Syl has no glob expansion and no `mod` declaration. Module paths derive directly from file paths relative to configured roots. A file at `rtl/arith/adder.syl` under `workspace_roots = ["rtl"]` defines module `arith.adder`, and a cell `Adder` inside it is imported with `use arith.adder.Adder`.
+Every `use` declaration takes a dot-separated path of at least two segments: a module path followed by the exact identifier of one top-level declaration (`cell`, `extern cell`, `interface`, `bundle`, `struct`, `enum`, `const`, `fn`, or `map`).
 
-Inside a single `.syl` file, declarations resolve by unqualified local lookup with no `use` statement. Once `use gates.Gate` imports `Gate`, that identifier enters the importing file's local scope so `place Gate<8>(word: x, en: en)` references `Gate` unqualified. Referencing another file's declaration without `use` fails resolution, and declaring a local item with the same name as an imported item causes a collision.
+| Import Syntax | Target Domain | Resolution Rule |
+| --- | --- | --- |
+| `use gates.Gate` | Workspace or `package_roots` | Resolves `gates.syl` under configured local roots and binds `Gate` into file scope. |
+| `use arith.adder.Adder` | Nested workspace directory | Maps `arith/adder.syl` beneath a workspace root and imports `Adder`. |
+| `use std.stream.Stream` | Standard library (`std`) | Strips `std` and resolves `stream.syl` inside the active standard library root. |
+| `use std.bundle.ReadyValid` | Keyword segment in path | Permits reserved keywords `bundle` and `struct` as intermediate module segments. |
+| `use axi.channel.AwChannel` | Direct external dependency | Matches alias `axi` in `[dependencies]`, verifies `channel` is exported, and binds `AwChannel`. |
+| `use gates.*` | Invalid (wildcard) | Rejected by the parser with `E_SYNTAX_PARSE`; glob imports do not exist in Syl. |
 
-## Manifest Discovery, Workspace Roots, and Package Roots
+Scope lookup obeys three lexical invariants:
 
-`sylc` discovers `syl.toml` by walking ancestor directories from the input path. Every entry under `[paths]` resolves relative to the manifest directory. Existing paths are canonicalized, missing paths are lexically normalized, blank path strings are rejected, and duplicate entries are removed in declaration order. Unknown keys in `[project]`, `[paths]`, `[dependencies]`, and `[ip]` fail parsing. Declaring `dependencies`, `project.exports`, or `ip.files` requires `schema_version = 1`, and `project.name` must be non-blank when present.
+1. **Intra-file visibility**: All top-level declarations within a single `.syl` file are mutually visible by unqualified name without `use` statements, regardless of declaration order.
+2. **Cross-file isolation**: Declarations in other files—even sibling files within the same directory—are never visible unless explicitly imported with `use`.
+3. **Unqualified local binding and collision rejection**: Importing `use gates.Gate` introduces `Gate` directly into the importing file's top-level namespace so hardware instantiations write `place Gate<8>(...)` rather than a qualified path. Importing two items with the same trailing identifier, or declaring a local item with the same name as an imported identifier, produces a name-collision diagnostic.
 
-`[paths]` `workspace_roots` defines the root project's source roots and defaults to `["."]` when omitted. For root-project files, the resolver checks locked dependency packages first, then searches each workspace root by joining the module segments with `/` and appending `.syl`.
+## Manifest Discovery and Search Root Precedence
 
-After `workspace_roots` and `std` roots, the resolver searches `[paths]` `package_roots` for root-project files. Only the root manifest may set `package_roots`, `std_roots`, or `opaque_summaries`. Any dependency manifest declaring those keys fails validation. When a candidate under `workspace_roots` or `package_roots` lands inside a locked dependency directory, the resolver rejects it so legacy search roots cannot bypass export boundaries or checksum verification. See [Configure syl.toml](/docs/how-to/configure-syl-toml) and [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) for full schema details.
+When invoked on a file path, `sylc` searches upward from the target's parent directory for the nearest `syl.toml`; when invoked without an explicit source path (such as `sylc check`) or with `--manifest`, it loads the manifest from the current working directory or the specified path.
 
-## Standard Library Resolution
+All path lists under `[paths]` are resolved relative to the directory containing `syl.toml`:
+- Existing filesystem paths are canonicalized to resolve symbolic links and relative segments.
+- Non-existent paths are lexically normalized.
+- Empty or whitespace-only path strings are rejected during manifest validation.
+- Duplicate entries are deduplicated while preserving declaration order.
 
-Imports starting with `std` strip the leading `std` prefix and search the active standard library roots. In the bundled standard library, `examples/std/stream.syl` defines `Stream<T>` with `payload`, `valid`, and `ready` fields and `source`, `sink`, and `tap` views alongside `stream_fire`, `stream_connect`, and `FallThroughBuffer`. In `examples/std/skid.syl`, `SkidBuffer` begins with `use std.stream.Stream` and uses `Clock<D>`, `Reset<D>`, `Stream<T>.sink`, and `Stream<T>.source`, following the same explicit item import rule.
+The manifest parser strictly rejects unrecognized keys across `[project]`, `[paths]`, `[dependencies]`, and `[ip]`. Any manifest that declares `[dependencies]`, `project.exports`, or `ip.files` must specify `schema_version = 1`, and `project.name` must be non-empty whenever present.
 
-Standard library selection runs in four ordered stages. First, `[paths]` `std_roots` in the root `syl.toml` override automatic discovery. Second, when `std_roots` is empty and `no_std` is inactive, a non-empty `SYL_STD_ROOT` environment variable selects the root. Third, the resolver walks ancestors of each `workspace_roots` entry and the compiler executable path for `share/syl/std` or `examples/std`. Fourth, when no installed directory exists, the compiler unpacks its embedded snapshot into a temporary directory prefixed with `syl-std-` for the session and verifies embedded files by SHA-256 digest under `syl-std:///` URIs. The identifier `std` is reserved and is rejected as a dependency alias or package name.
+When resolving a non-`std` import inside the root project, the import resolver evaluates candidate roots in strict precedence order:
 
-## Aliases, Exports Boundaries, and Direct Transitive Visibility
+1. **Locked direct dependencies**: If the leading path segment matches a dependency alias declared in `[dependencies]`, resolution delegates immediately to that locked package and checks its `[project]` `exports` list.
+2. **Workspace roots (`[paths]` `workspace_roots`)**: Defaults to `["."]` when omitted. The resolver joins the module path segments with `/` and appends `.syl` under each configured workspace root. Each module path must map to a unique source file across all roots.
+3. **Legacy package roots (`[paths]` `package_roots`)**: Searched after `workspace_roots` and `std` roots for root-project files only.
 
-Entries under `[dependencies]` bind a local alias key to a target package. An optional `package` field names the target package when the alias differs from the dependency's `project.name`. Both alias and package name must be valid Syl identifiers other than `std`. Every dependency manifest must declare a matching `project.name` and an exact semantic `project.version`, matching any `version` pin requested by the caller.
+Only the root project's `syl.toml` may configure `package_roots`, `std_roots`, or `opaque_summaries`; declaring any of those three keys inside a dependency manifest fails validation. Furthermore, if any candidate file discovered through `workspace_roots` or `package_roots` resides inside a locked dependency directory, the resolver rejects the match so search roots cannot circumvent package export boundaries or lockfile SHA-256 verification. Full manifest field rules appear in [Configure syl.toml](/docs/how-to/configure-syl-toml) and [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema).
 
-A package controls external access through `[project]` `exports`, listing the module paths dependents may import. Cross-package imports require at least three segments beginning with the local alias, such as `alias.module.Item`. Importing an unexported module fails with `"module is not exported by this dependency"`, and naming a package without its direct alias fails with `"use the alias of a direct dependency"`.
+## Standard Library (`std`) Resolution
 
-Visibility is strictly direct across the dependency graph. Every file in a package sees only its own modules, `std`, and the exported modules of its direct dependencies. Transitive dependencies are checked for cycles, root or version conflicts, and a maximum depth of 128 levels, while remaining invisible to upstream callers until declared directly. Inside a dependency package, resolution is package-local and never searches the root project's `workspace_roots` or `package_roots`. Workspace module paths whose first segment collides with a dependency name or alias trigger a collision. See [Packages and IP](/docs/how-to/packages-and-ip) for full dependency workflows.
+Imports beginning with `std.` target the Syl standard library. The identifier `std` is reserved across the package system and cannot be used as a `project.name` or as an alias key under `[dependencies]`. When resolving `use std.stream.Stream`, the resolver strips the leading `std` segment and searches for `stream.syl` inside the active standard library root. For instance, `examples/std/stream.syl` defines the `Stream<T>` handshake interface (`payload`, `valid`, `ready` with `source`, `sink`, and `tap` views) along with `stream_fire`, `stream_connect`, and `FallThroughBuffer`, while `examples/std/skid.syl` imports `use std.stream.Stream` to build `SkidBuffer`.
 
-## Frozen Snapshots and Offline Verification
+The compiler selects the active standard library root through a deterministic four-stage fallback sequence:
 
-Ordinary commands such as `sylc check` and `sylc emit` load `syl.toml` and `syl.lock` completely offline and never write `syl.lock`. Updating `syl.lock` or fetching missing Git revisions are explicit separate operations.
+| Stage | Source | Selection Condition and Mechanics |
+| --- | --- | --- |
+| `1` | `[paths]` `std_roots` | Explicit list in the root `syl.toml`. Overrides all environment and automatic discovery stages. |
+| `2` | `SYL_STD_ROOT` | Used when `std_roots` is unset and `no_std` mode is inactive. Must be a non-empty directory path. |
+| `3` | Installed layout scan | Walks ancestor directories of each `workspace_roots` entry and the `sylc` binary for `share/syl/std` or `examples/std`. |
+| `4` | Embedded compiler snapshot | Unpacks the built-in snapshot into a session directory prefixed with `syl-std-` and verifies SHA-256 digests under `syl-std:///` URIs. |
 
-During dependency loading, the catalog checks SHA-256 digests for every locked manifest and source file. Modifying a locked source file after resolution fails with `"source changed after dependency resolution, reload the manifest"`, and adding an untracked file inside a locked dependency root fails with `"file is outside the locked source set"`.
+## Dependency Aliases, Export Boundaries, and Direct Visibility
 
-Git dependencies require both `git` and `rev`. Path dependencies inside a Git snapshot cannot escape their snapshot directory, Git packages cannot request `file:` repositories, and root path dependencies cannot point into the Git cache. Locked dependency directories are excluded from workspace scans, and duplicate module paths across sources are rejected.
+External packages are declared under `[dependencies]` by mapping a local alias identifier to a package source (local filesystem path or pinned Git repository). When the local alias differs from the dependency's own `project.name`, the optional `package` field names the target package explicitly. Both the local alias and the target package name must be valid Syl identifiers other than `std`. Every dependency manifest must declare a matching `project.name` and an exact semantic `project.version` that satisfies any `version` pin specified by the dependent manifest.
 
-## Practical Exercises
+Cross-package encapsulation is enforced through two mechanisms:
 
-1. Replace `use gates.Gate` in `rtl/top.syl` with `use gates.*` and run `sylc check rtl/top.syl`. Expected output is a parse diagnostic with `E_SYNTAX_PARSE`. Restore `use gates.Gate`.
-2. Create `rtl/arith`, move `rtl/gates.syl` to `rtl/arith/gates.syl`, and run `sylc check rtl/top.syl`. Expected output is an unresolved import error because `rtl/gates.syl` is absent. Update `rtl/top.syl` to `use arith.gates.Gate`, then run `sylc check rtl/top.syl` and `sylc emit --top Top --out top.sv`. Both commands exit cleanly and write `top.sv`. Restore the file location and import.
-3. Remove `schema_version = 1` from `syl.toml`, add `exports = ["gates"]` under `[project]`, and run `sylc check rtl/top.syl`. Expected output is a manifest error stating `"set schema_version = 1 to declare dependencies, exports or IP"`. Restore `syl.toml`.
-4. Point `SYL_STD_ROOT` at a directory holding a copy of `examples/std/stream.syl` and check a cell importing `use std.stream.Stream` with a `Stream<UInt<8>>.tap` port. Unset `SYL_STD_ROOT` and rerun `sylc check` to confirm fallback to the installed or embedded `std` root.
+- **Explicit export lists (`[project]` `exports`)**: A dependency exposes only the module paths listed in its `exports` array. Cross-package `use` paths must contain at least three segments starting with the caller's local dependency alias (`use alias.module.Item`). Attempting to import an unexported module fails with `"module is not exported by this dependency"`. Attempting to address a package by its upstream name rather than its local `[dependencies]` alias fails with `"use the alias of a direct dependency"`.
+- **Direct-only visibility across the dependency graph**: Visibility does not propagate transitively. A source file inside any package can access only its own local modules, `std`, and the exported modules of packages listed directly in its own `[dependencies]` table. The dependency graph loader still traverses transitive edges to reject dependency cycles, conflicting package roots or versions, and graphs exceeding a maximum depth of `128` levels, while keeping transitive modules unaddressable unless declared as direct dependencies. Inside a dependency package, module resolution is strictly package-local and never falls back to the root project's `workspace_roots` or `package_roots`. In addition, if the first segment of a workspace module path collides with a declared dependency name or alias, the resolver reports a namespace collision. See [Packages and IP](/docs/how-to/packages-and-ip) for multi-package project workflows.
 
-## Debugging Strategy
+## Frozen Snapshots and Offline Lockfile Verification
 
-1. Verify which `syl.toml` the compiler discovered from ancestor directories, check `schema_version = 1`, and remove any unknown keys or blank paths.
-2. Confirm that every `use` statement names a module path plus one explicit item without `*`, and verify lowercase `nat` on generic width parameters.
-3. Join module segments with `/` and `.syl` under each `workspace_roots` entry, verifying that exactly one file supplies each module path.
-4. For `std` imports, inspect `[paths]` `std_roots` and `SYL_STD_ROOT` to confirm which standard library root is active.
-5. For package imports, confirm that the leading segment is a direct alias in `[dependencies]`, that the module is listed in `[project]` `exports`, and that locked files match `syl.lock`.
+Standard compilation, verification, simulation, and RTL emission commands (`sylc check`, `sylc sim`, `sylc emit`, and `sylc build`) operate strictly offline. They read `syl.toml` and `syl.lock` as immutable inputs and never create, update, or rewrite `syl.lock`, nor do they perform network fetches. Fetching Git revisions or regenerating lockfiles requires explicit dependency management invocations.
+
+When loading a locked dependency graph from `syl.lock`, the package catalog verifies the SHA-256 digest of every locked `syl.toml` manifest and every `.syl` source file in the locked source set:
+
+- Editing a locked dependency file after lock resolution fails immediately with `"source changed after dependency resolution, reload the manifest"`.
+- Introducing an untracked `.syl` file inside a locked dependency root directory fails with `"file is outside the locked source set"`.
+
+Filesystem containment rules apply equally to Git and path dependencies. Every Git dependency entry must specify both `git` and an explicit commit `rev`. Path dependencies declared inside a Git snapshot cannot escape the snapshot root via `..`, Git dependencies cannot reference `file:` repository URLs, and root-project path dependencies cannot point directly into the compiler's internal Git cache. Locked dependency directories are automatically excluded from workspace directory scans so locked sources are never double-counted as workspace modules.
+
+## Verification Exercises and Troubleshooting
+
+You can observe each layer of the import and manifest checker directly on the walkthrough workspace above:
+
+1. **Wildcard import rejection**: Change `use gates.Gate` in `rtl/top.syl` to `use gates.*` and run `sylc check rtl/top.syl`. The parser rejects the glob syntax with `E_SYNTAX_PARSE`. Restore `use gates.Gate` afterward.
+2. **Nested directory module mapping**: Create `rtl/arith`, move `rtl/gates.syl` to `rtl/arith/gates.syl`, and run `sylc check rtl/top.syl`. Resolution fails with `E_IMPORT_RESOLVE` because `rtl/gates.syl` no longer exists. Update the import in `rtl/top.syl` to `use arith.gates.Gate`; both `sylc check rtl/top.syl` and `sylc emit --top Top --out top.sv` then succeed.
+3. **Schema version enforcement**: Remove `schema_version = 1` from `syl.toml` while adding `exports = ["gates"]` under `[project]`. Running `sylc check rtl/top.syl` fails manifest validation with `"set schema_version = 1 to declare dependencies, exports or IP"`.
+4. **Standard library override inspection**: Point `SYL_STD_ROOT` to a directory containing a local copy of `examples/std/stream.syl` and run `sylc check` on a cell importing `use std.stream.Stream` with a `Stream<UInt<8>>.tap` port. Unsetting `SYL_STD_ROOT` falls back seamlessly to the installed or embedded `std` snapshot.
+
+When diagnosing unresolved imports or manifest errors in larger workspaces, check the resolution chain in order: confirm which `syl.toml` ancestor the compiler discovered (or pass `--manifest` explicitly), verify `schema_version = 1` and path canonicalization under `workspace_roots`, confirm every `use` path terminates in a single declaration identifier without `*`, inspect `std_roots` and `SYL_STD_ROOT` for standard library imports, and verify that external package imports start with a direct `[dependencies]` alias whose target module appears in the dependency's `[project]` `exports` list and matches `syl.lock`.

@@ -1,21 +1,39 @@
 ---
 title: Basic Types
-description: Reference for Syl hardware types Bit, Clock, Reset, and UInt alongside compile-time types nat and bool, with verified diagnostics.
+description: Specification of Syl hardware scalar types (Bit, Clock, Reset, UInt) and compile-time parameter types (nat, bool), phase separation rules, lowering semantics, and diagnostics.
 ---
 
 # Basic Types
 
-## Separating Hardware Values from Elaboration Parameters
+Syl partitions scalar types across two strictly disjoint evaluation phases: **compile-time elaboration** and **hardware execution**. Compile-time types—spelled in lowercase (`nat`, `bool`)—parameterize module geometry, bit widths, and conditional structure generation before any circuit graph is emitted. Hardware types—spelled with an uppercase initial (`Bit`, `Clock`, `Reset`, `UInt<W>`)—describe physical wires, ports, and synchronous state elements whose values evolve across simulation steps and clock edges.
 
-Suppose a cell checks a word for zero. Two choices belong to the design of the cell. How many bits are in a word? Should a match produce a high or a low output? The input value can change from one sample to the next. Syl gives the configuration and the signals different types.
+Because the type system enforces phase separation statically, a compile-time `bool` never implicitly coerces into a hardware `Bit`, and a runtime hardware signal cannot govern an elaboration-time `if` branch or width expression. All behavioral specifications, SystemVerilog lowering details, and diagnostic positions on this page correspond to `sylc` at revision `58b6424`.
 
-Elaboration resolves parameters and determines the structure of a particular instance. Use `nat` for a width and `bool` for a choice that stays fixed in that instance. Ports, signals and registers carry hardware values. In the example below, `UInt<W>` carries the word and `Bit` carries the result. The spellings are case-sensitive.
+## Scalar Type Taxonomy
 
-The following checks and diagnostics use `sylc` from revision `58b6424`. Start in an empty directory with the executable on your search path. No project manifest or external simulator is needed.
+Every scalar declaration in a `cell` signature, `const` item, `signal`, or `reg` belongs to either the compile-time elaboration domain or the hardware signal domain. Type names are case-sensitive; substituting `Nat` for `nat` or `Bool` for `bool` fails name resolution with `E_MIDDLE_UNKNOWN_TYPE`.
 
-## Working Example with `ZeroFlag`
+| Type | Case Convention | Evaluation Phase | Value Domain | Architectural Role |
+| --- | --- | --- | --- | --- |
+| `Bit` | Uppercase initial | Hardware | `0`, `1` (plus `x`, `z` in 4-state simulation) | Single-bit logic wire, comparison output, or 1-bit register state |
+| `Clock` | Uppercase initial | Hardware | Dedicated clock net (`Clock<D>` when domain-qualified) | Synchronous edge source driving sequential `reg` updates |
+| `Reset` | Uppercase initial | Hardware | Dedicated reset net (`Reset<D>` when domain-qualified) | Synchronous or asynchronous reset net bound in `reset(...)` clauses |
+| `UInt<W>` | Uppercase initial | Hardware | Integers in `[0, 2^W - 1]` for `W >= 1` | Fixed-width `W`-bit unsigned binary vector |
+| `nat` | Lowercase | Compile time | Non-negative integers (`0`, `1`, `2`, ...) | Bit widths, array lengths, loop bounds, and structural indices |
+| `bool` | Lowercase | Compile time | `true`, `false` | Elaboration predicates controlling `if` topology selection |
 
-Save this cell as `zero_flag.syl`. The comparison uses the current input. The output reflects the comparison saved at a clock edge, with optional inversion.
+### Phase Orthogonality and Operational Semantics
+
+The separation between compile-time types and hardware types establishes four foundational invariants across typechecking, elaboration, simulation, and SystemVerilog code generation:
+
+1. **Disjoint value namespaces:** Literals `true` and `false` have type `bool` and exist solely during elaboration. Hardware logic levels on `Bit` and `UInt<W>` nets use integer literals (`0`, `1`, or sized/radix forms).
+2. **Dedicated synchronization types:** Although `Clock` and `Reset` lower to single-bit ports in generated SystemVerilog, Syl treats them as distinct nominal types rather than aliases for `Bit`. Ordinary boolean operators (`and`, `or`, `not`) cannot be applied directly to `Clock` or `Reset` nets, preventing unintended clock gating or ad-hoc reset combinational trees without explicit domain primitives.
+3. **Structural vs. datapath branching:** An `if COND { ... } else { ... }` statement inside a `cell` body is an elaboration conditional requiring `COND: bool`. Only the selected branch is elaborated into hardware nets when parameters are specialized; when emitted as a parameterized top-level SystemVerilog module, `if COND` lowers to a `generate` conditional block. Runtime multiplexing controlled by a `Bit` condition uses `select priority` or `match` expressions instead.
+4. **Width parameterization:** Type constructors such as `UInt<W>` take an operand `W` of compile-time type `nat`. While `nat` itself admits `0` in pure compile-time arithmetic, instantiating a hardware word port or signal with width `0` fails concrete hardware construction during simulation or lowering (raising `E_SIM` when simulated with `--param W=0`).
+
+## Parameterized Hardware Design with `ZeroFlag`
+
+The `ZeroFlag` cell illustrates how compile-time parameters (`W: nat` and `INVERT: bool`) interact with hardware ports (`Clock`, `Reset`, `UInt<W>`, and `Bit`) inside a single synchronous module. Save the source below as `zero_flag.syl` in an empty working directory with `sylc` on your `PATH`.
 
 ```syl
 cell ZeroFlag<W: nat = 4, INVERT: bool = false>(
@@ -33,54 +51,49 @@ cell ZeroFlag<W: nat = 4, INVERT: bool = false>(
 }
 ```
 
-The parameter list `<W: nat = 4, INVERT: bool = false>` gives the cell two defaults. The input `word: in UInt<W>` is four bits wide by default. With `INVERT` set to `false`, `if INVERT` selects the branch `flag := matched`. With `true`, it selects `flag := not matched`. Both configurations have the same data and control ports. There is no input port for changing `INVERT` during a run.
+### Static Parameterization and Port Interface
 
-The single clock input `clk` supplies the rising edge for the register. In `reg matched: Bit reset(rst, 0)`, the reset is active high and synchronous. When `rst` is high on a rising edge, the register takes `0`. With reset low, `next matched := word eq 0` stores the one-bit comparison result. The word can change between edges while the stored result holds steady.
+The generic header `<W: nat = 4, INVERT: bool = false>` declares two elaboration parameters with default bindings:
 
-The reset value belongs to the register. The optional inversion applies to its output, including the value seen just after a reset edge. This gives a useful way to check the location of the inverter.
+- `W: nat = 4` sets the bit width of the input port `word: in UInt<W>`. Contextual literal typing interprets the `0` in `word eq 0` as a `W`-bit unsigned zero matching the left-hand operand `word`, producing a hardware `Bit` result regardless of whether `W` is `4`, `8`, or `64`.
+- `INVERT: bool = false` selects whether the output port `flag: Bit` exposes the registered comparison directly (`flag := matched`) or passes it through a 1-bit combinational inverter (`flag := not matched`). Because `INVERT` is a compile-time `bool` rather than an input port, both configurations present the exact same hardware port signature (`clk`, `rst`, `word`, `flag`), and no runtime control wire or XOR gate is synthesized.
 
-| Sampled inputs | Stored `matched` | `flag` with `INVERT=false` | `flag` with `INVERT=true` |
+Note that the bitwise complement operator `not` preserves the type and width of its operand: `not matched` inverts a `Bit` to produce a `Bit`, whereas `not word` produces a `UInt<W>` that cannot drive `flag: Bit` without an explicit reduction or bit selection.
+
+### Sequential Sampling and Post-Register Polarity
+
+Inside `ZeroFlag`, `reg matched: Bit reset(rst, 0)` declares a 1-bit register clocked by the cell's sole `Clock` input `clk` with active-high synchronous reset bound to `rst`. On each rising edge of `clk`:
+
+- If `rst` is asserted (`1`), `matched` loads its reset literal `0`, ignoring `word`.
+- If `rst` is deasserted (`0`), `next matched := word eq 0` captures `1` when `word` equals zero and `0` otherwise. Between rising clock edges, changes on `word` do not disturb `matched` or `flag`.
+
+Because the elaboration conditional `if INVERT` sits downstream of `reg matched`, the optional inverter transforms the register's current output—including immediately after a synchronous reset edge:
+
+| Sampled Input Condition at `clk` Rising Edge | Stored `matched` | `flag` (`INVERT=false`) | `flag` (`INVERT=true`) |
 | --- | --- | --- | --- |
-| Reset asserted, any word | 0 | 0 | 1 |
-| Reset inactive, word equals zero | 1 | 1 | 0 |
-| Reset inactive, word equals three | 0 | 0 | 1 |
+| `rst = 1`, any `word` value | `0` | `0` | `1` |
+| `rst = 0`, `word = 0` | `1` | `1` | `0` |
+| `rst = 0`, `word = 3` | `0` | `0` | `1` |
 
-Run the check command below in that same directory.
+### Typechecking, Simulation, Inspection, and Emission
+
+Validate the generic cell definition using `sylc check`:
 
 ```bash
 sylc check zero_flag.syl
 ```
 
-`sylc check zero_flag.syl` exits with status `0` and prints nothing. This checks the source without applying any input sequence. To try the first two rows, run `sylc sim zero_flag.syl --top ZeroFlag --cycles 2`. Automatic simulation drives the word to zero and asserts reset for the first cycle. After the second cycle the summary reads `flag=1`. Add `--param INVERT=true` and the final result becomes `flag=0`. Use `--cycles 1` to see the result immediately after reset.
+`sylc check zero_flag.syl` verifies lexical syntax, name resolution, phase boundaries, port directionality, and driver completeness across both branches of `if INVERT`, exiting with status `0` and empty output.
 
-For the SystemVerilog representation, run `sylc emit zero_flag.syl --top ZeroFlag`. The generated module retains `W` and `INVERT` as parameters, and a `generate` block contains the two alternatives. A downstream tool can resolve these choices when it elaborates a particular instance.
+From this validated source, `sylc` supports three complementary downstream workflows without requiring a project manifest or external simulator:
 
-## Core Type Boundaries
+- **Cycle-accurate native simulation (`sylc sim`):** Running `sylc sim zero_flag.syl --top ZeroFlag --cycles 2` applies the built-in default stimulus, holding `word` at `0`, asserting `rst` during cycle 1, and deasserting `rst` during cycle 2. At the end of cycle 2, `matched` captures `1` and the simulator prints `flag=1`. Passing `--param INVERT=true` selects the inverted elaboration branch and outputs `flag=0`; passing `--cycles 1` halts right after the reset cycle, confirming `flag=0` for `INVERT=false` and `flag=1` for `INVERT=true`.
+- **Elaborated netlist inspection (`sylc inspect`):** Running `sylc inspect zero_flag.syl --top ZeroFlag --param W=8 --signal ZeroFlag.word` specializes `W` to `8` and reports an 8-bit `word` port driving the 1-bit `matched` comparison path. Conversely, invoking `sylc sim zero_flag.syl --top ZeroFlag --param W=0` fails concrete elaboration with `E_SIM` because a hardware vector port requires at least one physical bit.
+- **SystemVerilog code generation (`sylc emit`):** Running `sylc emit zero_flag.syl --top ZeroFlag` emits a synthesizable SystemVerilog `module ZeroFlag #(parameter int unsigned W = 4, parameter bit INVERT = 1'b0)` that preserves both parameters and lowers `if INVERT` into a `generate` block so downstream synthesis or simulation tools can instantiate arbitrary parameter combinations.
 
-The six types below describe the ports, state and configuration of `ZeroFlag`. The last two are also useful for declaring constants.
+## Enforcing the `bool` vs. `Bit` Boundary
 
-| Type | Spelling | Layer | Role in `ZeroFlag` |
-| --- | --- | --- | --- |
-| `Bit` | Uppercase initial | Hardware | A single bit of state or the result of a comparison |
-| `Clock` | Uppercase initial | Hardware | Clock port driving synchronous register updates |
-| `Reset` | Uppercase initial | Hardware | Synchronous reset port bound via `reset(rst, 0)` |
-| `UInt<W>` | Uppercase initial | Hardware | Unsigned `W`-bit hardware word port |
-| `nat` | Lowercase | Compile time | Non-negative integer controlling widths such as `W` |
-| `bool` | Lowercase | Compile time | Compile-time truth value (`true` or `false`) controlling `if` |
-
-Several details matter when you adapt these declarations.
-
-**Literals and operators.** Use `0` and `1` for known values of a `Bit`. Four-state simulation can also show an unknown or high-impedance bit. A comparison such as `word eq 0` yields a `Bit`. The width of `not` depends on its operand. Here `not matched` inverts one bit, while `not word` would invert all `W` bits. The latter cannot drive this one-bit output directly.
-
-**Widths.** A `nat` can be zero, but this word needs a positive width. Run `sylc inspect zero_flag.syl --top ZeroFlag --param W=8 --signal ZeroFlag.word` to see an eight-bit input feeding a one-bit register. Trying `sylc sim zero_flag.syl --top ZeroFlag --param W=0` instead produces `E_SIM` when the simulator constructs the design. A check of the generic source cannot establish that every parameter choice will work.
-
-**Timing.** `Clock` identifies a clock and `Reset` identifies a reset. Each has a distinct role even though both connections are one bit wide. In `reset(rst, 0)`, the second argument gives the register's reset value. The comparison in `word eq 0` uses a zero interpreted in the context of the word.
-
-**Spelling.** In this file, replacing `nat` with `Nat` or `bool` with `Bool` produces `E_MIDDLE_UNKNOWN_TYPE`. Correct the spelling before investigating any further errors that depend on that parameter.
-
-## Diagnosing a Boundary Error with `BadFlag`
-
-To observe how the compiler enforces the boundary between `bool` and `Bit`, save the independent failing example below as `bad_flag.syl` in your working directory.
+Mixing compile-time truth values (`bool`) with hardware logic wires (`Bit`) is rejected during middle-end semantic analysis. To inspect the exact diagnostic pair produced when a `bool` expression appears in a hardware driver position, save the following cell as `bad_flag.syl`:
 
 ```syl
 cell BadFlag() -> flag: Bit {
@@ -88,42 +101,35 @@ cell BadFlag() -> flag: Bit {
 }
 ```
 
-Run this command separately. A nonzero exit status is expected.
+Run static checking against `bad_flag.syl`:
 
 ```bash
 sylc check bad_flag.syl
 ```
 
-The compiler exits with status `1`. Both errors point at `true` in `bad_flag.syl:2:13`. The first code, `E_MIDDLE_BOOL_IN_HARDWARE_VALUE`, says the expression uses a compile-time value in a hardware position. The second, `E_MIDDLE_TYPE_MISMATCH`, specifies `expected Bit, got bool`.
+`sylc check` exits with status `1` and reports two diagnostics anchored at `bad_flag.syl:2:13` (spanning the literal `true`):
 
-Decide what the output should represent. If it should always be high, use a hardware constant. If a configuration should decide whether the output is high or low, use a `bool` parameter in an elaboration `if` and assign a `Bit` in each branch.
+1. `E_MIDDLE_BOOL_IN_HARDWARE_VALUE`: flags the phase violation directly—a compile-time `bool` expression (`true`) cannot be materialized as a runtime hardware value.
+2. `E_MIDDLE_TYPE_MISMATCH`: reports the structural port type conflict (`expected Bit, got bool`) between the declared output `flag: Bit` and the right-hand side expression.
 
-For the constant output, change line 2 to `flag := 1` and rerun `sylc check bad_flag.syl`. The command now exits with status `0` without printing anything. One edit addressed both diagnostics.
+### Resolving Phase Boundary Violations
 
-## Practical Exercises
+The appropriate repair depends on whether the design intent is a fixed hardware logic level, an elaboration-time configuration switch, or a runtime hardware multiplexer:
 
-Use the same file to see which parts of a diagnostic change with the expression. Keep the four spaces before the assignment to reproduce the column numbers.
+- **Constant hardware logic level:** Replace `true` with `1` (`flag := 1`) or `false` with `0` (`flag := 0`). Editing line 2 of `bad_flag.syl` to `flag := 1` resolves both `E_MIDDLE_BOOL_IN_HARDWARE_VALUE` and `E_MIDDLE_TYPE_MISMATCH` simultaneously, and `sylc check bad_flag.syl` exits with status `0`.
+- **Compile-time configuration switch:** Accept a parameter `<HIGH: bool>` on the `cell` and branch with `if HIGH { flag := 1 } else { flag := 0 }`, keeping `bool` strictly in the elaboration predicate and `Bit` literals in the hardware assignments.
+- **Runtime signal selection:** When a condition changes during circuit operation—for example, if you mistakenly write `if matched` in `ZeroFlag`, which triggers `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` because `matched` is a `Bit` register—keep the logic in the hardware domain using `select priority` or boolean operators (`not`, `and`, `or`, `xor`).
 
-### Check Both Boolean Literals in Hardware Context
+## Structured JSON Diagnostics and Source Spans
 
-Change the assignment to `flag := false` and run `sylc check bad_flag.syl`. The same two codes point to `bad_flag.syl:2:13`. The underline now covers five characters. If the output should be low, change the assignment to `flag := 0`. The check succeeds.
+Tooling integrations, editor language servers, and automated test harnesses can consume exact diagnostic locations by passing `--diagnostics-format json`:
 
-### Inspect Structured Diagnostics in JSON
+- **Coordinate system:** In `sylc --diagnostics-format json check bad_flag.syl`, `sylc` exits with status `1` and writes a JSON payload to `stderr`. Line numbers (`start_line`, `end_line`) and column numbers (`start_column`, `end_column`) are **1-based**, where columns count Unicode scalar values and `end_column` is exclusive. Byte offsets (`byte_start`, `byte_end`) are **0-based** indices into the UTF-8 source buffer.
+- **Span behavior across edits:** With 4-space indentation and LF (`\n`) line endings in `bad_flag.syl`, `flag := true` places `true` at line `2`, columns `13` to `17`, and UTF-8 byte offsets `42` to `46`. Replacing `true` with `false` shifts `end_column` to `18` (`5` characters) while keeping `start_line: 2` and `start_column: 13`. Replacing `true` with `1` clears all errors, exiting with status `0` and emitting `{"schema_version":1,"diagnostics":[]}` on `stderr`.
+- **Offline diagnostic explanations:** Run `sylc explain E_MIDDLE_BOOL_IN_HARDWARE_VALUE --json` to retrieve machine-readable remediation guidance and canonical before/after snippets on `stdout`. Query `sylc capabilities --json` and inspect `diagnostics.explainable_codes` for the complete list of explainable diagnostic identifiers.
 
-Restore `flag := true`. Run `sylc --diagnostics-format json check bad_flag.syl`. The command exits with status `1` and writes one JSON document to stderr. Each item in `diagnostics` has a `code` and, in this example, a `location`. Both locations have `start_line` 2, `start_column` 13 and `end_column` 17. The end is exclusive.
+## Related References
 
-Lines and columns start at one. Columns count Unicode scalar values. Byte offsets start at zero and refer to the UTF-8 source. With the file exactly as shown and LF line endings, `byte_start` is 42 and `byte_end` is 46. The four bytes in that range spell `true`. Changing the indentation or line endings may change offsets.
-
-Replace `true` with `1` and repeat the JSON command. It exits with status `0` and writes `{"schema_version":1,"diagnostics":[]}` to stderr.
-
-## Debugging Strategy for Basic Type Errors
-
-Group errors by file and source range. Read the declared destination type and then identify the type of the expression at the marked location. A comparison can be valid in a hardware assignment and still be invalid as an elaboration condition.
-
-For example, change `if INVERT` to `if matched` in a copy of `zero_flag.syl`. The checker reports `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`. The register can change while the circuit runs, so use a hardware selection for a choice controlled by its value. Restore the parameter condition for the original design.
-
-For an offline explanation, try `sylc explain E_MIDDLE_BOOL_IN_HARDWARE_VALUE --json`. The result on stdout includes a suggestion and an example edit. Find other supported codes in `diagnostics.explainable_codes` from `sylc capabilities --json`.
-
-## Next Steps
-
-Continue to [Numeric Word Types](/docs/reference/numeric-word-types) for `UInt<W>` representation, width rules, extension, and truncation, or read [Bool vs Bit](/docs/how-to/bool-vs-bit) to choose between compile-time `bool` elaboration and combinational `Bit` hardware logic.
+- [Numeric Word Types](/docs/reference/numeric-word-types) — Fixed-width `UInt<W>` and `SInt<W>` binary encodings, bit-preserving reinterpretation, zero/sign extension, and truncation rules.
+- [Compile-Time Constructs](/docs/reference/compile-time-constructs) — Elaboration constants, `nat` and `bool` expressions, `if` / `for` generation, and parameter constraints.
+- [Bool vs Bit](/docs/how-to/bool-vs-bit) — Practical patterns for choosing between elaboration-time `bool` branching and combinational `Bit` selection logic.

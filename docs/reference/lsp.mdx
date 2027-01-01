@@ -1,24 +1,24 @@
 ---
 title: LSP (syl_lsp)
-description: Technical reference for the syl_lsp language server covering stdio startup, lifecycle, LSP capabilities, cancellation, snapshots, syl/inspect hardware transport, and Rust embedding.
+description: Protocol and architecture specification for the syl_lsp language server, covering stdio startup, session lifecycle, incremental overlays, negotiated capabilities, slot cancellation, syl/inspect hardware queries, and Rust host embedding.
 ---
 
 # LSP Reference
 
-Integrating Syl into an editor, custom LSP client, or Rust host requires an exact contract for the server binary name, advertised capabilities, cancellation rules, snapshot consistency, and hardware inspection requests. Outdated notes sometimes cite a hyphenated executable name or claim that rename and signature help are absent, causing broken launches and disabled client features.
+The `syl_lsp` crate implements the Language Server Protocol (LSP) for the Syl hardware description language, pairing an incremental `AnalysisHost` and background design-rule checking (DRC) scheduler with an interactive hardware elaboration service (`syl/inspect`). Rather than re-running batch CLI passes on saved files, `syl_lsp` maintains in-memory UTF-16 document overlays, executes read queries against immutable compiler snapshots on a dedicated blocking thread pool, preempts superseded editor requests per capability slot, and publishes live UTF-16 diagnostics via standard JSON-RPC notifications.
 
-This reference documents the `syl_lsp` crate at public source revision `58b6424` of `syllang/syl`. For step-by-step editor setup, see [LSP and Editors](/docs/how-to/lsp-and-editors).
+This specification defines the binary contract, session state machine, capability handshake, concurrency model, custom `syl/inspect` transport, and Rust embedding APIs of `syl_lsp` at `syllang/syl` revision `58b6424`. For step-by-step editor configuration, see [LSP and Editors](/docs/how-to/lsp-and-editors).
 
-## Building and Starting `syl_lsp`
+## Binary Build and Command-Line Contract
 
-The compiled executable name is `syl_lsp` with an underscore. From the matching repository checkout root, build the server and print its CLI help text with these commands.
+Compiling the `syl_lsp` package produces the underscore-named executable `syl_lsp`:
 
 ```bash
 cargo build --locked -p syl_lsp
 target/debug/syl_lsp --help
 ```
 
-The second command prints the exact usage summary below and exits immediately.
+Invoking `syl_lsp --help` prints the server's command-line interface and exits with status `0`:
 
 ```text
 Syl language server
@@ -32,69 +32,88 @@ Options:
   -V, --version  Print version
 ```
 
-| Flag | Behavior |
+| Flag | Specification |
 | --- | --- |
-| `--stdio` | Reads LSP messages from standard input and writes responses to standard output. Stdio is the default transport even when this flag is omitted. |
-| `--no-std` | Disables implicit standard library discovery in `AnalysisHost` and `WorkspaceState`. |
-| `-h`, `--help` | Prints the help text and exits without starting the server. |
-| `-V`, `--version` | Prints `syl_lsp` followed by its package version and exits immediately. |
+| `--stdio` | Selects standard input and standard output as the JSON-RPC framing transport. Active by default when omitted. |
+| `--no-std` | Disables implicit standard-library root discovery inside `WorkspaceState` and `AnalysisHost`. |
+| `-h`, `--help` | Writes the usage summary to `stdout` and terminates without initializing the language server. |
+| `-V`, `--version` | Writes `syl_lsp` followed by the crate package version to `stdout` and terminates immediately. |
 
-The CLI scans arguments sequentially from `std::env::args_os`, returns early on help or version flags, records `--no-std`, and starts `SylLspServerRunner` on stdio. Unrecognized flags are ignored. For workspace standard library resolution behavior, see [Packages and IP](/docs/how-to/packages-and-ip).
+At startup, the binary scans `std::env::args_os` sequentially: it exits immediately upon encountering `-h`, `--help`, `-V`, or `--version`, latches `--no-std` when present, ignores unrecognized flags, and launches `SylLspServerRunner` over `stdin` and `stdout`. Standard-library and workspace package discovery rules follow the project resolution model documented in [Packages and IP](/docs/how-to/packages-and-ip).
 
-## Session Lifecycle, Document Sync, and File Watches
+## Session Lifecycle, Incremental Overlays, and File Watchers
 
-During `initialize`, `SylLanguageServer` constructs `WorkspaceState` from `InitializeParams`, applies the server `no_std` flag, and configures `AnalysisHost`. If workspace configuration fails, `initialize` still succeeds and retains the error inside `WorkspaceState` so the server can publish it after `initialized`, when the client can receive notifications and watch for repairs. The response populates `serverInfo` with `name` set to `syl_lsp` and `version` set to the crate version.
+### Handshake and Deferred Workspace Error Reporting
 
-During `initialized`, the server advances its diagnostic generation counter. It registers file watchers only when the client advertises `workspace.didChangeWatchedFiles.dynamicRegistration` in its capabilities. If a retained workspace configuration error is present alongside a fallback URI, the server publishes that project error immediately via `textDocument/publishDiagnostics` and skips background scheduling. Otherwise, it schedules initial publication with zero delay.
+1. **`initialize`**: `SylLanguageServer` builds `WorkspaceState` from the client's `InitializeParams`, applies the `no_std` configuration bit, and initializes `AnalysisHost`. The returned `InitializeResult` sets `serverInfo.name` to `"syl_lsp"` and `serverInfo.version` to the crate version alongside the negotiated `ServerCapabilities`. If manifest parsing or workspace root discovery fails during `initialize`, the handshake still succeeds and retains the configuration error inside `WorkspaceState` until `initialized`, ensuring the client is ready to accept diagnostic notifications and file-watch repairs.
+2. **`initialized`**: The server increments its monotonic diagnostic generation counter. When the client's `InitializeParams` advertise `workspace.didChangeWatchedFiles.dynamicRegistration`, `syl_lsp` dynamically registers filesystem watchers for project manifests and `.syl` sources. If a retained workspace configuration error exists with a resolvable fallback URI, the server immediately emits that error via `textDocument/publishDiagnostics` and bypasses background DRC scheduling; otherwise, it schedules an initial background analysis pass with zero debounce delay.
+3. **`shutdown`**: The server increments the diagnostic generation counter—canceling all in-flight request slots and invalidating pending background diagnostic publications—before returning an empty JSON-RPC success response.
 
-Document synchronization uses incremental edits (`TextDocumentSyncKind::INCREMENTAL`). For `didOpen` and `didChange`, a negative document version normalizes to `0`. An explicit version on `syl/inspect` must match the overlay exactly.
+### Incremental Document Synchronization and Watched Files
 
-- `textDocument/didOpen` records the document overlay in `AnalysisHost`, advances the diagnostic generation, marks scheduler inputs changed, and schedules publication with zero delay.
-- `textDocument/didChange` translates LSP `contentChanges` into UTF-16 text edits and applies them at the reported version. A `ProjectError::StaleDocumentVersion` result returns early while leaving active diagnostic tasks intact. Any other edit error publishes immediately. Successful edits advance the generation, mark inputs changed, and schedule publication after the scheduler debounce delay.
-- `textDocument/didClose` removes the overlay from `AnalysisHost`, advances the generation, marks inputs changed, and schedules publication with zero delay.
-- `workspace/didChangeWatchedFiles` delegates to `handle_watched_files`, allowing the server to reload on-disk changes and clear configuration errors after a repair. Clients with static file watchers can send this notification directly.
+`syl_lsp` negotiates `TextDocumentSyncKind::INCREMENTAL`. On `didOpen` and `didChange`, negative LSP document version numbers normalize to `0` when stored in the overlay map (whereas an explicit `version` supplied to `syl/inspect` is compared verbatim against the stored overlay version):
 
-During `shutdown`, the server advances the diagnostic generation to cancel active request slots and invalidate pending diagnostic tasks, then returns an empty success result.
+- **`textDocument/didOpen`**: Installs an in-memory document overlay in `AnalysisHost`, increments the diagnostic generation, marks scheduler inputs dirty, and schedules diagnostic publication with zero delay.
+- **`textDocument/didChange`**: Translates LSP `contentChanges` ranges into UTF-16 buffer edits applied at the incoming document version. If the edit fails with `ProjectError::StaleDocumentVersion`, the handler returns early without disturbing active diagnostic tasks. Any other edit application failure is published immediately via `publish_project_error`. Valid edits increment the diagnostic generation, mark scheduler inputs dirty, and schedule background analysis after the scheduler's debounce window.
+- **`textDocument/didClose`**: Evicts the in-memory overlay from `AnalysisHost` so subsequent analysis falls back to disk state, increments the diagnostic generation, marks inputs dirty, and schedules publication with zero delay.
+- **`workspace/didChangeWatchedFiles`**: Routes external filesystem mutations through `handle_watched_files`, reloading modified on-disk sources or `syl.toml` manifests and clearing retained workspace configuration errors once a broken manifest is repaired. Clients that manage static file watchers without dynamic registration can emit this notification directly.
 
-## Server Capabilities and LSP Methods
+## Negotiated Capabilities and Standard LSP Methods
 
-Earlier documentation claimed that rename and signature help were missing. Both `textDocument/prepareRename`, `textDocument/rename`, and `textDocument/signatureHelp` are implemented and advertised in `ServerCapabilities`.
+`SylLanguageServer` advertises the following `ServerCapabilities` payload during `initialize`:
 
-| Capability Field | Advertised Value | LSP Method |
+| Capability Field | Advertised Value | Handled JSON-RPC Methods |
 | --- | --- | --- |
 | `textDocumentSync` | `TextDocumentSyncKind::INCREMENTAL` | `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didClose` |
 | `hoverProvider` | `true` | `textDocument/hover` |
 | `definitionProvider` | `true` | `textDocument/definition` |
 | `documentSymbolProvider` | `true` | `textDocument/documentSymbol` |
 | `documentFormattingProvider` | `true` | `textDocument/formatting` |
-| `completionProvider` | `triggerCharacters` `.` and `:` | `textDocument/completion` |
+| `completionProvider` | `triggerCharacters`: `["." , ":"]` | `textDocument/completion` |
 | `referencesProvider` | `true` | `textDocument/references` |
-| `renameProvider` | `prepareProvider` set to `true` | `textDocument/prepareRename`, `textDocument/rename` |
+| `renameProvider` | `{ "prepareProvider": true }` | `textDocument/prepareRename`, `textDocument/rename` |
 | `workspaceSymbolProvider` | `true` | `workspace/symbol` |
 | `inlayHintProvider` | `true` | `textDocument/inlayHint` |
-| `semanticTokensProvider` | `full` set to `true`, `range` omitted, compiler legend | `textDocument/semanticTokens/full` |
-| `signatureHelpProvider` | `triggerCharacters` `(`, `,`, `:`, `retriggerCharacters` `,`, space | `textDocument/signatureHelp` |
-| `experimental` | `sylInspect` descriptor when built via `service` | `syl/inspect` |
+| `semanticTokensProvider` | `full: true`, `range` omitted, compiler token legend | `textDocument/semanticTokens/full` |
+| `signatureHelpProvider` | `triggerCharacters`: `["(", ",", ":"]`, `retriggerCharacters`: `[",", " "]` | `textDocument/signatureHelp` |
+| `experimental` | `sylInspect` descriptor (when constructed via `SylLanguageServer::service`) | `syl/inspect` |
 
-All remaining fields of `ServerCapabilities` use default values and are omitted from the handshake. `textDocument/references` honors `context.includeDeclaration`.
+All other optional `ServerCapabilities` fields—including range semantic tokens (`semanticTokensProvider.range`), range formatting, code actions, pull diagnostics, and `workspace/didChangeConfiguration`—remain unset and are omitted from the serialized capability object. Within implemented methods, `textDocument/references` honors `context.includeDeclaration`, `textDocument/prepareRename` validates identifier renameability and returns exact UTF-16 identifier bounds prior to `textDocument/rename`, and `textDocument/signatureHelp` tracks active generic and port parameter indices across `(`, `,`, `:`, and whitespace re-triggers.
 
-## LSP Diagnostics and Standalone Schemas
+## Diagnostic Publication Architecture
 
-Over the LSP transport, `syl_lsp` reports diagnostics exclusively through standard `textDocument/publishDiagnostics` notifications carrying URI, optional document version, and UTF-16 ranges mapped by `LspMapper`. This transport format is distinct from Syl standalone CLI diagnostic output and JSON report schemas produced for batch tooling and trace inspection.
+Over the LSP wire protocol, `syl_lsp` delivers diagnostics exclusively via asynchronous `textDocument/publishDiagnostics` push notifications. Source offsets inside compiler diagnostics are converted from raw UTF-8 byte spans into zero-based UTF-16 `Range` coordinates by `LspMapper`, paired with the document URI and optional overlay version. This wire representation is structurally separate from the `schema_version: 1` `stderr` diagnostic envelope emitted by `sylc --diagnostics-format json`.
 
-Two internal paths feed `textDocument/publishDiagnostics`. First, `publish_project_error` emits workspace configuration errors and non-stale edit failures through `LspDiagnosticState`. Second, `BackgroundDrcScheduler` runs background analysis and DRC checks and publishes updated diagnostics per generation. Before emitting a project error, the server verifies that its generation is still current under the diagnostics lock so outdated runs are discarded.
+Two coordinated internal pipelines drive `textDocument/publishDiagnostics`:
 
-## Snapshots, Concurrency, and Cancellation
+1. **Immediate project and overlay error path (`publish_project_error`)**: Reports workspace manifest errors and non-stale `didChange` edit failures through `LspDiagnosticState`. Before transmitting notifications, the server acquires the diagnostic state lock and verifies that its captured generation number still matches the active generation, preventing out-of-order stale error overwrites.
+2. **Asynchronous semantic and DRC pipeline (`BackgroundDrcScheduler`)**: Coalesces rapid `didChange` edits across a debounce interval, runs full workspace semantic checking and hardware elaboration DRC off the async I/O loop, and publishes generation-stamped diagnostics across affected workspace URIs (including clearing stale diagnostics on repaired files).
 
-`AnalysisHost` is guarded by a `tokio::sync::Mutex`. Read queries acquire an immutable `AnalysisSnapshot` through `BackgroundDrcScheduler` using a `CancellationToken` and execute on Tokio's blocking pool via `tokio::task::spawn_blocking`, keeping the async JSON-RPC loop responsive.
+## Snapshot Isolation, Concurrency, and Slot Cancellation
 
-`CancellationRegistry` maintains one active cancellation slot per request category covering `Hover`, `Definition`, `Completion`, `Formatting`, `References`, `Rename` (shared by prepare rename and rename), `WorkspaceSymbols`, `InlayHints`, `SemanticTokens`, `SignatureHelp`, and `Hardware`. Calling `replace` for a slot cancels any previous in-flight request in that same category. By contrast, `textDocument/documentSymbol` allocates a fresh isolated `CancellationToken` outside the slot registry.
+Mutable workspace state inside `AnalysisHost` is synchronized by a `tokio::sync::Mutex`. Read-only editor queries never hold the host mutex across analysis: instead, they acquire an immutable, cheap-to-clone `AnalysisSnapshot` paired with a `CancellationToken` from `BackgroundDrcScheduler` and execute on Tokio's blocking worker pool via `tokio::task::spawn_blocking`. Consequently, heavy multi-module elaboration or workspace-wide reference searches never stall the asynchronous JSON-RPC message pump.
 
-Requests dispatched through `editor_request` wrap their token in a `RequestGuard` whose destructor cancels the token when a request future is dropped by client cancellation or disconnect. After the blocking worker returns, `editor_request` re-checks `token.is_cancelled()` and maps cancellation to LSP `RequestCancelled`. Advancing the diagnostic generation on document edits, `initialized`, or `shutdown` also signals cancellation across registered slots.
+To prevent redundant CPU work during fast cursor movement or typing, `CancellationRegistry` maintains one preemptive slot per request category across eleven categories:
 
-## Hardware Inspection Transport (`syl/inspect`)
+- `Hover` (`textDocument/hover`)
+- `Definition` (`textDocument/definition`)
+- `Completion` (`textDocument/completion`)
+- `Formatting` (`textDocument/formatting`)
+- `References` (`textDocument/references`)
+- `Rename` (shared across `textDocument/prepareRename` and `textDocument/rename`)
+- `WorkspaceSymbols` (`workspace/symbol`)
+- `InlayHints` (`textDocument/inlayHint`)
+- `SemanticTokens` (`textDocument/semanticTokens/full`)
+- `SignatureHelp` (`textDocument/signatureHelp`)
+- `Hardware` (`syl/inspect`)
 
-When started via `SylLanguageServer::service`, `initialize` advertises a custom hardware inspection request under `capabilities.experimental`.
+When a new request arrives for any of those eleven categories, calling `CancellationRegistry::replace` cancels the previous in-flight token in that slot before installing the new token. By design, `textDocument/documentSymbol` allocates an independent `CancellationToken` outside `CancellationRegistry` so outline refreshes never preempt one another across split editor panes.
+
+Every request dispatched through `editor_request` wraps its token in an RAII `RequestGuard`. If the client sends `$/cancelRequest` or closes the transport so the request future drops early, `RequestGuard::drop` fires immediately to signal cooperative cancellation inside the blocking worker. When `spawn_blocking` completes, `editor_request` re-verifies `token.is_cancelled()` and translates cancelled executions into JSON-RPC error `-32800` (`RequestCancelled`). Advancing the diagnostic generation on `didOpen`, `didChange`, `didClose`, `initialized`, or `shutdown` likewise signals cancellation across all registered slots.
+
+## Hardware Inspection Extension (`syl/inspect`)
+
+When constructed via `SylLanguageServer::service` (used by the `syl_lsp` binary and full-featured embedders), `initialize` advertises version `1` of the custom hardware inspection endpoint under `capabilities.experimental`:
 
 ```json
 {
@@ -105,23 +124,23 @@ When started via `SylLanguageServer::service`, `initialize` advertises a custom 
 }
 ```
 
-Clients should confirm this capability before sending `syl/inspect` requests. For end-user hardware workflows, see [Hardware Debugging](/docs/how-to/hardware-debugging).
+Clients inspect `capabilities.experimental.sylInspect` during handshake negotiation before issuing `syl/inspect` calls. Interactive editor workflows built on this endpoint are covered in [Hardware Debugging](/docs/how-to/hardware-debugging).
 
-### Request Parameters
+### Request Schema (`InspectParams`)
 
-`InspectParams` uses `camelCase` JSON keys. Its `deny_unknown_fields` rule rejects unknown top-level request parameters. Nested `textDocument` and `position` objects accept extra keys.
+`InspectParams` serializes with `camelCase` keys and enforces `deny_unknown_fields` at the top-level parameter object, rejecting unexpected root properties while allowing standard extra LSP metadata inside nested `textDocument` and `position` objects.
 
-| Field | Requirement | Rules |
+| Field | Requirement | Validation and Semantic Rules |
 | --- | --- | --- |
-| `textDocument` | Required | `OptionalVersionedTextDocumentIdentifier`. The URI must belong to the Syl project. When `version` is supplied, the document must be an open overlay at that exact version. An explicit `-1` mismatches an overlay stored as `0`. |
-| `position` | Optional | UTF-16 LSP `Position`. Mutually exclusive with `signal`. Must land on a valid UTF-16 boundary in that document revision. |
-| `signal` | Optional | Explicit signal name string. Mutually exclusive with `position`. |
-| `top` | Optional | Explicit top module name or dot-qualified path. |
-| `parameters` | Optional | JSON object mapping parameter names to JSON booleans or unsigned decimal strings parsed as `u64`. Defaults to an empty object. |
-| `maxDepth` | Optional | Unsigned integer overriding the default dependency path depth limit. |
-| `maxPaths` | Optional | Unsigned integer overriding the default path count limit. |
+| `textDocument` | Required | `OptionalVersionedTextDocumentIdentifier` whose `uri` belongs to the active Syl workspace. When `version` is non-null, the URI must correspond to an open document overlay at that exact normalized version (note that a `didOpen` version of `-1` normalizes to `0`, so passing `-1` in `syl/inspect` mismatches `0`). |
+| `position` | Optional | Zero-based UTF-16 LSP `Position`; mutually exclusive with `signal`. Must lie on a valid UTF-16 boundary within the target document revision. |
+| `signal` | Optional | Explicit elaborated signal identifier string; mutually exclusive with `position`. |
+| `top` | Optional | Explicit top-level `cell` identifier or dot-qualified module path. |
+| `parameters` | Optional | Map from top parameter names to JSON booleans (`bool` parameters) or unsigned base-10 integer strings parsed as `u64` (`nat` parameters). Defaults to `{}`. |
+| `maxDepth` | Optional | Unsigned integer overriding the maximum dependency cone traversal depth. |
+| `maxPaths` | Optional | Unsigned integer overriding the maximum number of fan-in/fan-out dependency paths returned. |
 
-Natural number parameters require unsigned decimal strings because JSON clients using 64-bit floating-point numbers lose integer precision above 53 bits. For this example, substitute the open document’s URI, current version, valid cursor, actual top and declared parameters.
+Compile-time `nat` parameters are encoded as unsigned decimal strings (such as `"8"`) rather than raw JSON numbers because IEEE-754 double-precision numbers used by JavaScript and standard JSON parsers lose exact integer precision above 53 bits (`2^53 - 1`), whereas Syl `nat` specialization parses full 64-bit unsigned integers (`u64`).
 
 ```json
 {
@@ -143,44 +162,51 @@ Natural number parameters require unsigned decimal strings because JSON clients 
 }
 ```
 
-When `textDocument` is an imported cell and `top` resides in a parent package, `syl_lsp` searches workspace `Module` symbols for matching paths. A unique match re-targets elaboration to that parent document while keeping cursor lookup in the original `textDocument`. Multiple matches return `chooseTop`.
+When `textDocument` points to an imported submodule cell while `top` names an instantiating parent cell defined elsewhere in the workspace, `syl_lsp` searches workspace `Module` symbols for matching module paths: a unique match anchors hardware elaboration at that parent module while resolving `position` inside the originally requested child `textDocument`, whereas ambiguous matches return a `chooseTop` response listing the candidate roots.
 
-### Reply Variants and Snapshot Consistency
+### Tagged Reply Variants and Snapshot Consistency
 
-Before running inspection, `syl/inspect` registers `CancellationSlot::Hardware`, checks for retained workspace configuration errors, and resolves the published `EditorSnapshot` for the current `AnalysisSnapshot`. After inspection finishes, it verifies that the same snapshot remains published so a concurrent host mutation retires stale results with `RequestCancelled`.
+Before running elaboration, `syl/inspect` claims `CancellationSlot::Hardware`, fails fast if a retained workspace configuration error is active, and records the currently published `EditorSnapshot` associated with its `AnalysisSnapshot`. Once elaboration finishes on the blocking worker pool, the handler checks that the exact same `EditorSnapshot` remains published; if a concurrent document edit or watched-file reload retired that snapshot while elaboration was running, the server discards the stale hardware view and returns `-32800` (`RequestCancelled`).
 
-Replies are JSON objects tagged by a `camelCase` `kind` field.
+Successful responses serialize as a tagged union object discriminated by a `camelCase` `kind` field:
 
-| `kind` Value | Payload Fields | Meaning |
+| `kind` Discriminator | Payload Properties | Semantics |
 | --- | --- | --- |
-| `chooseTop` | `candidates` | Multiple top modules match. The client must prompt or pass an explicit `top`. |
-| `chooseSignal` | `candidates` | Multiple elaborated signals match the cursor. The client must pass an explicit `signal`. |
-| `noSignal` | None | The cursor position matches no elaborated signal. The server avoids falling back to the whole design. |
-| `inspection` | `inspection` | Package-scoped `Inspection` payload from `syl_session::hardware`. |
+| `chooseTop` | `candidates` | Multiple candidate top cells match the workspace or `top` query; the client prompts the user and re-issues the request with an explicit `top`. |
+| `chooseSignal` | `candidates` | The UTF-16 cursor `position` spans multiple elaborated hardware signals (such as parameterized generate instances); the client re-issues with an explicit `signal`. |
+| `noSignal` | None | No elaborated hardware signal maps to the requested `position`; the server returns an explicit empty match rather than dumping the entire top-level netlist. |
+| `inspection` | `inspection` | Complete package-scoped `Inspection` graph produced by `syl_session::hardware`, detailing resolved signal widths, drivers, loads, clock domains, and bounded dependency paths. |
 
-### Error Codes
+### JSON-RPC Error Codes for `syl/inspect`
 
-| JSON-RPC Code | Name | Trigger Conditions |
+| JSON-RPC Code | Error Name | Trigger Conditions |
 | --- | --- | --- |
-| `-32602` | `InvalidParams` | Unknown top-level fields, both `position` and `signal`, a document outside the project, an invalid UTF-16 position, a JSON number for a natural parameter, an unknown top or signal, or an invalid limit. |
-| `-32801` | `ContentModified` | `textDocument.version` does not match an active open overlay version. |
-| `-32800` | `RequestCancelled` | Preempted in `CancellationSlot::Hardware`, dropped request, cancelled query, or retired published snapshot. |
-| `-32803` | `RequestFailed` | Retained configuration error, project load or elaboration failure, including an undeclared parameter or a boolean supplied for a natural. |
-| `-32603` | `InternalError` | Missing source entry in the source map or blocking worker join failure. |
+| `-32602` | `InvalidParams` | Unknown top-level fields in `InspectParams`, supplying both `position` and `signal`, URI outside the active workspace, out-of-bounds UTF-16 `position`, passing a raw JSON number for a `nat` parameter, unknown `top` or `signal` identifier, or out-of-range `maxDepth`/`maxPaths` limits. |
+| `-32801` | `ContentModified` | Explicit `textDocument.version` does not match the active open overlay version in `AnalysisHost`. |
+| `-32800` | `RequestCancelled` | Preempted in `CancellationSlot::Hardware`, client-dropped request future, cancelled analysis token, or retired `EditorSnapshot` due to a concurrent workspace edit. |
+| `-32803` | `RequestFailed` | Active retained workspace configuration error, project load failure, or elaboration failure (including supplying an undeclared parameter name or passing a JSON boolean for a `nat` parameter). |
+| `-32603` | `InternalError` | Missing file entry inside the internal source map or panic/join failure on the blocking worker task. |
 
-## Client Settings and Rust Embedding
+## Editor Settings, Rust Host Embedding, and Transport Boundaries
 
-The official VS Code extension in `editors/vscode` connects to `syl_lsp` over stdio and exposes five client-side settings that configure server startup and `syl/inspect` requests.
+### Official VS Code Extension Settings (`editors/vscode`)
 
-| Setting | Scope | Default | Purpose |
+The VS Code client launches `syl_lsp` over `stdio` and maps five workspace/machine configuration keys onto process startup and `syl/inspect` requests:
+
+| Configuration Key | VS Code Scope | Default | Specification |
 | --- | --- | --- | --- |
-| `syl.lsp.path` | `machine` | `"syl_lsp"` | Path to the `syl_lsp` executable. Reload the window after changing it. |
-| `syl.hardware.top` | `resource` | `""` | Explicit top cell passed in `syl/inspect`. |
-| `syl.hardware.parameters` | `resource` | Empty object | Map of top parameters using booleans or unsigned decimal strings. |
-| `syl.hardware.maxDepth` | `resource` | `32` | Maximum dependency path depth between `1` and `256`. |
-| `syl.hardware.maxPaths` | `resource` | `64` | Maximum signal inspection paths between `1` and `1024`. |
+| `syl.lsp.path` | `machine` | `"syl_lsp"` | Filesystem path or `PATH`-resolved binary name for `syl_lsp`; window reload required after modification. |
+| `syl.hardware.top` | `resource` | `""` | Default `top` module string forwarded in `syl/inspect` payloads (`""` lets the server infer a unique root or return `chooseTop`). |
+| `syl.hardware.parameters` | `resource` | `{}` | Map of top-level parameter overrides using JSON booleans (`bool`) and unsigned decimal strings (`nat`). |
+| `syl.hardware.maxDepth` | `resource` | `32` | Maximum dependency path depth sent as `maxDepth` (valid range `1` to `256`). |
+| `syl.hardware.maxPaths` | `resource` | `64` | Maximum dependency path count sent as `maxPaths` (valid range `1` to `1024`). |
 
-Rust hosts can embed the server in two ways. `SylLspServerRunner::new().with_no_std(no_std).serve().await` runs the full stdio server. Custom transports should construct the service via `SylLanguageServer::service`, which registers `syl/inspect` and enables `experimental.sylInspect`, then pass the returned `LspService` and `tower_lsp::ClientSocket` to `tower_lsp::Server::new`.
+### Embedding `syl_lsp` in Rust Hosts
+
+Rust applications can embed the language server at three levels of control:
+
+1. **Turnkey `stdio` runner**: `SylLspServerRunner::new().with_no_std(no_std).serve().await` runs the complete standard input/output server loop identical to the `syl_lsp` binary.
+2. **Custom async I/O streams with `syl/inspect` enabled**: Call `SylLanguageServer::service(no_std)`, which constructs the `tower_lsp::LspService`, registers the custom `syl/inspect` JSON-RPC method handler, and enables `capabilities.experimental.sylInspect`, then bind any `AsyncRead` / `AsyncWrite` transport pair via `tower_lsp::Server::new`:
 
 ```rust
 use syl_lsp::SylLanguageServer;
@@ -194,25 +220,14 @@ pub async fn serve_stdio(no_std: bool) {
 }
 ```
 
-Calling `SylLanguageServer::new(client)` constructs a plain `LanguageServer` backend with `no_std` set to `false` and hardware requests disabled, omitting `syl/inspect`. For full host integration patterns, see [Rust Embedding](/docs/how-to/rust-embedding).
+3. **Standard-only `LanguageServer` trait backend**: Calling `SylLanguageServer::new(client)` directly constructs the core `tower_lsp::LanguageServer` state with `no_std` initialized to `false` and omits the custom `syl/inspect` router method and `experimental.sylInspect` capability advertisement. Always prefer `SylLanguageServer::service(no_std)` when hardware inspection is needed. For full library integration patterns, see [Rust Embedding](/docs/how-to/rust-embedding).
 
-## Verification Exercises and Debugging Strategy
+### Integration Verification and Troubleshooting Protocol
 
-1. Build `syl_lsp` with the command block above and run `target/debug/syl_lsp --version`. Confirm the printed binary name is `syl_lsp` and verify it matches `serverInfo.name` returned by `initialize`.
-2. In an LSP client trace or test harness connected to `SylLanguageServer::service(false)`, verify that `InitializeResult` advertises `renameProvider.prepareProvider` as `true`, `signatureHelpProvider` with its trigger characters, and `experimental.sylInspect.version` as `1`.
-3. With an open design whose top declares a natural `WIDTH`, send the JSON number `8` as its value. Expect `-32602`. The string `"8"` is accepted. The boolean `false` decodes but fails specialization with `-32803`.
+Verify custom LSP clients and embedded hosts against these three deterministic checks:
 
-When troubleshooting a client integration, follow this sequence.
+1. **Binary identity and handshake parity**: Build `syl_lsp` with `cargo build --locked -p syl_lsp`, run `target/debug/syl_lsp --version`, and confirm that the executable name `syl_lsp` and version string match `InitializeResult.serverInfo` (`name: "syl_lsp"`).
+2. **Capability negotiation check**: Against a service constructed with `SylLanguageServer::service(false)`, assert that `InitializeResult.capabilities` includes `renameProvider.prepareProvider: true`, `signatureHelpProvider` with trigger characters `["(", ",", ":"]`, `semanticTokensProvider.full: true` (with `range` absent), and `experimental.sylInspect.version: 1`.
+3. **Parameter decoding vs. elaboration error separation**: Open a module whose top cell declares a `nat` parameter `WIDTH` and issue three `syl/inspect` calls: passing raw JSON integer `8` rejects at JSON-RPC parameter validation with `-32602` (`InvalidParams`); passing string `"8"` succeeds; passing boolean `false` passes wire decoding as a valid parameter value variant and fails during compile-time parameter specialization with `-32803` (`RequestFailed`).
 
-- Confirm the launched binary is `syl_lsp` and inspect `syl.lsp.path` when using VS Code.
-- Inspect `InitializeResult.capabilities.experimental` if `syl/inspect` fails with method not found, which occurs when an embedder uses `SylLanguageServer::new` while omitting `SylLanguageServer::service`.
-- Check `textDocument/publishDiagnostics` right after `initialized` for retained workspace configuration errors before debugging individual queries.
-- Use `syl/inspect` error codes to isolate causes quickly, checking `-32602` for parameter or UTF-16 validation issues, `-32801` for stale document versions, `-32800` for slot preemption or concurrent edits, and `-32803` for elaboration or configuration errors.
-
-## Current Limitations
-
-- `SylLspServerRunner` provides stdio transport only. Custom transports require embedding `SylLanguageServer::service` with `tower_lsp::Server::new`.
-- Semantic tokens support full-document requests only because `range` is set to `None`.
-- Optional LSP features unadvertised in `ServerCapabilities`, including code actions, range formatting, pull diagnostics, and `workspace/didChangeConfiguration`, are unimplemented.
-- Constructing the backend with `SylLanguageServer::new` disables `syl/inspect` registration and capability advertisement.
-- A client sending a negative version in `didOpen` should request version `0` or omit it in `syl/inspect`. Unrecognized CLI flags are ignored during stdio startup.
+When diagnosing client integration issues, verify `syl.lsp.path` points to the `syl_lsp` binary first; if `syl/inspect` returns JSON-RPC `MethodNotFound` (`-32601`), ensure the Rust host invoked `SylLanguageServer::service` rather than `SylLanguageServer::new`; inspect the initial `textDocument/publishDiagnostics` batch emitted immediately after `initialized` for retained `syl.toml` configuration errors; and match `syl/inspect` error codes directly against `-32602` (wire/UTF-16/range validation), `-32801` (overlay version mismatch, including passing `-1` after `didOpen` normalized a negative version to `0`), `-32800` (slot preemption or concurrent edit retiring the snapshot), and `-32803` (manifest or hardware elaboration failure).

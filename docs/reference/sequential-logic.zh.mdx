@@ -1,15 +1,22 @@
 ---
 title: 时序逻辑
-description: 在 Syl 中追踪寄存器更新、同步与异步复位、时钟断言、存储器读写和枚举状态转换。
+description: Syl 时钟寄存器沿前采样、类型化同步与异步复位、提交前断言、存储器读写排序及枚举状态机参考规范。
 ---
 
 # 时序逻辑
 
-计数器回绕的那一拍，日志可能显示 `15`，输出却已经是 `0`。这是因为时钟触发的日志采样的是旧状态，仿真步骤中的期望值检查则在新状态生效后进行。理解这两个时点，也就能判断移位寄存器会传递哪个值，以及同步读存储器会读到哪个字。
+Syl 在语法与类型层将组合驱动（`:=`）与时序状态更新（`next ... :=` 及同步存储器操作）严格区分。每次有效时钟沿或异步复位沿均遵循两阶段执行语义：
 
-本页示例使用预览版本 `58b6424`。每次只取一个代码块，保存为空目录中的 `example.syl`。运行 `sylc check example.syl` 检查代码，或用 `sylc --diagnostics-format json check example.syl` 查看出错位置。第一版 `Capture` 故意写了与复位类型冲突的配置。其余示例都能通过检查，可用 `sylc emit example.syl` 查看生成的 SystemVerilog。
+1. **沿前采样与验证阶段**：所有激活的 `next` 右侧表达式、同步复位表达式、`mem_write` 输入、`mem_read_sync` 地址以及时钟触发的 `log` / `assert` 并发采样边沿前的稳定旧状态。
+2. **原子提交与沿后收敛阶段**：若无已启用的 `assert` 失败，所有寄存器更新与存储器写入同时原子生效，随后下游组合输出收敛至新状态。
 
-## 上升沿采样与寄存器更新
+因此，在计数器回绕的同一时钟沿，`log` 与下游移位级采样到的是沿前旧值，而仿真步末尾的 `expect` 核对的是提交后的新值。
+
+本页独立示例对应编译器版本 `58b6424`。将单个 `syl` 代码块保存为空目录下的 `example.syl`，运行 `sylc check example.syl`（或加 `--diagnostics-format json` 获取字节定位）。首个 `Capture` 示例故意构造了复位配置冲突；其余代码块均通过检查，可用 `sylc emit example.syl` 查看生成的 SystemVerilog。
+
+## 时钟寄存器与上升沿采样
+
+寄存器由 `reg` 声明，至多通过一条 `next` 语句描述状态转移，并经连续驱动直接输出当前值而不增加流水延迟：
 
 ```syl
 cell ReloadCounter(
@@ -31,41 +38,35 @@ cell ReloadCounter(
 }
 ```
 
-三个寄存器各有用途。`saved` 保存复位期间载入的值，`count` 记录当前计数，`last` 将计数延迟一拍。连续驱动 `value := count` 和 `previous := last` 将寄存器的当前值送到输出，不增加流水级。
+三个四位寄存器共享 `clk` 与同步高有效复位 `rst`：`saved` 在复位沿捕获输入 `seed`（同域兼容输入均可作复位值，跨域读取仍受 CDC 检查）；`count` 复位载入 `seed`，随后按优先级重装 `saved`、递增或保持；`last` 延迟一拍保存 `count`。
 
-在 `clk` 上升沿，每个寄存器优先检查自己的复位。复位有效就取复位值，否则按 `next` 表达式更新。三个寄存器采样的都是同一时刻的沿前状态。更新同时生效，随后组合输出稳定。即使把 `next last := count` 移到 `next count` 前面，时序也不变。只要复位无效，`last` 就会取到 `count` 的旧值，即便这一拍计数器重新载入或回绕。
+对寄存器使用连续驱动 `last := count` 会报 `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`；为同一寄存器写两条 `next` 语句会报 `E_MIDDLE_DUPLICATE_NEXT_DRIVER`（多路选择须合入同一条 `next` 右侧）。由于所有 `next` 并发采样沿前状态，调换 `next last` 与 `next count` 的顺序不会改变时序。`count` 用 `default => count` 显式保持，`saved` 则省略 `next`，生成的时钟进程在非复位沿自动执行 `saved <= saved`。同理可串联 `reg older: UInt<4> reset(rst, 0)` 增加延迟级，将 `count + 1` 换为 `count + seed` 构成模 16 累加器（`14 + 5` 回绕为 `3`），或用参数 `W: nat` 定义 `UInt<W>`。
 
-这里有两种保持原值的方式。`default => count` 明确指定两个控制信号都无效时将当前计数送回寄存器。普通寄存器 `saved` 则完全省略了 `next`。查看生成的时钟进程可见，`rst=1` 时，`saved` 在上升沿载入 `seed`，其余上升沿执行 `saved <= saved`。类型兼容的输入也能用作复位值，`seed` 就是一个例子。跨时钟域读取仍需通过检查。
+## 五拍逐周期仿真追踪
 
-直接写 `last := count` 会触发 `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`。保留原有更新再加一句 `next last := saved`，则会触发 `E_MIDDLE_DUPLICATE_NEXT_DRIVER`。若要从多个来源中选一个，把选择表达式放在同一条 `next` 的右侧。
-
-利用同样的采样规则，可以加上 `reg older: UInt<4> reset(rst, 0)` 和 `next older := last`，再延迟一拍。若要改成带使能的累加器，可将 `count + 1` 换成 `count + seed`。位宽为四位时，`14` 加 `5` 的结果是 `3`。需要可配置位宽时，可声明参数 `W: nat`，并使用类型 `UInt<W>`。
-
-## 逐拍跟踪计数器
-
-在原版 `ReloadCounter` 源文件旁创建 `stimulus.json`，写入以下数组。
+在 `ReloadCounter` 同目录创建 `stimulus.json` 写入以下数组，运行 `sylc sim example.syl --top ReloadCounter --stimulus stimulus.json`：
 
 `[{"drive":{"rst":1,"seed":14,"reload":0,"en":1},"clocks":["clk"]},{"drive":{"rst":0,"seed":5},"clocks":["clk"]},{"clocks":["clk"]},{"drive":{"reload":1},"clocks":["clk"]},{"drive":{"reload":0,"en":0},"clocks":["clk"]}]`
 
-运行 `sylc sim example.syl --top ReloadCounter --stimulus stimulus.json`。每一步先驱动列出的输入，再给 `clk` 一个脉冲。省略的输入保持原值。以下各对数值均为上升沿后的 `(value, previous)`。
+每步先更新列出的输入（省略项保持原值），再向 `clk` 发送上升沿脉冲：
 
-- 第 1 拍得到 `(14, 0)`。同步复位优先于 `en`。`saved` 和 `count` 都采到 `seed=14`，`last` 取 `0`。
-- 第 2 拍得到 `(15, 14)`。释放复位，同时将 `seed` 改为 `5`。`saved` 仍为 `14`，`en` 仍为高电平。
-- 第 3 拍得到 `(0, 15)`。四位计数器回绕，延迟级采到 `15`。
-- 第 4 拍得到 `(14, 0)`。`reload` 和 `en` 同时为高电平。第一个条件优先，计数器重新载入 `saved`。
-- 第 5 拍得到 `(14, 14)`。两个控制信号都为低电平，计数器保持原值，延迟级也更新为这个值。
+| 拍序 | 沿前输入（`rst`, `seed`, `reload`, `en`） | 沿前 `(count, last)` | 时钟 `log` 输出 | 沿后 `(value, previous)` | 状态迁移说明 |
+| --- | --- | --- | --- | --- | --- |
+| `1` | `1`, `14`, `0`, `1` | `x`, `x` | *（被有效 `rst` 屏蔽）* | `14`, `0` | 同步复位优先于 `en`，`saved` 与 `count` 采入 `seed` |
+| `2` | `0`, `5`, `0`, `1` | `14`, `0` | `count=14 last=0` | `15`, `14` | 释放复位，`saved` 保留旧种子，`count` 递增，`last` 延迟 |
+| `3` | `0`, `5`, `0`, `1` | `15`, `14` | `count=15 last=14` | `0`, `15` | 四位计数回绕，`last` 捕获回绕前计数值 |
+| `4` | `0`, `5`, `1`, `1` | `0`, `15` | `count=0 last=15` | `14`, `0` | `reload` 与 `en` 同高，首分支 `reload` 优先重装 `saved` |
+| `5` | `0`, `5`, `0`, `0` | `14`, `0` | `count=14 last=0` | `14`, `14` | 控制端皆低，`count` 保持原值，`last` 追平 |
 
-仿真器以二进制打印最终输出 `value=1110` 和 `previous=1110`。要在同一次仿真中检查回绕结果，可将数组中第三个对象替换为 `{"clocks":["clk"],"expect":{"value":0,"previous":15}}`。详见[原生仿真](/zh/docs/how-to/native-simulation)。
+仿真结束打印二进制结果 `value=1110` 与 `previous=1110`。将第三步改为 `{"clocks":["clk"],"expect":{"value":0,"previous":15}}` 可自动校验回绕值；见[原生仿真](/zh/docs/how-to/native-simulation)。
 
-## 更新前的日志与断言
+## 提交前日志与时钟断言
 
-在这个单元中，编译器推断出的复位信号会在第 1 拍屏蔽 `log` 和 `assert`。第 2 拍才出现第一条日志 `count=14 last=0`。这是两个寄存器分别更新为 `15` 和 `14` 之前的值。时钟触发的消息也可以读取本拍已经稳定的输入。
+省略 `clk:` 与 `rst:` 时，`log` 和 `assert` 自动推断单元时钟与复位（显式参数见[内置函数](/zh/docs/reference/builtins)）。第 `1` 拍复位有效，日志与断言均被屏蔽；第 `2` 拍打印更新前的 `count=14 last=0`。若在 `log` 上一行插入 `assert(not (count eq 15), "wrap at {count}")` 重跑，第 `3` 拍沿前即以 `E_SIM` 报告 `wrap at 15`，并在提交寄存器或存储器更新前中止，不会到达沿后检查。默认断言仅在条件确定为假时失败；加上 `--fail-on-x` 可在采样沿拒绝未知复位、未知断言条件及每步结束时顶层输出上的 `X` / `Z`。
 
-在日志语句的上一行插入 `assert(not (count eq 15), "wrap at {count}")`，再次运行仿真。第 3 拍打印 `count=15 last=14`，随后以 `E_SIM` 报告 `wrap at 15`。原生仿真器在提交该拍的寄存器和同步存储器更新之前中止，因而不会执行沿后回绕值的检查。
+## 类型化复位：同步性、极性与时机
 
-默认情况下，已启用的断言在条件确定为假时失败。若希望在采样沿拒绝未知的断言复位信号或已启用断言的未知条件，可加 `--fail-on-x`。该选项还会检查每一步结束后的顶层输出，遇到 `X` 或 `Z` 就报错。关于如何显式指定 `clk:` 和 `rst:` 参数及设置消息格式，详见[内置函数](/zh/docs/reference/builtins)。
-
-## 复位类型、极性与生效时机
+`Reset` 与 `Reset<D>` 默认均为 `Sync`（同步）和 `ActiveHigh`（高有效），端口命名 `rst_n` 不会隐式改变极性；带域参数时域须居首，如 `Reset<D, Async, ActiveLow>`。寄存器 `reset(...)` 修饰符必须与端口类型一致：
 
 ```syl
 cell Capture(clk: in Clock, rst_n: in Reset<Async, ActiveLow>, d: in Bit) -> y: Bit {
@@ -75,9 +76,7 @@ cell Capture(clk: in Clock, rst_n: in Reset<Async, ActiveLow>, d: in Bit) -> y: 
 }
 ```
 
-`Reset` 和 `Reset<D>` 默认采用 `Sync` 和 `ActiveHigh`，即同步、高电平有效。把端口命名为 `rst_n` 不会改变极性。若类型含域参数，须将它放在首位，例如 `Reset<D, Async, ActiveLow>`。寄存器上的修饰符必须与类型设置一致，包括类型采用的默认值。这里的 `sync` 与 `Async` 冲突，检查器在第 2 行第 16 列报告 `E_MIDDLE_RESET_CONFIG_CONFLICT`。
-
-删除冲突的修饰符，即可沿用端口类型指定的复位方式和极性。
+`sync` 与端口类型中的 `Async` 冲突，在第 2 行第 16 列触发 `E_MIDDLE_RESET_CONFIG_CONFLICT`。删去冲突修饰符（或写全 `reset(rst_n, 0, async, active_low)`）即可继承端口设置：
 
 ```syl
 cell Capture(clk: in Clock, rst_n: in Reset<Async, ActiveLow>, d: in Bit) -> y: Bit {
@@ -87,19 +86,25 @@ cell Capture(clk: in Clock, rst_n: in Reset<Async, ActiveLow>, d: in Bit) -> y: 
 }
 ```
 
-显式写成 `reset(rst_n, 0, async, active_low)` 也与类型相符。生成的进程由 `posedge clk` 或 `negedge rst_n` 触发。保持 `d=1`，在没有时钟脉冲的情况下拉低 `rst_n`，输出立即清为 `0`。释放复位，输出仍为 `0`。这时给一个时钟上升沿，寄存器采到 `1`。再次拉低 `rst_n`，输出立即清零。
+| 行为维度 | 同步复位（`Sync`） | 异步复位（`Async`） |
+| --- | --- | --- |
+| 生成的 SV 敏感列表 | `always_ff @(posedge clk)` | `always_ff @(posedge clk or posedge rst)` / `negedge rst_n` |
+| 两拍之间拉入有效电平 | 等待下一个 `posedge clk` 才响应 | 无时钟脉冲亦立即装入复位值 |
+| 完全落在两拍间的窄脉冲 | 不改变寄存器状态 | 立即清零/复位并保持至后续时钟沿 |
+| 持续有效跨越多个时钟沿 | 每个 `posedge clk` 重新采样复位表达式 | 复位生效沿及有效期内每个 `posedge clk` 采样 |
+| 有效期内仅改变复位值表达式 | 下一个 `posedge clk` 采入新复位值 | 无边沿事件，不触发重新更新 |
 
-对于同步复位，若在两个时钟沿之间置复位有效，寄存器要等到下一个上升沿才响应。在复位有效期间，每个时钟上升沿都会重新采样复位表达式。以 `ReloadCounter` 为例，保持 `rst=1`，在两个上升沿之间把 `seed` 从 `3` 改成 `6`，这两拍就会依次载入 `3` 和 `6`。完全落在两个上升沿之间的复位脉冲对这些寄存器没有影响。
+修正后的 `Capture` 由 `posedge clk` 或 `negedge rst_n` 触发：保持 `d=1` 拉低 `rst_n` 即刻令 `y=0`；释放复位后仍保持 `0`，直至 `clk` 上升沿采入 `1`。而在 `ReloadCounter` 中保持 `rst=1` 跨越两拍并将 `seed` 从 `3` 改为 `6`，两拍依次载入 `3` 与 `6`。四态仿真中异步复位跳变为 `X`/`Z` 也会触发进程采样正常通路，测试时应主动驱动确定的复位电平。
 
-异步复位会在复位刚生效时采样复位值，在复位持续有效期间的每个时钟上升沿也会重新采样。仅改变复位值表达式不会触发更新。四态仿真中，异步复位从无效电平转为 `X` 或 `Z` 也可能触发进程，采样正常的下一状态。从未知电平转为有效电平则采样复位值。测试时应主动驱动确定的复位电平，并确认目标器件支持所需的复位电路。
+## 初值状态与多域时钟选择
 
-## 初始状态与时钟选择
+原生四态仿真中所有 `reg` 初值均为 `X`（含带 `reset` 子句的寄存器）：既无 `reset` 也无 `next` 的寄存器恒为 `X`；有 `next` 无 `reset` 的寄存器即使同单元其他寄存器正在复位仍正常采样。
 
-原生四态仿真中，寄存器初值为 `X`，即使带有复位子句也一样。复位子句规定相应事件发生时的行为，不保证上电初值。既没有复位也没有 `next` 的普通寄存器会一直保持未知状态。若有 `next` 但没有复位子句，即便同一单元中其他寄存器正在复位，该寄存器仍可正常采样数据。
-
-普通寄存器需要能唯一确定的 `Clock`。在多时钟单元中，可以用 `Reset<D>` 选定唯一匹配的 `Clock<D>`。时钟缺失或无法唯一确定时会触发 `E_MIDDLE_REGISTER_REQUIRES_CLOCK`。若只有 `Clock<A>`，却使用了另一个域的 `Reset<B>`，就会触发 `E_MIDDLE_RESET_DOMAIN_MISMATCH`。跨域异步复位需要单独检查复位同步器，确保释放路径经过同步。详见[跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains)和[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)。
+普通寄存器必须匹配唯一明确的 `Clock`（多时钟单元中由 `Reset<D>` 选定同域 `Clock<D>`），缺失或歧义时报 `E_MIDDLE_REGISTER_REQUIRES_CLOCK`；仅有 `Clock<A>` 却配对 `Reset<B>` 时报 `E_MIDDLE_RESET_DOMAIN_MISMATCH`。跨域异步复位需配备同步释放的复位同步器，见[跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains)和[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)。
 
 ## 存储器端口与同址读写
+
+`mem` 必须声明为数组类型（标量类型报 `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`），无隐式复位，未初始化元素在四态仿真中初值为 `X`：
 
 ```syl
 cell WordStore(
@@ -114,17 +119,20 @@ cell WordStore(
 }
 ```
 
-`mem` 需要数组类型。若只声明 `mem words: UInt<8>`，就会触发 `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE`。上例的初始化列表按地址从 `0` 到 `3` 依次提供四个字。存储器没有隐式复位。未初始化的字在原生四态仿真中从未知值开始。
+`mem_write` 与 `mem_read_sync` 均为五参数语句（存储器、时钟、使能、地址及写数据/读目标；`sampled` 已由同步读端口驱动，不可重复驱动），组合读使用 `mem_read_comb(words, addr)` 或 `words[addr]`。直接写 `words[addr] := data` 报 `E_MIDDLE_DIRECT_DRIVE_TO_MEM`；同一展开电路存在两个写端口（即便使能互补）报 `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`，应将多路写请求合并至单端口（编译期 `if` 互斥分支可各含一个端口）。
 
-`mem_write(words, clk, we, addr, data)` 和 `mem_read_sync(words, clk, re, addr, sampled)` 都是带五个位置参数的语句。前四个参数依次指定存储器、时钟、使能和地址。最后一个参数提供待写入的数据，或指定同步读的目标。同步读端口已经驱动 `sampled`，再加上 `sampled := data` 就会造成驱动冲突。组合读可用表达式 `mem_read_comb(words, addr)` 或 `words[addr]`。
+固定 `addr = 1` 时，同址读写呈现**读旧值（read-first）**同步语义：
 
-保持 `addr=1`。第一个上升沿之前，`live=20`，`sampled` 为未知值。沿前置 `re=1`、`we=1` 和 `data=99`。同步读采样的是写入前的旧字，因而 `sampled=20`。写入提交且组合逻辑稳定后，`live=99`。将两个使能都清零一拍，`sampled` 保持 `20`。随后只打开读使能，下一个上升沿就会采到 `99`。
+| 时序阶段 / 时钟沿 | `addr` | `we` | `re` | `data` | `words[1]` | `sampled`（同步读） | `live`（组合读） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 第 `1` 拍沿前（初态） | `1` | `1` | `1` | `99` | `20` | `x` | `20` |
+| 第 `1` 拍沿后（同址读写） | `1` | `1` | `1` | `99` | `99` | `20`（写入前旧字） | `99`（已提交新字） |
+| 第 `2` 拍沿后（双使能拉低） | `1` | `0` | `0` | `99` | `99` | `20`（`re=0` 保持） | `99` |
+| 第 `3` 拍沿后（仅开读使能） | `1` | `0` | `1` | `99` | `99` | `99`（采入新字） | `99` |
 
-直接写 `words[addr] := data` 会触发 `E_MIDDLE_DIRECT_DRIVE_TO_MEM`。同一个电路中若存在两个写端口，即使运行时的使能条件互补，也会触发 `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`。应把请求合并到一个写端口，按同一选择条件确定使能、地址和数据。编译期 `if` 的两个互斥分支则可以各自声明一个端口，因为展开后只保留其中一个。
+综合到目标 RAM 宏时需核对其同址读写模式，详见[可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)。
 
-选用目标 RAM 时，应确认其同址读写模式符合设计要求。详见[可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)。
-
-## 枚举状态转换
+## 枚举状态转换与 `@fsm` 检查
 
 ```syl
 enum Phase { Idle, Busy, Done }
@@ -143,8 +151,6 @@ cell Job<D: Domain>(
 }
 ```
 
-先置 `rst=1`，给 `clk` 一个脉冲。释放复位，让 `start` 在下一个上升沿有效，随后两拍清零。从复位那一拍算起，状态依次是 `Phase.Idle`、`Phase.Busy`、`Phase.Done` 和 `Phase.Idle`。每拍稳定后的 `done` 依次为 `0`、`0`、`1` 和 `0`。
+模式写作 `.Idle`，值写作 `Phase.Idle`；通配分支 `_` 将未使用的两位编码 `11` 导回空闲态。先置 `rst=1` 打一拍，释放复位后令 `start` 高一拍、低两拍，四拍状态依次为 `Phase.Idle`、`Phase.Busy`、`Phase.Done`、`Phase.Idle`，`done` 依次为 `0`、`0`、`1`、`0`。
 
-模式写作 `.Idle`，值表达式写作 `Phase.Idle`。通配分支会让未使用的两位编码 `11` 在下一拍回到空闲状态。仿真中的未知位仍可能通过比较表达式传播，因此应使用复位初始化状态。
-
-在 `cell Job` 上方加上 `@fsm(state)` 会启用额外检查。指定的寄存器需要一个枚举复位状态，以及一条无条件的 `next`，其右侧表达式应能解析为对当前状态的匹配。给单元加上这个属性后，删去更新语句会触发 `E_MIDDLE_INVALID_FSM`。未标注的普通寄存器仍遵循省略更新时保持原值的规则。控制器的写法见[状态机](/zh/docs/how-to/state-machines)，组合选择和驱动检查见[硬件语义](/zh/docs/reference/hardware-semantics)。
+在 `cell Job` 上标注 `@fsm(state)` 会强制校验该寄存器具备枚举复位值，且拥有直接匹配当前状态的无条件 `next` 语句（删去更新语句报 `E_MIDDLE_INVALID_FSM`）。详见[状态机](/zh/docs/how-to/state-machines)与[硬件语义](/zh/docs/reference/hardware-semantics)。

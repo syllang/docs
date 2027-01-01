@@ -1,19 +1,20 @@
 ---
 title: Structural Constructs
-description: Declare cells, connect ports, choose between place and inplace, and check the resulting SystemVerilog hierarchy.
+description: Specification of cell declarations, port bindings, arrow result expressions, place versus inplace instantiation, extern cell integration, and RTL hierarchy emission in Syl.
 ---
 
 # Structural Constructs
 
-A `cell` declares a hardware unit. Its signature tells the caller which ports to connect and what value a call can return. The caller chooses whether to keep a child instance with `place` or expand its body with `inplace`. You can see both choices in the RTL of the first example.
+Syl builds hierarchical digital systems out of modular hardware units declared with `cell` and `extern cell`. Every cell signature establishes an explicit structural contract—generic compile-time parameters (`nat`, `bool`, `Domain`), directional port endpoints (`in`, `out`, `inout`, interface views), and an optional functional result port (`-> name: Type`)—while leaving module-boundary preservation under the caller's control at each instantiation site:
 
-Each block stands alone. Save one block as `example.syl` in an empty directory and run `sylc check example.syl` there. On preview revision `58b6424`, examples 1, 3 and 4 pass without diagnostics. Examples 2 and 5 each demonstrate one connection error. Line and column numbers start at one and refer to the individual file.
+- **`place Cell<...>(...)`**: Preserves an explicit child module instance in the elaborated design hierarchy and emits a separate SystemVerilog `module` definition and structural port-mapped instantiation.
+- **`inplace Cell<...>(...)`**: Expands the callee's body directly into the parent cell during elaboration, flattening the module boundary while preserving identical combinational and sequential semantics.
 
-## Generic cells and hierarchy
+All five standalone examples on this page target compiler revision `58b6424`. Save any single `syl` block as `example.syl` in an empty directory and run `sylc check example.syl` (line and column coordinates below start at `1` within each standalone file). Blocks 1, 3, and 4 pass static analysis without diagnostics and lower cleanly via `sylc emit`; blocks 2 and 5 illustrate static type and port-binding diagnostics.
 
-A cell definition has a name, a parenthesized port list and a body. Use `()` for an empty port list. Optional generic parameters follow the name. In `Add<W: nat>`, lowercase `nat` makes `W` a natural number parameter. The caller supplies the width with `Add<8>`, so both inputs and the result carry eight bits.
+## Generic Cells and `place` vs `inplace` Hierarchy
 
-The arrow in `-> sum: UInt<W>` names the result port. Inside `Add`, the assignment to `sum` drives that port. Inside `Twice`, `let first = place Add<8>(y: b, x: a)` binds the result to `first`. In a named connection, the name on the left belongs to the child and the expression on the right belongs to the caller. This is why `y: b` can precede `x: a` even though `x` comes first in the declaration.
+A `cell` definition consists of an identifier, an optional angle-bracketed generic parameter list, a parenthesized port list (`()` when empty), an optional `-> name: Type` arrow result declaration, and a braced hardware body. Inside a named port connection (`port_name: caller_expr`), the identifier to the left of `:` always refers to the callee's declared port, while the expression to the right evaluates in the caller's scope—allowing named arguments to appear in any order regardless of declaration sequence:
 
 ```syl
 cell Add<W: nat>(x: in UInt<W>, y: in UInt<W>) -> sum: UInt<W> {
@@ -27,15 +28,22 @@ cell Twice(a: in UInt<8>, b: in UInt<8>) -> total: UInt<8> {
 }
 ```
 
-Run `sylc emit --top Twice example.syl`. Look for the `Add` module and its `first_inst` instance in `Twice`. The connection `.sum(first)` carries the first addition's result. The second call expands during elaboration, so the generated `Twice` contains `assign second = (first + b)`. Both calls use the same cell definition.
+In `Add<W: nat>`, the lowercase static parameter `W: nat` sizes both input ports and the arrow result `sum: UInt<W>`. Inside `Twice`, both instantiations specialize `Add<8>` to eight-bit unsigned arithmetic (`(a + b) + b = a + 2 * b` modulo $2^8$), yet they lower differently during elaboration and SystemVerilog emission:
 
-To inspect the file boundary, run `sylc emit --top Twice --out-dir rtl example.syl`. The generated `rtl/filelist.f` lists `Add.sv` before `Twice.sv`. Now change only the first call from `place` to `inplace` and repeat the command with `--top Twice`. The selected design contains only `Twice`. When comparing builds, inspect the current filelist or use a fresh output directory. A file from a previous build can still be present.
+| Instantiation Form | Elaborated EIR Representation | Emitted SystemVerilog in `Twice` | Impact on `filelist.f` |
+| --- | --- | --- | --- |
+| `place Add<8>(...)` | Child module instance (`first_inst`) | Structural instantiation with `.sum(first)` | Emits `Add.sv` before `Twice.sv` |
+| `inplace Add<8>(...)` | Inlined nets and drives in `Twice` | Direct continuous assignment `assign second = (first + b)` | Omits `Add.sv` if unreferenced by `place` |
 
-The two additions compute `a + 2*b` at the declared width. With `a = 5` and `b = 3`, the output is `11`. With `a = 250` and `b = 5`, the mathematical sum is `260`. The low eight bits give `total = 4`. Expanding a call changes the hierarchy and preserves this arithmetic.
+### Inspecting Emitted RTL and Filelists
 
-## Result bindings
+Run `sylc emit --top Twice example.syl` to inspect the combined SystemVerilog stream on standard output, or run `sylc emit --top Twice --out-dir rtl example.syl` to write one `.sv` file per surviving module alongside `rtl/filelist.f` in dependency order (`Add.sv` listed ahead of `Twice.sv`). If you change `let first = place Add<8>(...)` to `inplace Add<8>(...)` and emit into a fresh output directory with `--top Twice`, every call to `Add<8>` is flattened into `Twice` and `filelist.f` lists only `Twice.sv`. (When comparing multi-file emissions across edits, write to a clean `--out-dir` or read `filelist.f`, since stale `.sv` files from earlier runs remain on disk if an existing directory is reused.)
 
-In the second example, `first` already has type `UInt<8>`. The result name `sum` belongs to the body and signature of `Add`. Accessing `first.sum` asks for a field of the returned value.
+Whether instantiated via `place` or `inplace`, eight-bit modular wrap-around semantics are identical: driving `a = 5` and `b = 3` yields `total = 11`, while driving `a = 250` and `b = 5` computes mathematical sum `260` and truncates modulo `256` to `total = 4`. Note that cells carrying `@cdc_sync` or declared as `extern cell` cannot be flattened with `inplace` (raising `E_MIDDLE_INPLACE_ON_CDC_SYNC` and `E_MIDDLE_INPLACE_ON_EXTERN_CELL`, respectively).
+
+## Arrow Result Bindings (`->`) vs Aggregate Fields
+
+Declaring `-> sum: UInt<8>` on a cell signature designates `sum` as the cell's internal result sink while allowing callers to capture the returned value directly as an expression (`let first = place Add(...)`). Crucially, the identifier `sum` belongs to `Add`'s internal scope and module port signature—not to a field on the returned `UInt<8>` value:
 
 ```syl
 cell Add(x: in UInt<8>, y: in UInt<8>) -> sum: UInt<8> {
@@ -48,13 +56,16 @@ cell Bad(a: in UInt<8>, b: in UInt<8>) -> total: UInt<8> {
 }
 ```
 
-The check reports `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` at line `7`, column `14`, on `first.sum`. A scalar `UInt<8>` has no field named `sum`. Change the assignment to `total := first` and run `sylc check example.syl` again. The corrected example passes.
+Here `first` already has scalar vector type `UInt<8>`. Evaluating `first.sum` attempts a dot-member lookup on `UInt<8>`, causing `sylc check` to report `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` at line `7`, column `14` (`first.sum`). Replacing line `7` with `total := first` resolves the error immediately.
 
-The compiler connects an arrow result automatically. Adding `sum` as an extra named argument to this call produces `E_MIDDLE_UNKNOWN_PARAMETER`. To select a member with a dot, first look at the returned type. A returned `bundle` can have named fields, and an interface view can expose fields with specific directions. Binding a result with `let` gives access to that value's members. It does not expose the child's internal signals or its whole port list.
+Two structural rules govern arrow result ports and `let` bindings:
 
-## Clocked cells and explicit outputs
+1. **Automatic Result Wiring**: The compiler wires a `->` result port automatically to the enclosing expression or `let` binding. Passing the arrow result name explicitly inside the parenthesized argument list (such as `place Add(x: a, y: b, sum: total)`) is rejected with `E_MIDDLE_UNKNOWN_PARAMETER`.
+2. **Dot Projection Follows Return Type**: Member selection (`result.field`) is valid if and only if the returned type itself is a composite `bundle` or an `interface` view exposing named fields. Binding a placement with `let` never exposes the child cell's internal `signal` / `reg` declarations or its ordinary parenthesized port list.
 
-An explicit `out` port appears in the argument list. Here `Counter` declares `count: out UInt<W>` and has no arrow result. The parent uses a bare `place` statement and connects `count: ticks`. This also shows how a child can drive the parent's arrow result directly.
+## Explicit `out` Ports and Clock-Domain Forwarding
+
+Cells that return zero values—or drive multiple independent outputs without wrapping them in a `bundle`—declare explicit `out` ports inside the parenthesized port list and omit the `->` result clause. Callers instantiate such cells with a statement-level `place` (or `inplace`) and bind destination signals or parent output ports directly to each `out` parameter:
 
 ```syl
 cell Counter<W: nat, D: Domain>(
@@ -74,17 +85,26 @@ cell Ticks<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, step: in Bit) -> ticks
 }
 ```
 
-Run `sylc emit --top Ticks example.syl`. In `Counter<8, D>`, the first argument sets the width and the second passes on the parent's clock domain. `Clock<D>` and `Reset<D>` refer to the same domain. In this cell, the register has a single matching clock. Omitting the clock from a cell with a register can produce `E_MIDDLE_REGISTER_REQUIRES_CLOCK`.
+`Ticks<D>` forwards both a concrete bit width (`8`) and its abstract clock domain (`D`) into `Counter<8, D>`, while connecting `Counter`'s explicit output port `count` straight to `Ticks`'s arrow result sink `ticks`. Inside `Counter`, `clk: in Clock<D>` and `rst: in Reset<D>` share domain `D`, providing an unambiguous clock for `reg value` (omitting a matching clock from a cell containing registers raises `E_MIDDLE_REGISTER_REQUIRES_CLOCK`).
 
-The emitted register updates on the rising edge of `clk`. Its reset is synchronous and active high. With `rst` high, the edge sets `value` to zero even if `enable` is high. Otherwise `select priority` takes the increment branch when enabled and the `default` branch holds the current value. The continuous assignment `count := value` exposes the stored count.
+Running `sylc emit --top Ticks example.syl` shows `Counter` updating `value` on `posedge clk` with synchronous active-high reset `rst`: whenever `rst = 1` at a rising edge, `value` clears to `0` even if `enable = 1`; when `rst = 0`, `value` increments on enabled edges and holds via `default => value` otherwise, continuously driving `count := value`. Stepping across four rising clock edges with input sequences `rst = [1, 0, 0, 0]` and `step = [1, 1, 0, 1]` produces settled post-edge `ticks` outputs:
 
-To trace four successive rising edges, drive `rst` with `1, 0, 0, 0` and `step` with `1, 1, 0, 1`. The corresponding values of `ticks` after each edge are `0, 1, 1, 2`. The repeated `1` is the disabled cycle.
+| Clock Edge | Driven `rst` | Driven `step` | Settled `ticks` (`UInt<8>`) | Register Action |
+| --- | --- | --- | --- | --- |
+| `1` | `1` | `1` | `0` | Synchronous reset pre-empts `enable = 1` and clears `value` to `0` |
+| `2` | `0` | `1` | `1` | Reset inactive and `enable = 1`; counter increments from `0` to `1` |
+| `3` | `0` | `0` | `1` | `enable = 0`; `default => value` branch retains `1` |
+| `4` | `0` | `1` | `2` | `enable = 1`; counter increments from `1` to `2` |
 
-## Port directions and external cells
+## Port Capabilities, `inout` Nets, and `extern cell` Declarations
 
-Each ordinary port declares a direction and a hardware type. `Bit` and `UInt<W>` describe data, while `Clock<D>` and `Reset<D>` carry domain information. Arrays, bundles and interface views can group multiple signals. For a view, inspect each selected field's direction.
+Every port in a cell signature pairs a direction (`in`, `out`, `inout`, or an `interface.view`) with a hardware data or domain type (`Bit`, `UInt<W>`, `SInt<W>`, `Clock<D>`, `Reset<D>`, arrays, or bundles). Within the declaring cell:
 
-Inside the declaring cell, `in` allows a read and `out` allows a drive. Driving an input gives `E_MIDDLE_NOT_DRIVABLE`. Reading an output locally gives `E_MIDDLE_NOT_READABLE`. To reuse an outgoing value, compute it on a local `signal` or keep it in a `reg`. Drive the output from that value and use the same local name in the rest of the logic.
+- `in` ports are read-only sources (driving one raises `E_MIDDLE_NOT_DRIVABLE`).
+- `out` ports and `->` results are write-only sinks (reading one locally raises `E_MIDDLE_NOT_READABLE`; compute shared logic on an internal `signal` or `reg` and fan it out to both internal readers and the `out` port).
+- `inout` ports permit both tri-state driving (releasing via `z<Bit>()`) and continuous net sensing, and can be wired directly into child cell ports.
+
+To integrate vendor hard macros, FPGA I/O primitives, or legacy Verilog/VHDL modules, declare a bodyless `extern cell` signature and instantiate it with `place`:
 
 ```syl
 extern cell InputBuffer(d: in Bit, q: out Bit)
@@ -98,13 +118,13 @@ cell Pad(pin: inout Bit, enable: in Bit, data: in Bit) -> sensed: Bit {
 }
 ```
 
-The `inout` pin supports both driving and sampling. A high `enable` drives `data` onto `pin`. A low `enable` selects `z<Bit>()`, releasing this driver's contribution. Another device may then set the pin level. The `d: pin` connection samples the pin itself, so the input path remains connected even while the output driver is disabled.
+In `Pad`, asserting `enable = 1` drives `data` onto the bidirectional `pin`, whereas `enable = 0` drives `z<Bit>()` so an external board or bus master can control the pin voltage. Simultaneously, `place InputBuffer(d: pin, q: sensed)` wires the physical `pin` net into the input buffer's `d: in Bit` port and routes `q: out Bit` directly to `sensed`, keeping the receive path active whether the local output driver is enabled or tri-stated.
 
-The bodyless `extern cell` declaration supplies the signature for `InputBuffer`. Run `sylc emit --top Pad example.syl` to see the instance in `Pad`. Supply a matching `InputBuffer` implementation when linking the generated RTL for simulation or synthesis. An opaque summary can supply static analysis facts about the external cell. For `inplace`, the compiler needs a visible cell body. Attempting to expand an external cell gives `E_MIDDLE_INPLACE_ON_EXTERN_CELL`.
+`extern cell InputBuffer(d: in Bit, q: out Bit)` supplies the complete type and driver-ownership contract required by `sylc check` and `sylc emit --top Pad example.syl` (which emits an `InputBuffer` module instantiation inside `Pad`). Downstream RTL simulation and synthesis link against the external SystemVerilog/Verilog macro implementation, while optional opaque summaries can declare combinational feedthrough or clock-domain properties for static analysis. Because `extern cell` has no Syl body to inline, calling `inplace InputBuffer(...)` is rejected statically with `E_MIDDLE_INPLACE_ON_EXTERN_CELL`.
 
-## Named connection errors
+## Port Binding Validation and Diagnostics
 
-When a diagnostic points into a call, compare the label to the child's declaration first. Then check the signal supplied by the parent.
+At every `place` and `inplace` call site, the elaborator verifies that every formal port is bound at most once, every required `in` / `inout` port is supplied, and every named argument label matches a declared port on the callee:
 
 ```syl
 cell Copy(d: in Bit, q: out Bit) {
@@ -116,34 +136,32 @@ cell Bad(x: in Bit, y: out Bit) {
 }
 ```
 
-At line `6`, column `22`, `E_MIDDLE_UNKNOWN_PARAMETER` highlights the actual argument `x` and reports that `Copy` has no parameter named `data`. The caller's `x` is a valid input signal. Change the label so the call reads `place Copy(d: x, q: y)`. The corrected file passes. The positional form `place Copy(x, y)` also works because the arguments follow the declared order.
+In `Bad`, `x` is a valid `in Bit` signal in the caller, but `Copy` declares its input port as `d` rather than `data`. At line `6`, column `22`, `sylc check` reports `E_MIDDLE_UNKNOWN_PARAMETER` highlighting `x` and noting that `Copy` has no parameter named `data`. Renaming the label to `place Copy(d: x, q: y)`—or using positional arguments in declared order via `place Copy(x, y)`—passes static checking cleanly. Binding the same formal port twice in one call (such as `place Copy(d: x, d: x, q: y)`) triggers `E_MIDDLE_DUPLICATE_ARGUMENT`. Run `sylc explain E_MIDDLE_UNKNOWN_PARAMETER` for an interactive repair walkthrough (supported codes are listed under `diagnostics.explainable_codes` in `sylc capabilities --json`).
 
-Connect every required input and name each port only once. Duplicate bindings produce `E_MIDDLE_DUPLICATE_ARGUMENT`. For a worked correction, run `sylc explain E_MIDDLE_UNKNOWN_PARAMETER`. The `diagnostics.explainable_codes` field in `sylc capabilities --json` lists the codes with built-in explanations in your installation.
+## Structural Reference and Diagnostic Summary
 
-## Constructs and diagnostics
-
-| Construct or code | What to check |
+| Construct or Diagnostic Code | Static Contract and Resolution Rule |
 | --- | --- |
-| `cell` | Give the cell a port list, an optional result and a hardware body. |
-| `extern cell` | Match the signature to the external implementation. |
-| `place` and `inplace` | Keep a child instance or expand a visible body at the call site. |
-| `let` and `->` | Use the caller's binding to access the value driven on the result port. |
-| `in`, `out`, `inout` | Check what the declaring cell reads, drives or shares. |
-| `nat` and `Domain` | Bind the width and forward the clock domain in the declared order. |
-| `reg`, `next`, `select priority` | Identify the stored value, its next value and the first matching guard. |
-| `z<Bit>()` | Release a one-bit driver on a shared pin. |
-| `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` | Check the type of the value to the left of the dot. |
-| `E_MIDDLE_UNKNOWN_PARAMETER` | Compare the argument label with the child's ports. |
-| `E_MIDDLE_DUPLICATE_ARGUMENT` | Look for two arguments bound to one port. |
-| `E_MIDDLE_REGISTER_REQUIRES_CLOCK` | Check which clock the register can use. |
-| `E_MIDDLE_NOT_DRIVABLE` | Check whether the destination is an input. |
-| `E_MIDDLE_NOT_READABLE` | Use the internal value that drives the output. |
+| `cell Name<...>(...) -> res: T { ... }` | Defines a parameterizable hardware module with directional ports, optional arrow result, and RTL body |
+| `extern cell Name<...>(...)` | Declares an external IP/macro boundary for type, driver, and hierarchy emission (`place` only) |
+| `place` vs `inplace` | `place` preserves a child module boundary in RTL; `inplace` flattens a visible Syl body into the caller |
+| `let x = place ...` and `->` | Binds the value driven onto the callee's `->` result port; dot access (`x.f`) requires a `bundle` or `view` return type |
+| `in`, `out`, `inout` | Enforces read-only (`in`), write-only (`out`), or bidirectional tri-state (`inout`) capabilities inside the cell |
+| `W: nat` and `D: Domain` | Passes compile-time dimensions and clock/reset domain tags across hierarchy boundaries in declared order |
+| `z<Bit>()` | Releases a local tri-state driver to high impedance on an `inout` net |
+| `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` | Attempted `.field` access on a scalar/vector (`UInt<W>`) or nonexistent bundle/view member |
+| `E_MIDDLE_UNKNOWN_PARAMETER` | Named port label does not match callee's parenthesized port list (or names an automatic `->` result) |
+| `E_MIDDLE_DUPLICATE_ARGUMENT` | Formal port bound more than once in the same `place` / `inplace` argument list |
+| `E_MIDDLE_INPLACE_ON_EXTERN_CELL` | `inplace` requires a visible Syl cell body; instantiate `extern cell` declarations with `place` |
+| `E_MIDDLE_REGISTER_REQUIRES_CLOCK` | Clocked `reg` inside cell lacks an unambiguous matching `Clock` or `Clock<D>` port |
+| `E_MIDDLE_NOT_DRIVABLE` | Attempted continuous drive (`:=`) to an `in` port or read-only `let` binding |
+| `E_MIDDLE_NOT_READABLE` | Attempted internal read of an `out` port or `->` result sink; read the internal driving `signal`/`reg` instead |
 
-## Source examples and related guides
+## Compiler Implementation and Related Guides
 
-The parser in `crates/syl_syntax/src/parser/item.rs` handles signatures and results. The elaborator in `crates/syl_elab/src/eir/build/connections/mod.rs` connects arguments and expands inline calls. Compare `conformance/backend/positive/place_inplace.syl` with its paired `.sv` file to trace both forms. The same directory contains `clocked_counter.syl`. For external declarations and bidirectional pin tests, see `examples/std/vendor.syl` and `crates/sylc/tests/inout_target_test.rs`.
+Within the `syl` compiler codebase, `crates/syl_syntax/src/parser/item.rs` parses `cell` and `extern cell` signatures, generic parameter lists, and `->` result clauses, while `crates/syl_elab/src/eir/build/connections/mod.rs` checks port bindings, wires arrow results, and performs `inplace` body expansion. For golden end-to-end lowering fixtures, compare `conformance/backend/positive/place_inplace.syl` and `conformance/backend/positive/clocked_counter.syl` against their paired `.sv` snapshots, or inspect vendor wrapper patterns in `examples/std/vendor.syl` and bidirectional target tests in `crates/sylc/tests/inout_target_test.rs`.
 
-- [Interfaces and Views](/docs/reference/interfaces-and-views) explains how a grouped port becomes directional fields.
-- [Sequential Logic](/docs/reference/sequential-logic) covers register updates, clocks and resets.
-- [Structural Design](/docs/how-to/structural-design) shows how to connect multiple cells.
-- [Extern and IP](/docs/how-to/extern-and-ip) walks through importing and linking external RTL.
+- [Interfaces and Views](/docs/reference/interfaces-and-views): Bundled multi-wire protocols with per-field directional views (`source`, `sink`, `monitor`).
+- [Sequential Logic](/docs/reference/sequential-logic): Clocked `reg` state transitions, typed resets, and synchronous memory ports.
+- [Structural Design](/docs/how-to/structural-design): Multi-cell subsystem composition patterns and hierarchy partitioning.
+- [External Cells and IP](/docs/how-to/extern-and-ip): Importing, summarizing, and linking external SystemVerilog/Verilog IP blocks.

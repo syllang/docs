@@ -1,58 +1,60 @@
 ---
 title: Manifest and Opaque Schema
-description: Reference for syl.toml project manifests, syl.lock dependency rules, and version 1 JSON or TOML Opaque Summary files.
+description: Specification of syl.toml project and package manifests, syl.lock deterministic verification and Git acquisition rules, and version 1 JSON/TOML Opaque Summary schemas.
 ---
 
 # Manifest and Opaque Schema
 
-Hardware designs combine local workspace modules, versioned dependency packages, passive third-party IP files, and `extern cell` interfaces whose implementations reside outside the Syl compiler. Deterministic offline builds rely on strict schemas that separate project layout, lockfile verification, explicit Git acquisition, and opaque metadata.
+Hardware workspaces routinely combine local Syl RTL modules, versioned dependency packages, passive third-party Verilog/SystemVerilog IP files, and `extern cell` black-box interfaces implemented outside the Syl compiler. Reproducible, offline-first compilation in `sylc` relies on three orthogonal, strictly validated schemas: `syl.toml` manifests for workspace layout and dependency edges, `syl.lock` for cryptographic content and revision pinning, and Opaque Summary files (`.json` or `.toml`) for static analysis across black-box cell boundaries.
 
-This reference specifies `syl.toml`, `syl.lock` verification behavior, and the distinct `schema_version = 1` Opaque Summary schema for `syllang/syl` at revision `58b6424`. For workflow guides, see [Configure `syl.toml`](/docs/how-to/configure-syl-toml), [Packages and IP](/docs/how-to/packages-and-ip), and [Extern Cells and IP](/docs/how-to/extern-and-ip).
+This reference specifies `syl.toml`, `syl.lock` verification and explicit Git acquisition semantics, and the `schema_version = 1` Opaque Summary schema for `syllang/syl` at revision `58b6424`. For task-oriented configuration workflows, see [Configure `syl.toml`](/docs/how-to/configure-syl-toml), [Packages and IP](/docs/how-to/packages-and-ip), and [Extern Cells and IP](/docs/how-to/extern-and-ip).
 
-## Discovery and Manifest Schema Versions
+## Manifest Discovery and Schema Versioning
 
-When `--manifest` is omitted, `sylc` finds the nearest `syl.toml` by canonicalizing the starting file or directory if it exists, checking whether it is `syl.toml`, and walking upward through parent directories. Every manifest table rejects unknown keys with `ProjectError::ManifestParse`.
+Whenever `--manifest <path>` is omitted on the command line, `sylc` locates the active root `syl.toml` by canonicalizing the starting file or working directory (when present on disk), checking whether that path itself names `syl.toml`, and walking upward through parent directories until the nearest `syl.toml` is found. Strict deserialization applies across every table in `syl.toml`: any unrecognized key aborts loading immediately with `ProjectError::ManifestParse`.
 
-A manifest may omit `schema_version` for legacy behavior. The only supported explicit value is `1`. Use it for any nonempty `[dependencies]`, a nonempty `[ip].files` list, or any explicit `project.exports`. Empty dependency and IP tables are accepted in a legacy manifest.
+A manifest operates in either legacy mode (`schema_version` omitted) or explicit version `1` mode (`schema_version = 1`). Version `1` is mandatory whenever `[dependencies]` is non-empty, `[ip].files` is non-empty, or `project.exports` is declared; legacy manifests accept empty `[dependencies]` and `[ip]` tables for backward compatibility.
 
-| Mode | `schema_version` | Permitted Sections | Lockfile Management |
+| Manifest Mode | `schema_version` | Permitted Tables and Keys | `syl.lock` Verification & Management |
 | --- | --- | --- | --- |
-| Legacy | Omitted | `[project]` without `exports`, `[paths]`, empty dependency and IP tables | Disabled |
-| Version 1 | `1` | `[project]`, `[paths]`, `[dependencies]`, and `[ip]` | Active when `[dependencies]` or `[ip].files` is non-empty, or `syl.lock` exists |
+| Legacy | Omitted | `[project]` (excluding `exports`), `[paths]`, empty `[dependencies]` and `[ip]` | Inactive |
+| Version 1 | `1` | `[project]`, `[paths]`, `[dependencies]`, and `[ip]` | Active whenever `[dependencies]` or `[ip].files` is non-empty, or `syl.lock` exists beside `syl.toml` |
 
-## Root and Dependency Manifest Fields
+## Root and Dependency Manifest Specification
 
-The root `syl.toml` owns workspace search roots, trusted opaque summaries, and the single `syl.lock` file. Dependency manifests provide Syl source modules, transitive dependency edges, and passive IP declarations. Entries under `[paths]` resolve relative to the manifest directory, canonicalize when present on disk or normalize lexically otherwise, and deduplicate in declaration order. Blank path entries and blank `project.name` values fail with `ProjectError::ManifestInvalid`.
+The root workspace `syl.toml` governs global compiler search roots, trusted Opaque Summary overlays, and the single workspace-wide `syl.lock`. Dependency package manifests contribute exported Syl modules, transitive `[dependencies]` edges, and passive `[ip].files` inputs, while forbidding global root-only `[paths]` overrides. Every relative entry under `[paths]` resolves against its enclosing manifest directory, canonicalizes on disk when the target exists (or normalizes lexically otherwise), and deduplicates while preserving declaration order. Blank strings in `project.name` or any path array fail with `ProjectError::ManifestInvalid`.
 
-| Field | Type | Root | Dependency | Default and Rules |
+| Manifest Key | Value Type | Root Manifest | Dependency Manifest | Default and Validation Rules |
 | --- | --- | --- | --- | --- |
-| `schema_version` | `u32` | Optional | Optional | Omit for legacy mode, or set `1` for version 1 features |
-| `project.name` | `string` | Optional | Required | Non-blank if set. Dependency name must match expected package and be a Syl identifier distinct from `std` |
-| `project.version` | `string` | Optional | Required | Exact semantic version required in dependencies |
-| `project.edition` | `string` | Optional | Optional | Edition identifier |
-| `project.exports` | `string array` | Optional | Optional | Requires `schema_version = 1`. Dependencies default to all Syl modules. Entries must be unique existing modules |
-| `paths.workspace_roots` | `string array` | Optional | Optional | Default `["."]` |
-| `paths.std_roots` | `string array` | Optional | Forbidden | Default `[]`. Root only |
-| `paths.package_roots` | `string array` | Optional | Forbidden | Default `[]`. Root only |
-| `paths.opaque_summaries` | `string array` | Optional | Forbidden | Default `[]`. Root only. Lists `.json` or `.toml` files |
-| `dependencies` | `table map` | Optional | Optional | Requires `schema_version = 1`. Maps aliases to dependency entries |
-| `ip.files` | `string array` | Optional | Optional | Default `[]`. Requires `schema_version = 1` when non-empty. Passive IP inputs |
+| `schema_version` | `u32` | Optional | Optional | Omit for legacy mode; set `1` (only valid explicit version) for version `1` features |
+| `project.name` | `string` | Optional | Required | Non-blank when present; in a dependency, must match the expected package name and be a valid Syl identifier distinct from `std` |
+| `project.version` | `string` | Optional | Required | Exact semantic version string required in all dependency packages |
+| `project.edition` | `string` | Optional | Optional | Language edition string (for example, `"2026"`) |
+| `project.exports` | `string array` | Optional | Optional | Requires `schema_version = 1`. Dependencies omit this to export all discovered Syl modules; listed module names must exist and be unique |
+| `paths.workspace_roots` | `string array` | Optional | Optional | Defaults to `["."]` relative to the manifest directory |
+| `paths.std_roots` | `string array` | Optional | Forbidden | Defaults to `[]`. Root manifest only |
+| `paths.package_roots` | `string array` | Optional | Forbidden | Defaults to `[]`. Root manifest only |
+| `paths.opaque_summaries` | `string array` | Optional | Forbidden | Defaults to `[]`. Root manifest only; lists `.json` or `.toml` summary documents |
+| `dependencies` | `table map` | Optional | Optional | Requires `schema_version = 1` when non-empty. Maps local import aliases to dependency specifications |
+| `ip.files` | `string array` | Optional | Optional | Defaults to `[]`; requires `schema_version = 1` when non-empty. Registers passive RTL/IP collateral |
 
-Every dependency package must contain at least one Syl source module or one `[ip].files` entry. Nested dependency roots are excluded from ancestor source scans and recursive workspace operations. Dependency packages cannot contain the root directory, and graph nesting is limited to 128 levels.
+### Package Graph Topology and `[dependencies]` Entries
 
-Each `[dependencies]` alias must be a Syl identifier distinct from `std`. Every entry specifies either `path` alone or both `git` and `rev` together.
+Every resolved dependency package must supply at least one Syl source module or at least one `[ip].files` entry (empty packages fail with `ProjectError::Dependency`). Nested dependency directories are automatically excluded from ancestor workspace source scans, a dependency directory may never enclose the root project directory, and transitive dependency depth is bounded to at most `128` levels.
 
-| Field | Type | Requirement | Validation Rules |
+Each key in `[dependencies]` defines the local import alias (which must be a valid Syl identifier other than `std`) and specifies either a local `path` source or an immutable `git` + `rev` source pair:
+
+| Entry Field | Value Type | Requirement | Validation Rules |
 | --- | --- | --- | --- |
-| `path` | `string` | Conditional | Portable relative package directory. Mutually exclusive with `git` and `rev`. Cannot enter `.syl/deps` or escape a parent Git snapshot |
-| `git` | `string` | Conditional | Paired with `rev`. Credential-free `https://` URL (valid host, non-root path, no credentials, query, fragment, `@`, backslash, whitespace, or control chars) or relative `file:` path (forbidden in transitive Git packages) |
-| `rev` | `string` | Conditional | Paired with `git`. Full 40-digit or 64-digit hex commit ID, normalized to lowercase |
-| `package` | `string` | Optional | Target `project.name` when distinct from alias. Defaults to alias and must be a Syl identifier distinct from `std` |
-| `version` | `string` | Optional | Exact semantic version pin checked against dependency `project.version` |
+| `path` | `string` | Mutually exclusive with `git`/`rev` | Portable relative directory path; cannot point inside `.syl/deps` or escape an enclosing cached Git snapshot |
+| `git` | `string` | Paired with `rev` | Credential-free `https://` URL (valid host, non-root path, no userinfo, query, fragment, `@`, `\`, whitespace, or control bytes) or relative `file:` path (permitted in local manifests, forbidden inside transitive Git packages) |
+| `rev` | `string` | Paired with `git` | Full `40`-character (SHA-1) or `64`-character (SHA-256) hexadecimal commit digest, normalized to lowercase |
+| `package` | `string` | Optional | Target package's `project.name` when renamed under a different local alias; defaults to the alias and must be a valid Syl identifier other than `std` |
+| `version` | `string` | Optional | Exact semantic version pin verified against the target package's `project.version` |
 
 ### Minimal Root Manifest
 
-This minimal root `syl.toml` activates version 1 features, keeps `paths.workspace_roots` at `["."]`, registers one opaque summary, and pins a local dependency.
+The following root `syl.toml` enables `schema_version = 1`, retains the default `paths.workspace_roots = ["."]`, attaches an Opaque Summary document, and binds a version-pinned local dependency under the alias `fifo`:
 
 ```toml
 schema_version = 1
@@ -67,9 +69,9 @@ opaque_summaries = ["summaries/vendor_bus.json"]
 fifo = { path = "packages/fifo", version = "0.1.0" }
 ```
 
-### Local Package Manifest with Exports and IP
+### Local Package Manifest with Explicit Exports and Passive IP
 
-This package manifest at `packages/fifo/syl.toml` declares required `project.name` and exact `project.version`, exports `sync_fifo` (provided by `packages/fifo/sync_fifo.syl`), and registers one passive IP file.
+The matching dependency manifest at `packages/fifo/syl.toml` provides its mandatory `project.name` and `project.version`, restricts its public Syl module surface to `sync_fifo` (`packages/fifo/sync_fifo.syl`), and tracks one passive SystemVerilog IP file:
 
 ```toml
 schema_version = 1
@@ -83,53 +85,64 @@ exports = ["sync_fifo"]
 files = ["rtl/sync_fifo_cell.sv"]
 ```
 
-## Lockfile Behavior and Explicit Git Acquisition
+## Lockfile Verification (`syl.lock`) and Explicit Git Acquisition
 
-When lock management is active, the root owns `syl.lock` beside `syl.toml` using lock `schema_version = 1`. It stores root dependency aliases, root `ip.files` SHA-256 digests, and deterministically ordered packages containing `name`, `version`, portable `path`, optional `git` and `rev`, `exports`, package `dependencies`, `files` SHA-256 digests (covering `syl.toml` and Syl sources), and `ip_files` digests.
+When lockfile management is active, the root project maintains `syl.lock` (at lock `schema_version = 1`) alongside the root `syl.toml`. `syl.lock` records:
 
-Project loading (`ProjectManifest::load`) and `sylc deps check` run offline, verify the graph and digests against `syl.lock`, never start Git, and never write `syl.lock`. Cached Git snapshots reside under `.syl/deps` without checkout hooks, and cache directories reject symlinks.
+- Root dependency alias-to-package mappings and SHA-256 content digests for root `ip.files`.
+- A canonically ordered `packages` array where each resolved package entry captures `name`, `version`, portable `path`, optional `git` and `rev`, resolved `exports`, transitive `dependencies`, per-file SHA-256 `files` digests covering `syl.toml` and every discovered Syl source file in the package, and per-file SHA-256 `ip_files` digests.
 
-Git acquisition runs only through explicit `sylc deps` actions. Running `sylc deps fetch` populates missing Git snapshots only for pins already in `syl.lock`, rejecting unpinned revisions with `ProjectError::DependencyLock` before any transport runs. Adding `--offline` verifies without Git. Running `sylc deps update` acquires new or missing Git pins unless `--offline` is set, rejects modified cached Git manifests at the same revision, verifies `syl.toml` stayed unchanged, and atomically writes `syl.lock`. Passing `--json` prints lock JSON on stdout, and `--manifest` targets a specific `syl.toml`. Every `sylc deps` action leaves Syl compilation and IP execution untouched.
+### Strict Offline Compilation vs. Explicit `sylc deps` Subcommands
 
-## Opaque Summary Schema
+Standard compiler entry points (`ProjectManifest::load`, `sylc check`, `sylc emit`, `sylc sim`, `sylc test`, and `sylc deps check`) are **strictly offline and read-only**: they never invoke Git, never contact the network, and never create or mutate `syl.lock`, failing immediately if any manifest edge, commit pin, or file SHA-256 digest diverges from `syl.lock`. Materialized Git snapshots live under revision-keyed subdirectories of `.syl/deps` with Git checkout hooks disabled, and cache validation rejects any symbolic links inside `.syl/deps`.
 
-Opaque summaries use a separate schema so `sylc` can analyze `extern cell`, `source_cell`, and `precompiled_cell` boundaries statically. Files in `paths.opaque_summaries` must end in `.json` or `.toml` and set `schema_version` to `1`. Resolved paths deduplicate and merge in declaration order into `OpaqueSummaryTable`, so later entries for the same `callable` update populated fields while preserving earlier non-overridden fields. Unknown keys fail with `ProjectError::OpaqueSummaryParse`.
+Network or repository transport executes exclusively through `sylc deps`:
 
-### Document and Summary Entry Fields
+- **`sylc deps check [--offline] [--json]`**: Verifies the full dependency graph and all tracked file digests against `syl.lock` without touching Git or modifying `syl.lock`.
+- **`sylc deps fetch [--offline] [--json]`**: Populates missing `.syl/deps` snapshots **only** for `(git, rev)` pins already recorded in `syl.lock`. Any unpinned manifest dependency aborts with `ProjectError::DependencyLock` before any Git transport starts; `--offline` verifies cache completeness without running Git.
+- **`sylc deps update [--offline] [--json]`**: Resolves new or updated dependency edges, fetches missing Git commits (unless `--offline` is set), rejects locally mutated cached Git manifests at an existing revision, verifies the root `syl.toml` remained unmodified throughout resolution, and writes `syl.lock` atomically.
 
-A summary document requires `schema_version` equal to `1` and accepts optional `summaries` defaulting to `[]`.
+Passing `--json` emits the canonical lock representation as JSON on `stdout`, and `--manifest <path>` selects an explicit root `syl.toml`. None of the `sylc deps` subcommands compile Syl sources or execute passive IP collateral.
 
-| Field | Type | Required | Default and Allowed Values |
+## Opaque Summary Schema (`schema_version = 1`)
+
+Opaque Summaries use an independent versioned schema (`.json` or `.toml`) that supplies static port layouts, read/write capabilities, clock-domain bindings, latency classes, trust boundaries, and backend synthesis constraints for `extern_cell`, `source_cell`, and `precompiled_cell` declarations.
+
+`sylc` deduplicates `paths.opaque_summaries` after path resolution and merges their entries in declaration order into `OpaqueSummaryTable`: when multiple summary entries target the same `callable`, later entries overwrite populated fields while leaving earlier non-overridden fields intact. Unrecognized keys at any nesting level fail with `ProjectError::OpaqueSummaryParse`.
+
+### Top-Level Document and Summary Entry Fields
+
+Every summary document sets top-level `schema_version = 1` and provides an optional `summaries` array (defaulting to `[]`), where each element conforms to:
+
+| Summary Field | Value Type | Required | Default and Permitted Values |
 | --- | --- | --- | --- |
-| `kind` | `string` | Yes | `source_cell`, `extern_cell`, or `precompiled_cell` |
-| `callable` | `string` | Yes | Non-blank callable name |
-| `endpoints` | `endpoint array` | No | Default `[]` |
-| `driven_fields` | `string array` | No | Default `[]`. Dotted paths with non-blank segments |
-| `consumed_fields` | `string array` | No | Default `[]`. Dotted paths with non-blank segments |
-| `domain_behavior` | `string or object` | No | Default `unknown`. Accepts `unknown`, `clockless`, or `kind = "explicit"` (`clock_inputs`, `reset_inputs`) |
-| `latency_class` | `string` | No | Default `unknown`. Accepts `unknown`, `transparent`, `sequential` |
-| `protocol_preservation` | `string` | No | Default `unknown`. Accepts `unknown`, `preserved`, `opaque` |
-| `trust_boundary` | `string or object` | No | Default `source_derived`. Accepts `source_derived`, `trusted_precompiled`, `kind = "vendor_black_box"` (`vendor`), or `kind = "unsafe_black_box"` (`rationale`) |
-| `backend_constraints` | `array` | No | Default `[]`. Accepts `forbids_retiming`, or `kind` values `forbids_retiming`, `requires_backend` (`backend`), `requires_black_box_artifact` (`artifact`) |
+| `kind` | `string` | Yes | `"source_cell"`, `"extern_cell"`, or `"precompiled_cell"` |
+| `callable` | `string` | Yes | Non-blank target cell name |
+| `endpoints` | `endpoint array` | No | Defaults to `[]` |
+| `driven_fields` | `string array` | No | Defaults to `[]`. Dotted paths with non-blank segments (such as `"bus.valid"`) |
+| `consumed_fields` | `string array` | No | Defaults to `[]`. Dotted paths with non-blank segments (such as `"data"` or `"bus.ready"`) |
+| `domain_behavior` | `string or object` | No | Defaults to `"unknown"`. Accepts `"unknown"`, `"clockless"`, or `{ kind = "explicit", clock_inputs = [...], reset_inputs = [...] }` |
+| `latency_class` | `string` | No | Defaults to `"unknown"`. Accepts `"unknown"`, `"transparent"`, or `"sequential"` |
+| `protocol_preservation` | `string` | No | Defaults to `"unknown"`. Accepts `"unknown"`, `"preserved"`, or `"opaque"` |
+| `trust_boundary` | `string or object` | No | Defaults to `"source_derived"`. Accepts `"source_derived"`, `"trusted_precompiled"`, `{ kind = "vendor_black_box", vendor = "..." }`, or `{ kind = "unsafe_black_box", rationale = "..." }` |
+| `backend_constraints` | `array` | No | Defaults to `[]`. Accepts shorthand `"forbids_retiming"` or tagged objects with `kind` in `"forbids_retiming"`, `"requires_backend"` (`backend`), or `"requires_black_box_artifact"` (`artifact`) |
 
-### Endpoint, Layout, Capability, and Protocol Fields
+### Endpoint, Layout, Capability, Domain, and Protocol Representations
 
-Each endpoint requires non-blank `name`, `direction` (`in`, `out`, or `inout`), `layout`, and `capability`, plus optional `protocol`.
+Each object in `endpoints` requires a non-blank `name`, `direction` (`"in"`, `"out"`, or `"inout"`), `layout`, and `capability`, plus an optional `protocol` descriptor for interface-view ports:
 
-| Component | Shorthand Values | Tagged Object Variants and Fields |
+| Sub-Schema | String Shorthands | Tagged Object Variants (`kind = "..."` or Domain Map) |
 | --- | --- | --- |
-| `layout` | `unknown`, `nat`, `bit`, `bool`, `domain`, `clock`, `reset`, `str` | `word` (`encoding` in `uint`, `sint`, or `bits`, plus `width`), `array` (`len`, nested `elem`), `aggregate` (`name`, `fields`), `enum` (`name`, `variants`), `view` (`protocol`, `view`, `fields`), `opaque` (`label`) |
-| `capability` | `unknown`, `value`, `domain` | `clock` (`domain`), `reset` (`domain`), `view` (`view`, `readable_fields`, `writable_fields`) |
-| `domain` | `builtin`, `unknown` | Object with `named` string for a named domain |
-| `protocol` | None | Object with `name`, `fields`, and `views` pairing `name` with `fields` of `name` and `direction` (`in`, `out`, or `inout`) |
+| `layout` | `"unknown"`, `"nat"`, `"bit"`, `"bool"`, `"domain"`, `"clock"`, `"reset"`, `"str"` | `word` (`encoding`: `"uint"`, `"sint"`, or `"bits"`, plus `width`), `array` (`len`, nested `elem`), `aggregate` (`name`, `fields`), `enum` (`name`, `variants`), `view` (`protocol`, `view`, `fields`), `opaque` (`label`) |
+| `capability` | `"unknown"`, `"value"`, `"domain"` | `clock` (`domain`), `reset` (`domain`), `view` (`view`, `readable_fields`, `writable_fields`) |
+| `domain` | `"builtin"`, `"unknown"` | `{ named = "<DomainName>" }` for an explicit named clock domain |
+| `protocol` | None | `{ name = "...", fields = [...], views = [{ name = "...", fields = [{ name = "...", direction = "in" \| "out" \| "inout" }] }] }` |
 
-Generic dimensions in `word.width` and `array.len` accept a non-negative integer, a symbolic parameter such as `N`, `unknown`, or JSON `null`. Use `unknown` in TOML for format parity. Unresolved generic type parameters use `layout` with `kind = "opaque"` and `label`.
-
-View endpoints separate `layout.fields`, capability `readable_fields` and `writable_fields`, and protocol directions in `protocol.views`. Top-level `driven_fields` and `consumed_fields` address view fields with dotted paths such as `bus.valid`.
+Parameterized dimensions inside `word.width` and `array.len` accept a non-negative integer literal, a symbolic parameter identifier (such as `"N"`), `"unknown"`, or JSON `null` (use `"unknown"` in TOML documents to preserve round-trip parity with JSON). Uninstantiated generic payload parameters use `{ kind = "opaque", label = "<Param>" }`. On interface-view endpoints, `layout` enumerates structural member names, `capability` partitions `readable_fields` and `writable_fields` enforced by the borrow/driver checker, `protocol.views` records per-view port directions, and top-level `driven_fields`/`consumed_fields` reference individual view members via dotted paths.
 
 ### JSON Opaque Summary Example
 
-This JSON summary at `summaries/vendor_bus.json` models an `extern_cell` with a named clock, builtin reset, parameterized `uint` word array, `Master` protocol view, explicit domain inputs, and backend constraints.
+The following `summaries/vendor_bus.json` document characterizes `extern_cell` `VendorBusBridge` with named clock domain `CoreClk`, builtin reset, symbolic-length byte array `data`, bidirectional `Bus.Master` view `bus`, sequential timing, and backend artifact constraints:
 
 ```json
 {
@@ -216,7 +229,7 @@ This JSON summary at `summaries/vendor_bus.json` models an `extern_cell` with a 
 
 ### Equivalent TOML Opaque Summary Example
 
-This TOML summary decodes to the same `OpaqueSummaryTable` entry. Summary fields appear before `[[summaries.endpoints]]` so TOML attaches them to `[[summaries]]`.
+The TOML representation below deserializes into the exact same `OpaqueSummaryTable` entry. Place all scalar and inline-array fields of `[[summaries]]` ahead of the `[[summaries.endpoints]]` array-of-tables blocks so TOML scopes them to the enclosing summary table:
 
 ```toml
 schema_version = 1
@@ -272,21 +285,21 @@ fields = [
 ]
 ```
 
-## Verification and Failure Diagnostics
+## Validation Commands and Diagnostic Reference
 
-Run `sylc deps check` or `sylc deps check --json` to verify manifests and locks offline, and run `sylc check --manifest` with the manifest and top source file to validate opaque summaries during checking.
+Verify manifest schemas, transitive package graphs, and `syl.lock` digests offline with `sylc deps check` (or `sylc deps check --json`), and validate Opaque Summary bindings against `extern cell` declarations during compilation with `sylc check --manifest syl.toml <entry.syl>`.
 
-| Error Variant or Code | Trigger Condition |
+| Error Variant or Diagnostic Code | Triggering Failure Condition |
 | --- | --- |
-| `ProjectError::ManifestParse` | Invalid TOML syntax or unknown key in `syl.toml` |
-| `ProjectError::ManifestInvalid` | Unsupported `schema_version`, blank `project.name` or path, or version 1 fields with `schema_version` omitted |
-| `ProjectError::Dependency` | Invalid identifier, invalid `path` or `git`/`rev` pair, root-only `[paths]` in a dependency, missing `project.version`, empty package, invalid `exports`, cache escape, or depth over 128 |
-| `ProjectError::DependencyCycle` | Circular dependency edge in the package graph |
-| `ProjectError::DependencyConflict` | Conflicting locations or exact `version` pins for one package |
-| `ProjectError::DependencyFetch` | Git revision unavailable offline during load or `sylc deps check` |
-| `ProjectError::DependencyLock` | Unpinned revision on `sylc deps fetch`, altered cached Git manifest, or `syl.toml` changed during update |
-| `ProjectError::OpaqueSummaryParse` | Invalid JSON or TOML syntax or unknown summary key |
-| `ProjectError::OpaqueSummaryInvalid` | Extension outside `.json` and `.toml`, `schema_version` different from `1`, blank `callable` or `endpoint.name`, or malformed dotted path |
-| `ProjectError::Read` | Missing or unreadable manifest, package, or summary file |
-| `E_CLI` | `sylc deps` requires a manifest. A standalone `sylc check file.syl` can run without one. |
-| `E_PROJECT` | Lock JSON serialization failure on `sylc deps --json` |
+| `ProjectError::ManifestParse` | Malformed TOML syntax or unknown field key inside `syl.toml` |
+| `ProjectError::ManifestInvalid` | Unsupported `schema_version`, blank `project.name` or path entry, or version `1` fields used without `schema_version = 1` |
+| `ProjectError::Dependency` | Reserved/invalid Syl identifier, malformed `path` or `git`/`rev` specification, root-only `[paths]` inside a dependency, missing `project.version`, empty package, invalid `exports`, cache boundary escape, or graph depth exceeding `128` |
+| `ProjectError::DependencyCycle` | Cycle detected in the transitive `[dependencies]` graph |
+| `ProjectError::DependencyConflict` | Two edges resolve the same package name to distinct locations or conflicting exact `version` pins |
+| `ProjectError::DependencyFetch` | Required Git commit snapshot is absent from `.syl/deps` during offline project load or `sylc deps check` |
+| `ProjectError::DependencyLock` | Missing or mismatched `syl.lock`, unpinned Git dependency during `sylc deps fetch`, mutated cached Git manifest, or concurrent `syl.toml` edit during `sylc deps update` |
+| `ProjectError::OpaqueSummaryParse` | Malformed JSON/TOML syntax or unrecognized key inside an Opaque Summary document |
+| `ProjectError::OpaqueSummaryInvalid` | Summary file extension outside `.json`/`.toml`, `schema_version` other than `1`, blank `callable` or `endpoint.name`, or empty segment in a dotted field path |
+| `ProjectError::Read` | Missing, unreadable, or symlink-rejected manifest, package source, IP file, or summary file |
+| `E_CLI` | Invoking `sylc deps` without a discoverable or `--manifest`-specified `syl.toml` (whereas single-file `sylc check file.syl` operates without a manifest) |
+| `E_PROJECT` | Lock JSON serialization failure during `sylc deps ... --json` |

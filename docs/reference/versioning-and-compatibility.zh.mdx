@@ -1,25 +1,23 @@
 ---
 title: 版本与兼容性
-description: 识别 Syl 构建版本，在升级前比对诊断、仿真结果和生成的 SystemVerilog，并核对依赖项。
+description: Syl 构建版本溯源标识、0.x 兼容性语义、结构化 JSON 诊断与生成 RTL 比对实操，以及工具链升级核验清单。
 ---
 
 # 版本与兼容性
 
-在预览版提交 `58b6424` 上，`sylc --version` 输出 `sylc 0.1.0`。不同提交可能共用同一个版本号。升级时，如果从源码构建，请记录新旧两次构建使用的 Git 提交号。如果安装的是分发包，请记录各自的校验和。这样，即使两个编译器显示的版本号相同，也能找到相应的构建来复现差异。
+在 `syllang/syl` 提交 `58b6424` 上，`sylc --version` 输出 `sylc 0.1.0`。该标识源自根目录 `Cargo.toml` 的 `[workspace.package]`：工作区版本 `0.1.0`、Rust 语言版本（`edition`）`2024` 与最低支持 Rust 工具链版本 `1.88`。后两项定义编译 `sylc` 源码所需的宿主 Rust 环境，而安装后的编译器对外报告 Syl 自身的版本号 `0.1.0`。
 
-工作区的 `Cargo.toml` 声明了项目版本 `0.1.0`、Rust 语言版本（edition）`2024` 和最低 Rust 工具链版本 `1.88`。后两项描述的是 Rust 源码和构建要求。安装后运行编译器，看到的是 Syl 自身的版本。发布流程和已有变更记录见[发布策略](/zh/docs/reference/release-policy)与[更新日志](/zh/docs/reference/changelog)。
+在两次正式版本递增之间，多个提交会共用 `0.1.0` 版本号。因此唯一标识一次构建时，需将 `sylc --version` 与构件溯源配对记录：源码构建记录精确的 Git 提交哈希，预编译分发包记录 `SHA256SUMS` 与 `manifest.json` 校验和，从而在升级前后确定性地复现任何差异。打包流程与历史演进记录见[发布策略](/zh/docs/reference/release-policy)与[更新日志](/zh/docs/reference/changelog)。
 
-## 预览阶段的版本号
+## `0.x` 演进阶段的版本号与变更追踪
 
-按照 `MAJOR.MINOR.PATCH` 的通用约定，在稳定版本系列中，主版本号变化可能引入不兼容变更，次版本号变化通常表示新增兼容功能，补丁版本号变化通常表示修复缺陷且保持兼容。Syl 处于 `0.x` 阶段时，建议每次升级都用自己的工程验证，包括补丁版本更新。例如，新增的关键字可能与已有标识符重名，更严格的检查可能暴露驱动冲突，库参数变化也可能改变接口。
+在 `1.y.z` 稳定版本序列中，`MAJOR.MINOR.PATCH` 依次区分不兼容变更、兼容功能扩展与兼容缺陷修复。而在 Syl 当前的 `0.x` 阶段，无论是次版本还是补丁版本升级，都应使用目标工程直接验证：新增保留关键字可能与既有标识符重名，收紧多驱动、分支穷尽性或 `@cdc_sync` 跨时钟域检查可能拦截潜在硬件竞争，修改 `std.*` 标准库默认参数也会改变展开后的端口签名。遇到 alpha、beta 或候选发布构建时，先在独立工作区完成验证再更新团队开发机与 CI。
 
-升级时可查阅已有的迁移说明，留意编译器给出的弃用警告。安排升级时，避免依赖固定的弃用过渡期或发布周期。遇到 alpha、beta 或候选发布版时，先在独立工作区试用，确认工程用到的功能都按预期工作，再更新团队开发环境或持续集成环境。
+仓库从三层追踪兼容性变更：`CONTRIBUTING.md` 要求说明用户可见行为变化与兼容性影响；`release-plz.toml` 设置 `semver_check = false`，同时由 `scripts/check_public_api.py` 对照 `api/public-surface.txt` 和 `api/public-api-consumers.md` 守护 Rust 公共接口；此外，即便 Rust 函数签名不变，Syl 表达式类型推导或 RTL 降级规则也可能更新，需结合静态诊断、周期仿真与生成的 SystemVerilog 一并核验。
 
-仓库从几个角度跟踪变更。`CONTRIBUTING.md` 要求贡献者说明用户能观察到的变化及其对兼容性的影响。发布配置 `release-plz.toml` 将 `semver_check` 设为 `false`。另有 `scripts/check_public_api.py` 对照 `api/public-surface.txt` 和 `api/public-api-consumers.md` 检查 Rust 公共接口。即使 Rust 函数签名没变，编译器对 Syl 表达式的解释也可能改变。可以通过源码检查、仿真和生成的 RTL 直接核对这些影响。
+## 比对静态诊断结构与源码跨度坐标
 
-## 比对静态诊断
-
-在工程目录树之外新建一个空目录，避免上级目录的 `syl.toml` 引入工程配置。将下面的示例单独保存为 `example.syl`。保留原有缩进和换行，方便核对下文的源码位置。
+在工程目录树之外新建空目录（防止上级 `syl.toml` 注入配置），将以下多驱动冲突示例保存为 `example.syl`，保留四空格缩进与 Unix（`LF`）换行符：
 
 ```syl
 cell Inc8(x: in UInt<8>, y: out UInt<8>) {
@@ -28,17 +26,22 @@ cell Inc8(x: in UInt<8>, y: out UInt<8>) {
 }
 ```
 
-两条赋值语句都驱动整个输出 `y`。这两个硬件驱动同时生效，写在后面的语句没有更高优先级。调换两行的顺序也无法消除冲突。
+连续赋值 `:=` 描述并发永久生效的硬件驱动源，两条语句同时驱动输出端口 `y` 的全部位宽；调换行序不会赋予后一行更高优先级。
 
-运行 `sylc check example.syl` 查看便于阅读的诊断，再运行 `sylc --diagnostics-format json check example.syl` 从标准错误流 `stderr` 读取结构化诊断。两个命令的退出码都是 `1`。JSON 文档的 `diagnostics` 数组只有一项，诊断码为 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。主位置从第 `3` 行第 `5` 列开始。`related` 数组同时列出了第 `2` 行第 `5` 列的原有驱动和第 `3` 行与之冲突的驱动。
+运行 `sylc check example.syl` 查看终端诊断，再运行 `sylc --diagnostics-format json check example.syl` 从 `stderr` 获取版本 `v1` 结构化 JSON。两条命令退出码均为 `1`，`diagnostics` 数组包含唯一条目 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`：
 
-`start_line` 和 `start_column` 从一开始计数。列号按 Unicode 标量值计算，一个制表符即使显示为多个空格也只占一列。`byte_start` 和 `byte_end` 表示从零开始的字节偏移。源码范围包含起点，不含终点。比对字节偏移时，两份文件应使用相同的换行符。
+| JSON 位置字段 | 计数与编码约定 | 在 `example.syl` 上的取值与语义 |
+| --- | --- | --- |
+| `start_line`、`end_line` | 从 `1` 开始计数的行号 | 主诊断起始于第 `3` 行（冲突赋值 `y := x`） |
+| `start_column`、`end_column` | 从 `1` 开始计数的 Unicode 标量值 | 主诊断起始于第 `5` 列（制表符 `\t` 无论显示宽度如何均计为 `1` 列） |
+| `byte_start`、`byte_end` | 从 `0` 开始的 UTF-8 半开字节区间 `[start, end)` | 精确圈定 `y := x`；比对字节偏移时两侧须保持一致换行符 |
+| `related` | 关联源码跨度数组 | 记录第 `2` 行第 `5` 列的初始驱动与第 `3` 行的冲突驱动 |
 
-比较新旧编译器的退出码、诊断码和源码范围。若两份文件位于不同目录，绝对 URI 会随之变化，此时可比对文件内的位置。提示文案的调整可能不影响这些信息。如果关联位置丢失，编辑器就可能无法跳转到原有驱动。如果检查直接通过，则表明编译器对这类设计的处理发生了变化。详见[驱动冲突](/zh/docs/explanation/driver-overlap)和[诊断参考](/zh/docs/reference/diagnostics)。
+跨不同临时目录比对两个构建时，忽略绝对 URI 前缀，核对退出码、诊断码与文件内相对坐标：文案微调不影响诊断码与跨度；丢失 `related` 会影响 `syl_lsp` 跳转至初始驱动源；退出码变为 `0` 则代表语言合法性规则变更。详见[驱动冲突](/zh/docs/explanation/driver-overlap)与[诊断参考](/zh/docs/reference/diagnostics)。
 
-## 核对仿真行为和生成的端口
+## 核对仿真行为、双流测试输出与生成的 RTL
 
-用下面的示例完整替换 `example.syl` 的内容。两段示例各自定义了 `Inc8`，请分别编译。
+用以下无冲突递增器及同步测试封装完整替换 `example.syl`（两段示例均定义了 `Inc8`，请分别独立编译）：
 
 ```syl
 cell Inc8(x: in UInt<8>, y: out UInt<8>) {
@@ -52,43 +55,38 @@ cell TestWrap(clk: in Clock) {
 }
 ```
 
-再次运行 `sylc check example.syl` 和 `sylc --diagnostics-format json check example.syl`。两个命令的退出码都是 `0`。JSON 模式仍会向 `stderr` 写出一个文档，其中 `schema_version` 为 `1`，`diagnostics` 是空数组。
+依次执行四步核验：
 
-运行 `sylc test example.syl --cycles 2 --reset-cycles 0`。测试报告显示 `TestWrap` 运行了两个周期，一个测试通过，零个失败。这里将复位周期数设为零。断言检查这个八位无符号接口在输入 `255` 时，加一后的输出是否回绕到 `0`。两个周期的输入始终都是 `255`。若要覆盖回绕边界以外的情况，还需增加其他输入和对应的预期输出。
+1. **零错误 JSON 信封**：运行 `sylc check example.syl` 与 `sylc --diagnostics-format json check example.syl`，退出码均为 `0`，`stderr` 仍写出 `"schema_version": 1` 且 `"diagnostics": []` 的完整 JSON 文档。
+2. **无符号回绕仿真**：运行 `sylc test example.syl --cycles 2 --reset-cycles 0`。`TestWrap` 在无复位周期下运行两个有效周期并报告通过，验证 8 位无符号输入 `255` 加一模回绕至 `0`（完整单测应同时补充非边界输入对）。
+3. **独立顶层 RTL 审查**：运行 `sylc emit example.syl --top Inc8` 单独查看递增器生成的 SystemVerilog，同时核对 `input [7:0] x`、`output [7:0] y` 端口位宽与内部组合赋值表达式。
+4. **逻辑篡改与双流捕获**：将 `Inc8` 中的赋值临时改为 `y := x`。静态检查仍通过，但同一测试在第 `1` 周期因 `y` 为 `255` 而失败：`stdout` 指明 `TestWrap.assert[0]`，`stderr` 报告 `E_TEST`，退出码为 `1`。保持该修改并运行 `sylc --diagnostics-format json test example.syl --cycles 2 --reset-cycles 0 --json`：`stdout` 的 JSON 给出 `failure_cycle`，而 `stderr` 的 `E_TEST` 汇总诊断中 `"location"` 为 `null`，因此自动化脚本须同时保留两个输出流。最后恢复 `y := x + 1` 并重跑确认通过。详见[命令行参考](/zh/docs/reference/cli)与[生成 SystemVerilog](/zh/docs/how-to/systemverilog-emission)。
 
-运行 `sylc emit example.syl --top Inc8`。指定顶层单元 `Inc8` 后，可以单独查看递增器生成的 RTL。SystemVerilog 中有 `input [7:0] x` 和 `output [7:0] y` 两个端口。除了位宽，也要核对赋值逻辑。端口完全相同的两个设计可以实现不同的功能。
+## 工具链版本升级七步核验清单
 
-可以做一次临时修改。将 `Inc8` 中唯一的赋值从 `y := x + 1` 改成 `y := x`。静态检查仍能通过。再次运行相同的测试，`y` 的值为 `255`，断言在第 `1` 个周期失败。标准输出流 `stdout` 上的测试报告指出失败的是 `TestWrap.assert[0]`，`stderr` 上的诊断码为 `E_TEST`，进程退出码为 `1`。
+1. **同步升级 `sylc`、`syl_lsp` 与编辑器扩展**：若终端与编辑器诊断不一致，核查实际启动的语言服务器路径（`syl.lsp.path` 与 `PATH`）、命中的 `syl.toml` 以及未保存缓冲区。
+2. **比对 `sylc capabilities --json`**：核查脚本依赖的命令、参数与输出模式；该清单不探测本机环境，外部仿真与综合工具需另行运行验证。
+3. **独立保留 `stdout`、`stderr` 与退出码**：命令行用法错误在 JSON 诊断初始化前输出纯文本并返回退出码 `2`；比对 `sylc test --json` 时聚焦测试名称、状态、周期数与 `failure_cycle`，忽略 `elapsed_us` 等耗时字段。
+4. **核实实际加载的[标准库](/zh/docs/reference/standard-library)**：显式 `--std-root` 或清单配置优先级最高；默认查找下非空 `SYL_STD_ROOT` 优先于周边的 `share/syl/std` 或 `examples/std` 目录，磁盘源码会遮蔽编译器内嵌标准库，测试 `std.*` 时须记录命中路径。
+5. **备份 `syl.lock` 并核对精确版本约束**：根清单的 `version` 与 `edition` 为描述信息，而每个依赖包均声明确切语义版本号，引用方若填写版本约束必须逐字符精确匹配（详见[工程清单与不透明模块摘要格式](/zh/docs/reference/manifest-and-opaque-schema)）。
+6. **新旧编译器背靠背仿真与 RTL 比对**：固定顶层、参数、复位与激励向量，对比告警、端口位宽、原生仿真与生成 RTL，并在外部仿真器中回归新生成的 SystemVerilog。
+7. **参考仓库黄金一致性套件**：`crates/sylc/tests/conformance_test.rs` 按出现顺序（含重复项）比对诊断码序列并逐字节比对选定 SystemVerilog 快照；反馈未明差异时请附上最小复现源码、两次构建标识、命令、退出码与预期/实测输出。
 
-先保留这处修改，运行 `sylc --diagnostics-format json test example.syl --cycles 2 --reset-cycles 0 --json`，分别保存两个输出流。`stdout` 中的测试结果用 `failure_cycle` 标明失败周期。`stderr` 中的诊断汇总了测试失败情况，`location` 的值为 null。脚本如果只保留诊断，就会丢失失败周期。
+## 兼容性与溯源核查速查表
 
-恢复递增逻辑，再次运行测试，确认结果恢复为通过。其他选项见[命令行参考](/zh/docs/reference/cli)与[生成 SystemVerilog](/zh/docs/how-to/systemverilog-emission)。
-
-## 升级检查清单
-
-1. 配套使用同一批构建的 `sylc`、`syl_lsp` 和编辑器扩展。如果编辑器与终端给出的诊断不同，请核对编辑器启动的语言服务器、两边选用的工程清单，以及编辑器中是否有尚未保存的修改。
-2. 如果两个构建都支持 `sylc capabilities --json`，比对输出中脚本用到的命令、参数和输出模式。命令清单描述的是命令行接口，生成时不会探测本机安装的工具。工程依赖的外部仿真器和综合工具还需分别运行验证。
-3. 分别保留 `stdout`、`stderr` 和退出码。参数解析错误可能在 JSON 诊断开始处理前就以纯文本形式输出。使用 `--json` 比对 `sylc test` 的结果时，重点核对测试名称、状态、周期数和失败周期。`elapsed_us` 等耗时字段会随运行而变化。
-4. 确认实际加载的[标准库](/zh/docs/reference/standard-library)。通过 `--std-root` 或工程清单显式指定根目录会覆盖自动查找。启用默认查找时，非空的 `SYL_STD_ROOT` 优先于附近的 `share/syl/std` 或 `examples/std` 目录。这些磁盘上的源码可能掩盖内嵌标准库的差异。验证 `std.*` 接口和参数值时，应记录所用源码。
-5. 刷新依赖项或 IP 的摘要前，保留原有的 `syl.lock`。根据 `crates/sylc/README.md`，根工程的 `version` 与 `edition` 仅提供描述信息。每个依赖包都要声明确切的语义版本号。如果引用方也指定了版本号，两者必须完全一致。修改前可查阅[工程清单与不透明模块摘要格式](/zh/docs/reference/manifest-and-opaque-schema)。
-6. 让两个编译器处理相同的源码，使用相同的顶层单元、参数、复位序列和测试向量。比对警告、端口位宽和仿真结果。审查生成的 RTL 有哪些差异，再对生成的设计进行仿真，核对同一组预期结果。如果输出出现意外波动，可保持输入不变重复运行，排查原因。
-7. 定位变更时可参考仓库中的一致性测试。`crates/sylc/tests/conformance_test.rs` 按顺序比对诊断码，保留重复项，并对选定的 SystemVerilog 快照逐字节比对。功能仿真单独运行。报告无法解释的差异时，请附上最小复现示例、两次构建的标识、完整命令、退出码、预期结果和实际结果。
-
-## 兼容性速查
-
-| 项目 | 核对内容 |
+| 配置项、接口或源码路径 | 升级核验的核心契约内容 |
 | --- | --- |
-| `Cargo.toml` | 工作区版本 `0.1.0`、Rust 语言版本（edition）`2024` 和最低 Rust 工具链版本 `1.88` |
-| `sylc --version` | 输出的版本号 `sylc 0.1.0` 及另行记录的提交号或校验和 |
-| `MAJOR.MINOR.PATCH` | 评估 `0.x` 升级时可记录的版本号各部分 |
+| `Cargo.toml` | 工作区版本 `0.1.0`、Rust 语言版本 `2024` 与最低支持 Rust 版本 `1.88` |
+| `sylc --version` | 输出版本标识 `sylc 0.1.0`，需配对记录 Git 提交号或分发包校验和 |
+| `MAJOR.MINOR.PATCH` | 评估每次 `0.x` 次版本或补丁升级时记录的三段版本号 |
 | `release-plz.toml` | 发布自动化配置 `semver_check = false` |
-| `scripts/check_public_api.py` | Rust 公共接口变更 |
-| `sylc capabilities --json` | `stdout` 上的 `v1` 命令清单，定义见 `crates/sylc/src/capabilities.rs` |
-| `--diagnostics-format json` | 参数解析成功后写入 `stderr` 的 `v1` 诊断文档 |
-| 退出码 `0`、`1`、`2` | 依次表示成功、命令执行失败和用法错误 |
-| `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` | 第一段示例中驱动同一输出的两条赋值互相冲突 |
-| `E_TEST` | 修改递增器后，硬件测试失败的汇总诊断 |
-| `conformance/README.md` | 诊断码序列和 RTL 快照的检查范围 |
-| `SYL_STD_ROOT` | 标准库选择逻辑见 `crates/syl_session/src/stdlib.rs` |
-| `syl.lock` | 更新前后需要比对的依赖项和 IP 摘要 |
-| `crates/syl_session/src/manifest/dependencies/graph.rs` | 依赖版本检查，包括引用方指定版本时的精确匹配 |
+| `scripts/check_public_api.py` | 对照 `api/public-surface.txt` 与 `api/public-api-consumers.md` 校验 Rust 公共接口 |
+| `sylc capabilities --json` | `stdout` 上的版本 `v1` 命令与诊断清单（定义于 `crates/sylc/src/capabilities.rs`） |
+| `--diagnostics-format json` | 参数解析通过后写入 `stderr` 的版本 `v1` 结构化诊断文档 |
+| 退出码 `0`、`1`、`2` | `0` 为成功，`1` 为编译/测试/验证失败，`2` 为命令行用法错误 |
+| `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` | 首段示例中第 `3` 行第 `5` 列（`y := x`）触发的多硬件驱动冲突诊断码 |
+| `E_TEST` | 修改递增器后 `TestWrap.assert[0]` 失败时在 `stderr` 输出的汇总诊断 |
+| `conformance/README.md` | 有序诊断码序列与逐字节 SystemVerilog 黄金快照检查范围 |
+| `SYL_STD_ROOT` | 标准库发现优先级环境变量，实现见 `crates/syl_session/src/stdlib.rs` |
+| `syl.lock` | 升级前后需对比的依赖快照与外部 IP 加密摘要锁文件 |
+| `crates/syl_session/src/manifest/dependencies/graph.rs` | 依赖版本图校验，强制引用方版本约束与被依赖包声明精确一致 |

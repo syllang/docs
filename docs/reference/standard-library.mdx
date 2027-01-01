@@ -1,86 +1,72 @@
 ---
 title: Standard Library
-description: Look up generic streams, pipelines, arbiters and bus components in the Syl standard library.
+description: Specification of Syl standard library module resolution, generic payload parameterization, ready/valid streams, pipeline stages, arbiters, and memory-mapped buses.
 ---
 
 # Standard Library
 
-The `std.*` library at revision `58b6424` uses the same source language as the rest of your circuit. The [declaration index](/docs/how-to/standard-library) lists all 25 modules. Start here for streams, stages, arbiters, and buses.
+The Syl standard library (`std.*`) at revision `58b6424` is implemented entirely in source-level Syl, subjecting every primitive to the same static type, directional-view, single-driver, and clock-domain checks as user RTL. Across 25 modules, `std.*` defines composable primitives for elastic streaming, cancellable pipelines, arbitration, memory-mapped buses, storage inference, clock-domain crossings, protocol contracts, fixed-point arithmetic, and serial peripherals.
 
-## Imports, Discovery, and Generic Payloads
+This page specifies `std.*` module lookup, generic payload lowering, and the seven core interconnect modules (`std.stream`, `std.skid`, `std.stage`, `std.pipeline`, `std.bundle`, `std.arbiter`, and `std.bus`). For FIFOs, RAMs, CDC synchronizers, selection logic, and black-box IP boundaries, see [FIFOs, Storage and Clock Domains](/docs/reference/standard-library-storage). For verification contracts, AXI4 bridges, fixed-point datapaths, and serial controllers, see [Standard Library Protocols and Datapaths](/docs/reference/standard-library-protocols). For the full symbol index across all 25 modules, see the [Standard Library How-To](/docs/how-to/standard-library).
 
-Import declarations by module path:
+## Module Resolution and Generic Payloads
+
+Import declarations by fully qualified `std.<module>.<Item>` paths:
 
 ```syl
 use std.stream.Stream
 use std.skid.SkidBuffer
 ```
 
-- With no explicit roots and implicit lookup enabled, `sylc` first checks `SYL_STD_ROOT`. It then looks for `share/syl/std` or `examples/std` under ancestors of workspace roots and the compiler executable. The embedded copy is the fallback. Choose a root with `--std-root examples/std` or `[paths] std_roots`. Use `--no-std` to disable implicit lookup.
-- **Generic payload parameter `T`**: Cells parameterized by `T` accept any hardware type—such as `UInt<12>`, an enum, an array, or a `bundle`. Instantiating a generic cell in Syl derives the packed bit width from `T`. When simulating a generic cell directly as `--top` with `sylc sim`, specify its packed bit count with `--param T_WIDTH=<bits>` (for example, `--param T_WIDTH=12`).
+When implicit lookup is enabled and no explicit roots are supplied, `sylc` resolves `std` in order:
 
-| Module | Purpose |
+1. `SYL_STD_ROOT` if set in the environment.
+2. Ancestors of active workspace roots, probing `share/syl/std` and `examples/std`.
+3. Ancestors of the `sylc` executable, probing `share/syl/std` and `examples/std`.
+4. The embedded standard library archive compiled into `sylc`.
+
+Override the search root with `--std-root <dir>` or `paths.std_roots` in `syl.toml`, or pass `--no-std` to disable implicit lookup (`E_IMPORT_RESOLVE` on unresolved `std.*` imports).
+
+Cells parameterized over a payload type `T` accept any hardware value type (`UInt<12>`, `SInt<16>`, `Bit`, enums, arrays, or `bundle` aggregates). During elaboration, `sylc` derives the packed bit width automatically from `T`. When simulating a generic cell directly as `--top` with `sylc sim`, supply its packed bit width via `--param T_WIDTH=<bits>` (for example, `--param T_WIDTH=12`).
+
+| Module | Architectural Scope |
 | --- | --- |
-| `std.stream` | Ready/valid `Stream<T>` interface, combinational connect, and single-slot `FallThroughBuffer` |
-| `std.skid` | Two-slot registered `SkidBuffer<T, D>` for breaking combinational backpressure |
-| `std.stage` | Cancellable `Stage<T>` pipeline interface, predicates, and `Stream<T>` adapters |
-| `std.pipeline` | Combinational and registered links, delays, and one-slot payload transforms across `Stage<T>` and `Stream<T>` endpoints |
-| `std.bundle` | `ReadyValid<T>` snapshot bundle and `Maybe<T>` option bundle with constructors |
-| `std.arbiter` | Priority and round-robin arbiters (raw and `Stream<T>`), plus typed `OneHotMux` |
-| `std.bus` | `Axi4Lite` and `SimpleBus` interfaces and single-outstanding `SimpleBusDecoder` |
-| `std.fifo` | Synchronous FWFT and dual-clock asynchronous FIFOs (raw and `Stream<T>`) with parameter check cells |
-| `std.mem` | Single-port, simple dual-port, distributed, dual-clock, and byte-masked RAM wrappers |
-| `std.cdc` | Two-stage bit, Gray-code, toggle-pulse, and reset synchronizers |
-| `std.pulse` | Rising/falling/dual edge detectors and retriggerable `PulseStretcher` |
-| `std.selection` | Key-match vector (`MatchVector`), four-way masked OR (`MaskedOr4`), and stall-holding grant selector (`SelectGrant`) |
-| `std.logic` | Combinational bit and word helper maps |
-| `std.assert` | Source-only observation and vendor assertion wrappers |
-| `std.vendor` | `extern cell` black-box declarations for trusted opaque summaries |
-| `std.axi` | Single-ID AXI4 interface and AXI4-Lite control bridge |
-| `std.contract` and its four submodules | Stream, arbitration, FIFO, AXI4-Lite and pipeline monitors |
-| `std.fixed` | Signed and unsigned fixed-point types, arithmetic and rescaling |
-| `std.uart`, `std.spi`, `std.i2c` | UART transmitter, SPI and I²C controllers |
+| `std.stream` | `Stream<T>` ready/valid handshake interface, combinational splice, and single-slot `FallThroughBuffer` |
+| `std.skid` | Two-slot registered `SkidBuffer<T, D>` isolating both forward data and backward `ready` timing |
+| `std.stage` | Cancellable `Stage<T>` pipeline interface, `fire`/`moving` predicates, and `Stream<T>` adapters |
+| `std.pipeline` | Combinational and registered stage links, payload maps, lockstep `Delay`, and `ElasticDelay` |
+| `std.bundle` | `@layout(packed) ReadyValid<T>` snapshot bundle and `Maybe<T>` option constructors |
+| `std.arbiter` | Fixed-priority and round-robin arbiters (bit-vector and `Stream<T>`), plus typed `OneHotMux` |
+| `std.bus` | Five-channel `Axi4Lite` and split-phase `SimpleBus` interfaces with 1-to-`N` `SimpleBusDecoder` |
+| `std.fifo`, `std.mem` | Synchronous FWFT and dual-clock asynchronous FIFOs; single-port, SDP, distributed, dual-clock, and byte-masked RAMs |
+| `std.cdc`, `std.pulse` | Two-FF level, Gray-code, toggle-pulse, and reset synchronizers; edge detectors and `PulseStretcher` |
+| `std.selection`, `std.logic` | `MatchVector`, `MaskedOr4`, stall-locking `SelectGrant`, and combinational bit/word maps |
+| `std.assert`, `std.vendor` | Read-only stream observers and `extern cell` black-box prototypes |
+| `std.contract` (+ 4 submodules) | Synthesizable/formal safety monitors for streams, arbiters, FIFOs, AXI4-Lite, and pipelines |
+| `std.axi`, `std.fixed` | Single-ID burst `Axi4` interface, `AxiLiteTarget` bridge, and exact/rescaled fixed-point arithmetic |
+| `std.uart`, `std.spi`, `std.i2c` | Registered 8N1 UART transmitter, full-duplex SPI controller, and open-drain I2C controllers |
 
----
+## `std.stream` — Ready/Valid Elastic Handshakes
 
-For storage, clock crossings and utility modules, see [FIFOs, Storage and Clock Domains](/docs/reference/standard-library-storage). For the remaining modules, see [Protocols and datapaths](/docs/reference/standard-library-protocols).
+`Stream<T>` groups a typed `payload` with forward `valid` and backward `ready` signals across three directional views: producers drive `source`, consumers drive `sink`, and monitors observe `tap`.
 
-## 1. `std.stream`
-
-Ready/valid streaming interface and single-slot fall-through buffering.
-
-### Declarations
-
-- **`interface Stream<T>`**: Fields `payload: T`, `valid: Bit`, `ready: Bit`.
+- `interface Stream<T>` (`payload: T`, `valid: Bit`, `ready: Bit`):
   - `view source`: `out payload`, `out valid`, `in ready`
   - `view sink`: `in payload`, `in valid`, `out ready`
   - `view tap`: `in payload`, `in valid`, `in ready`
-- **`map stream_fire<T>(stream: Stream<T>.tap) -> Bit`**: Returns `stream.valid and stream.ready`.
-- **`cell stream_connect<T>(up: in Stream<T>.sink) -> down: Stream<T>.source`**: Combinational passthrough of `valid`, `payload`, and `ready`.
-- **`cell FallThroughBuffer<T, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`**: One-slot buffer that bypasses an empty slot combinationally.
+- `map stream_fire<T>(stream: Stream<T>.tap) -> Bit`: Returns `stream.valid and stream.ready`.
+- `cell stream_connect<T>(up: in Stream<T>.sink) -> down: Stream<T>.source`: Combinational wire passthrough of `valid`, `payload`, and `ready`.
+- `cell FallThroughBuffer<T, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`: Single-slot buffer with zero-cycle combinational empty bypass.
 
-### Contract & Limits
+A beat transfers on any active rising clock edge where `valid` and `ready` are both `1` immediately before the edge. Once a producer asserts `valid`, it must keep `valid` high and `payload` bit-identical across stall cycles through the accepting edge. `FallThroughBuffer` drives `up.ready := not full or down.ready`, `down.valid := full or up.valid`, and bypasses `up.payload` directly to `down.payload` while `full == 0`, latching into its single register only when `up.valid` meets `down.ready == 0`. Because both empty forward offers and backward `ready` remain combinational, use `SkidBuffer` whenever full timing isolation is required.
 
-- **Handshake contract**: A transfer occurs on a rising clock edge when both `valid` and `ready` are high. Producers must hold `valid` high and `payload` stable until the rising edge on which `ready` is high.
-- **Combinational path**: `FallThroughBuffer` drives `up.ready := not full or down.ready`, `down.valid := full or up.valid`, and bypasses `up.payload` directly to `down.payload` when `full` is low. It does **not** break combinational `ready` or empty-slot forward paths. Use `std.skid.SkidBuffer` when you need registered backpressure and registered outputs.
+## `std.skid` — Two-Slot Timing Isolation
 
----
+`SkidBuffer<T, D>` is a two-entry elastic register slice that registers both forward (`valid`, `payload`) and backward (`ready`) paths while sustaining `1` beat/cycle throughput.
 
-## 2. `std.skid`
+- `cell SkidBuffer<T, D>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`
 
-Two-slot registered elastic buffer for full forward and backward timing isolation.
-
-### Declarations
-
-- **`cell SkidBuffer<T, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<T>.sink) -> down: Stream<T>.source`**
-
-### Contract & Limits
-
-- Uses two registered slots (`head`, `tail`) and registered occupancy flags (`valid`, `full`) reset to `0` (`zero<T>()` for data).
-- Drives `up.ready := not full`, `down.valid := valid`, and `down.payload := head`. Both forward (`valid`/`payload`) and backward (`ready`) paths are registered with no combinational feedthrough between `up` and `down`.
-- Sustains one transfer per cycle under continuous throughput and absorbs one extra beat when downstream deasserts `ready`.
-
-### Example
+Internally, two data registers (`head`, `tail`, reset to `zero<T>()`) and two state flip-flops (`valid`, `full`, reset to `0`) drive every port directly from registered state: `up.ready := not full`, `down.valid := valid`, and `down.payload := head`. Under steady-state streaming (`valid == 1, full == 0`), incoming words load straight into `head` on simultaneous `up`/`down` transfers. If downstream drops `down.ready`, the next upstream offer parks in `tail`, setting `full <= 1` and deasserting `up.ready` on the following cycle without combinational feedthrough; when downstream resumes, `tail` shifts into `head` and `up.ready` reasserts.
 
 ```syl
 use std.stream.Stream
@@ -102,56 +88,36 @@ cell ByteSkid<D: Domain>(
 }
 ```
 
----
+## `std.stage` — Cancellable Pipeline Endpoints
 
-## 3. `std.stage`
+`Stage<T>` augments ready/valid handshaking with a backward `cancel: Bit` control for speculative pipelines, distinguishing between committed delivery (`fire`) and slot clearance (`moving`).
 
-Cancellable pipeline stage interface, transfer predicates, and `Stream<T>` adapters.
-
-### Declarations
-
-- **`interface Stage<T>`**: Fields `payload: T`, `valid: Bit`, `ready: Bit`, `cancel: Bit`.
+- `interface Stage<T>` (`payload: T`, `valid: Bit`, `ready: Bit`, `cancel: Bit`):
   - `view source`: `out payload`, `out valid`, `in ready`, `in cancel`
   - `view sink`: `in payload`, `in valid`, `out ready`, `out cancel`
   - `view tap`: `in payload`, `in valid`, `in ready`, `in cancel`
-- **`map fire<T>(this stage: Stage<T>.tap) -> Bit`**: `stage.valid and stage.ready and not stage.cancel`.
-- **`map moving<T>(this stage: Stage<T>.tap) -> Bit`**: `stage.valid and (stage.ready or stage.cancel)`.
-- **`cell stage_from_stream<T>(stream: in Stream<T>.sink) -> out_stage: Stage<T>.source`**: Adapts `Stream<T>` to `Stage<T>`, forwarding `valid` and `payload` and driving `stream.ready := out_stage.ready or out_stage.cancel`.
-- **`cell stage_to_stream<T>(stage: in Stage<T>.sink) -> stream: Stream<T>.source`**: Adapts `Stage<T>` to `Stream<T>`, forwarding `valid`, `payload`, and `ready`, and tying `stage.cancel := 0`.
+- `map fire<T>(this stage: Stage<T>.tap) -> Bit`: `stage.valid and stage.ready and not stage.cancel`.
+- `map moving<T>(this stage: Stage<T>.tap) -> Bit`: `stage.valid and (stage.ready or stage.cancel)`.
+- `cell stage_from_stream<T>(stream: in Stream<T>.sink) -> out_stage: Stage<T>.source`: Combinational ingress adapter forwarding `valid` and `payload` while driving `stream.ready := out_stage.ready or out_stage.cancel` (consuming and discarding the upstream stream beat whenever downstream cancels).
+- `cell stage_to_stream<T>(stage: in Stage<T>.sink) -> stream: Stream<T>.source`: Combinational egress adapter forwarding `valid`, `payload`, and `ready` with `stage.cancel := 0`.
 
-### Contract & Limits
+## `std.pipeline` — Stage Links, Transforms, and Delay Lines
 
-- `stage_from_stream` consumes and discards an incoming stream beat when downstream asserts `cancel` (because `stream.ready` is raised by `out_stage.ready or out_stage.cancel`).
-- Both adapters are purely combinational.
+`std.pipeline` connects `Stage<T>` and `Stream<T>` endpoints across combinational gates, single-slot registers, payload transforms, and multi-stage delay trees.
 
----
+- `cell direct_link<T>(up: in Stage<T>.sink) -> down: Stage<T>.source`: Combinational wire splice.
+- `cell map_stage<A, B>(up: in Stage<A>.sink, mapped_payload: in B) -> down: Stage<B>.source`: Combinational payload replacement forwarding `valid`, `ready`, and `cancel`.
+- `cell stage_link<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<T>.sink) -> down: Stage<T>.source`: Registered stage boundary.
+- `cell halt_link<T>(up: in Stage<T>.sink, halt: in Bit) -> down: Stage<T>.source`: Combinational pause gate (`down.valid := up.valid and not halt`, `up.ready := down.ready and not halt`).
+- `cell drop_link<T>(up: in Stage<T>.sink, drop: in Bit) -> down: Stage<T>.source`: Combinational discard point (`down.valid := up.valid and not drop`, `up.ready := down.ready or drop`, `up.cancel := down.cancel or drop`).
+- `cell ElasticDelay<T, LATENCY: nat = 1, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<T>.sink, stall: in Bit, flush: in Bit) -> down: Stage<T>.source`: Balanced `LATENCY`-slot registered elastic pipeline (`LATENCY >= 1`).
+- `cell RegisteredStageMap<A, B, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<A>.sink, mapped_payload: in B, stall: in Bit, flush: in Bit) -> down: Stage<B>.source`: Composes `map_stage` into `ElasticDelay<B, 1, D>`, latching `mapped_payload` on input acceptance.
+- `cell RegisteredMap<A, B, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<A>.sink, mapped_payload: in B) -> down: Stream<B>.source`: `Stream` wrapper around `RegisteredStageMap` with `stall` and `flush` tied to `0`.
+- `@pipeline(payload, present, delayed, valid, 1, stall, flush) cell DelayStage<T, D: Domain>(...)` and `cell Delay<T, LATENCY: nat = 1, D: Domain>(...)`: Lockstep non-backpressured delay stages (`LATENCY >= 1`).
 
-## 4. `std.pipeline`
+### `stage_link` and Delay Semantics
 
-Combinational and registered links connecting `Stage<T>` endpoints.
-
-### Declarations
-
-- **`cell direct_link<T>(up: in Stage<T>.sink) -> down: Stage<T>.source`**: Combinational passthrough of `valid`, `payload`, `ready`, and `cancel`.
-- **`cell map_stage<A, B>(up: in Stage<A>.sink, mapped_payload: in B) -> down: Stage<B>.source`**: Replaces `payload` with `mapped_payload` while forwarding `valid`, `ready`, and `cancel` combinationally.
-- **`cell stage_link<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<T>.sink) -> down: Stage<T>.source`**: Registered pipeline stage boundary.
-- **`cell halt_link<T>(up: in Stage<T>.sink, halt: in Bit) -> down: Stage<T>.source`**: Gates transfer progress when `halt` is high (`down.valid := up.valid and not halt`, `up.ready := down.ready and not halt`; forwards `payload` and `cancel`).
-- **`cell drop_link<T>(up: in Stage<T>.sink, drop: in Bit) -> down: Stage<T>.source`**: Discards upstream transfers when `drop` is high (`down.valid := up.valid and not drop`, `up.ready := down.ready or drop`, `up.cancel := down.cancel or drop`; forwards `payload`).
-- **`cell RegisteredStageMap<A, B, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stage<A>.sink, mapped_payload: in B, stall: in Bit, flush: in Bit) -> down: Stage<B>.source`**: Samples combinational `mapped_payload` into a single `ElasticDelay<B, 1, D>` slot on an input handshake.
-- **`cell RegisteredMap<A, B, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in Stream<A>.sink, mapped_payload: in B) -> down: Stream<B>.source`**: `Stream` wrapper over `RegisteredStageMap` with `stall` and `flush` tied low.
-
-### Contract & Limits
-
-- **`stage_link` parameters**: Exact order is `<T, D: Domain, HOLD_PAYLOAD: bool = false, COLLAPSE_BUBBLE: bool = true>`.
-  - With `COLLAPSE_BUBBLE = true`, the default, the stage uses `accept_up := not valid_reg or (down.ready and not down.cancel)`. With `false` it uses `down.ready and not (down.cancel and valid_reg)`.
-  - `HOLD_PAYLOAD = true`: updates `payload_reg` only on `up.valid and accept_up`, preserving the last valid payload across bubbles. With `false` (default), updates `payload_reg` whenever `accept_up` is high.
-  - A downstream cancellation clears the resident item. An occupied stage declines a replacement on that edge, even with `down.ready` high. An empty stage propagates `up.cancel` instead.
-- The forward path through `stage_link` is registered. Its `up.ready` and `up.cancel` can still respond combinationally to downstream control. `direct_link`, `map_stage`, `halt_link` and `drop_link` are combinational.
-- `DelayStage` is one registered step. `Delay<T, LATENCY, D>` composes these steps and counts advancing edges. A flush invalidates pending data even during a stall. Only sample on an advancing edge without a flush.
-- `ElasticDelay<T, LATENCY, D>` accepts and retires words through two `Stage<T>` endpoints. A word accepted at edge `n` can transfer at `n + LATENCY` or later. A stall freezes admission and internal motion. A pending output can still be accepted or cancelled. Both delay variants require `LATENCY >= 1` and default to one.
-- `RegisteredStageMap` and `RegisteredMap` compute `mapped_payload` combinationally in domain `D` from the current `up.payload` and any side inputs, latch it on an input handshake, and expose it starting at edge `n + 1` with no empty-slot bypass. In `RegisteredStageMap`, `stall` blocks new admissions while allowing output retirement or `cancel` (which can coincide with a replacement when unstalled), and `rst` or `flush` suppresses both handshakes and clears the slot.
-
-### Example
+`stage_link` registers `down.valid` (`valid_reg`) and `down.payload` (`payload_reg`) while deriving `up.ready` and `up.cancel` combinationally. With `COLLAPSE_BUBBLE = true` (default), `accept_up := not valid_reg or (down.ready and not down.cancel)` fills an empty slot even during downstream stalls; with `false`, `accept_up := down.ready and not (down.cancel and valid_reg)`. Setting `HOLD_PAYLOAD = true` updates `payload_reg` strictly on `up.valid and accept_up` to preserve the previous valid payload across bubbles, whereas `false` updates whenever `accept_up` is high. When `down.cancel` asserts against an occupied stage (`valid_reg == 1`), `valid_reg` clears, `accept_up` drops to `0` on that edge so an incoming replacement word is not discarded, and `up.cancel` stays `0`; when empty, `up.cancel := down.cancel and not valid_reg` propagates upstream.
 
 ```syl
 use std.pipeline.stage_link
@@ -174,48 +140,26 @@ cell HoldStage<D: Domain>(
 }
 ```
 
----
+In `ElasticDelay` (and the 1-slot `RegisteredStageMap`/`RegisteredMap`), a word accepted at edge `n` becomes eligible to transfer at edge `n + LATENCY` or later with no empty-slot bypass. `stall` freezes admission and internal motion while allowing a pending output to retire or cancel; `rst` or `flush` suppresses both handshakes and clears all slots. In lockstep `Delay<T, LATENCY, D>`, words advance on every non-stalled edge (`stall == 0`) for exactly `LATENCY` advancing edges, and `flush` clears `valid` even during a stall.
 
-## 5. `std.bundle`
+## `std.bundle` — Snapshot and Option Aggregates
 
-Lightweight snapshot and option bundles.
+- `@layout(packed) bundle ReadyValid<T>`: Passive value aggregate (`payload: T`, `valid: Bit`, `ready: Bit`) without directional views, suitable for registers and trace snapshots.
+- `bundle Maybe<T>`: Option value aggregate (`value: T`, `valid: Bit`).
+- `map some<T>(value: T) -> Maybe<T>`: Constructs `Maybe<T> { value: value, valid: not zero<Bit>() }`.
+- `map none<T>() -> Maybe<T>`: Returns `zero<Maybe<T>>()`.
 
-### Declarations
+## `std.arbiter` — Priority, Round-Robin, and One-Hot Muxing
 
-- **`@layout(packed) bundle ReadyValid<T>`**: Fields `payload: T`, `valid: Bit`, `ready: Bit`. A passive value snapshot (unlike `std.stream.Stream<T>`, it carries no directional views).
-- **`bundle Maybe<T>`**: Fields `value: T`, `valid: Bit`.
-- **`map some<T>(value: T) -> Maybe<T>`**: Constructs `Maybe<T> { value: value, valid: not zero<Bit>() }`.
-- **`map none<T>() -> Maybe<T>`**: Returns `zero<Maybe<T>>()`.
+`std.arbiter` implements bit-vector and `Stream<T>` N-to-1 arbitration (`N >= 1` checked via `compile_error`) plus generic payload selection.
 
----
+- `map first_request<N: nat>(req: UInt<N>) -> UInt<N>`: Isolates the lowest set bit via `req and (zero<UInt<N>>() - req)` (`0` when `req == 0`).
+- `cell PriorityArbiter<N: nat = 4>(req: in UInt<N>) -> grant: UInt<N>`: Combinational fixed-priority arbiter (lane `0` highest).
+- `cell RoundRobinArbiter<N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, req: in UInt<N>, ready: in Bit, grant: out UInt<N>, grant_valid: out Bit)`: Work-conserving stateful round-robin arbiter.
+- `cell StreamPriorityArbiter<T, N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in [N] Stream<T>.sink) -> down: Stream<T>.source` and `cell StreamRoundRobinArbiter<T, N: nat = 4, D: Domain>(...)`: N-to-1 stream multiplexers.
+- `cell OneHotMux<T, N: nat>(words: in [N] T, grant: in UInt<N>) -> word: T`: Selects `words[i]` for one-hot `grant[i]`, or `zero<T>()` when `grant eq 0`. Structural helpers: `GrantedLane`, `GrantedLanes`, `WireBit`, `PackBits`, and `GrantReady`.
 
-## 6. `std.arbiter`
-
-Priority and round-robin arbiters (raw and `Stream<T>`), plus typed one-hot multiplexing and bit-packing helpers.
-
-### Declarations
-
-- **`map first_request<N: nat>(req: UInt<N>) -> UInt<N>`**: Returns `req and (zero<UInt<N>>() - req)`, a one-hot mask of the least significant set bit (lane `0` has highest priority), or `0` when `req` is `0`.
-- **`cell PriorityArbiter<N: nat = 4>(req: in UInt<N>) -> grant: UInt<N>`**: Combinational fixed-priority arbiter (lane `0` highest priority). Requires `N >= 1` (checked via `compile_error`).
-- **`cell RoundRobinArbiter<N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, req: in UInt<N>, ready: in Bit, grant: out UInt<N>, grant_valid: out Bit)`**: Stateful round-robin arbiter. Requires `N >= 1`.
-- **`cell StreamPriorityArbiter<T, N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in [N] Stream<T>.sink) -> down: Stream<T>.source`**: `N`-input fixed-priority stream arbiter. Requires `N >= 1`.
-- **`cell StreamRoundRobinArbiter<T, N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, up: in [N] Stream<T>.sink) -> down: Stream<T>.source`**: `N`-input round-robin stream arbiter (inherits `N >= 1` from `RoundRobinArbiter`).
-- **`cell OneHotMux<T, N: nat>(words: in [N] T, grant: in UInt<N>) -> word: T`**: Selects `words[i]` for the single high bit `grant[i]`, or `zero<T>()` when `grant eq 0`. Works for arbitrary payload types `T`, including bundles and enums.
-- **Internal/building-block cells**:
-  - `cell GrantedLane<T>(sel: in Bit, data: in T, bus: inout T)`
-  - `cell GrantedLanes<T, N: nat>(words: in [N] T, grant: in UInt<N>, bus: inout T)`
-  - `cell WireBit(x: in Bit, y: out Bit)`
-  - `cell PackBits<N: nat>(lanes: in [N] Bit) -> bits: UInt<N>`
-  - `cell GrantReady<N: nat>(grant: in UInt<N>, ready: in Bit) -> accepts: [N] Bit`
-
-### Contract & Limits
-
-- **Handshake contract**: Requesters must hold `valid` and payload stable until granted and accepted. Both `StreamPriorityArbiter` and `StreamRoundRobinArbiter` (as well as `RoundRobinArbiter`) latch a stalled winner (`held`) and continue granting that lane until `ready` is high, overriding new contenders. `up[i].ready` is asserted only for the winning lane when `down.ready` is high.
-- **Rotation and reset**: In `RoundRobinArbiter` and `StreamRoundRobinArbiter`, priority rotates only on an accepted transfer (`valid and ready`). While `rst` is high, `grant` and `valid` are forced to `0`.
-- **Combinational path**: `up[i].valid` feeds `down.valid` and `down.payload` combinationally, and `down.ready` feeds `up[i].ready` combinationally. Add `SkidBuffer` on inputs or output if you need to break timing paths.
-- **One-hot & Yosys tri-state lowering**: `OneHotMux` requires `grant` to be zero or strictly one-hot (at most one driver enabled on the shared `inout` net via `GrantedLane`/`z<T>()`). When synthesizing `OneHotMux` (or cells that instantiate it, including `StreamPriorityArbiter`, `StreamRoundRobinArbiter`, and `SimpleBusDecoder`) in Yosys, run `proc; flatten; tribuf -logic` to lower the internal tri-state bus to ordinary multiplexer logic.
-
-### Example
+All stateful arbiters (`RoundRobinArbiter`, `StreamPriorityArbiter`, and `StreamRoundRobinArbiter`) latch a stalled winner (`held`) whenever `ready` is low and hold that grant stable across backpressure cycles until transfer completion, while `RoundRobinArbiter` rotates priority strictly on `grant_valid and ready`. Because `up[i].valid -> down.valid`/`down.payload` and `down.ready -> up[i].ready` are combinational, add `SkidBuffer` slices to cut timing paths when needed. `OneHotMux` drives an internal `inout` resolution net via `GrantedLane<T>`/`z<T>()` for arbitrary types `T` and requires a zero or one-hot `grant`; run `proc; flatten; tribuf -logic` in Yosys to lower `OneHotMux` (and `StreamPriorityArbiter`, `StreamRoundRobinArbiter`, and `SimpleBusDecoder`) into standard mux gates.
 
 ```syl
 use std.arbiter.StreamRoundRobinArbiter
@@ -237,37 +181,10 @@ cell TwoWayMux<D: Domain>(
 }
 ```
 
----
+## `std.bus` — Memory-Mapped Interfaces and Address Decoding
 
-## 7. `std.bus`
+- `interface Axi4Lite<ADDR_W: nat, DATA_W: nat>`: Five-channel CSR bus with `master`, `slave`, and 19-input passive `tap` views (`AW`: `awaddr`, `awprot`, `awvalid`, `awready`; `W`: `wdata`, `wstrb`, `wvalid`, `wready`; `B`: `bresp`, `bvalid`, `bready`; `AR`: `araddr`, `arprot`, `arvalid`, `arready`; `R`: `rdata`, `rresp`, `rvalid`, `rready`). `DATA_W` is `32` or `64`, `wstrb[0]` qualifies the low byte, and all five channels handshake independently.
+- `interface SimpleBus<ADDR_W: nat, DATA_W: nat>`: Split request/response interface (`master`, `slave`) with `addr`, `write`, `wdata`, `wstrb`, `req_valid`, `req_ready` and `rdata`, `err`, `rsp_valid`, `rsp_ready`. Every accepted request (including writes) yields exactly one response, which may complete on the acceptance cycle.
+- `cell SimpleBusDecoder<ADDR_W: nat = 8, DATA_W: nat = 16, N: nat = 3, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, bases: in [N] UInt<ADDR_W>, masks: in [N] UInt<ADDR_W>, up: in SimpleBus<ADDR_W, DATA_W>.slave, ports: out [N] SimpleBus<ADDR_W, DATA_W>.master)`: Single-outstanding 1-to-`N` decoder (`N >= 1`, `DATA_W >= 8`, `DATA_W % 8 == 0`; helpers `AddressMatch`, `AddressDecode`, `BusTarget`).
 
-Memory-mapped bus interfaces and a single-outstanding `SimpleBus` address decoder.
-
-### Declarations
-
-- **`interface Axi4Lite<ADDR_W: nat, DATA_W: nat>`**: Five-channel AXI4-Lite interface with `master`, `slave`, and read-only `tap` views (`tap` observes all 19 signals as inputs for passive monitors such as `Axi4LiteContract`):
-  - Write address: `awaddr: UInt<ADDR_W>`, `awprot: UInt<3>`, `awvalid: Bit`, `awready: Bit`
-  - Write data: `wdata: UInt<DATA_W>`, `wstrb: [DATA_W / 8] Bit`, `wvalid: Bit`, `wready: Bit`
-  - Write response: `bresp: UInt<2>`, `bvalid: Bit`, `bready: Bit`
-  - Read address: `araddr: UInt<ADDR_W>`, `arprot: UInt<3>`, `arvalid: Bit`, `arready: Bit`
-  - Read data: `rdata: UInt<DATA_W>`, `rresp: UInt<2>`, `rvalid: Bit`, `rready: Bit`
-- **`interface SimpleBus<ADDR_W: nat, DATA_W: nat>`**: Split request/response interface with `master` and `slave` views:
-  - Request channel: `addr: UInt<ADDR_W>`, `write: Bit`, `wdata: UInt<DATA_W>`, `wstrb: [DATA_W / 8] Bit`, `req_valid: Bit`, `req_ready: Bit`
-  - Response channel: `rdata: UInt<DATA_W>`, `err: Bit`, `rsp_valid: Bit`, `rsp_ready: Bit`
-- **`cell SimpleBusDecoder<ADDR_W: nat = 8, DATA_W: nat = 16, N: nat = 3, D: Domain>(clk: in Clock<D>, rst: in Reset<D>, bases: in [N] UInt<ADDR_W>, masks: in [N] UInt<ADDR_W>, up: in SimpleBus<ADDR_W, DATA_W>.slave, ports: out [N] SimpleBus<ADDR_W, DATA_W>.master)`**: 1-to-`N` masked address decoder. Requires `N >= 1`, `DATA_W >= 8`, and `DATA_W % 8 == 0`.
-- **Helper cells**:
-  - `cell AddressMatch<ADDR_W: nat>(addr: in UInt<ADDR_W>, base: in UInt<ADDR_W>, mask: in UInt<ADDR_W>, hit: out Bit)`
-  - `cell AddressDecode<ADDR_W: nat, N: nat>(addr: in UInt<ADDR_W>, bases: in [N] UInt<ADDR_W>, masks: in [N] UInt<ADDR_W>) -> hits: UInt<N>`
-  - `cell BusTarget<ADDR_W: nat, DATA_W: nat>(addr: in UInt<ADDR_W>, write: in Bit, wdata: in UInt<DATA_W>, wstrb: in [DATA_W / 8] Bit, issue: in Bit, selected: in Bit, returning: in Bit, ready: in Bit, port: out SimpleBus<ADDR_W, DATA_W>.master)`
-
-### Contract & Limits
-
-- **`Axi4Lite` scope**: `std.bus` provides only the `Axi4Lite` interface declaration and views. Each of the five channels transfers independently on its `valid`/`ready` handshake; write address and write data need not arrive on the same clock edge. `DATA_W` is `32` or `64`, and `wstrb` bit `0` qualifies the low byte.
-- **`SimpleBus` contract**: Every accepted request produces exactly one response, including writes. Hold each valid channel and its payload signals stable until the corresponding `ready` is high. A response may arrive on the same cycle as request acceptance.
-- **`SimpleBusDecoder` limits**:
-  - Supports **at most one outstanding transaction** at a time (including same-cycle responses).
-  - Address matching checks `(addr and mask) eq (base and mask)` and picks the **lowest-index matching region** via `PriorityArbiter<N>`.
-  - Latches the winning target (`owner`) until the response handshake completes, even if `up.addr` changes while busy.
-  - Unmapped accesses (no region matches) are accepted when idle and complete locally with `up.err := 1` and `up.rdata := zero<UInt<DATA_W>>()`.
-  - **Combinational path**: `ports[i].rsp_ready` is offered as soon as `up.req_valid` is asserted (without depending on `accept`) so same-cycle targets may derive `req_ready` from `rsp_ready` without forming a combinational loop.
-  - **Synthesis**: Uses `OneHotMux<UInt<DATA_W>, N>` for `rdata`; run `proc; flatten; tribuf -logic` in Yosys.
+`SimpleBusDecoder` matches `(addr and masks[i]) eq (bases[i] and masks[i])`, routes overlapping hits to the lowest matching index via `PriorityArbiter<N>`, locks `owner` until the response retires, and completes unmapped idle requests locally with `up.err := 1` and `up.rdata := zero<UInt<DATA_W>>()`. It offers `ports[i].rsp_ready` as soon as `up.req_valid` asserts so zero-latency targets can derive `req_ready` from `rsp_ready` without a combinational loop, and uses `OneHotMux` for readback (run `proc; flatten; tribuf -logic` in Yosys).

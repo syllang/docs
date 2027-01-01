@@ -1,17 +1,31 @@
 ---
 title: Numeric Word Types
-description: Fixed-width unsigned and signed integer representation, reinterpretation, extension, and truncation in Syl.
+description: Specification of Syl fixed-width unsigned (UInt<W>) and two's-complement signed (SInt<W>) word types, value encodings, reinterpretation, width extension, and truncation.
 ---
 
 # Numeric Word Types
 
-What value does the four-bit pattern `1111` represent? As an unsigned number it is 15. As a signed number in two's complement it is −1. This distinction matters when you widen the word to eight bits. Preserving 15 requires four leading zeros, while preserving −1 requires four leading ones.
+Fixed-width integer hardware arithmetic requires tracking two orthogonal properties on every vector net: **bit width** (`W: nat`) and **signedness**. A 4-bit binary vector carrying `1111` represents `15` under unsigned positional weighting, whereas under two's-complement signed weighting the exact same four bits represent `-1`. Extending that vector to 8 bits without corrupting its numeric meaning requires prepending `0000` in the unsigned case (`00001111` = `15`) and replicating the sign bit `1111` in the signed case (`11111111` = `-1`).
 
-Syl tracks width and signedness in the type. `UInt<W>` represents an unsigned word, and `SInt<W>` represents a signed two's complement word. The width `W` is a compile-time natural number of type `nat`. A conversion can change the interpretation, the width, or both in a sequence of operations. Use the examples below to check which bits and which numeric values survive each step. The commands use `sylc` at revision `58b6424`.
+Syl encodes both width and signedness directly in the static type system via `UInt<W>` (unsigned fixed-width word) and `SInt<W>` (two's-complement signed fixed-width word), forbidding implicit width coercions and implicit signed/unsigned mixing. Every change in signedness or bit width is written explicitly using built-in conversion primitives (`as_sint`, `as_uint`, `zext`, `sext`, `truncate`). All specifications, simulation outputs, and diagnostics on this page correspond to `sylc` at revision `58b6424`.
 
-## Reproducing the Reference Circuit
+## Binary Representation and Value Ranges
 
-With `sylc` on your `PATH`, save the following cell as `words.syl` in an empty directory. The cell exposes four results so you can compare the conversions in one run.
+For any positive compile-time width `W: nat` (`W >= 1`), `UInt<W>` and `SInt<W>` occupy `W` physical bits indexed from bit `0` (least significant bit, weight `2^0 = 1`) on the right to bit `W - 1` (most significant bit) on the left:
+
+- **Unsigned words (`UInt<W>`):** Every bit `i` in `0 .. W - 1` carries positive weight `2^i`. A `W`-bit unsigned word represents all integers in the closed interval `[0, 2^W - 1]`. For `W = 4`, the 16 bit patterns `0000` through `1111` map bijectively to `0` through `15`.
+- **Signed words (`SInt<W>`):** Two's-complement representation assigns negative weight `-2^(W - 1)` to the sign bit `W - 1` and positive weights `2^i` to bits `0 .. W - 2`. A `W`-bit signed word represents all integers in the closed interval `[-2^(W - 1), 2^(W - 1) - 1]`. For `W = 4`, `0111` represents the maximum value `+7`, `0000` represents `0`, `1111` represents `-1` (`-8 + 4 + 2 + 1`), and `1000` represents the asymmetric minimum value `-8`.
+
+### Literal Range Checking
+
+Integer literals assigned to `UInt<W>` or `SInt<W>` targets are range-checked statically against the destination type's exact representable interval during semantic analysis:
+
+- Assigning `16` or `-1` to a `UInt<4>` target, or assigning `8` or `-9` to an `SInt<4>` target, fails typechecking immediately with `E_MIDDLE_LITERAL_OUT_OF_RANGE`.
+- Negative decimal literals (such as `-8` or `-1`) are valid only in signed contexts (`SInt<W>`); unsigned ports and signals must be initialized with non-negative literals in `[0, 2^W - 1]` or converted explicitly via `as_uint(...)`.
+
+## Reference Conversion Circuit (`Words`)
+
+To inspect how reinterpretation, zero extension, sign extension, and truncation transform both raw bit vectors and numeric interpretations in a single combinational design, save the following module as `words.syl` in an empty directory with `sylc` on your `PATH`:
 
 ```syl
 const W: nat = 4
@@ -28,70 +42,73 @@ cell Words(wide_u: out UInt<8>, wide_s: out SInt<8>, low: out SInt<3>, raw: out 
 }
 ```
 
-Run static checking and native simulation with the two commands below. Both commands run directly on `words.syl` with no project manifest or external simulator required.
+Run static verification followed by native combinational simulation:
 
 ```bash
 sylc check words.syl
 sylc sim words.syl --top Words
 ```
 
-`sylc check words.syl` exits with status `0` and prints nothing. `sylc sim words.syl --top Words` also succeeds. Its first line reads `Words cycles=0` because this cell contains only combinational logic. The four following lines are `wide_u=00001111`, `wide_s=11111111`, `low=111` and `raw=1000`. The simulator prints the most significant bit on the left. Use the port declarations to interpret the digits. Even a negative result appears as a bit pattern.
+`sylc check words.syl` verifies all width parameters, literal bounds, and conversion type signatures, exiting silently with status `0`. `sylc sim words.syl --top Words` evaluates the purely combinational network in zero clock cycles (`Words cycles=0`) and prints the four output bit patterns with the most significant bit on the left:
 
-## Compile-Time Widths and Value Ranges
-
-The declaration `const W: nat = 4` fixes the width of `u`, `s`, `hi`, `lo` and `raw`. The types of the three other outputs specify their widths directly. These widths describe logical values. Since all inputs to the expressions are constants, a synthesis tool can simplify much of this example. Counting source bits alone cannot predict the physical wiring.
-
-For four-bit `UInt<W>`, all sixteen patterns represent nonnegative numbers, from 0 through 15. In `signal u: UInt<W> := 15`, the pattern is `1111`. Four-bit `SInt<W>` uses the same sixteen patterns for values from −8 through 7. The two boundary cases are `hi` with bits `0111` and `lo` with bits `1000`. The most significant bit has weight −8 in a signed four-bit word. The remaining weights are 4, 2 and 1.
-
-For positive width `W`, the unsigned range is `0` through `2^W - 1`. The signed range is `-2^(W-1)` through `2^(W-1) - 1`. Both ranges include their endpoints. Here is how the output patterns decode.
-
-| Output port | Syl type | Driving expression | Printed bits | Numeric value |
+| Output Port | Declared Type | Driving Expression | Emitted Bits | Decoded Numeric Value |
 | --- | --- | --- | --- | --- |
 | `wide_u` | `UInt<8>` | `zext<8>(u)` | `00001111` | `15` |
 | `wide_s` | `SInt<8>` | `sext<8>(s)` | `11111111` | `-1` |
 | `low` | `SInt<3>` | `truncate<3>(hi)` | `111` | `-1` |
 | `raw` | `UInt<W>` | `as_uint(lo)` | `1000` | `8` |
 
-## Reinterpreting Bits with `as_sint` and `as_uint`
+Note that `sylc sim` always formats hardware vector ports as binary bit patterns from MSB to LSB; whether `11111111` denotes `255` or `-1` is determined by the port's static Syl type (`UInt<8>` vs. `SInt<8>`). Because every internal driver in `Words` originates from a constant literal, downstream logic synthesis folds these wires to constant tie-offs in physical silicon, whereas the static type checker still validates the full logical width and signedness graph.
 
-Use `as_sint` or `as_uint` when a block needs a different interpretation of the same bits. These calls keep the width and bit positions. No arithmetic is needed to change the interpretation. Operations that follow can produce different results because they use the new type.
+## Conversion Primitive Specification
 
-Start at `signal s: SInt<W> := as_sint(u)`. The signed value of `1111` is `-8 + 4 + 2 + 1`, which gives −1. Going the other way, `raw := as_uint(lo)` keeps the bits `1000` while changing the weight of the leading bit from −8 to 8. That explains why `raw=1000` represents a positive value.
+Syl separates signedness reinterpretation from bit-width resizing into composable, single-purpose intrinsics:
 
-To see the type check, replace `raw := as_uint(lo)` with `raw := lo` and run `sylc check words.syl`. Even though both words are four bits wide, the assignment fails with `E_MIDDLE_TYPE_MISMATCH` at `words.syl:11:12`. The output expects `UInt<W>` and the source supplies `SInt<W>`. Restore the conversion before continuing.
+| Intrinsic | Input Type | Output Type | Width Constraint | Bit-Level Semantics |
+| --- | --- | --- | --- | --- |
+| `as_sint(x)` | `UInt<W>` (or `Bits<W>`) | `SInt<W>` | Preserves `W` | Zero-cost bit reinterpretation; bit `W - 1` becomes the two's-complement sign bit |
+| `as_uint(x)` | `SInt<W>` (or `Bits<W>`) | `UInt<W>` | Preserves `W` | Zero-cost bit reinterpretation; bit `W - 1` switches weight from `-2^(W - 1)` to `+2^(W - 1)` |
+| `zext<M>(x)` | `UInt<W>` or `SInt<W>` | Same signedness, width `M` | `M >= W` | Prepends `M - W` zero bits (`0`) above bit `W - 1` |
+| `sext<M>(x)` | `UInt<W>` or `SInt<W>` | Same signedness, width `M` | `M >= W` | Replicates bit `W - 1` across all `M - W` new high-order bits |
+| `truncate<M>(x)` | `UInt<W>` or `SInt<W>` | Same signedness, width `M` | `1 <= M <= W` | Retains low bits `[M - 1 : 0]` and discards upper bits `[W - 1 : M]` |
 
-## Widening Words with `zext` and `sext`
+### Signedness Reinterpretation (`as_sint` and `as_uint`)
 
-For a wider result, decide how to fill the new upper bits. `zext` inserts zeros. `sext` copies the source's most significant bit. Both keep the signedness of the input word. The number in angle brackets gives the total destination width. With a four-bit input, `zext<8>` and `sext<8>` each add four bits.
+`as_sint` and `as_uint` alter how subsequent arithmetic, comparison, and extension operators interpret an existing bit vector without emitting any hardware logic gates:
 
-In `wide_u := zext<8>(u)` the low four bits stay `1111` and the upper four are zero. The result `wide_u=00001111` preserves unsigned 15. In `wide_s := sext<8>(s)` the sign bit of `s` is one, so every new bit is one. The result `wide_s=11111111` preserves signed −1. For a nonnegative signed source, the sign bit is zero and sign extension fills the upper bits with zeros.
+- In `signal s: SInt<W> := as_sint(u)`, the 4-bit pattern `1111` (unsigned `15`) is retyped as `SInt<4>`, whose value under weights `(-8, +4, +2, +1)` is `-1`.
+- In `raw := as_uint(lo)`, the 4-bit pattern `1000` (signed `-8`) is retyped as `UInt<4>`, flipping the MSB weight from `-8` to `+8` so `raw` represents unsigned `8`.
+- Direct assignment across signedness boundaries is prohibited even when widths match: replacing `raw := as_uint(lo)` with `raw := lo` fails `sylc check words.syl` with `E_MIDDLE_TYPE_MISMATCH` at `words.syl:11:12` (`expected UInt<4>, got SInt<4>`).
 
-A legal conversion can still give the wrong number for your application. Change `sext<8>(s)` to `zext<8>(s)`. The checker accepts the result as `SInt<8>`. Simulation now prints `wide_s=00001111`, which is positive 15. Choosing the right fill rule is part of the design. Restore `sext<8>(s)` to keep the original signed value.
+### Width Extension (`zext` and `sext`)
 
-Order matters too. With the original `u`, `as_sint(zext<8>(u))` first widens unsigned 15, then reads it as a positive signed number. The original circuit reinterprets the narrow input first and then extends signed −1.
+Both `zext<M>` and `sext<M>` take the target total width `M: nat` as an explicit compile-time type argument and **preserve the signedness constructor** of their operand (`UInt<W>` widens to `UInt<M>`, and `SInt<W>` widens to `SInt<M>`):
 
-## Narrowing Words with `truncate`
+- **Value-preserving unsigned widening:** Applying `zext<8>(u)` to `u: UInt<4> = 15` (`1111`) pads four leading zeros to yield `00001111` (`UInt<8>` value `15`).
+- **Value-preserving signed widening:** Applying `sext<8>(s)` to `s: SInt<4> = -1` (`1111`) copies `s[3] = 1` into bits `7:4` to yield `11111111` (`SInt<8>` value `-1`). When the signed operand is non-negative—for example, setting `u := 7` (`0111`), so `s` has sign bit `0`—both `zext<8>(u)` and `sext<8>(s)` produce `00000111` (`+7`), whereas setting `u := 8` (`1000`) produces `wide_u=00001000` (`+8`) and `wide_s=11111000` (`-8`).
+- **Decoupling fill rule from signedness:** Because `zext<8>(s)` is also type-valid and returns `SInt<8>`, substituting `zext<8>(s)` for `sext<8>(s)` passes typechecking and produces `00001111`—a positive `SInt<8>` equal to `+15` rather than `-1`. Keeping the fill rule explicit lets datapaths zero-pad raw bitfields into signed accumulators deliberately without silent sign propagation.
+- **Non-commutativity of reinterpretation and extension:** Conversion order directly determines the high bits. Evaluating `sext<8>(as_sint(u))` on `u = 15` reinterprets `1111` as `-1` first and sign-extends to `11111111` (`-1`), whereas `as_sint(zext<8>(u))` zero-extends `15` to `00001111` first and then reinterprets it as positive `+15` (`SInt<8>`).
 
-In `low := truncate<3>(hi)`, the source is `SInt<4>` with value 7 and bits `0111`. Number the bits from zero at the right. The operation drops bit 3, keeps the three low bits `111` and returns a `SInt<3>`. Bit 2 now carries the sign. Its weight is −4, so the printed pattern `low=111` means `-4 + 2 + 1`, or −1.
+### Width Narrowing (`truncate`) and Lossless Bounds
 
-A three-bit signed word can hold −4 through 3. Truncation keeps the low bits even when the original value lies outside that range. If a design requires saturation, add explicit logic to clamp the value before truncation.
+`truncate<M>(x)` extracts the least significant `M` bits (`x[M - 1 : 0]`) while preserving the operand's signedness constructor:
 
-To check whether narrowing retains a value, extend the result back to the original width and compare it with the source. For signed words, use sign extension. Every discarded bit must have matched the retained sign bit. For unsigned words, use zero extension. All discarded bits must have been zero.
+- In `low := truncate<3>(hi)`, the source `hi: SInt<4> = 7` has binary pattern `0111`. Dropping bit `3` (`0`) leaves `111` typed as `SInt<3>`. Because bit `2` is now the sign bit with weight `-4`, `111` decodes to `-4 + 2 + 1 = -1`—wrapping modulo `2^3` because `+7` lies outside the `SInt<3>` representable interval `[-4, +3]`.
+- Testing values inside vs. outside `[-4, +3]` confirms modular two's-complement wrapping: setting `hi := 3` (`0011`) yields `low=011` (`+3`), and setting `hi := -4` (`1100`) yields `low=100` (`-4`), preserving both endpoints; setting `hi := -5` (`1011`) discards the upper sign bit and wraps to `low=011` (`+3`).
+- **Lossless narrowing criterion:** Narrowing a `W`-bit word `x` to `M` bits preserves its numeric value if and only if widening the truncated result back to `W` bits reconstructs `x`:
+  - For `UInt<W>`: `zext<W>(truncate<M>(x)) eq x` (all discarded bits `[W - 1 : M]` are `0`).
+  - For `SInt<W>`: `sext<W>(truncate<M>(x)) eq x` (all discarded bits `[W - 1 : M]` are identical to the new sign bit `x[M - 1]`).
+- **Saturating arithmetic:** `truncate` never clamps automatically. Designs that require saturation (clamping `+7` to `+3` and `-8` to `-4` in `SInt<3>`) must test the lossless narrowing condition or compare against the target bounds with `select priority` before invoking `truncate<M>`.
 
-## Practical Exercises
+## Diagnosing Range, Width, and Driver Issues
 
-**Change the input to the extensions.** Set `u` to 7 and rerun `sylc check words.syl` and `sylc sim words.syl --top Words`. Both commands succeed. The signed interpretation of `0111` has a zero sign bit, giving `wide_u=00000111` and `wide_s=00000111`. The independent outputs remain `low=111` and `raw=1000`. Try 8 next. Expect `wide_u=00001000` and `wide_s=11111000`. Restore `u` to 15.
+When debugging word-width or signedness errors across complex datapaths, combine static JSON diagnostics with netlist driver inspection:
 
-**Test both ends of the narrow range.** Set `hi` to 3 and rerun both commands. The result `low=011` still represents 3. With `-4` the result is `low=100`, still `-4`. With `-5` the result becomes `low=011`, or positive 3. The other three outputs are unchanged. Restore `hi` to 7.
+1. **Out-of-range constant detection (`E_MIDDLE_LITERAL_OUT_OF_RANGE`):** If you edit line 7 of `words.syl` from `signal lo: SInt<W> := -8` to `-9` and run `sylc check words.syl --diagnostics-format json`, `sylc` exits with status `1` and pinpoints line `7`, columns `27` to `29` (covering `-9`), because `-9 < -2^(4 - 1)`. By contrast, changing `-8` to `-1` lies inside `[-8, +7]` and simulates cleanly with `raw=1111` (unsigned `15`).
+2. **Tracing unexpected bit patterns (`sylc inspect`):** When typechecking succeeds (`0` diagnostics) yet a simulated vector carries an unexpected sign or wrapped magnitude, trace the cone of drivers directly with `sylc inspect --top Words words.syl --signal Words.low --json`. The JSON report identifies `Words.hi` as the immediate driver of `Words.low`, isolating the `truncate<3>` path from unrelated edits on `Words.u`.
 
-**Test a literal outside the source range.** Change `lo` from `-8` to `-1` and simulate to see `raw=1111` (unsigned 15). Then change `-1` to `-9` and run `sylc check words.syl`. The command exits with status `1` and reports `E_MIDDLE_LITERAL_OUT_OF_RANGE` at `words.syl:7:27`. The source itself cannot represent −9. Restore `-8`.
+## Related References
 
-## Debugging Width and Sign Issues
-
-For a failing check, compare the source and destination types first. During the `-9` experiment, `sylc check words.syl --diagnostics-format json` writes the diagnostic to stderr. Its `location` starts at line 7, column 27 and ends before column 29, covering the minus sign and the digit. A diagnostic code and source range are useful when comparing two runs.
-
-If the check passes but a number looks wrong, decode the pattern using the output width and signedness. Then follow the driver back to the operation that chose the bits. Run `sylc inspect --top Words words.syl --signal Words.low --json`. The report identifies `Words.hi` as the driver of `Words.low`. This narrows the search to the truncation path. Edits to `u` affect the extensions and cannot change that path.
-
-## Related Guides
-
-Read [Basic Types](/docs/reference/basic-types) for the difference between hardware values and parameters. See [Fixed-Point Arithmetic](/docs/how-to/fixed-point) for examples that also track the position of the binary point.
+- [Basic Types](/docs/reference/basic-types) — Distinction between compile-time `nat`/`bool` parameters and hardware `Bit`/`Clock`/`Reset`/`UInt<W>` signals.
+- [Built-in Types and Primitives](/docs/reference/builtins) — Full catalog of conversion intrinsics, bit-vector slicing, concatenation, and `Bits<W>` raw bit-string operations.
+- [Fixed-Point Arithmetic](/docs/how-to/fixed-point) — Scaling, alignment, rounding, and saturating datapath patterns built on `UInt<W>` and `SInt<W>`.

@@ -1,17 +1,19 @@
 ---
 title: 支持
-description: 复现 Syl 编译器的诊断，验证修复结果，并为提交议题或拉取请求准备材料。
+description: 隔离与复现 Syl 编译器诊断，校验电路行为修复，采集结构化 JSON 源码跨度，并准备缺陷报告或拉取请求。
 ---
 
 # 支持
 
-本页针对 Syl 公开预览版 `58b6424`。命令失败时，先把原始输入、命令行和输出一起保存，再尝试用更小的设计复现同一现象。类型错误通常只需一个单元就能重现。遇到导入或依赖问题，可能需要保留原目录结构，整理出一个小工程。
+本参考面向 [`syllang/syl`](https://github.com/syllang/syl) 仓库修订 `58b6424`，规定了隔离编译器诊断、验证电路行为修复、采集机器可读 JSON 跨度以及提交可复现议题或代码补丁的标准流程。
 
-下面是同一个单元的两个独立版本。请分别在工程之外新建空目录，把各自的源码保存为 `example.syl`，并在对应目录中运行命令。参阅 [常见问题](/zh/docs/reference/faq) 和 [使用 sylc](/zh/docs/how-to/sylc)，将匹配版本的编译器加入 `PATH`。
+命令报错或结果异常时，先完整保存原始输入、命令行参数、工作目录以及 `stderr`/`stdout` 输出，再裁剪为保留同一诊断码或波形差异的最小用例。类型、驱动冲突与时序域错误通常只需单个 `cell` 即可重现；模块导入与依赖锁问题则需保留最小目录层级与 `syl.toml`。
 
-## 复现位宽不匹配
+下方两段代码是同一独立单元修复前后的两个版本。请在任意工程目录外分别新建空目录并保存为 `example.syl`，在对应目录内运行命令。编译器构建与 `PATH` 配置见 [常见问题](/zh/docs/reference/faq) 与 [使用 sylc](/zh/docs/how-to/sylc)。
 
-假设 `HighNibble` 单元需要返回八位输入的高四位。第一个版本直接把整个输入字连接到输出端口。
+## 复现并剖析位宽不匹配诊断
+
+假设接口规范要求 `HighNibble` 返回 8 位输入 `data` 的高四位（`[7:4]`），而初始实现直接将整个输入字连接到 4 位输出 `tag`：
 
 ```syl
 cell HighNibble(data: in UInt<8>) -> tag: UInt<4> {
@@ -19,15 +21,13 @@ cell HighNibble(data: in UInt<8>) -> tag: UInt<4> {
 }
 ```
 
-运行 `sylc check example.syl`。命令返回退出码 `1`，标准输出为空。标准错误流中会出现一条 `E_MIDDLE_TYPE_MISMATCH` 错误，消息为 `type mismatch: expected UInt<4>, got UInt<8>`。源码位置 `example.syl:2:12` 指向赋值右侧 `data` 的开头。
+执行 `sylc check example.syl`，命令以状态码 `1` 退出，`stdout` 为空，`stderr` 输出一条 `E_MIDDLE_TYPE_MISMATCH` 错误（`type mismatch: expected UInt<4>, got UInt<8>`），源码位置 `example.syl:2:12` 指向赋值右侧 `data` 的首字符。
 
-从接收端看这条诊断。输出端口 `tag` 的声明决定了期望类型为 `UInt<4>`，而输入 `data` 提供的是 `UInt<8>`。编译器发现直接相连的两端位宽不匹配。具体保留哪几位，要看接口规范。
+与 Verilog 连续赋值静默截断高位不同，Syl 要求驱动两端位宽与符号性严格一致。排查时从接收端反向核对：输出声明 `-> tag: UInt<4>` 将左值期望类型固定为 `UInt<4>`，而右值 `data` 提供 `UInt<8>`，设计者需根据协议规范选择拓宽接收端口或显式切片。若同一表达式触发多条诊断，先修复首条报错并重跑 `sylc check`，次生报错往往随之消失；裁剪工程时则需在每次删减后确认仍能触发原诊断码。
 
-如果多条诊断指向同一个表达式，可以先排查第一条，做一处小改动再检查。后续部分报错可能随之消失。如果报错转移到了其他表达式，请确认精简后的示例仍能复现原问题。
+## 在静态类型检查之外验证电路行为意图
 
-## 检查修复是否符合设计意图
-
-执行 `sylc explain E_MIDDLE_TYPE_MISMATCH`。内置示例中的 `LowNibble` 选取了 `[3:0]`。这段切片的位宽符合输出要求，但取出的是低四位。如果接收端需要完整数据，可以将端口展宽为 `UInt<8>`。本例需要高四位，因此使用 `data[7:4]`。
+运行 `sylc explain E_MIDDLE_TYPE_MISMATCH` 可查看内置修复示例 `LowNibble`（切片 `[3:0]`）。虽然 `data[3:0]` 与 `data[7:4]` 均为合法的 `UInt<4>` 表达式（若需完整字节也可将 `tag` 展宽为 `UInt<8>`），但本单元协议要求提取高四位，因此应写为 `data[7:4]`：
 
 ```syl
 cell HighNibble(data: in UInt<8>) -> tag: UInt<4> {
@@ -35,53 +35,58 @@ cell HighNibble(data: in UInt<8>) -> tag: UInt<4> {
 }
 ```
 
-在修复版所在目录运行 `sylc check example.syl`，预期退出码为 `0`，没有输出。执行 `sylc emit example.syl --out checked.sv` 查看生成的 SystemVerilog。模块中应有 `assign tag = data[7:4];` 这条赋值。
+在修复版目录中依次验证静态展开、RTL 生成与动态行为：
 
-接下来选一个高低四位不同的输入。在修复版源码旁新建 `steps.json`，内容为 `[{"drive":{"data":171},"expect":{"tag":10}}]`。执行 `sylc sim example.syl --top HighNibble --stimulus steps.json --fail-on-x`。十进制输入 `171` 即 `0xAB`，期望值 `10` 即 `0xA`。仿真器输出 `HighNibble cycles=0` 和 `tag=1010`。本次仿真检查的是组合逻辑，无需时钟沿。若取低四位，结果就会是 `0xB`。两种切片都能通过类型检查，这个输入可以区分它们的实际行为。
+1. **静态检查**：运行 `sylc check example.syl`，退出码为 `0` 且无输出。
+2. **生成 RTL**：运行 `sylc emit example.syl --out checked.sv`，生成的模块包含 `assign tag = data[7:4];`。
+3. **非对称向量仿真**：在源码旁新建 `steps.json`，写入 `[{"drive":{"data":171},"expect":{"tag":10}}]`，执行 `sylc sim example.syl --top HighNibble --stimulus steps.json --fail-on-x`。
 
-## 离线查询诊断
+十进制 `171` 即 `0xAB`，高四位为 `0xA`（十进制 `10`），低四位为 `0xB`。该纯组合单元无需推进时钟沿，仿真器直接输出 `HighNibble cycles=0` 与 `tag=1010`。若误写为 `data[3:0]`，类型检查虽同样通过，但仿真会输出 `0xB` 并以失败状态退出，从而在交付前区分两种同宽切片的实际行为。
 
-运行 `sylc capabilities --json`，查看 `diagnostics.explainable_codes` 列表。对于列表中的诊断码，将 `sylc explain CODE --json` 中的 `CODE` 替换成实际标识符。标准输出中包含问题概述、修复建议和修改前后的示例。查询不支持的诊断码会得到 `E_EXPLAIN`。还可以在 [诊断参考](/zh/docs/reference/diagnostics) 中检索最初的诊断码，或查阅 [位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)。
+## 离线查询诊断目录与分模块排查清单
 
-比较内置示例和自己的用例时，可以先查看 `example.file` 和 `example.args`。这条位宽错误的示例使用 `top.syl`，检查时带有 `--no-std` 参数。`before` 和 `after` 字段给出了相同检查条件下修改前后的单元。若要试跑内置示例，请另建临时目录。复现自己的问题时保留工程原有设置，特别是与标准库导入有关的配置。
+- **列出可解释诊断码**：执行 `sylc capabilities --json` 查看 `diagnostics.explainable_codes`。
+- **查询结构化说明**：执行 `sylc explain <CODE> --json`，`stdout` 返回成因概述、修复建议及含 `example.file`、`example.args`、`before`、`after` 的内置示例（例如该位宽错误示例使用 `top.syl` 与 `--no-std`）。未收录编码返回 `E_EXPLAIN`，可改查 [诊断参考](/zh/docs/reference/diagnostics) 或 [位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)。试跑内置示例请另建临时目录，复现自身故障时保留工程原有的 `syl.toml` 与标准库配置。
 
-遇到未知名称时，逐字核对声明中的拼写和大小写，检查模块路径以及当前位置可见的 `use` 导入。遇到多驱动冲突时，同时查看主要位置和相关位置，别漏掉子单元连接与切片。若要根据条件在两个值之间选择，可把选择逻辑合并到一个驱动表达式里。
+常见诊断类别的结构化排查要点如下：
 
-遇到端口错误时，对照参数代入后的方向、符号和位宽。即使位宽相同，`Bit` 和 `UInt<1>` 也是两种类型。检查寄存器是否有时钟。如使用复位，核对复位信号所属的时钟域。对于条件赋值，检查 `match` 或 `select` 表达式覆盖了哪些输入情况。
-
-## 为脚本或缺陷报告采集诊断
-
-分别对两个版本执行 `sylc --diagnostics-format json check example.syl`。编译器向标准错误流写入一个 JSON 文档，其中 `schema_version` 为 `1`。原版的 `diagnostics` 数组含有一条错误记录，修复版的数组为空。请单独保存标准输出，便于读取生成的 RTL 或 JSON 报告等命令结果。
-
-对于带源码位置的诊断，行号和列号从 `1` 开始，列按 Unicode 标量值计数。UTF-8 字节偏移从 `0` 开始，区间不含结束位置。若完全照抄第一段源码并使用 LF 换行，`byte_start` 为 `63`，`byte_end` 为 `67`。读取这四个字节就会得到 `data`。复现高亮范围时应使用文件原始字节，转换换行符可能改变偏移量。部分诊断没有源码位置，即使工具无法高亮具体的行，也要保留错误码和消息。
-
-除了输出，还要检查退出码。`0` 表示成功，仍可能伴随警告。`1` 表示编译或执行失败。`2` 表示命令行用法错误。例如，使用 `sylc emit` 指定单个输出文件时要用 `--out`。若写成 `-o`，即使请求了 JSON 诊断，也会收到纯文本的参数错误。标准流和退出码的约定见 `crates/sylc/README.md`。
-
-## 该选择哪个 GitHub 议题模板？
-
-先在 [Syl 议题列表](https://github.com/syllang/syl/issues) 中搜索诊断码或有辨识度的现象。如果已有相同问题，可以补充更小的复现示例，或另一种也会失败的配置。要提交新议题，请在 [议题模板选择页](https://github.com/syllang/syl/issues/new/choose) 中选择合适的模板。每个模板都提供了相应的标题前缀。
-
-提交 `[bug]` 缺陷报告时，说明实际行为与预期行为，给出能复现问题的最小输入或命令。写明操作系统以及相关的 Rust 或 Verilator 版本，并附上有用的诊断、崩溃日志或生成的 SystemVerilog。如果电路行为有差异，指出第一次出现差异的值或时钟沿。
-
-提交 `[feature]` 功能请求时，说明要完成的任务、建议行为、替代方案和兼容性问题。发起 `[design]` 设计讨论时，列出约束和候选方案。如果涉及语法选择或分析规则，附上简短的 Syl 示例有助于说明影响。
-
-## 还可以补充哪些复现材料？
-
-建议附上工作目录、完整参数、退出码和 `sylc --version` 的输出。本预览版会显示 `sylc 0.1.0`，请另行记录源码提交号。若是回归问题，也可以注明已知最后一次运行同一命令时仍然正常的版本。
-
-| 问题出现的位置 | 有帮助的补充材料 |
+| 诊断类别 | 核查重点 |
 | --- | --- |
-| 导入或包解析 | 相对目录结构，`syl.toml` 与 `syl.lock` 中的相关条目，显式设置的搜索根目录 |
-| 原生仿真 | 顶层单元、参数覆盖值、时钟和复位时序、激励文件或随机种子，以及第一条失败的预期检查 |
-| 生成的 RTL | 顶层单元、生成选项、相关模块，以及下游工具的命令和诊断 |
-| 只在编辑器中出现 | 编辑器和语言服务器版本、工作区文件夹、文件是否已保存，以及在终端检查同一输入的结果 |
+| 未解析名称与导入 | 逐字核对拼写与大小写，检查文件模块路径、可见 `use` 语句及 `workspace_roots`。 |
+| 多驱动与位区间重叠 | 同时检查主位置与关联位置（含局部切片与 `place` 输出绑定），将互斥分支合并为单一 `select` 或 `match` 驱动。 |
+| 端口方向与标量类型 | 对照参数代入后的端口签名：`in` 只读、`out` 只写，`Bit` 与 `UInt<1>`、`UInt<W>` 与 `SInt<W>` 均为不同类型。 |
+| 时序域与分支覆盖 | 确认 `reg` 绑定明确时钟，核对 `reset(...)` 所属域与极性，并检查 `match` 与 `select` 的输入模式覆盖完备性。 |
 
-如果问题只在工程中出现，可以先复制工程，每次移除一个无关的源文件，始终在同一相对目录下运行能够触发问题的命令。若移动文件后类型错误变成了导入错误，先恢复原相对路径，再继续精简。
+## 采集结构化 JSON 诊断、字节偏移与退出码
 
-公开发布前，移除私有源码和凭据。检查诊断 URI 与生成文件的源码注释中是否含有绝对路径。用脱敏后的材料再运行一次，确保仍能复现同一故障。
+对修复前后两个版本分别执行 `sylc --diagnostics-format json check example.syl`，编译器会向 `stderr` 写入单份 `"schema_version": 1` 的 JSON 文档（原版含一条错误，修复版 `diagnostics` 为空数组），保持 `stdout` 专用于生成的 RTL 或分析报告。
 
-## 如何贡献修改？
+| 坐标或字段 | 计数规则 | 首段失败 `HighNibble`（LF 换行）表现 |
+| --- | --- | --- |
+| `line` 与 `column` | 从 `1` 起算；列按 Unicode 标量值计数 | `line` 为 `2`、`column` 为 `12`，指向 `data` 首字符。 |
+| `byte_start` 与 `byte_end` | 从 `0` 起算的 UTF-8 左闭右开字节区间 `[byte_start, byte_end)` | `byte_start` 为 `63`、`byte_end` 为 `67`，读取 `4` 个字节得到 `data`。 |
+| 换行符字节敏感性 | 按文件原始字节计算 | `LF` 转 `CRLF` 会使此前每行增加 `1` 字节并顺延偏移；复现跨度须保留原字节。 |
+| 无源码位置诊断 | 省略 `location` 或为 `null` | 清单、锁文件与全局错误无行号，脚本须保留 `code` 与 `message`。 |
 
-阅读 `CONTRIBUTING.md` 和 `.github/PULL_REQUEST_TEMPLATE.md`。每个拉取请求聚焦一项改动，说明改动内容、原因、验证方法，以及对用户或公开 API 的影响。提交标题遵循带作用域的 Conventional Commits 格式，使用能够覆盖改动文件的最小作用域。提交修复时，可对照同一输入在修改前后的表现。
+进程退出码遵循 `crates/sylc/README.md` 约定：`0` 表示成功（可含警告），`1` 表示编译、仿真或验证失败，`2` 表示命令行参数错误（如对 `sylc emit` 误传 `-o` 而非 `--out`，默认输出纯文本错误，附加 `--machine` 时输出 `E_USAGE` JSON）。
 
-查阅 [项目状态](/zh/docs/reference/project-status) 了解当前的检查范围，通过 [路线图](/zh/docs/reference/roadmap) 了解设计方向，借助 [变更日志](/zh/docs/reference/changelog) 比较不同版本的行为。
+## 选择 GitHub 议题模板与补充复现证据
+
+先在 [Syl 议题列表](https://github.com/syllang/syl/issues) 检索诊断码或特征现象；新建议题请通过 [议题模板选择页](https://github.com/syllang/syl/issues/new/choose) 按前缀提交：
+
+- **`[bug]` 缺陷报告**：写明执行命令、实际与预期行为、最小复现输入、操作系统、`sylc --version`（`sylc 0.1.0`）、源码提交号（如 `58b6424`）及 Rust/Verilator/Yosys 版本；回归缺陷注明最后正常提交号，行为差异指明首次分歧的输入向量或时钟沿。
+- **`[feature]` 功能请求**：说明目标场景、建议语法或参数、替代方案与兼容性影响。
+- **`[design]` 设计讨论**：列出语义或综合约束、候选方案及简短 `.syl` 示例。
+
+| 故障所在子系统 | 关键补充材料 |
+| --- | --- |
+| 导入、清单或包解析 | 相对目录结构、`syl.toml` 与 `syl.lock` 相关条目，以及 `--std-root`、`--package-root` 配置。 |
+| 原生仿真 | `--top`、`--param`、`--backend`、时钟复位时序、激励文件或种子，以及首个失败周期与信号。 |
+| 生成的 RTL | `--top`、生成选项、相关 `.sv` 模块片段，以及下游综合或仿真器的命令与报错日志。 |
+| 编辑器与 `syl_lsp` | 编辑器与插件版本、`syl_lsp` 路径、工作区目录、文件是否已保存，以及终端 `sylc check` 结果。 |
+
+裁剪多文件工程时先复制副本，固定相对工作目录每次移除一个无关文件；若移动文件使原报错退化为导入错误，先恢复其相对路径再删减内部无关声明。公开发布前移除私有源码与凭据，清理诊断 URI 与 `--source-comments` 中的宿主机绝对路径，并重跑脱敏目录确认仍复现同一故障。
+
+## 贡献代码补丁与拉取请求规范
+
+提交补丁前请阅读 `CONTRIBUTING.md` 与 `.github/PULL_REQUEST_TEMPLATE.md`：每个拉取请求聚焦单一逻辑改动，说明根因、验证范围及用户可见或公开 API 影响；提交标题采用最小作用域的 Conventional Commits，缺陷修复需展示同一输入在修改前后的输出对比并补充回归测试模块。查阅 [项目状态](/zh/docs/reference/project-status)、[路线图](/zh/docs/reference/roadmap) 与 [更新日志](/zh/docs/reference/changelog) 核对当前实现边界与版本差异。

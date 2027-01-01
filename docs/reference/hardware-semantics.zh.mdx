@@ -1,17 +1,33 @@
 ---
 title: 硬件语义
-description: 在 Syl 中判断端口的读写方向，逐位追踪驱动，并检查组合选择、三态引脚和跨时钟域传输。
+description: Syl 端口读写能力、逐位单驱动规则、组合选择语义、三态引脚解析与跨时钟域同步契约参考规范。
 ---
 
 # 硬件语义
 
-一个请求编码器接收 `a` 和 `b` 两路输入，用两位输出 `code` 表示选中了哪一路，用 `busy` 表示是否有请求。可以在单元内部读回 `code` 来计算 `busy` 吗？能否先驱动整个 `code`，再单独改写它的高位？这两种写法会分别触发端口方向和驱动重叠检查。
+Syl 将组合逻辑与结构化网表建模为由有向端点和逐位连续驱动构成的静态受检数据流图。与过程式硬件描述语言允许同一进程内后序赋值覆盖前序赋值的规则不同，Syl 中的每条连续驱动（`:=`）在展开网表中均并发存在。在生成 SystemVerilog 或执行四态仿真前，编译器对每个单元验证四项不变式：
 
-本页使用预览版本 `58b6424`。每次只取一个代码块，保存为空目录下的 `example.syl`，然后运行 `sylc check example.syl`。前两版编码器用于演示报错。修正后的编码器、双向引脚和同步器示例都能通过检查，可用 `sylc emit example.syl` 查看生成的 SystemVerilog。
+1. **端点能力（Capability）合规**：端口、局部信号、寄存器、`let` 绑定及接口视图字段均具备由声明决定的明确读取或驱动权限。
+2. **逐位单驱动划分**：标量网线及向量/聚合目标的每一比特只能拥有唯一连续驱动源（或 `inout` 网线上使能互斥的三态驱动源）。
+3. **无环组合数据流**：组合表达式（`select`、`match`、运算符与 `map`）必须构成有向无环图，严禁纯组合反馈环。
+4. **域类型化跨时钟域传输**：不同 `Domain` 时钟域之间传递信号必须跨越保留实例边界的 `@cdc_sync` 同步器单元。
 
-用 `sylc --diagnostics-format json check example.syl` 查看出错位置和相关诊断。`sylc capabilities --json` 输出中的 `diagnostics.explainable_codes` 列出 `sylc explain` 支持的代码。编译器还可能报告列表之外的诊断，详见[诊断参考](/zh/docs/reference/diagnostics)。
+本页独立示例对应编译器版本 `58b6424`。将单个 `syl` 代码块保存为空目录下的 `example.syl`，运行 `sylc check example.syl`（或加 `--diagnostics-format json` 查看字节区间与关联驱动）。前两块演示静态报错；后三块均通过检查，可用 `sylc emit example.syl` 生成 SystemVerilog。`sylc capabilities --json` 的 `diagnostics.explainable_codes` 列出了支持 `sylc explain` 的诊断码；详见[诊断参考](/zh/docs/reference/diagnostics)。
 
-## 单元内外的端口方向
+## 端口方向与端点能力规则
+
+`cell` 内的每个具名对象都带有读写能力标签，且在跨越单元实例边界时反转：`in` 端口在单元内只读、在父单元例化处必须提供驱动；`out` 端口与 `->` 返回端口在单元内只写、在父单元处可读。
+
+| 端点声明 | 单元内部权限 | 父单元例化处权限 | 违规诊断码 |
+| --- | --- | --- | --- |
+| `in T` | 只读数据源 | 必填输入驱动 | `E_MIDDLE_NOT_DRIVABLE` |
+| `out T` 或 `-> name: T` | 只写连续驱动目标 | 可读结果或输出绑定 | `E_MIDDLE_NOT_READABLE` |
+| `inout T` | 双向（可读且支持三态驱动） | 双向共享网线 | 形式化命令拒绝 `inout` |
+| `signal s: T` | 可读，接受唯一连续驱动（`:=`） | 单元私有 | `E_MIDDLE_UNDRIVEN_SIGNAL` |
+| `let b = expr` | 继承 `expr` 读取权限的只读别名 | 单元私有 | `E_MIDDLE_NOT_DRIVABLE` |
+| `reg r: T` | 可读状态；仅通过 `next` 更新 | 单元私有 | `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` |
+
+在声明 `out` 端口的单元内回读该端口会违反端点方向约束，且与语句顺序无关：
 
 ```syl
 cell Encode(a: in Bit, b: in Bit, code: out UInt<2>, busy: out Bit) {
@@ -20,13 +36,13 @@ cell Encode(a: in Bit, b: in Bit, code: out UInt<2>, busy: out Bit) {
 }
 ```
 
-驱动 `code` 的语句合法。问题出在 `busy` 的表达式 `not (code eq 0)`。它需要读取 `code`，因此检查器在第 3 行第 18 列报告 `E_MIDDLE_NOT_READABLE`。
+第 2 行驱动 `code` 合法，但第 3 行 `not (code eq 0)` 读取了输出端口 `code`，检查器在第 3 行第 18 列报告 `E_MIDDLE_NOT_READABLE`（同理，驱动输入 `a` 会触发 `E_MIDDLE_NOT_DRIVABLE`）。要在内部复用待输出的计算结果，应先绑定到局部 `signal` 或 `let`，再分别驱动各输出。
 
-在声明端口的单元内，普通 `out` 端口只能作为驱动目标，`->` 后声明的普通返回端口也遵循这条规则。普通 `in` 端口提供输入值，在这里驱动 `a` 会触发 `E_MIDDLE_NOT_DRIVABLE`。调整语句顺序无法改变端口权限。若同一计算结果要用两次，可在单元内给它取一个局部名称，再由它驱动两个输出。
+接口视图（`interface` view）按字段独立赋权。例如 `examples/std/stream.syl` 中返回 `Stream<T>.source` 的单元驱动 `valid` 与 `payload`、读取 `ready`；父单元绑定该返回值后读取 `valid` 与 `payload`，并负责反向驱动 `ready`。`Stream<T>.sink` 则将三者方向全部反转；详见[接口与视图](/zh/docs/reference/interfaces-and-views)。
 
-父单元可以读取已例化子单元的返回值。对于接口，要逐字段查看视图中的方向。以 `examples/std/stream.syl` 为例，返回 `Stream<T>.source` 的单元驱动 `valid` 和 `payload`，读取 `ready`。父单元读取这个结果时，还要为反向传递的 `ready` 接好驱动。`Stream<T>.sink` 视图中这三个字段的方向刚好相反。详见[接口与视图](/zh/docs/reference/interfaces-and-views)。
+## 逐位单驱动划分与重叠检查
 
-## 逐位检查驱动重叠
+Syl 按单个比特追踪 `UInt<W>`、`SInt<W>` 与数组的驱动归属（第 `0` 位为最低位）：
 
 ```syl
 cell Encode(a: in Bit, b: in Bit) -> code: UInt<2> {
@@ -35,13 +51,13 @@ cell Encode(a: in Bit, b: in Bit) -> code: UInt<2> {
 }
 ```
 
-第 2 行已同时驱动 `code[1]` 和 `code[0]`。即使选中 `default => 0`，两位也都有确定的驱动值。第 3 行再次驱动第 1 位，检查器在第 3 行第 5 列报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。在 JSON 诊断的 `related` 字段中可以找到第 2 行的原驱动。
+第 2 行的整向量驱动已覆盖 `code[1]` 与 `code[0]`（含 `default => 0` 输出的 `2'b00`）。第 3 行 `code[1] := a` 再次驱动第 `1` 位，在第 3 行第 5 列触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，JSON 诊断的 `related` 字段指向第 2 行原驱动。连续驱动无先后覆盖之分，即便重复驱动相同表达式同样报错。向量要么由单条语句整体驱动，要么拆分为互不交叠且覆盖全宽的常量位段。
 
-普通连续驱动同时存在，写在最后的语句没有优先权。即便两条语句给同一个标量驱动完全相同的值，也会发生冲突。可以用一条语句驱动整个向量，也可以把它分成互不重叠的几段，确保每一位都有驱动。
+驱动重叠检查在编译期分支裁剪之后运行：以静态 `bool` 参数为条件的展开期 `if` 两侧互斥，可各自驱动同一端口；运行时随硬件 `Bit` 切换的逻辑则必须合入同一条驱动右侧的选择表达式中，详见[驱动重叠](/zh/docs/explanation/driver-overlap)。
 
-检查器会区分展开时互斥的分支。例如，`if` 的条件若为 `bool` 参数，则参数确定后只有一侧会生成硬件。对于运行时可能变化的请求，应在同一条驱动语句中选择输出值。详见[驱动重叠](/zh/docs/explanation/driver-overlap)。
+## 局部信号、`select` 语义与四态合并
 
-## 用局部信号复用选择结果
+用局部 `signal` 承载选择结果，可同时扇出给多个输出端并保持逐位完备性检查：
 
 ```syl
 cell Encode(a: in Bit, b: in Bit, code: out UInt<2>, busy: out Bit) {
@@ -56,36 +72,40 @@ cell Encode(a: in Bit, b: in Bit, code: out UInt<2>, busy: out Bit) {
 }
 ```
 
-声明 `chosen` 时写下的 `:=` 就是它的连续驱动。两个输出位和计算 `busy` 的表达式都读取这个信号。第 0 位是最低位。删去 `code[0] := chosen[0]` 会使这一位失去驱动，检查器会在 `code` 的声明处报告 `E_MIDDLE_UNDRIVEN_OUT`。详见[缺失驱动](/zh/docs/explanation/missing-drivers)。
+`chosen` 在声明处由 `:=` 驱动，随后分别驱动 `code[1]`、`code[0]` 与 `busy`。若删去 `code[0] := chosen[0]`，第 `0` 位缺失驱动，会在 `code` 声明处报告 `E_MIDDLE_UNDRIVEN_OUT`（见[缺失驱动](/zh/docs/explanation/missing-drivers)）。运行 `sylc inspect example.syl --top Encode --signal chosen` 可见两条 `condition` 条件输入、三个下游消费者，结构寄存器延迟为 `0` 周期。
 
-运行 `sylc inspect example.syl --top Encode --signal chosen`。标为 `condition` 的两条输入路径共同参与一次选择。下游有三处使用这个结果，分别是 `code` 的两个输出位和 `busy`。报告中的结构延迟为零个周期，表示这条路径上没有寄存器。分析实际时序时仍要考虑组合逻辑的传播延迟。
+### 选择构造：`select priority`、`select unique` 与 `match`
 
-省略模式的 `select` 默认采用 `priority`。输入已知时，按源码顺序选中第一个为真的 `Bit` 条件。各分支结果的类型必须兼容。即使其余条件看似覆盖所有输入，删去 `default` 仍会触发 `E_MIDDLE_SELECT_REQUIRES_DEFAULT`。默认分支指定所有条件都为假时要驱动的值。
+- **`select priority`（及简写 `select`）**：按源码顺序求值 `Bit` 条件，首个为 `1` 的分支胜出；所有分支类型须兼容且必须提供 `default` 分支（省略报 `E_MIDDLE_SELECT_REQUIRES_DEFAULT`），生成 SystemVerilog 时降级为按序嵌套的三元运算符链。
+- **`select unique`**：附加“任一稳定时刻至多一个条件为 `1`”的动态互斥契约（仍须保留 `default`），生成相同的嵌套三元表达式。原生仿真遇到多条件同时为 `1` 时默认发出 `W_SIM_UNIQUE` 警告，附加 `--strict-unique` 时则以 `E_SIM` 中止该步。
+- **`match`**：对 `enum` 变体穷尽分支。模式写作 `.Idle`，值表达式写作 `Phase.Idle`；遗漏变体且无 `_` 通配分支时报告 `E_MIDDLE_INVALID_MATCH`（见[时序逻辑](/zh/docs/reference/sequential-logic)中的 `Job`）。
 
-要仿真这个编码器，可将以下数组保存为与修正后源码同目录的 `stimulus.json`。
+### 四态组合仿真追踪
+
+在修正版 `Encode` 同目录保存以下 `stimulus.json`，运行 `sylc sim example.syl --top Encode --stimulus stimulus.json`：
 
 `[{"drive":{"a":1,"b":1},"expect":{"code":2,"busy":1}},{"drive":{"a":0,"b":1},"expect":{"code":1,"busy":1}},{"drive":{"a":0,"b":0},"expect":{"code":0,"busy":0}},{"drive":{"a":"x","b":0},"expect":{"code":"x0","busy":"x"}}]`
 
-运行 `sylc sim example.syl --top Encode --stimulus stimulus.json`。每一步的 `expect` 都会在组合逻辑稳定后核对输出。这个电路没有时钟，所以四次检查都发生在第 0 拍。
+因电路无时钟，四步均在第 `0` 拍完成组合收敛：
 
-- 当 `(a, b) = (1, 1)` 时，选中第一路请求，`(code, busy) = (2, 1)`。
-- 当输入为 `(0, 1)` 时，选中第二路请求，输出为 `(1, 1)`。
-- 当输入为 `(0, 0)` 时，选中默认分支，输出为 `(0, 0)`。
-- 当 `a=x` 且 `b=0` 时，四态仿真逐位合并两个可能的二进制值 `10` 和 `00`。两者的低位都是 `0`，最终得到 `code=x0` 和 `busy=x`。
+| 步序 | 输入 `a` | 输入 `b` | 分支命中与四态解析 | 输出 `code` | 输出 `busy` |
+| --- | --- | --- | --- | --- | --- |
+| `0` | `1` | `1` | `priority` 下首分支 `a => 2` 胜出 | `2` (`2'b10`) | `1` |
+| `1` | `0` | `1` | 首条件为假，次分支 `b => 1` 胜出 | `1` (`2'b01`) | `1` |
+| `2` | `0` | `0` | 条件皆假，落入 `default => 0` | `0` (`2'b00`) | `0` |
+| `3` | `x` | `0` | 合并候选值 `2'b10`（`a=1`）与 `2'b00`（`a=0`） | `x0` | `x` |
 
-把 `priority` 换成 `unique`，重新检查并仿真。静态检查可以通过，但第一步已有两个条件同时为真，违反了至多一个条件成立的约定。原生仿真默认发出 `W_SIM_UNIQUE` 警告。在仿真命令中加上 `--strict-unique` 后，这一步会以 `E_SIM` 失败。仿真只能检验实际运行过的输入组合。此处生成的表达式是一串按源码顺序嵌套的多路选择器，`unique` 并不保证最终电路的并行度。
+第 `3` 步中 `a=x, b=0`，四态求值器对 `2'b10` 与 `2'b00` 按位合并：高位分歧得 `x`，低位同为 `0` 得 `0`，故 `code=x0`、`busy=x`。若改为 `select unique` 重跑激励，第 `0` 步将触发 `W_SIM_UNIQUE`（或 `--strict-unique` 下的 `E_SIM`）。
 
-按枚举值分支时，可用 `match` 直接列出各变体。模式写作 `.Idle`，值表达式写作 `Phase.Idle`。如果漏掉某个变体且没有通配分支，就会触发 `E_MIDDLE_INVALID_MATCH`。参见[时序逻辑](/zh/docs/reference/sequential-logic)中的 `Job`。
+## 跨单元驱动归属与组合环路
 
-## 跨单元追踪驱动来源
+局部 `signal` 声明与驱动可分开书写：未驱动报 `E_MIDDLE_UNDRIVEN_SIGNAL`，读取未覆盖位报 `E_MIDDLE_UNDRIVEN_READ`；信号经纯组合逻辑反向依赖自身则报 `E_MIDDLE_COMBINATIONAL_CYCLE`（跨拍反馈须经 `reg` 与 `next`）。
 
-局部 `signal` 的声明和驱动可以分开写。缺少驱动会触发 `E_MIDDLE_UNDRIVEN_SIGNAL`，读取未驱动的位还可能触发 `E_MIDDLE_UNDRIVEN_READ`。沿依赖关系向上追踪时，如果发现信号经过组合逻辑又依赖自身，检查器可能会报告 `E_MIDDLE_COMBINATIONAL_CYCLE`。要跨时钟沿保存值，可使用 `reg` 和 `next`。
-
-普通 `let` 为值命名，不分配可写的存储空间。例如，写了 `let s = a` 后再写 `s := 1`，会触发 `E_MIDDLE_NOT_DRIVABLE`。`let` 也可以给例化结果命名，后面的 `Cross` 就有这种用法。若结果是接口，字段仍保留各自的读写方向。
-
-子单元的输出接到父单元信号上，就已经为这个信号提供了驱动。即使没有提供描述外部单元行为的摘要，`extern cell` 声明的输出也计入其中，父单元再添加普通驱动就会冲突。链接 RTL 时需要提供外部实现。原生仿真需要对应的模型，外部实例缺少模型时会报 `E_SIM`。详见[外部单元与 IP](/zh/docs/how-to/extern-and-ip)。
+`let` 仅绑定只读表达式或例化返回值别名（写 `s := 1` 报 `E_MIDDLE_NOT_DRIVABLE`），并保留接口字段方向。子实例（含无摘要的 `extern cell`）的输出连接到父单元信号即构成一次连续驱动，父单元不可重复驱动；外部实例链接 RTL 时需提供外部模块，运行 `sylc sim` 时若未注册仿真模型则报 `E_SIM`（见[外部单元与 IP](/zh/docs/how-to/extern-and-ip)）。
 
 ## 双向引脚与三态驱动
+
+`inout` 端口允许同一单元施加三态驱动并回读引脚解析电平：
 
 ```syl
 cell Pad(d: in Bit, oe: in Bit, pin: inout Bit) -> sense: Bit {
@@ -97,13 +117,20 @@ cell Pad(d: in Bit, oe: in Bit, pin: inout Bit) -> sense: Bit {
 }
 ```
 
-`inout` 端口既可以驱动，也可以读取。`oe=0` 时，`z<Bit>()` 让本地驱动进入高阻态。读到的值由引脚上各路驱动共同决定，外部设备此时仍可以驱动引脚。
+`oe=1` 时将 `d` 驱动至 `pin`；`oe=0` 时 `z<Bit>()` 释放本地驱动至高阻态，由外部驱动源决定 `sense` 读回的值：
 
-保持 `d=1`。在原生四态仿真中，若外部驱动为 `z`，将 `oe` 从 `0` 改为 `1`，`sense` 就从 `z` 变为 `1`。此时若外部又将引脚拉低，而单元仍驱动高电平，竞争会使 `sense=x`。
+| 本地驱动（`oe ? d : z`） | 外部驱动 | 解析后 `pin` / `sense` | 解析结果 |
+| --- | --- | --- | --- |
+| `z`（`oe = 0`, `d = 1`） | `z` | `z` | 总线浮空高阻 |
+| `1`（`oe = 1`, `d = 1`） | `z` | `1` | 本地强驱动 `1` 覆盖 `z` |
+| `z`（`oe = 0`, `d = 1`） | `0` | `0` | 外部强驱动 `0` 覆盖 `z` |
+| `1`（`oe = 1`, `d = 1`） | `0` | `x` | 强驱动 `1` 与 `0` 竞争产生 `x` |
 
-若检查器能证明两个三态驱动的使能互斥，就可以接受它们。例如，一路由 `oe` 使能，另一路由 `not oe` 使能，两路都在未使能时驱动 `z<Bit>()`。板级连线仍需另行排查竞争，也要确认目标器件在该位置支持三态逻辑。`sylc prove` 和 `sylc cover` 不支持 `inout` 和高阻值。
+当编译器能证明同一 `inout` 网线上两路三态驱动的使能条件互斥（如 `oe` 与 `not oe`，且未使能侧均输出 `z<Bit>()`）时，允许二者并存。二值形式化命令 `sylc prove` 与 `sylc cover` 拒绝 `inout` 及高阻值。
 
-## 跨时钟域传递稳定电平
+## 跨时钟域传输与 `@cdc_sync` 边界
+
+`Domain` 泛型将 `Clock<D>`、`Reset<D>` 与寄存器绑定到具体时钟域。跨时钟域直接采样会触发 `E_MIDDLE_CDC_VIOLATION`，必须通过 `@cdc_sync` 同步单元隔离：
 
 ```syl
 @cdc_sync(level, synced, dst_clk)
@@ -127,8 +154,6 @@ cell Cross<A: Domain, B: Domain>(
 }
 ```
 
-`held` 上的 `Reset<A>` 使它绑定到 `ca`，`LevelSync<B>` 中的两级寄存器都使用 `cb`。仿真时先将 `ra` 和 `rb` 拉高，两个时钟各给一个脉冲。释放两路复位，置 `d=1`，再给 `ca` 一个脉冲。在接下来两个 `cb` 上升沿期间保持 `held` 稳定。第一个上升沿让 `stage1` 采到 `1`，让 `stage2` 采到 `stage1` 的旧值 `0`。第二个上升沿才把 `1` 送入 `stage2`，此时 `y` 拉高。
+`@cdc_sync(level, synced, dst_clk)` 依次指定异步输入、同步输出与目标时钟。编译器验证从 `level` 到 `synced` 必须串行经过至少两级 `dst_clk` 寄存器（旁路为 `synced := level` 会令结构检查失败），且必须用 `place` 保留模块边界以便挂载后端时序约束——改为 `inplace` 会在第 17 行第 20 列触发 `E_MIDDLE_INPLACE_ON_CDC_SYNC`，移除属性则报 `E_MIDDLE_CDC_VIOLATION`。
 
-`@cdc_sync(level, synced, dst_clk)` 的三个参数依次指定输入、输出和目标时钟。这个电平同步器的受检路径必须经过至少两级目标域寄存器。若改成 `synced := level` 绕过寄存器，结构检查就会失败。删除属性会在例化位置触发 `E_MIDDLE_CDC_VIOLATION`。将 `place` 改成 `inplace` 则会在第 17 行第 20 列触发 `E_MIDDLE_INPLACE_ON_CDC_SYNC`。保留单元边界，检查器才能识别这处跨域传输。
-
-运行 `sylc inspect example.syl --top Cross --signal held` 可查看源时钟和通向第一级寄存器的路径。仿真展示了数字逻辑的延迟。短脉冲可能落在两次采样之间，逐位同步变化中的总线也可能把不同数据字的部分位拼在一起。传递事件时可查阅 `examples/std/cdc.syl` 中 `PulseSynchronizer` 要求的事件间隔，传递数据字时可参考 `examples/std/fifo.syl` 中的 `AsyncFifo`。亚稳态风险和时序裕量还需单独分析。详见[跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains)和[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)。
+仿真时先拉高 `ra`、`rb` 并各打一拍时钟清零，释放复位后置 `d=1` 打一拍 `ca` 使 `held=1`；随后保持 `held` 稳定经过两个 `cb` 上升沿，首拍 `stage1=1, stage2=0`，次拍 `stage2=1` 使 `y` 拉高。可用 `sylc inspect example.syl --top Cross --signal held` 追踪源时钟到 `stage1` 的跨域路径。窄脉冲与多比特字跨域应分别选用 `examples/std/cdc.syl` 的 `PulseSynchronizer` 与 `examples/std/fifo.syl` 的 `AsyncFifo`；详见[跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains)和[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)。

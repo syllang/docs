@@ -1,19 +1,20 @@
 ---
 title: 结构构造
-description: 用 cell 声明硬件单元，连接端口，选择 place 或 inplace，并核对生成的 SystemVerilog 层次结构。
+description: Syl 硬件单元（cell）声明、端口具名连接、箭头返回绑定、place 与 inplace 层次控制、外部单元集成及 RTL 层次生成参考规范。
 ---
 
 # 结构构造
 
-`cell` 声明一个硬件单元。看单元签名，就能知道调用方要连接哪些端口、可以得到什么结果。调用方用 `place` 保留子单元实例，用 `inplace` 把子单元的逻辑展开到当前单元中。第一个示例在同一份 RTL 中展示了这两种写法。
+Syl 通过 `cell` 与 `extern cell` 声明模块化硬件单元。单元签名定义了编译期泛型参数（`nat`、`bool`、`Domain`）、方向化端口（`in`、`out`、`inout` 及接口视图）和可选的箭头返回端口（`-> name: Type`），并由调用方在每次例化处自主控制 RTL 层次边界：
 
-每个示例都可以独立运行。请在空目录中把一个代码块保存为 `example.syl`，再执行 `sylc check example.syl`。在预览版本 `58b6424` 中，示例一、三、四通过检查且没有诊断，示例二和五各演示一种连接错误。文中的行号和列号都从 `1` 开始，按单独保存的文件计算。
+- **`place Cell<...>(...)`**：在展开层次中保留独立的子模块实例，生成独立的 SystemVerilog `module` 及端口映射例化。
+- **`inplace Cell<...>(...)`**：在展开期将子单元逻辑直接内联到父单元中，展平模块边界而保持算术与时序语义完全一致。
 
-## 泛型单元与实例层次
+本页五个独立示例均对应编译器版本 `58b6424`。将单个代码块保存为空目录下的 `example.syl` 并运行 `sylc check example.syl`（行号与列号均按独立文件从 `1` 起算）。示例一、三、四无诊断通过检查并支持 `sylc emit`；示例二和五分别演示结果字段误访问与具名连接错误。
 
-单元定义包含名称、用圆括号括起的端口列表和单元体。没有端口时写 `()`。可选的泛型参数紧跟单元名称。`Add<W: nat>` 中的小写 `nat` 表示 `W` 是自然数参数。调用方写 `Add<8>` 时，两个输入和运算结果的位宽都是 8 位。
+## 泛型单元与 `place` / `inplace` 层次
 
-`-> sum: UInt<W>` 声明名为 `sum` 的结果端口。`Add` 在单元体内给 `sum` 赋值，`Twice` 则用 `let first = place Add<8>(y: b, x: a)` 把结果绑定到 `first`。具名连接左边写子单元的端口名，右边写调用方的表达式。因此，即使声明中 `x` 排在 `y` 前面，调用时也可以先写 `y: b`，再写 `x: a`。
+单元定义由名称、可选泛型参数列表、圆括号端口列表（空端口写 `()`）、可选 `->` 返回端口及单元体组成。具名连接 `port: expr` 左侧为子单元端口名，右侧为调用方表达式，因此无需受声明顺序限制：
 
 ```syl
 cell Add<W: nat>(x: in UInt<W>, y: in UInt<W>) -> sum: UInt<W> {
@@ -27,15 +28,18 @@ cell Twice(a: in UInt<8>, b: in UInt<8>) -> total: UInt<8> {
 }
 ```
 
-运行 `sylc emit --top Twice example.syl`，在输出中找到 `Add` 的模块定义和 `Twice` 里的子实例 `first_inst`。第一次加法的结果经由 `.sum(first)` 接到 `first`。第二次调用在展开阶段直接把加法放进 `Twice`，对应生成的 `assign second = (first + b)`。两次调用使用的是同一个单元定义。
+`Add<W: nat>` 用小写静态参数 `W` 设定输入与 `-> sum: UInt<W>` 的位宽。`Twice` 两次调用 `Add<8>` 计算 8 位模 $2^8$ 和 `a + 2*b`，但层次输出不同：
 
-要查看各模块分别生成了哪些文件，可以运行 `sylc emit --top Twice --out-dir rtl example.syl`。文件清单 `rtl/filelist.f` 中，`Add.sv` 排在 `Twice.sv` 前面。现在只把第一次调用的 `place` 改成 `inplace`，再执行同一条命令。此时清单只列出 `Twice.sv`。如果复用输出目录，上一次生成的 `Add.sv` 可能还在。比较两次构建时，请查看最新的清单，或者另选一个空目录保存结果。
+| 例化方式 | 展开后 EIR 结构 | `Twice` 中生成的 SystemVerilog | 对 `filelist.f` 的影响 |
+| --- | --- | --- | --- |
+| `place Add<8>(...)` | 保留子实例 `first_inst` | 模块例化并通过 `.sum(first)` 接线 | 在 `Twice.sv` 前输出 `Add.sv` |
+| `inplace Add<8>(...)` | 内联进 `Twice` 网表 | 直接生成 `assign second = (first + b)` | 无其他 `place` 引用时不生成 `Add.sv` |
 
-两次加法按给定的位宽计算 `a + 2*b`。当 `a = 5`、`b = 3` 时，输出为 `11`。当 `a = 250`、`b = 5` 时，数学上的和是 `260`，保留低 8 位后得到 `total = 4`。展开调用会改变实例层次，两次加法的结果保持一致。
+运行 `sylc emit --top Twice --out-dir rtl example.syl` 可查看 `rtl/filelist.f`（`Add.sv` 先于 `Twice.sv`）；若将第一处也改为 `inplace` 并输出到全新的空目录，`filelist.f` 中仅剩 `Twice.sv`（复用旧目录可能残留上一次生成的 `.sv` 文件，应核对最新 `filelist.f` 或清空目录）。当 `a = 5, b = 3` 时输出 `11`；当 `a = 250, b = 5` 时数学和 `260` 截断低 8 位得 `total = 4`。
 
-## 结果绑定
+## 箭头返回绑定（`->`）与聚合字段区分
 
-第二个示例中的 `first` 已经是一个 `UInt<8>` 值。`sum` 是 `Add` 在签名和单元体中使用的结果名。写下 `first.sum` 时，编译器会在返回值的类型中查找名为 `sum` 的字段。
+`-> sum: UInt<8>` 中的 `sum` 是 `Add` 内部及模块端口层面的结果名，而非返回值类型 `UInt<8>` 的成员字段：
 
 ```syl
 cell Add(x: in UInt<8>, y: in UInt<8>) -> sum: UInt<8> {
@@ -48,13 +52,11 @@ cell Bad(a: in UInt<8>, b: in UInt<8>) -> total: UInt<8> {
 }
 ```
 
-检查会在第 `7` 行第 `14` 列的 `first.sum` 处报出 `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD`。标量 `UInt<8>` 没有 `sum` 字段。把赋值改成 `total := first`，重新运行 `sylc check example.syl` 即可通过。
+`first` 的类型为标量位向量 `UInt<8>`，写 `first.sum` 会在第 `7` 行第 `14` 列触发 `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD`；改为 `total := first` 即可通过。箭头返回端口由编译器自动连线，若在圆括号实参列表额外传入 `sum:` 会报 `E_MIDDLE_UNKNOWN_PARAMETER`。仅当返回类型本身是 `bundle` 或接口视图时才支持点号访问成员；`let` 绑定绝不会暴露子单元私有信号或其他普通端口。
 
-编译器自动连接箭头声明的结果。在这个调用中额外传入名为 `sum` 的实参会触发 `E_MIDDLE_UNKNOWN_PARAMETER`。要判断能否用点号访问成员，应先看返回类型。`bundle` 可以声明具名字段，接口视图可以公开具有特定方向的字段。`let` 绑定让调用方访问返回值包含的成员，子单元的内部信号和其他端口不会因此变成返回值的成员。
+## 时序单元与显式 `out` 端口
 
-## 时序单元与显式输出
-
-显式声明的 `out` 端口由调用方在参数列表中连接。这里的 `Counter` 声明了 `count: out UInt<W>`，没有箭头结果。父单元直接写一条 `place` 语句，通过 `count: ticks` 让子单元的输出驱动父单元的结果端口。
+无 `->` 返回值的单元在参数列表内声明显式 `out` 端口，父单元直接以 `place` 语句连接输出目标：
 
 ```syl
 cell Counter<W: nat, D: Domain>(
@@ -74,17 +76,18 @@ cell Ticks<D: Domain>(clk: in Clock<D>, rst: in Reset<D>, step: in Bit) -> ticks
 }
 ```
 
-运行 `sylc emit --top Ticks example.syl` 查看生成的模块。在 `Counter<8, D>` 中，第一个实参给出位宽，第二个实参传递父单元的时钟域。`Clock<D>` 和 `Reset<D>` 属于同一时钟域。这个单元里只有一个与寄存器匹配的时钟。若单元声明了寄存器却缺少可用的时钟，可能触发 `E_MIDDLE_REGISTER_REQUIRES_CLOCK`。
+`Counter<8, D>` 传入位宽 `8` 并透传时钟域 `D`，由 `count: ticks` 直接驱动父单元返回端口。同域 `Clock<D>` 与 `Reset<D>` 为寄存器提供唯一匹配时钟（缺失匹配时钟报 `E_MIDDLE_REGISTER_REQUIRES_CLOCK`）。运行 `sylc emit --top Ticks example.syl` 可见同步高有效复位寄存器：
 
-寄存器在 `clk` 上升沿更新，采用同步高有效复位。上升沿到来时，只要 `rst` 为高，寄存器 `value` 就会清零，即使此时 `enable` 也为高。复位解除后，`enable` 为高时 `select priority` 选择递增分支，为低时 `default` 分支让计数值保持不变。`count := value` 持续将寄存器的当前值送到输出端口。
+| 时钟沿 | 输入 `rst` | 输入 `step` | 沿后 `ticks`（`UInt<8>`） | 寄存器动作 |
+| --- | --- | --- | --- | --- |
+| `1` | `1` | `1` | `0` | 同步复位优先于 `enable = 1`，清零为 `0` |
+| `2` | `0` | `1` | `1` | 复位释放且使能为高，从 `0` 递增为 `1` |
+| `3` | `0` | `0` | `1` | 使能为低，`default` 分支保持 `1` |
+| `4` | `0` | `1` | `2` | 重新使能，从 `1` 递增为 `2` |
 
-可以跟踪连续四个上升沿来验证这段逻辑。让 `rst` 依次取 `1, 0, 0, 0`，让 `step` 依次取 `1, 1, 0, 1`。每个上升沿之后，`ticks` 的值依次为 `0, 1, 1, 2`。第三个上升沿使能为低，所以第二次读到 `1`。
+## 端口方向、双向引脚与外部单元（`extern cell`）
 
-## 端口方向与外部单元
-
-每个普通端口都要声明方向和硬件类型。`Bit` 和 `UInt<W>` 描述数据，`Clock<D>` 和 `Reset<D>` 携带时钟域信息。数组、`bundle` 和接口视图可以组合多个信号。使用视图时要逐个核对字段的方向。
-
-在声明端口的单元内部，`in` 端口可读，`out` 端口可驱动。驱动输入会触发 `E_MIDDLE_NOT_DRIVABLE`，直接读取输出会触发 `E_MIDDLE_NOT_READABLE`。如果内部逻辑还需要使用将要输出的值，可以用本地 `signal` 表示组合计算结果，或用 `reg` 保存时序状态。用这个内部值驱动输出，其他逻辑也直接读取它。
+在声明单元内，`in` 只读（驱动报 `E_MIDDLE_NOT_DRIVABLE`），`out` 只写（回读报 `E_MIDDLE_NOT_READABLE`，内部复用请经由局部 `signal` 或 `reg` 扇出），`inout` 同时支持三态驱动与引脚采样。外部硬核或 Verilog IP 用无主体的 `extern cell` 声明签名并用 `place` 例化：
 
 ```syl
 extern cell InputBuffer(d: in Bit, q: out Bit)
@@ -98,13 +101,9 @@ cell Pad(pin: inout Bit, enable: in Bit, data: in Bit) -> sensed: Bit {
 }
 ```
 
-`inout` 引脚既可驱动也可采样。`enable` 为高时，`Pad` 将 `data` 驱动到 `pin` 上。`enable` 为低时，`z<Bit>()` 让本单元的驱动端进入高阻态，此时外部器件可以决定引脚电平。`d: pin` 采样的是引脚本身，所以关闭输出驱动后，输入通路依然连通。
+`enable` 为高时将 `data` 驱动至 `pin`，为低时 `z<Bit>()` 释放本地驱动至高阻态；同时 `d: pin` 直接采样引脚送入 `InputBuffer`，即使本地输出关闭仍保持输入通路连通。`sylc emit --top Pad example.syl` 在 `Pad` 内生成外部例化，仿真与综合链接时需提供匹配的 `InputBuffer` 实现（可选不透明摘要提供静态分析属性）。因 `extern cell` 无可见单元体，对其调用 `inplace` 会触发 `E_MIDDLE_INPLACE_ON_EXTERN_CELL`。
 
-`extern cell` 只声明 `InputBuffer` 的签名。运行 `sylc emit --top Pad example.syl`，可以在 `Pad` 中看到这个外部实例。对生成的 RTL 进行仿真或综合时，还需要提供与签名匹配的 `InputBuffer` 实现。不透明摘要可以为静态分析提供该外部单元的相关信息。`inplace` 展开需要可见的单元体，尝试展开外部单元会触发 `E_MIDDLE_INPLACE_ON_EXTERN_CELL`。
-
-## 具名连接错误
-
-如果诊断指向一条调用，先将连接左侧的名字与子单元的端口声明逐一对照，再检查右侧由父单元提供的信号。
+## 具名连接校验
 
 ```syl
 cell Copy(d: in Bit, q: out Bit) {
@@ -116,34 +115,32 @@ cell Bad(x: in Bit, y: out Bit) {
 }
 ```
 
-第 `6` 行第 `22` 列的 `E_MIDDLE_UNKNOWN_PARAMETER` 会标出实参 `x`，并指出 `Copy` 没有名为 `data` 的参数。调用方的输入信号 `x` 本身合法。把端口名改对，写成 `place Copy(d: x, q: y)` 即可通过。按声明顺序传入位置参数的 `place Copy(x, y)` 也有效。
-
-每个必需的输入都要连接，同一端口只绑定一次。重复绑定会触发 `E_MIDDLE_DUPLICATE_ARGUMENT`。运行 `sylc explain E_MIDDLE_UNKNOWN_PARAMETER` 可以查看修正示例。`sylc capabilities --json` 输出中的 `diagnostics.explainable_codes` 列出了当前安装的编译器提供内置解释的诊断码。
+第 `6` 行第 `22` 列在实参 `x` 处报告 `E_MIDDLE_UNKNOWN_PARAMETER`，提示 `Copy` 无 `data` 参数。改为具名 `place Copy(d: x, q: y)` 或按声明顺序的位置参数 `place Copy(x, y)` 即可通过。同一端口重复绑定两次会报 `E_MIDDLE_DUPLICATE_ARGUMENT`；运行 `sylc explain E_MIDDLE_UNKNOWN_PARAMETER` 可查看内置修复说明（支持列表见 `sylc capabilities --json` 的 `diagnostics.explainable_codes`）。
 
 ## 构造与诊断速查
 
-| 构造或诊断码 | 核对要点 |
+| 构造或诊断码 | 静态契约与核查要点 |
 | --- | --- |
-| `cell` | 声明端口列表、可选的结果端口和单元体。 |
-| `extern cell` | 让声明的签名与外部实现一致。 |
-| `place` 与 `inplace` | 选择保留子实例，或在调用处展开可见的单元体。 |
-| `let` 与 `->` | 在调用方使用绑定名访问结果端口上的值。 |
-| `in`、`out`、`inout` | 确认单元需要读取、驱动或双向使用哪些端口。 |
-| `nat` 与 `Domain` | 按声明顺序绑定位宽并传递时钟域。 |
-| `reg`、`next`、`select priority` | 找到寄存器当前值、下一状态和首个条件成立的分支。 |
-| `z<Bit>()` | 让共享引脚上的一位驱动端进入高阻态。 |
-| `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` | 检查点号左侧的值具有什么类型。 |
-| `E_MIDDLE_UNKNOWN_PARAMETER` | 将具名参数与子单元的端口名对照。 |
-| `E_MIDDLE_DUPLICATE_ARGUMENT` | 检查同一端口是否绑定了两个实参。 |
-| `E_MIDDLE_REGISTER_REQUIRES_CLOCK` | 检查寄存器可以使用哪个时钟。 |
-| `E_MIDDLE_NOT_DRIVABLE` | 确认赋值目标是否为输入端口。 |
-| `E_MIDDLE_NOT_READABLE` | 改为读取驱动输出端口的内部值。 |
+| `cell` | 声明泛型参数、方向化端口列表、可选 `->` 返回端口与硬件体 |
+| `extern cell` | 声明与外部 RTL 实现严格匹配的端口签名（仅支持 `place`） |
+| `place` 与 `inplace` | 保留独立子模块实例，或在调用点内联展开可见的 Syl 单元体 |
+| `let` 与 `->` | 绑定 `->` 返回端口的值；仅 `bundle` 或视图返回类型支持点号访问 |
+| `in`、`out`、`inout` | 区分单元内只读输入、只写输出与双向三态共享网线 |
+| `nat` 与 `Domain` | 按声明顺序绑定位宽参数并透传时钟/复位域 |
+| `z<Bit>()` | 在 `inout` 共享引脚上将一位本地三态驱动置为高阻态 |
+| `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` | 检查点号左侧是否为拥有该字段的 `bundle` 或接口视图 |
+| `E_MIDDLE_UNKNOWN_PARAMETER` | 对照子单元端口声明核对具名连接标签 |
+| `E_MIDDLE_DUPLICATE_ARGUMENT` | 检查同一形式端口是否在单次调用中重复绑定 |
+| `E_MIDDLE_INPLACE_ON_EXTERN_CELL` | 外部单元无可见单元体，须改用 `place` 例化 |
+| `E_MIDDLE_REGISTER_REQUIRES_CLOCK` | 确认单元内寄存器拥有唯一匹配的 `Clock` 或 `Clock<D>` |
+| `E_MIDDLE_NOT_DRIVABLE` | 确认驱动目标并非 `in` 端口或只读 `let` 别名 |
+| `E_MIDDLE_NOT_READABLE` | 改为读取驱动该 `out` 端口的内部 `signal` 或 `reg` |
 
-## 源码示例与延伸阅读
+## 编译器源码与相关指南
 
-`crates/syl_syntax/src/parser/item.rs` 解析单元签名与结果绑定。`crates/syl_elab/src/eir/build/connections/mod.rs` 处理实参连接与内联展开。将 `conformance/backend/positive/place_inplace.syl` 和配套的 `.sv` 文件对照，可以看到两种调用的输出差异。同一目录下还有 `clocked_counter.syl`。外部单元声明和双向引脚测试分别位于 `examples/std/vendor.syl` 与 `crates/sylc/tests/inout_target_test.rs`。
+`crates/syl_syntax/src/parser/item.rs` 解析单元签名与结果端口，`crates/syl_elab/src/eir/build/connections/mod.rs` 处理端口连接与 `inplace` 内联。可对照 `conformance/backend/positive/place_inplace.syl`、`clocked_counter.syl` 及其配套 `.sv` 快照，以及 `examples/std/vendor.syl` 与 `crates/sylc/tests/inout_target_test.rs`。
 
-- [接口与视图](/zh/docs/reference/interfaces-and-views)介绍组合端口中的字段方向。
-- [时序逻辑](/zh/docs/reference/sequential-logic)讲解寄存器更新、时钟与复位。
-- [结构化设计](/zh/docs/how-to/structural-design)演示如何连接多个单元。
-- [外部单元与 IP 集成](/zh/docs/how-to/extern-and-ip)介绍外部 RTL 的导入与链接。
+- [接口与视图](/zh/docs/reference/interfaces-and-views)：组合协议总线的方向化字段视图。
+- [时序逻辑](/zh/docs/reference/sequential-logic)：时钟寄存器更新、类型化复位与存储器端口。
+- [结构化设计](/zh/docs/how-to/structural-design)：多单元子系统互连与层次划分实践。
+- [外部单元与 IP](/zh/docs/how-to/extern-and-ip)：外部 RTL 模块导入、摘要标注与链接。

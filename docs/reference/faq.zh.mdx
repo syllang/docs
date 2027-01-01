@@ -1,33 +1,45 @@
 ---
 title: 常见问题
-description: 从源码构建 Syl 编译器，检查电路、查看生成的 SystemVerilog，并为不同的验证任务选择工具。
+description: 从源码构建 Syl 工具链，展开并生成可综合 SystemVerilog，应用硬件类型与布局属性，并选择原生或外部 EDA 验证流程。
 ---
 
 # 常见问题
 
-本页针对 [Syl 仓库](https://github.com/syllang/syl) 的公开预览版 `58b6424`。语法、标准库和编译器 API 仍可能变化。建议使用与编译器同一版本的示例。
+本参考面向 [`syllang/syl`](https://github.com/syllang/syl) 仓库修订 `58b6424`，系统说明从源码构建 Syl 工具链、将 `.syl` 硬件描述降级为可综合 SystemVerilog RTL、建模时序与组合逻辑以及接入验证工具的核心工程规范。
 
-Syl 是静态类型的硬件描述语言。你在 `.syl` 文件中描述电路，编译器生成 SystemVerilog RTL。编译器用 Rust 实现，编写 Syl 电路无需先学 Rust 或 Scala。已有硬件设计经验的读者可参阅 [从 Verilog 迁移](/zh/docs/how-to/from-verilog)、[从 Chisel 迁移](/zh/docs/how-to/from-chisel) 或 [从 SpinalHDL 迁移](/zh/docs/how-to/from-spinalhdl)。
+Syl 是面向周期精确 RTL 设计的静态类型硬件描述语言，命令行编译器（`sylc`）与语言服务器（`syl_lsp`）均由 Rust 实现。工程师直接编写 `.syl` 模块即可描述硬件电路，无需编写 Rust 或 Scala 宿主生成代码；编译器在静态展开阶段完成位宽、符号性、单驱动完备性与跨时钟域检查，随后输出确定性 SystemVerilog。熟悉传统硬件生态的读者可对照 [从 Verilog 迁移](/zh/docs/how-to/from-verilog)、[从 Chisel 迁移](/zh/docs/how-to/from-chisel) 与 [从 SpinalHDL 迁移](/zh/docs/how-to/from-spinalhdl)。
 
-## 如何从源码构建 `sylc` 和 `syl_lsp`？
+## 如何从源码构建 `sylc` 与 `syl_lsp`？
 
-用 `rustup` 安装 Rust。仓库的 `rust-toolchain.toml` 选用稳定版，最低要求为 Rust `1.88`。在新克隆的仓库中检出上述版本，然后从仓库根目录执行 `cargo build --locked -p sylc`。`--locked` 让 Cargo 使用 `Cargo.lock` 锁定的依赖版本。按 Unix 下的默认构建路径，可执行文件位于 `target/debug/sylc`。把它所在目录的绝对路径加入 `PATH`，或在切换目录后用完整路径调用编译器。
+仓库 `rust-toolchain.toml` 固定选用稳定版 Rust，最低版本要求为通过 `rustup` 安装的 Rust `1.88`。检出修订 `58b6424` 后，在工作区根目录启用锁文件校验构建二进制：
 
-使用编辑器时，在同一仓库根目录执行 `cargo build --locked -p syl_lsp`。将编辑器的语言服务器路径设为 `target/debug/syl_lsp`，通过标准输入输出通信。详见 [第一个单元](/zh/docs/tutorials/first-cell) 和 [LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。仓库的 `.github/workflows/toolchain.yml` 在 Ubuntu、macOS 和 Windows 上配置了打包与安装检查。
+- **命令行编译器（`sylc`）**：执行 `cargo build --locked -p sylc`。`--locked` 强制按 `Cargo.lock` 锁定的依赖版本编译。默认 Unix 构建产物位于 `target/debug/sylc`（附加 `--release` 时位于 `target/release/sylc`），可将其所在目录的绝对路径加入 `PATH` 或通过完整路径调用。
+- **语言服务器（`syl_lsp`）**：在同一根目录执行 `cargo build --locked -p syl_lsp`，将编辑器语言服务器指向 `target/debug/syl_lsp` 并启用 `stdio` 通信。配置步骤见 [第一个单元](/zh/docs/tutorials/first-cell) 与 [LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。Ubuntu、macOS 与 Windows 的打包与安装检查定义在 `.github/workflows/toolchain.yml`。
 
-如果编辑器和终端给出不同结果，先确认两边实际启动的可执行文件。在本版运行 `sylc --version` 会显示 `sylc 0.1.0`。多个构建可能共用这个版本号，建议另行记录 Git 提交号。执行 `sylc capabilities --json` 可查看当前编译器支持的命令和参数。
+若编辑器与终端对同一工程的诊断不一致，先核对两侧实际启动的可执行文件路径。本地多个构建运行 `sylc --version` 均显示 `sylc 0.1.0`，因此应同时记录 Git 提交号，并执行 `sylc capabilities --json` 查询当前可执行文件支持的子命令、参数与可解释诊断码。
 
-## 如何检查设计并生成 RTL？
+## 如何检查设计并生成 SystemVerilog RTL？
 
-本页的三段示例相互独立。请在工程之外为每段示例新建一个空目录，将源码保存为 `example.syl`，在该目录执行 `sylc check example.syl`。三段示例均返回 `0`，没有输出。编译器会解析源码、查找导入项、检查类型，并在展开过程中检查设计规则。这里需要写出文件名。直接运行 `sylc check` 需要工程清单提供工作区根目录。
+本页三段示例彼此独立。在任意工程目录外新建空目录，将任一示例保存为 `example.syl`，执行 `sylc check example.syl`，三段代码均返回退出码 `0` 且无输出。`sylc check` 依次执行语法解析、导入查找、类型与参数特化检查以及展开期硬件设计规则检查。在无 `syl.toml` 的目录中必须显式传入 `example.syl`，因为不带路径的 `sylc check` 需要工程清单提供 `workspace_roots`。
 
-运行 `sylc emit example.syl` 会将 SystemVerilog 写到标准输出。简写 `sylc example.syl` 也会生成 RTL。要写入一个文件，使用 `--out` 并在后面指定路径。使用 `-o` 会触发参数错误，退出码为 `2`。对于较大的设计，`--out-dir` 可以按模块分文件输出，同时生成按依赖顺序排列的文件清单，默认名为 `filelist.f`。
+执行 `sylc emit example.syl`（或简写 `sylc example.syl`）可将 SystemVerilog 输出到 `stdout`。落盘方式由两个互斥参数控制：
 
-检查和生成命令都接受多个文件或目录。如何组织模块路径和 `use` 导入，见 [多文件工程](/zh/docs/tutorials/multi-file-project)。如果同一个 `std.*` 导入在两台机器上得到不同结果，请核对显式指定的标准库根目录、`SYL_STD_ROOT` 以及工作区或可执行文件附近的标准库。在默认配置下，如果找不到已安装的标准库，编译器才会使用内置副本。本页示例无需额外指定标准库路径。
+- **单文件输出（`--out <path>`）**：按依赖顺序将所有可达模块写入单个 `.sv` 文件；误用短参数 `-o` 会触发用法错误并以状态码 `2` 退出。
+- **分目录输出（`--out-dir <dir>`）**：按模块分别写出 `.sv` 文件，并默认生成拓扑排序的文件清单 `filelist.f`。
 
-## 时钟沿到来时，哪些值会改变？
+`check` 与 `emit` 均接受多个文件或目录，模块路径与 `use` 导入规则见 [多文件工程](/zh/docs/tutorials/multi-file-project)。导入 `std.*` 时，编译器按以下优先级解析标准库：
 
-当 `req` 为高且 `ready` 为低时，请求正在等待。我们希望 `busy` 记住最近一个上升沿到来时请求是否在等待，即使随后输入发生变化，也要保留采样结果。
+| 优先级 | 解析来源 | 控制参数或变量 | 生效行为 |
+| --- | --- | --- | --- |
+| `1` | 关闭隐式查找 | `--no-std` | 禁用自动标准库发现，仅加载显式传入的源码路径。 |
+| `2` | 显式 CLI 或清单根目录 | `--std-root <dir>` / `std_roots` | 优先检索 `--std-root`，其次按声明顺序检索根工程 `syl.toml` 的 `std_roots`。 |
+| `3` | 环境变量覆写 | `SYL_STD_ROOT` | 未指定 CLI 或清单根目录时采用该环境变量指向的目录。 |
+| `4` | 安装目录或工作区发现 | 文件系统检索 | 查找可执行文件或工作区附近的 `share/syl/std` 与上级 `examples/std`。 |
+| `5` | 编译器内嵌快照 | 内置回退 | 未找到外部目录时加载打包在 `sylc` 二进制内的标准库副本。 |
+
+## 哪些值立即更新，哪些值在时钟沿更新？
+
+Syl 通过 `let`、`signal`、`reg` 声明与 `:=`、`next ... := ...` 赋值严格区分组合数据流与边沿触发状态。在 `BusyDelay` 中，当 `req` 为高且 `ready` 为低时请求处于等待态，输出 `busy` 锁存最近一次 `clk` 上升沿采样到的等待状态：
 
 ```syl
 cell BusyDelay(clk: in Clock, rst: in Reset, req: in Bit, ready: in Bit) -> busy: Bit {
@@ -39,17 +51,28 @@ cell BusyDelay(clk: in Clock, rst: in Reset, req: in Bit, ready: in Bit) -> busy
 }
 ```
 
-在 `BusyDelay` 中，`let` 给表达式取名为 `blocked`，没有增加驱动源。`signal` 声明了 `waiting`，并用 `:=` 连续驱动它，因此它会跟随输入变化。`reg` 声明了能保存状态的寄存器 `saved`。在 `clk` 的每个上升沿，如果 `rst` 为高，`saved` 就同步清零。否则，`next` 让寄存器采样当前的 `waiting`。最后一条赋值用 `saved` 持续驱动 `busy`。寄存器需要时钟，复位子句可以省略。
+五条语句在展开与代码生成中各司其职：
 
-试着推算三个上升沿后的输出。先保持 `req` 为高、`ready` 为低。第一个上升沿让复位有效，第二个上升沿前释放复位，第三个上升沿前拉高 `ready`。各拍稳定后的 `busy` 依次为 `0`、`1`、`0`。第二拍与第三拍之间，拉高 `ready` 会立即清除 `waiting`，而 `busy` 仍保持原值，直到第三个上升沿才改变。
+- **`let blocked = req and not ready`**：为硬件表达式绑定局部不可变别名，不分配新线网，也不增加驱动源。
+- **`signal waiting: Bit := blocked`**：声明组合线网 `waiting` 并由 `:=` 连续驱动，随输入变化在同一组合周期内即时更新。
+- **`reg saved: Bit reset(rst, 0)`**：声明绑定到 `clk` 的寄存器 `saved`，配置高有效同步复位 `rst` 清零为 `0`。寄存器必须具备时钟上下文，`reset(...)` 子句可按需省略。
+- **`next saved := waiting`**：指定 `rst` 无效时每个 `clk` 上升沿采样的下一状态值；对 `reg` 直接使用 `:=` 连续赋值会被编译期拒绝。
+- **`busy := saved`**：用寄存器当前值连续驱动输出端口 `busy`，隔离周期中途的输入翻转。
 
-执行 `sylc emit example.syl --top BusyDelay --source-comments --out busy.sv`。打开 `busy.sv`，找出连续赋值语句和 `always @(posedge clk)` 块。源码注释标出了对应的 Syl 行号。也可以执行 `sylc inspect example.syl --top BusyDelay --signal busy --json` 直接查看驱动来源。结果显示 `BusyDelay.saved` 驱动输出，结构延迟为一个时钟周期。
+保持初始 `req = 1`、`ready = 0`，在第 `1` 沿置位 `rst`，第 `2` 沿前释放 `rst`，并在第 `2` 与第 `3` 沿之间拉高 `ready = 1`：
 
-在 Syl 中，`cell` 声明硬件单元，`place` 创建子单元实例并保留层次，`inplace` 内联展开子单元。生成的 SystemVerilog 中会出现 `module`，在 Syl 源码中用它声明单元则会导致解析错误。
+| 时钟事件 | 沿上 `rst` | 沿上 `req` | 沿上 `ready` | 沿前组合 `waiting` | 沿后稳定 `busy` |
+| --- | --- | --- | --- | --- | --- |
+| 第 `1` 个上升沿 | `1` | `1` | `0` | `1` | `0` |
+| 第 `2` 个上升沿 | `0` | `1` | `0` | `1` | `1` |
+| 第 `2` 与第 `3` 沿之间 | `0` | `1` | `1` | `0` | `1` |
+| 第 `3` 个上升沿 | `0` | `1` | `1` | `0` | `0` |
 
-## 什么时候用 `map`、`fn` 和显式枚举编码？
+周期中途拉高 `ready` 会立刻将 `waiting` 清为 `0`，而 `busy` 保持 `1` 直至第 `3` 个上升沿采样更新。执行 `sylc emit example.syl --top BusyDelay --source-comments --out busy.sv` 可查看生成的连续赋值、`always @(posedge clk)` 时序块与源码行号注释；执行 `sylc inspect example.syl --top BusyDelay --signal busy --json` 可直接确认 `BusyDelay.saved` 驱动输出且结构延迟为 `1` 拍。Syl 用 `cell` 声明硬件单元、`place` 保留层级实例化、`inplace` 内联展开；`module` 仅存在于生成的 SystemVerilog 中，在 Syl 源码中用作声明会触发解析错误。
 
-假设接口规范用三位表示当前阶段，控制器忙时发送数值三。另一个电路要从这三位中译出忙信号。
+## 何时选用 `map`、`fn` 与显式枚举编码？
+
+Syl 严格区分纯组合硬件映射（`map`）、编译期函数（`fn`）与硬件单元（`cell`）。若总线协议用 3 位字段编码阶段并以数值 `3` 表示忙态，可将显式定宽 `enum` 与 `map` 组合译码：
 
 ```syl
 enum Phase: UInt<3> { Idle = 1, Busy = 3, Done = 7 }
@@ -61,13 +84,19 @@ cell Decode(phase: in Phase) -> active: Bit {
 }
 ```
 
-`map` 定义的 `is_busy` 描述处理硬件输入的组合逻辑。生成的模块将三位输入 `phase` 与 `3` 比较。`fn` 负责计算编译期的值，例如根据固定的表项数量求出位宽。
+三类构造的求值时机与输出形态如下：
 
-`Phase` 显式指定了 `UInt<3>` 类型，编码 `1`、`3` 和 `7` 都在其取值范围内。普通枚举的隐式编码从零开始，后续成员在前一成员的值上加一。比较时使用限定名 `Phase.Busy`。在枚举类型已知的 `match` 中，模式还可以简写成 `.Busy`。`examples/minimal_features.syl` 中有使用这种写法的译码示例。
+| 构造 | 求值阶段 | 允许的输入与操作 | 生成的 SystemVerilog 形态 |
+| --- | --- | --- | --- |
+| `fn` | 编译期展开 | `nat`、`bool` 与常量位向量；计算派生位宽与静态边界。 | 展开期消去，结果化为具体位宽或字面常量。 |
+| `map` | 硬件组合逻辑 | 硬件类型值（`Bit`、`UInt<W>`、`enum`、`bundle`）；不含寄存器或实例。 | 降级为纯组合 RTL 表达式。 |
+| `cell` | 硬件结构与时序 | 方向端口、时钟复位域、`reg`、`mem`、`place` 与 `inplace`。 | 生成 SystemVerilog `module`（`inplace` 时展平）。 |
 
-## 如何判断权限掩码中的某一位？
+`Phase` 标注 `: UInt<3>` 将底层表示固定为 3 位，并在编译期校验 `1`、`3`、`7` 均未越界；未显式赋值的枚举默认从 `0` 起递增。普通表达式中使用限定名 `Phase.Busy`，在目标类型已知的 `match` 模式中可简写为 `.Busy`（见 `examples/minimal_features.syl`）。
 
-一个权限字可以同时拥有多个标志。直接判断整个权限字是否等于执行权限，会漏掉同时拥有读取和执行权限的情况。
+## 如何检测位掩码枚举中的单项权限标志？
+
+权限字往往同时置位多个标志。直接比较整个字是否等于 `Access.Exec` 会漏判同时具备读取与执行权限的输入。标注 `@layout(flags)` 可启用 2 的幂次位掩码编码与按位掩码运算：
 
 ```syl
 @layout(flags)
@@ -78,24 +107,30 @@ cell Permit(mode: in Access) -> can_exec: Bit {
 }
 ```
 
-这里的 `@layout(flags)` 让 `Read`、`Write`、`Exec` 和 `Admin` 分别取值 `1`、`2`、`4` 和 `8`。硬件运算符 `and` 先取出执行权限位，再由 `eq` 将结果与 `Access.Exec` 比较。输入为 `4` 或 `5` 时，`can_exec` 都等于 `1`。输入为 `8` 时，执行权限位为零，输出为 `0`。
+`@layout(flags)` 依次为四个成员分配 `1`、`2`、`4`、`8`（底层推导为 `UInt<4>`，也允许显式声明值为 `0` 的空标志成员）。`mode and Access.Exec` 屏蔽其余位后由 `eq` 比对：输入 `4` 或 `5` 时 `can_exec` 输出 `1`，输入 `8` 时执行位为零，输出 `0`。硬件表达式必须使用关键字运算符 `and`、`or`、`xor`、`not`，直接书写 `&` 或 `|` 会触发语法错误。与之相对，状态机使用的 `@layout(onehot)` 要求每个已声明状态恰好一位为高（未用编码收敛写法见 `examples/mvp/job_controller.syl`，校验实现在 `crates/syl_sema/src/tir/enum_layout.rs`）。
 
-在硬件表达式中使用 `and` 和 `or`。这里直接写 `&` 或 `|` 会引发语法错误。标志枚举允许显式声明值为零的成员。状态机常用的 `@layout(onehot)` 则要求每个声明的编码都恰好有一位为高。`examples/mvp/job_controller.syl` 展示了控制器如何处理未使用的状态编码。编码检查的实现见 `crates/syl_sema/src/tir/enum_layout.rs`。
+## 哪些验证流程内置于工具链，哪些需要外部 EDA 工具？
 
-## 哪些检查需要外部工具？
+| 验证与后端目标 | 命令或构造 | 外部依赖 | 职责范围 |
+| --- | --- | --- | --- |
+| 静态类型、驱动与 CDC 检查 | `sylc check` | 无（内置） | 前端、TIR 与 EIR 全套硬件设计规则检查。 |
+| 原生仿真与测试计划 | `sylc sim` / `sylc test` | 无（`gpu-cuda` 可选 `nvcc`） | 四态参考仿真、二态加速仿真及 JSON 测试计划。 |
+| 波形查询与 VCD 比对 | `sylc trace` | 无（内置） | 源码映射信号追踪与区分 `X`/`Z` 的单遍 VCD 比对。 |
+| 接入既有 SV/UVM 平台 | `sylc emit` + `extern cell` | 下游 SV 仿真器 | 生成 RTL；`extern cell` 绑定硬核端口与原生仿真模型。 |
+| 导入既有 Verilog/SV | `sylc import-sv` | Verilator | 按编译顺序解析 `.v`/`.sv` 生成 `extern cell` 绑定。 |
+| 逻辑综合与资源对比 | `sylc synth` / `sylc report` | Yosys | 执行 Yosys 综合并比对资源映射报告。 |
+| 形式化证明与可达覆盖 | `sylc prove` / `sylc cover` | SymbiYosys + Yices/Z3 | 无界 k-induction、有界 `--bmc` 与 `replay` 反例回放。 |
 
-原生命令 `sim` 根据输入仿真电路，`test` 运行测试单元或测试计划，`trace` 读取 VCD 波形。若已有 SystemVerilog 或 UVM 测试平台，可在对应环境中编译生成的 RTL。接入已有 IP 时，用 `extern cell` 声明端口签名，为 RTL 流程提供模块实现，为原生仿真提供行为模型。
+多时钟设计通过静态 CDC 检查后，还应在下游物理实现中配套核查 SDC 时序约束、同步器布局约束与目标器件复位释放时序。
 
-`import-sv` 需要 Verilator 生成绑定。`sylc synth` 调用 Yosys 综合。形式验证命令 `prove` 和 `cover` 需要 SymbiYosys 及求解器。通过 `check` 和 `emit` 后，还需验证综合结果、时序和硬件行为。多时钟设计还需要结合实际电路审查跨时钟域连接和复位方案。
+## 检查失败或波形异常时应如何排查？
 
-## 检查失败时从哪里入手？
-
-| 现象 | 首先检查 |
+| 现象 | 首要排查动作 |
 | --- | --- |
-| 类型或位宽不匹配 | 对照代入参数后的实际端口类型。先确定接收端需要哪些位，再决定如何切片。 |
-| 多驱动冲突 | 查找目标位范围重叠的赋值。如果根据条件选择数据来源，用一个驱动表达该选择。 |
-| 未知名称 | 核对拼写、文件的模块路径、导入语句以及本次运行使用的工作区根目录。 |
-| 复位后的输出与预期不符 | 修改下一状态表达式前，先核对时钟沿、复位极性和采样时刻。 |
-| 较大设计检查很慢 | 记录命令、输入文件和耗时。分别测量命令行调用和编辑器会话中的增量分析。 |
+| 类型或位宽不匹配 | 对照参数特化后的端口类型（`Bit` 与 `UInt<1>`、`UInt<W>` 与 `SInt<W>` 互不隐式转换），按协议选择位切片或显式扩展。 |
+| 多驱动冲突 | 同时核查主位置与关联位置（含局部切片与子单元输出），将条件分支合并进单一 `select` 或 `match` 驱动。 |
+| 未知名称 | 核对大小写拼写、文件模块路径、`use` 导入及生效的 `workspace_roots` 与 `--std-root`。 |
+| 复位后输出异常 | 修改 `next` 逻辑前，在 `sylc trace` 中核对时钟有效沿、同步/异步复位模式、复位极性与采样时刻。 |
+| 大型工程耗时偏高 | 记录命令参数与输入集，将冷启动 CLI 全量展开耗时与 `syl_lsp` 增量重算耗时分开测量。 |
 
-[项目状态](/zh/docs/reference/project-status) 介绍现有检查的范围，[诊断参考](/zh/docs/reference/diagnostics) 可用于查找错误码。[支持](/zh/docs/reference/support) 介绍如何报告可复现的问题、提出功能需求或贡献代码。
+查阅 [项目状态](/zh/docs/reference/project-status) 了解检查覆盖范围，查阅 [诊断参考](/zh/docs/reference/diagnostics) 检索错误码，并按 [支持](/zh/docs/reference/support) 归档最小复现用例。

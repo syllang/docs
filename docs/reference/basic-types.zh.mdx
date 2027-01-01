@@ -1,21 +1,39 @@
 ---
 title: 基本类型
-description: Syl 硬件类型 Bit、Clock、Reset、UInt 与编译期类型 nat、bool 的参考说明及实测诊断示例。
+description: Syl 硬件标量类型（Bit、Clock、Reset、UInt）与编译期参数类型（nat、bool）的语言参考规范，涵盖求值阶段隔离、语义降级规则与诊断机制。
 ---
 
 # 基本类型
 
-## 区分硬件信号与展开期参数
+Syl 将标量类型严格划分为两个互不相交的求值阶段：**编译展开期**与**硬件运行期**。编译期类型采用全小写命名（`nat`、`bool`），在生成电路网表前确定模块位宽、参数边界与条件拓扑；硬件类型采用首字母大写命名（`Bit`、`Clock`、`Reset`、`UInt<W>`），描述在仿真步与时钟边沿间承载物理电平的端口、导线与同步寄存器。
 
-假设一个单元负责检查输入字是否为零。设计单元时要做两个选择。一个字有多少位？匹配时应当输出高电平还是低电平？而在运行中，输入值在相邻两次采样时可能不同。Syl 用不同的类型表示设计配置和电路信号。
+编译器在静态语义阶段强制执行阶段隔离：编译期 `bool` 不会隐式转换为硬件 `Bit`，运行期硬件信号也不能控制展开期 `if` 分支或位宽表达式。本页所有语义规范、SystemVerilog 降级行为与诊断位置均对应提交 `58b6424` 版本的 `sylc`。
 
-展开时会确定参数值和特定实例的结构。用 `nat` 表示位宽，用 `bool` 表示在该实例中固定的选择。端口、信号和寄存器承载硬件值。在下面的例子中，`UInt<W>` 承载输入字，`Bit` 承载结果。这些类型名区分大小写。
+## 标量类型分类
 
-以下检查和诊断使用提交 `58b6424` 对应的 `sylc`。将可执行文件加入搜索路径，从空目录开始即可。无需项目清单或外部仿真器。
+`cell` 签名、`const` 常量、`signal` 连线与 `reg` 寄存器中的每个标量类型都明确归属编译展开域或硬件信号域。类型名严格区分大小写，将 `nat` 误写为 `Nat` 或将 `bool` 误写为 `Bool` 会在名称解析阶段触发 `E_MIDDLE_UNKNOWN_TYPE`。
 
-## 使用 `ZeroFlag` 的完整示例
+| 类型 | 大小写规范 | 求值阶段 | 取值域 | 架构职责 |
+| --- | --- | --- | --- | --- |
+| `Bit` | 首字母大写 | 硬件运行期 | `0`、`1`（四态仿真含 `x`、`z`） | 单比特逻辑线、比较结果或 1 位寄存器状态 |
+| `Clock` | 首字母大写 | 硬件运行期 | 专用时钟网线（可带域 `Clock<D>`） | 驱动同步 `reg` 更新的时钟边沿源 |
+| `Reset` | 首字母大写 | 硬件运行期 | 专用复位网线（可带域 `Reset<D>`） | `reset(...)` 子句绑定的同步或异步复位源 |
+| `UInt<W>` | 首字母大写 | 硬件运行期 | `W >= 1` 时为 `[0, 2^W - 1]` | 定宽 `W` 位无符号二进制向量 |
+| `nat` | 全小写 | 编译展开期 | 非负整数（`0`、`1`、`2`、…） | 位宽参数、数组长度、静态循环上界与结构索引 |
+| `bool` | 全小写 | 编译展开期 | `true`、`false` | 控制展开期 `if` 拓扑选择的编译期真值 |
 
-将这个单元保存为 `zero_flag.syl`。比较逻辑读取当前输入，输出则取决于时钟沿保存的比较结果，并且可以选择是否取反。
+### 阶段正交性与语义规则
+
+编译期类型与硬件类型的分离在类型检查、电路展开、仿真与代码生成全流程中确立了四条核心不变量：
+
+1. **字面量空间隔离：** `true` 与 `false` 的类型为 `bool`，仅用于编译展开期；硬件 `Bit` 与 `UInt<W>` 网线使用整数字面量（`0`、`1` 或显式位宽/进制形式）。
+2. **专用同步类型：** 尽管 `Clock` 与 `Reset` 在 SystemVerilog 中均映射为单比特端口，Syl 将二者定义为独立的名义类型而非 `Bit` 的别名。常规按位运算符（`and`、`or`、`not`）不能直接作用于 `Clock` 或 `Reset`，从而在类型层阻止未经声明的门控时钟或随意的组合复位树。
+3. **结构分支与数据通路多路选择分离：** `cell` 内的 `if COND { ... } else { ... }` 是展开期条件语句，要求 `COND: bool`。参数特化后仅选中的分支生成硬件网表；作为参数化顶层导出 SystemVerilog 时降级为 `generate` 块。运行期由 `Bit` 控制的动态选择则使用 `select priority` 或 `match`。
+4. **位宽参数约束：** `UInt<W>` 接收 `W: nat` 作为位宽参数。虽然 `nat` 在编译期算术中允许取 `0`，但实例化零位宽硬件向量是非法的——例如执行 `--param W=0` 仿真会在构建具体硬件时触发 `E_SIM`。
+
+## 参数化单元设计：`ZeroFlag` 解析
+
+`ZeroFlag` 展示了编译期参数（`W: nat`、`INVERT: bool`）与硬件端口（`Clock`、`Reset`、`UInt<W>`、`Bit`）在同步时序模块中的配合方式。确保 `sylc` 已加入 `PATH`，在空目录中将以下源码保存为 `zero_flag.syl`：
 
 ```syl
 cell ZeroFlag<W: nat = 4, INVERT: bool = false>(
@@ -33,54 +51,47 @@ cell ZeroFlag<W: nat = 4, INVERT: bool = false>(
 }
 ```
 
-参数列表 `<W: nat = 4, INVERT: bool = false>` 给出了两个默认值。输入 `word: in UInt<W>` 默认为四位宽。`INVERT` 为 `false` 时，`if INVERT` 选择 `flag := matched` 分支。为 `true` 时，选择 `flag := not matched` 分支。两种配置的数据和控制端口相同。电路没有供运行时改变 `INVERT` 的输入端口。
+### 静态参数与端口契约
 
-唯一的时钟输入 `clk` 为寄存器提供采样上升沿。`reg matched: Bit reset(rst, 0)` 使用高有效同步复位。若上升沿到来时 `rst` 为高电平，寄存器取值 `0`。若复位为低电平，`next matched := word eq 0` 将一位比较结果存入寄存器。在两个上升沿之间，输入字可以变化，已保存的结果保持不变。
+泛型参数表 `<W: nat = 4, INVERT: bool = false>` 声明了两个带默认值的展开参数：
 
-复位值属于寄存器。可选的取反作用于寄存器输出，也会影响复位沿之后看到的值。借此可以检查取反逻辑的位置。
+- `W: nat = 4` 指定输入端口 `word: in UInt<W>` 的位宽。`word eq 0` 中的 `0` 按左操作数上下文推导为 `W` 位无符号零，无论 `W` 取何正值，`eq` 始终产出单比特 `Bit`。
+- `INVERT: bool = false` 选择输出 `flag: Bit` 直接导出寄存器状态（`flag := matched`）还是串接 1 位反相器（`flag := not matched`）。由于 `INVERT` 在编译期求值，两种实例具有完全一致的物理端口（`clk`、`rst`、`word`、`flag`），不含运行期极性控制引脚或冗余异或门。
 
-| 采样时的输入 | 保存的 `matched` | `INVERT=false` 时的 `flag` | `INVERT=true` 时的 `flag` |
+注意 `not` 保持操作数类型与位宽：`not matched` 对 `Bit` 取反产出 `Bit`；而 `not word` 会翻转全部 `W` 位并产出 `UInt<W>`，不能直接驱动 `flag: Bit`。
+
+### 同步采样时序与后置极性
+
+`reg matched: Bit reset(rst, 0)` 由单元唯一的时钟端口 `clk` 驱动，绑定高有效同步复位 `rst`。在 `clk` 每个上升沿：
+
+- 若 `rst` 为 `1`，`matched` 同步置 `0`；
+- 若 `rst` 为 `0`，`next matched := word eq 0` 锁存当前比较结果。相邻上升沿之间 `word` 的变化不会扰动 `matched` 与 `flag`。
+
+由于 `if INVERT` 位于 `reg matched` 下游，反相器同样作用于复位沿刚结束后的寄存器初值：
+
+| `clk` 上升沿采样条件 | 锁存的 `matched` | `flag`（`INVERT=false`） | `flag`（`INVERT=true`） |
 | --- | --- | --- | --- |
-| 复位有效，输入字任意 | 0 | 0 | 1 |
-| 复位无效，输入字为零 | 1 | 1 | 0 |
-| 复位无效，输入字为三 | 0 | 0 | 1 |
+| `rst = 1`，`word` 任意 | `0` | `0` | `1` |
+| `rst = 0`，`word = 0` | `1` | `1` | `0` |
+| `rst = 0`，`word = 3` | `0` | `0` | `1` |
 
-在同一目录下运行下面的检查命令。
+### 静态检查、仿真、网表检视与代码导出
+
+在同一目录下运行静态检查：
 
 ```bash
 sylc check zero_flag.syl
 ```
 
-`sylc check zero_flag.syl` 以状态码 `0` 退出且无输出。它只检查源码，不施加激励。要尝试表中前两行，运行 `sylc sim zero_flag.syl --top ZeroFlag --cycles 2`。自动仿真将输入字置零，在第一个周期施加复位。第二个周期结束后，摘要显示 `flag=1`。加上 `--param INVERT=true`，最终结果变成 `flag=0`。用 `--cycles 1` 可查看刚复位后的结果。
+`sylc check zero_flag.syl` 校验语法、阶段边界、端口方向及 `if INVERT` 双分支驱动完整性，通过时以状态码 `0` 静默退出。随后可直接执行三类下游流程：
 
-运行 `sylc emit zero_flag.syl --top ZeroFlag` 可查看 SystemVerilog 表示。生成的模块将 `W` 和 `INVERT` 保留为参数，`generate` 块中包含两个分支。下游工具可以在展开特定实例时确定这些选择。
+- **原生仿真（`sylc sim`）：** `sylc sim zero_flag.syl --top ZeroFlag --cycles 2` 使用内置默认激励（`word = 0`，第 1 拍拉高 `rst`，第 2 拍释放 `rst`），结束时输出 `flag=1`。追加 `--param INVERT=true` 输出 `flag=0`；改用 `--cycles 1` 可验证复位周期刚结束时的极性差异。
+- **网表检视（`sylc inspect`）：** `sylc inspect zero_flag.syl --top ZeroFlag --param W=8 --signal ZeroFlag.word` 将 `W` 特化为 `8` 并展示 8 位输入驱动 1 位比较链；反之，`sylc sim zero_flag.syl --top ZeroFlag --param W=0` 会在实例化硬件向量时报告 `E_SIM`。
+- **SystemVerilog 生成（`sylc emit`）：** `sylc emit zero_flag.syl --top ZeroFlag` 导出保留 `W` 与 `INVERT` 参数的可综合模块，并将 `if INVERT` 降级为 `generate` 条件块。
 
-## 核心类型边界
+## `bool` 与 `Bit` 边界诊断
 
-下面六种类型描述了 `ZeroFlag` 的端口、状态和配置。最后两种类型也可用于声明常量。
-
-| 类型 | 拼写 | 所属层级 | 在 `ZeroFlag` 中的作用 |
-| --- | --- | --- | --- |
-| `Bit` | 首字母大写 | 硬件 | 一位状态或比较结果 |
-| `Clock` | 首字母大写 | 硬件层 | 驱动同步寄存器更新的时钟端口 |
-| `Reset` | 首字母大写 | 硬件层 | 通过 `reset(rst, 0)` 绑定的同步复位端口 |
-| `UInt<W>` | 首字母大写 | 硬件层 | 位宽为 `W` 的无符号硬件字端口 |
-| `nat` | 全小写 | 编译期 | 控制 `W` 等位宽参数的非负整数 |
-| `bool` | 全小写 | 编译期 | 控制 `if` 展开分支的编译期布尔值（`true` 或 `false`） |
-
-修改这些声明时，有以下几点值得留意。
-
-**字面量与运算符。** 用 `0` 和 `1` 表示 `Bit` 的已知值。四态仿真中还可能出现未知态或高阻态。`word eq 0` 这样的比较产生 `Bit`。`not` 的结果位宽取决于操作数。这里 `not matched` 反转一位，而 `not word` 会反转全部 `W` 位，后者无法直接驱动此处的一位输出。
-
-**位宽。** `nat` 可以为零，但这里的字需要正位宽。运行 `sylc inspect zero_flag.syl --top ZeroFlag --param W=8 --signal ZeroFlag.word`，可以看到八位输入连接到一位寄存器的比较逻辑。尝试 `sylc sim zero_flag.syl --top ZeroFlag --param W=0` 时，仿真器在构建设计时会报告 `E_SIM`。泛型源码通过检查，仍需验证实际使用的参数组合。
-
-**时序。** `Clock` 标识时钟，`Reset` 标识复位。两条连接都是一位宽，各自的作用不同。`reset(rst, 0)` 的第二个参数给出寄存器的复位值。`word eq 0` 中的零则根据输入字的上下文解释。
-
-**拼写。** 在本文件中，将 `nat` 写成 `Nat` 或将 `bool` 写成 `Bool` 都会触发 `E_MIDDLE_UNKNOWN_TYPE`。先修正拼写，再检查依赖该参数的其他报错。
-
-## 通过 `BadFlag` 观察边界错误诊断
-
-为了验证编译器如何拦截 `bool` 与 `Bit` 的混用，请在工作目录中将下面这个独立的错误示例保存为 `bad_flag.syl`。
+在硬件赋值右侧误用编译期 `bool` 会在中端语义检查时被拦截。将以下独立示例保存为 `bad_flag.syl`：
 
 ```syl
 cell BadFlag() -> flag: Bit {
@@ -88,42 +99,33 @@ cell BadFlag() -> flag: Bit {
 }
 ```
 
-单独运行下面的命令，预期退出状态为非零。
+执行静态检查：
 
 ```bash
 sylc check bad_flag.syl
 ```
 
-编译器以状态码 `1` 退出。两条错误都指向 `bad_flag.syl:2:13` 处的 `true`。第一个诊断码 `E_MIDDLE_BOOL_IN_HARDWARE_VALUE` 表示在硬件值的位置使用了编译期布尔值。第二个诊断码 `E_MIDDLE_TYPE_MISMATCH` 指出 `expected Bit, got bool`。
+编译器以状态码 `1` 退出，在 `bad_flag.syl:2:13`（字面量 `true`）报告两条诊断：
 
-先确定输出的含义。如果输出应始终为高电平，可以用硬件常量。如果需要通过配置决定输出高低，就在展开期 `if` 中使用 `bool` 参数，在每个分支中为输出赋一个 `Bit` 值。
+1. `E_MIDDLE_BOOL_IN_HARDWARE_VALUE`：指出在硬件信号值位置误用了编译期 `bool`；
+2. `E_MIDDLE_TYPE_MISMATCH`：指出目标端口要求 `Bit` 而表达式类型为 `bool`（`expected Bit, got bool`）。
 
-若要输出恒定高电平，将第 2 行改为 `flag := 1`，再次运行 `sylc check bad_flag.syl`。命令以状态码 `0` 退出且无输出。一次修改就消除了两条诊断。
+根据设计意图选择对应的修复方式：
 
-## 动手练习
+- **固定硬件电平：** 将 `true` 改为 `1`（`flag := 1`）或将 `false` 改为 `0`（`flag := 0`），一次修改即可同时消除两条诊断；
+- **展开期参数开关：** 声明 `<HIGH: bool>` 参数，用 `if HIGH { flag := 1 } else { flag := 0 }` 在各分支内赋 `Bit` 值；
+- **运行期动态选择：** 若控制信号在运行期变化（例如把 `ZeroFlag` 中的 `if INVERT` 误改为 `if matched` 会触发 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`），应使用硬件层的 `select priority` 或逻辑运算符。
 
-继续使用这个文件，观察表达式改变后诊断中的哪些内容也随之变化。请保留赋值前的四个空格，以复现下文中的列号。
+## 结构化 JSON 诊断与区间坐标
 
-### 验证两个布尔字面量在硬件位置的表现
+集成工具链可通过 `--diagnostics-format json` 读取精确源码区间：
 
-将赋值改为 `flag := false`，运行 `sylc check bad_flag.syl`。同样两个诊断码指向 `bad_flag.syl:2:13`，这次下划标记覆盖五个字符。如果要输出低电平，则将赋值改为 `flag := 0`，检查就能通过。
+- **坐标约定：** `sylc --diagnostics-format json check bad_flag.syl` 以状态码 `1` 退出，向 `stderr` 输出 JSON 文档。行号（`start_line`、`end_line`）与列号（`start_column`、`end_column`）从 `1` 起算，列号按 Unicode 标量值计数且 `end_column` 为开区间；UTF-8 字节偏移（`byte_start`、`byte_end`）从 `0` 起算。
+- **区间对照：** 采用 4 空格缩进与 LF 换行时，`flag := true` 中的 `true` 对应第 `2` 行第 `13`–`17` 列、字节偏移 `42`–`46`；改为 `flag := false` 时 `end_column` 变为 `18`（覆盖 `5` 个字符）；修正为 `flag := 1` 后状态码为 `0`，`stderr` 输出 `{"schema_version":1,"diagnostics":[]}`。
+- **离线说明：** 运行 `sylc explain E_MIDDLE_BOOL_IN_HARDWARE_VALUE --json` 可在 `stdout` 获取结构化修复示例；支持离线解释的完整诊断码列表位于 `sylc capabilities --json` 的 `diagnostics.explainable_codes` 字段。
 
-### 查看 JSON 格式的结构化诊断
+## 延伸阅读
 
-恢复 `flag := true`，运行 `sylc --diagnostics-format json check bad_flag.syl`。命令以状态码 `1` 退出，在标准错误流中写入一个 JSON 文档。`diagnostics` 中的每一项都含有 `code`，本例中还含有 `location`。两处位置的 `start_line` 都为 2，`start_column` 为 13，`end_column` 为 17。区间不含结束位置。
-
-行号和列号从 1 开始，列号按 Unicode 标量值计数。字节偏移从 0 开始，以 UTF-8 源文件为准。按示例原样保存并使用 LF 换行符时，`byte_start` 为 42，`byte_end` 为 46。该区间的四个字节组成 `true`。改变缩进或换行符都可能改变偏移量。
-
-将 `true` 替换为 `1` 后再次运行 JSON 命令，退出状态为 `0`，标准错误流中会写入 `{"schema_version":1,"diagnostics":[]}`。
-
-## 基本类型错误的调试策略
-
-按文件和源码区间归类错误。先读目标声明的类型，再确认标记位置的表达式类型。能用于硬件赋值的比较结果，放到展开条件中仍可能不合法。
-
-例如，在 `zero_flag.syl` 的副本中把 `if INVERT` 改成 `if matched`，检查器会报告 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`。寄存器值在电路运行时可能改变。若要根据该值选择输出，应使用硬件选择逻辑。原设计请恢复使用参数条件。
-
-需要离线说明时，可运行 `sylc explain E_MIDDLE_BOOL_IN_HARDWARE_VALUE --json`。标准输出中的结果包含建议和修改示例。其他受支持的诊断码见 `sylc capabilities --json` 的 `diagnostics.explainable_codes`。
-
-## 下一步阅读
-
-接下来可以阅读[数值字类型](/zh/docs/reference/numeric-word-types)了解 `UInt<W>` 的数据表示、位宽、扩展与截断规则，或阅读[Bool 与 Bit 的选择](/zh/docs/how-to/bool-vs-bit)进一步掌握编译期 `bool` 展开与组合硬件 `Bit` 逻辑的分工。
+- [数值字类型](/zh/docs/reference/numeric-word-types) — `UInt<W>` 与 `SInt<W>` 的编码、保位重解释、位宽扩展与截断规范。
+- [编译期构造](/zh/docs/reference/compile-time-constructs) — 展开期常量、`nat`/`bool` 表达式、`if`/`for` 结构生成与参数约束。
+- [Bool 与 Bit 的选择](/zh/docs/how-to/bool-vs-bit) — 编译期 `bool` 分支与运行期 `Bit` 组合逻辑的选型实践。
