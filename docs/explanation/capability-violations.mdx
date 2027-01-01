@@ -1,23 +1,48 @@
 ---
 title: Capability Violations
-description: Trace read and drive permissions across Syl ports and interface views, share a local signal, and sample a bidirectional pin into a register.
+description: Understand Syl's static read, drive, and timing capability algebra across ports, local fanout signals, bidirectional pads, registers, and interface views.
 ---
 
 # Capability Violations
 
-In `mirror := y`, which name needs permission to drive a signal? Which needs permission to read one? Start with the cell containing the assignment. The target `mirror` must be drivable there, and the expression on the right must be allowed to read `y`. An output port can fail the second test even if the same cell already drives it.
+Every hardware connection has two directional endpoints: a producer that **drives** a voltage onto a net, and one or more consumers that **read** that net's resolved logic level. Traditional hardware description languages blur these permissions in ways that leak bugs past compilation. Standard Verilog permits careless port coercion across module boundaries—silently turning an `input` port driven from inside a submodule into a bidirectional wire—and conflates combinational variables with physical flip-flops under a single `reg` keyword. Conversely, classic VHDL-1993 recognized that reading an `out` port directly can force unwanted feedback buffers on boundary pads, yet lacked first-class directional interface views, pushing designers toward awkward `buffer` ports. Even SystemVerilog `modport` declarations suffer from inconsistent direction enforcement between simulators and synthesis frontends.
 
-For ordinary scalar ports, `in` lets the cell read a value supplied by its caller. An `out` port lets the cell drive a value for the caller. An `inout` port allows both operations. A register adds a timing question. Even when a cell owns the register, it must say when to update the stored value.
+Syl resolves directional and timing permissions uniformly at compile time through a **static capability algebra**. Whenever an identifier appears inside a cell body—for instance, `mirror := y`—the semantic checker evaluates capabilities relative to the enclosing cell:
 
-## How to check the examples
+1. The left-hand target (`mirror`) must hold the **drive** capability in the current scope, and the drive mode (continuous `:=` versus edge-triggered `next`) must match whether the target is a wire or a clocked register.
+2. Every identifier evaluated on the right-hand side (`y`) must hold the **read** capability in the current scope.
 
-Save each block separately as `example.syl` in a fresh directory and run `sylc check example.syl` there. The examples show successive versions of two cells, `Split` and `Pin`. On preview revision `58b6424`, examples 1, 2, and 4 each produce one diagnostic and exit with status `1`. Examples 3 and 5 exit with status `0` without diagnostics.
+Crucially, holding permission to drive an `out` port does **not** grant permission to read that same `out` port back inside the producing cell. Separating external output pins from internal fanout wires keeps module boundaries clean, unambiguous, and synthesis-friendly.
 
-Line and column numbers start at one. Run `sylc --diagnostics-format json check example.syl` to get the diagnostic and its source location as JSON on standard error. Check which use of the name the compiler highlighted. In these examples the same name appears in several places, and the requested operation changes from one occurrence to another.
+## Capability Rules at a Glance
 
-## Driving an input
+Before walking through concrete diagnostics, compare how Syl assigns read, continuous-drive, and clocked-update capabilities across every hardware storage and port category inside a defining cell:
 
-`Split` should invert one input and send the result to two outputs. Suppose you want to check what happens when the input is high. Placing `x := 1` in the cell body asks the cell to drive its own input.
+| Hardware Construct | Read (`... := x`) | Continuous Drive (`x := ...`) | Clocked Update (`next x := ...`) | Ownership & Timing Model |
+| --- | --- | --- | --- | --- |
+| `in` port | Allowed | `E_MIDDLE_NOT_DRIVABLE` | `E_MIDDLE_NOT_DRIVABLE` | Driven exclusively by caller |
+| `out` port / `->` result | `E_MIDDLE_NOT_READABLE` | Allowed | Disallowed | Driven by defining cell for caller |
+| `inout` port | Allowed | Allowed (tri-state) | Disallowed | Shared bidirectional bus / pad |
+| Local `signal` | Allowed | Allowed | Disallowed | Internal combinational wire and fanout node |
+| Clocked `reg` | Allowed (reads `Q`) | `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` | Allowed (drives `D`) | Edge-triggered state storage |
+
+## Running the Walkthrough Examples
+
+The five examples below trace successive refinements of two cells: `Split` (a combinational inverter with dual fanout outputs) and `Pin` (an open-drain bidirectional pad controller with synchronous input sampling). All diagnostics and line coordinates match `sylc` revision `58b6424`.
+
+Save one code block at a time as `example.syl` in a clean directory and run `sylc check example.syl`, replacing the entire file before moving to the next example. Pass `--diagnostics-format json` (`sylc --diagnostics-format json check example.syl`) to inspect exact 1-based line and column spans on standard error: pay close attention to *which occurrence* of an identifier the compiler highlights, because the same signal name can appear in a legal position on one line and an illegal position on the next.
+
+| Example | Cell | Static Check Exit Status | Primary Diagnostic or Milestone |
+| --- | --- | --- | --- |
+| `1` | `Split` | `1` | `E_MIDDLE_NOT_DRIVABLE` when assigning to `x: in Bit` |
+| `2` | `Split` | `1` | `E_MIDDLE_NOT_READABLE` when reading back `y: out Bit` |
+| `3` | `Split` | `0` | Clean combinational fanout through `signal inverted: Bit` |
+| `4` | `Pin` | `1` | `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` on continuous `sample := pad` |
+| `5` | `Pin` | `0` | Synchronous pad sampling via `next sample := pad` |
+
+## Driving an Input Port (`E_MIDDLE_NOT_DRIVABLE`)
+
+`Split` is designed to invert a single input `x` and deliver the inverted signal to two outputs, `y` and `mirror`. Suppose an engineer debugging the high-input case temporarily hardcodes `x := 1` directly inside the cell body:
 
 ```syl
 cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
@@ -27,13 +52,18 @@ cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
 }
 ```
 
-`E_MIDDLE_NOT_DRIVABLE` highlights just `x` at line 2, column 5. The declaration `x: in Bit` gives the caller control of this value. The two uses of `x` in `not x` are reads, so both are legal.
+Running `sylc check example.syl` fails with exit status `1` and emits `E_MIDDLE_NOT_DRIVABLE`, highlighting `x` at line 2, column 5.
 
-Remove `x := 1`. The remaining cell passes the check and can respond to either input value. To exercise just the high case, drive `x` from the calling cell or supply `1` as simulation input. Changing the port direction to work around the error would change which side of the connection owns the value.
+Look at how the capability checker evaluates all three occurrences of `x` against its declaration `x: in Bit`:
 
-## Reading an output
+- On lines 3 and 4, `not x` evaluates `x` as an operand, requesting the **read** capability—which `in Bit` grants.
+- On line 2, `x := 1` places `x` on the left-hand side of a continuous assignment, requesting the **drive** capability—which belongs exclusively to the parent cell that instantiates `Split`.
 
-The next version drives `y` with the inverted value and tries to copy `y` to `mirror`. Check the two uses of `y` separately.
+Deleting `x := 1` restores clean separation of responsibility between caller and callee. Whenever you want to exercise `Split` under a specific constant input such as `x = 1`, drive `x` from an enclosing test wrapper or pass `"x": 1` in a native simulation stimulus file—never mutate the port direction to `inout` or `out` merely to force an internal test value, as doing so alters the physical ownership contract of the module interface.
+
+## Reading Back an Output Port (`E_MIDDLE_NOT_READABLE`)
+
+To avoid duplicating the `not x` gate expression on two lines, you might next try computing `y := not x` once and copying `y` directly onto `mirror`:
 
 ```syl
 cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
@@ -42,13 +72,15 @@ cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
 }
 ```
 
-On line 2, `y` is a legal drive target. On line 3, column 15, `mirror := y` attempts to read that same output. The compiler reports `E_MIDDLE_NOT_READABLE` at the second use of `y`.
+`sylc check example.syl` rejects this version with exit status `1`, reporting `E_MIDDLE_NOT_READABLE` specifically at the second occurrence of `y` on line 3, column 15 (`mirror := y`).
 
-Writing the drive earlier in the source does not change the permissions of the port. These assignments describe connections that exist together in the circuit. Reordering them leaves the read in place. The same restriction applies inside a cell with an ordinary scalar result such as `-> y: Bit`. The caller can consume the result, but the producing cell needs a readable local value if it wants to reuse the expression.
+On line 2, `y` is the destination of `y := not x`, exercising the **drive** capability granted by `y: out Bit`. On line 3, however, `y` sits on the right-hand side of `:=`, requesting the **read** capability. Why does Syl forbid a cell from reading its own `out` port (as well as named scalar return results declared with `-> y: Bit`)?
 
-## Share a local signal
+First, hardware assignments inside a cell body are concurrent structural connections, not sequential software statements: placing `y := not x` textually above `mirror := y` does not turn `y` into an initialized local variable, and swapping the two lines produces the exact same `E_MIDDLE_NOT_READABLE` error on `mirror := y`. Second, prohibiting internal read-back of `out` ports preserves a strict structural boundary between internal logic nodes and outward-facing module pins. Downstream synthesis tools, boundary-scan insertion passes, and hierarchical timing models know immediately that an `out` port exclusively exits the cell boundary without hidden internal feedback taps.
 
-Name the inverted value inside `Split`, where both output drivers can read it.
+## Sharing Logic Cleanly Through an Internal Fanout Signal
+
+Whenever two or more outputs (or internal subexpressions) depend on a shared computation, bind that computation to a local `signal` and fan it out to each output driver:
 
 ```syl
 cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
@@ -58,15 +90,18 @@ cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
 }
 ```
 
-This version passes. The initializer `:= not x` supplies a driver for `inverted`. The two assignments below it read that signal and drive separate ports. One signal feeding several consumers is called fanout. It adds no register or clock cycle here.
+`sylc check example.syl` now passes with exit status `0`. Inside `Split`, `signal inverted: Bit` holds both **drive** and **read** capabilities:
 
-You can check both input values with the native simulator. In the directory containing this version of `example.syl`, save `[{"drive":{"x":0},"expect":{"y":1,"mirror":1}},{"drive":{"x":1},"expect":{"y":0,"mirror":0}}]` as `steps.json`. Run `sylc sim example.syl --top Split --stimulus steps.json`. Each step checks both outputs after combinational logic settles. The command succeeds with zero clock cycles because this cell contains no clocked state.
+- Its inline initializer `:= not x` consumes the single continuous drive allowed on `inverted`.
+- Lines 3 and 4 (`y := inverted` and `mirror := inverted`) exercise the read capability on `inverted` and the drive capability on `y` and `mirror`, respectively.
 
-For a separate experiment, insert `inverted := x` after the initializer. The new statement tries to drive the same bit a second time. `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` identifies the conflict, and the related locations let you find both drivers. A local signal permits reads and drives, but that permission alone cannot make two conflicting drivers valid.
+In digital hardware, routing one internal wire to multiple downstream inputs is pure **combinational fanout**: it shares the single inverter gate and introduces zero registers and zero clock-cycle latency. You can verify instantaneous zero-cycle settling in the native simulator by saving `[{"drive":{"x":0},"expect":{"y":1,"mirror":1}},{"drive":{"x":1},"expect":{"y":0,"mirror":0}}]` as `steps.json` and running `sylc sim example.syl --top Split --stimulus steps.json`.
 
-## Driving a register continuously
+Keep in mind that capability checking and single-driver checking work in tandem. Although `signal inverted: Bit` carries the **drive** capability across the entire body of `Split`, capabilities determine *whether* an operation kind is permitted on an object, whereas driver partitioning enforces *how many* drivers may attach to each bit. Appending a second drive `inverted := x` below line 2 satisfies capability checks (driving a local signal is legal) and is then immediately rejected by elaboration DRC with `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` (see [Driver Overlap](/docs/explanation/driver-overlap)).
 
-`Pin` controls a bidirectional line and reports a sampled value through `sense`. The declaration `pad: inout Bit` lets the cell drive the pin and observe its resolved value. Trace the value from `pad` to the register, then from the register to the output.
+## Continuous Drive Applied to a Register (`E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`)
+
+Capabilities also distinguish **combinational wires** from **clocked state elements**. Consider `Pin`, an open-drain pad controller that pulls a bidirectional pin `pad: inout Bit` low when `pull_low` asserts, releases the line to high impedance (`z<Bit>()`) otherwise, and samples the resolved pad voltage into a flip-flop exposed on `sense`:
 
 ```syl
 cell Pin(
@@ -83,13 +118,17 @@ cell Pin(
 }
 ```
 
-`E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` highlights `sample` at line 10, column 5 in `sample := pad`. The read of `pad` is allowed. The problem lies in the update of `sample`. A plain assignment here requests a continuous drive, while `reg sample: Bit reset(rst, 0)` declares stored state with a reset value.
+Checking `Pin` exits with status `1` and reports `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` on `sample` at line 10, column 5 (`sample := pad`).
 
-Keep `sense := sample` as written. It continuously drives the output from the current state of the register. Only the line that updates the register needs to change. If the design actually calls for a live, unregistered indication of the pin, `sense := pad` would describe a different timing relationship.
+Trace the capabilities of every signal in `Pin` to see why line 10 fails while lines 5, 10's right-hand side, and 11 all succeed:
 
-## Sample the pin on a clock edge
+- `pad: inout Bit` holds both continuous-drive and read capabilities. Driving `pad` with `select priority` on line 5 is legal, and reading `pad` on the right-hand side of line 10 is also legal—sampling the resolved voltage of a bidirectional pad while driving it is standard open-drain hardware practice.
+- `reg sample: Bit reset(rst, 0)` declares an edge-triggered storage element reset by `rst`. Reading `sample` continuously on line 11 (`sense := sample`) is completely legal because a flip-flop's `Q` output continuously presents its stored state.
+- However, writing `sample := pad` on line 10 requests a **continuous, unclocked wire drive** onto a stateful register, contradicting `reg` semantics. In Verilog, accidentally mixing blocking/non-blocking or continuous drives on a `reg` creates race conditions or synthesis errors; Syl separates wire wiring (`:=`) from next-state flip-flop input wiring (`next target := ...`) in the core language grammar and capability checker. (If a design genuinely wanted an unregistered combinational feedthrough, `sense := pad` without `reg sample` would express that zero-cycle timing contract explicitly.)
 
-Use `next sample := pad` to capture the pin value on the active edge of `clk` when reset is inactive.
+## Sampling a Bidirectional Pin on Clock Edges
+
+Replacing `sample := pad` with `next sample := pad` connects `pad` to the register's synchronous `D` input so `sample` updates cleanly on each active edge of `clk` whenever `rst` is inactive:
 
 ```syl
 cell Pin(
@@ -106,31 +145,48 @@ cell Pin(
 }
 ```
 
-This version passes. When `pull_low` is high, `zero<Bit>()` drives the line low. Otherwise `z<Bit>()` releases the driver. Keep the explicit type on both branches. In this expression, substituting `0` for `zero<Bit>()` produces `E_MIDDLE_TYPE_MISMATCH` on the other arm, `z<Bit>()`. The diagnostic says the checker expected `nat` and found `Bit`. Check the first branch too when a type error points at the fallback.
+`sylc check example.syl` now passes with exit status `0`. Notice an important typing detail inside the tri-state selector on lines 5–8: both arms carry explicit `Bit` types (`zero<Bit>()` and `z<Bit>()`). If you replace `zero<Bit>()` on the first arm with an untyped integer literal `0`, the type checker infers compile-time `nat` from the first arm and then reports `E_MIDDLE_TYPE_MISMATCH` on the fallback arm `z<Bit>()` (`expected nat, found Bit`). Whenever a selector diagnostic points at a `default` branch, inspect the first guarded arm's type as well (covered in [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches)).
 
-To see the difference between `pad` and `sense`, follow four clock edges in a four-state simulation. At the first edge, assert reset to set `sample` to `0`. Deassert reset, keep `pull_low` low, and drive the pin high externally. The pin now reads `1`, while `sense` still reads `0`. On the second edge the register captures `1`.
+Stepping `Pin` across four consecutive clock edges in four-state simulation illustrates the exact timing relationship between the live bidirectional `pad` net and the registered `sense` output, as well as tri-state resolution semantics:
 
-Release the external driver and assert `pull_low`. The pin goes low immediately, and `sense` goes low at the third edge. Release both drivers before the fourth edge. With no pull-up in the model, the line resolves to high impedance, shown as `z`, and the simulator captures `z` in the register. A released driver supplies no logic high by itself.
+| Clock Edge | Reset (`rst`) | `pull_low` | External Pad Driver | Live `pad` State Before Edge | Registered `sense` After Edge | Physical Hardware Behavior |
+| --- | --- | --- | --- | --- | --- | --- |
+| `1` | Active | `0` | Released (`z`) | `z` | `0` | Synchronous/configured reset initializes `sample` to `0` |
+| `2` | Inactive | `0` | Drives `1` | `1` | `1` | `Pin` releases pad (`z`); external `1` resolves bus to `1`, captured at edge `2` |
+| `3` | Inactive | `1` | Released (`z`) | `0` | `0` | `Pin` pulls `pad` to `0` immediately; `sense` updates one edge later at edge `3` |
+| `4` | Inactive | `0` | Released (`z`) | `z` | `z` | Both drivers release; with no pull-up modeled, `pad` floats at `z` and `sample` captures `z` |
 
-Reading a pin while driving it is legal. Contention occurs when active drivers demand opposing levels. For example, if the external driver holds the pin high while `Pin` pulls low, the simulator reports an unknown value, `x`. These symbols describe the digital model. For a practical open-drain connection, see `I2cPads` in `examples/std/i2c.syl`, which relies on board pull-ups.
+Two physical insights stand out from this four-edge trace:
 
-## Check both ends of a view
+1. **Releasing an open-drain driver (`z<Bit>()`) does not produce a logic `1` by itself.** Without a pull-up resistor or active external high driver in the simulation model, a released bus resolves to high impedance (`z`). Production open-drain interfaces such as `I2cPads` in `examples/std/i2c.syl` rely on board-level pull-up networks to establish the idle high level.
+2. **Simultaneous opposing active levels produce electrical contention (`x`).** Reading `pad` while driving it is always capability-legal, and if an external testbench actively drives `1` onto `pad` at the exact moment `pull_low = 1` drives `zero<Bit>()`, four-state resolution evaluates `pad` to unknown (`x`), exposing the bus fight immediately.
 
-An interface view assigns permissions field by field. Consider a producer returning `Link.src` with `out data` and `in ready`. Inside the producer, it can drive `data` and read `ready`. If the caller binds the result of `place` to `link`, the caller reads `link.data` and drives `link.ready`. Trying to drive `link.data` from the caller gives `E_MIDDLE_NOT_DRIVABLE`. Reading `link.ready` there gives `E_MIDDLE_NOT_READABLE`.
+## Capability Inversion Across Interface Views
 
-This reversal applies to the input and output fields of the returned view. A bidirectional field remains readable and drivable on both sides. To trace a real example, look at `stream_connect` in `examples/std/stream.syl`. Payload and valid travel toward the receiver, while ready travels back toward the sender.
+Scalar ports assign one capability direction per port, whereas **interface views** bundle signals traveling in opposite directions—such as forward payload/valid lines paired with a backward ready handshake—into a single structured endpoint. Syl's capability algebra handles composite interfaces by tracking capabilities **per field** and **inverting directional permissions across cell boundaries**.
 
-## Where to look next
+Suppose an interface `Link` defines a source view `Link.src` containing `out data` and `in ready`:
 
-- For a port error, follow the highlighted name to its declaration. `crates/syl_sema/src/capability/checker.rs` checks read and drive access in the current scope.
-- For a view field, identify whether the code defines the endpoint or consumes a returned endpoint. `crates/syl_sema/src/capability/view.rs` maps field directions to permissions on each side.
-- For a register, locate its declaration and every update. `crates/syl_sema/src/tir/check/body.rs` checks for direct continuous drives of register targets.
+- **Inside the producer cell** that implements or returns `Link.src`, the view grants **drive** permission on `data` and **read** permission on `ready`.
+- **Inside the caller cell** that instantiates the producer (`let link = place Producer(...)`), the returned `Link.src` value sits on the consuming side of the boundary, so Syl automatically inverts unidirectional capabilities: the caller holds **read** permission on `link.data` and **drive** permission on `link.ready`.
+- If the caller mistakenly attempts to drive `link.data := ...`, the checker emits `E_MIDDLE_NOT_DRIVABLE`; if the caller attempts to read `... := link.ready`, the checker emits `E_MIDDLE_NOT_READABLE`.
+- Any field declared `inout` inside a view retains both **read** and **drive** capabilities on both sides of the `place` boundary.
 
-## Related documentation
+For a production example of view capability inversion in action, examine `stream_connect` in `examples/std/stream.syl`, where `payload` and `valid` flow forward from sender to receiver while `ready` flows backward from receiver to sender across typed stream views.
 
-- [Aggregate Completeness](/docs/explanation/aggregate-completeness) covers fields missing from a view.
-- [Driver Overlap](/docs/explanation/driver-overlap) explains how to trace competing drives.
-- [Interfaces and Views](/docs/reference/interfaces-and-views) describes endpoint declarations.
-- [Sequential Logic](/docs/reference/sequential-logic) covers `reg`, `reset`, and `next`.
-- [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) explains branch type checks.
-- [Diagnostic Index](/docs/explanation/diagnostic-index) groups compiler diagnostics. Use `sylc capabilities --json` to find `diagnostics.explainable_codes` for the installed compiler. Try `sylc explain E_MIDDLE_NOT_DRIVABLE` for an example correction.
+## Compiler Architecture and Further Reading
+
+When diagnosing capability errors in large projects or exploring the compiler source tree, trace each diagnostic code directly to its semantic pass:
+
+- **Scalar port and local signal capabilities** (`E_MIDDLE_NOT_DRIVABLE`, `E_MIDDLE_NOT_READABLE`): `crates/syl_sema/src/capability/checker.rs` resolves the capability bitmask of each place expression in the enclosing cell scope.
+- **Interface view polarity and caller inversion**: `crates/syl_sema/src/capability/view.rs` maps formal view field directions (`in`, `out`, `inout`) to local versus returned-endpoint permissions.
+- **Register continuous-drive rejection** (`E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`): `crates/syl_sema/src/tir/check/body.rs` validates assignment statements against target storage classes (`signal` vs `reg`).
+
+You can list every explainable diagnostic code supported by your installed `sylc` binary via `sylc capabilities --json` (under `diagnostics.explainable_codes`) and run `sylc explain E_MIDDLE_NOT_DRIVABLE` or `sylc explain E_MIDDLE_NOT_READABLE` for focused terminal examples. To explore neighboring static verification topics, continue to:
+
+- [Aggregate Completeness](/docs/explanation/aggregate-completeness) for missing fields on bundles and interface views.
+- [Driver Overlap](/docs/explanation/driver-overlap) for multi-driver contention rules on drivable signals.
+- [Interfaces and Views](/docs/reference/interfaces-and-views) for complete `interface` and `view` syntax.
+- [Sequential Logic](/docs/reference/sequential-logic) for `Clock`, `Reset`, `reg`, and `next` update semantics.
+- [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) for selector branch typing rules.
+- [Diagnostic Index](/docs/explanation/diagnostic-index) for the complete catalog of Syl compiler diagnostics.

@@ -1,25 +1,31 @@
 ---
 title: 多驱动冲突
-description: 查找父单元输出和打包数据上相互冲突的驱动，并用原生仿真检查唯一选择器的分支条件。
+description: 深入理解 Syl 如何通过比特级驱动区间划分、显式多路选择与唯一选择器仿真检查在编译期根除多驱动争用。
 ---
 
 # 多驱动冲突
 
-假设一个输出平时传递子单元提供的值，收到请求后要切换到备用数据源。如果把两个数据源直接接到同一个输出，电路就缺少了选择数据源的逻辑。即使两个数据源碰巧给出相同的值，编译器也能发现这种接线冲突。
+在 CMOS 数字电路中，将两个推挽输出门直接连到同一根金属线上会引发电气争用（Contention）：一个晶体管网络拉向电源、另一个同时拉向地时，会产生短路电流并使节点电平落入亚稳区。传统 HDL 往往让这类结构错误潜伏到后端：标准 Verilog 的 `wire` 允许挂载多条 `assign` 或多个子模块输出，直到四态仿真传播出 `'x` 或数小时后的综合报错才暴露；而 Verilog `always @(*)` 与 VHDL `process` 块习惯“先给整字赋默认值、再在下方覆盖局部比特”的顺序覆写写法，借用软件变量假象掩盖了真实硬件扇入，上百行组合块中的重复赋值极易悄无声息地吞掉前文逻辑。
 
-看到 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 时，先从驱动目标入手。每条赋值、每个子单元输出分别驱动了哪些位？其中有没有一位可能同时受到两个来源驱动？诊断会附上关联位置，方便对照发生冲突的两处代码。
+Syl 通过编译期**位置级驱动划分（Place-Level Driver Partitioning）**根除多驱动争用。展开后的单元内，无论是标量 `out` 端口、内部 `signal` 还是打包字（Packed Word）中的某一位，每个比特位置最多只能拥有一个有效的结构化驱动源。连续赋值（`:=`）与子单元输出绑定（`place`）声明的是并发物理连线而非顺序覆写；同一比特被两处驱动同时认领时，编译器会立即报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。
 
-改用一个选择器驱动输出后，还要考虑选择器的两个分支条件能否同时成立。最后一个示例用 `select unique` 演示如何在仿真中触发这种情况，以及如何让仿真器把相应警告作为错误处理。
+将多路数据源收敛进同一个多路选择器后，第二个层次的问题随之浮现：选择器的各分支条件是否允许同时为真？Syl 将物理连线唯一性与动态控制互斥性清晰解耦：`select priority` 表达确定性优先级编码，`select unique` 则在编译期确立单一驱动结构的同时，由原生仿真器在运行期实时核验守卫互斥约束。
 
-## 运行示例
+## 运行本页示例
 
-本页示例使用修订版 `58b6424`。将每个代码块单独保存为空目录下的 `example.syl`。同一代码块里的两个单元定义需要放在一起。切换示例时替换整个文件。
+本页 5 个示例均基于 `sylc` 修订版 `58b6424`。请在空目录中每次将单个代码块保存为 `example.syl`，切换示例前替换整个文件（包含两个单元定义的代码块需保存在同一文件中）。运行 `sylc check example.syl` 查看源码高亮诊断；运行 `sylc --diagnostics-format json check example.syl` 可从标准错误流获取行列号从 1 起算的 JSON 诊断文档。
 
-运行 `sylc check example.syl` 查看标出的源码位置。若要获取结构化诊断，运行 `sylc --diagnostics-format json check example.syl`，编译器会向标准错误流写入一份 JSON 文档。行号和列号均从 1 开始。第 1 和第 3 个示例各产生一条多驱动冲突错误，退出码为 `1`。其余三个示例通过静态检查，退出码为 `0`，没有诊断。
+| 示例编号 | 顶层单元 | 静态检查退出码 | 触发诊断或核心验证机制 |
+| --- | --- | --- | --- |
+| `1` | `Route` | `1` | 子单元 `out` 端口与父单元 `:=` 冲突触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` |
+| `2` | `Route` | `0` | 引入局部信号并通过 `select priority` 显式汇聚两路数据源 |
+| `3` | `Pack` | `1` | 整字赋值与单比特赋值重叠触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` |
+| `4` | `Pack` | `0` | 将 `UInt<2>` 拆分为互不相交的比特区间分别驱动 |
+| `5` | `Grant` | `0` | 单一结构驱动配合 `select unique` 进行运行期守卫互斥核验 |
 
-## 追踪子单元输出的去向
+## 追踪跨层级的结构化驱动冲突
 
-在 `Route` 里，子单元把 `normal` 的值传给自己的输出。试着找出父单元里接到 `y` 的两个来源。
+多驱动冲突常发生在模块层级边界上。下面的 `Route` 既把子单元 `Source` 的输出接到父单元输出 `y`，又将备用输入 `backup` 直接赋给 `y`：
 
 ```syl
 cell Source(d: in Bit, y: out Bit) {
@@ -32,15 +38,18 @@ cell Route(normal: in Bit, backup: in Bit, y: out Bit) {
 }
 ```
 
-编译器在第 7 行第 5 列报告 `duplicate hardware driver for y`。展开这条 JSON 诊断的 `related` 字段。标为 `previous driver claim` 的条目指向第 6 行第 5 列的 `place` 语句，标为 `conflicting driver claim` 的条目指向第 7 行第 5 列的 `y := backup`。第二处关联位置和主诊断位置相同，这里一共有两个驱动。
+`sylc check example.syl` 以退出码 `1` 失败，在第 7 行第 5 列报告 `duplicate hardware driver for y`。展开 JSON 诊断的 `related` 数组可见冲突两端：
 
-第 7 行的赋值很容易看到。要找到另一个驱动，可以对照 `Source` 的端口声明来读 `y: y`。左边的 `y` 是子单元的 `out` 端口，右边的 `y` 是父单元里的目标。虽然父单元里只有一条显式写给 `y` 的赋值，端口绑定已经把子单元的输出接到了这个目标上。
+- **`previous driver claim`** 指向第 6 行第 5 列的 `place Source(d: normal, y: y)`；
+- **`conflicting driver claim`** 指向第 7 行第 5 列的 `y := backup`。
 
-如果误接了备用数据源，移除这条连接即可。如果两个值都要用，就需要给出选择规则。把两处表达式改成相同的值仍然会留下两个驱动。在同一个单元里无条件地写两次 `y := low`，同样会触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。
+对照 `Source` 的端口声明阅读 `y: y`：冒号左侧是子单元的 `out Bit` 形式端口，右侧是父单元的目标线网 `Route.y`。实例化 `Source` 时，其 `out` 端口已独占认领了 `Route.y` 的驱动权，第 7 行的 `y := backup` 试图挂载第二个驱动源，因而构成物理争用。
 
-## 用一个选择器切换数据源
+驱动唯一性判定是纯粹结构化的：即便在同一个单元体内连续写两行完全相同的 `y := low`，编译器同样会报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。只要拓扑上存在两条驱动路径，就必须删去多余连线，或用显式选择逻辑裁决信号去向。
 
-让子单元的输出先接到局部信号 `primary`，再由新增的输入 `use_backup` 决定将哪个值送到 `y`。
+## 用显式选择器汇聚多路数据源
+
+要受控切换正常通路与备用通路，可为子单元输出分配局部信号 `signal primary: Bit`，再由一条 `select priority` 赋值统一驱动 `y`：
 
 ```syl
 cell Source(d: in Bit, y: out Bit) {
@@ -57,13 +66,11 @@ cell Route(normal: in Bit, backup: in Bit, use_backup: in Bit, y: out Bit) {
 }
 ```
 
-现在检查通过。`Source` 的输出驱动 `primary`，含有 `select priority` 的赋值驱动 `y`。各个分支给同一个表达式提供候选值，增加分支不会给目标增加驱动。
+静态检查以退出码 `0` 通过：`Source.y` 唯一驱动 `primary`，`select priority` 多路器读取 `use_backup`、`backup` 和 `primary` 并唯一驱动 `y`。向 `select` 增加分支只会扩展单个多路器的扇入，不会在 `y` 上并联新驱动。验证时应为 `normal` 和 `backup` 施加相异电平（如 `normal = 1`、`backup = 0`）：`use_backup = 0` 时默认分支输出 `1`，`use_backup = 1` 时切换为 `0`，一旦控制极性写反即可立即发现。
 
-假设 `normal` 为高电平、`backup` 为低电平。`use_backup` 为低电平时，默认分支把 `primary` 的高电平传给输出。`use_backup` 为高电平时，输出为零。测试时给两个数据输入设置不同的值，就能看出选择条件是否写反了。如果两个值相同，单看输出就无法判断选中了哪一路。
+## 比特区间重叠：告别“后写覆盖先写”
 
-## 对照每条赋值覆盖的位
-
-两条赋值即使写的是不同目标，也可能覆盖同一位。这里希望 `Pack` 输出一个两位的字，高位恒为零，低位跟随输入。
+当两条赋值针对同一打包字的重叠切片时，同样会产生多驱动冲突。将 Verilog 过程块“先整字清零、再改写单比特”的写法搬入 Syl 会立即报错：
 
 ```syl
 cell Pack(low: in Bit, word: out UInt<2>) {
@@ -72,15 +79,16 @@ cell Pack(low: in Bit, word: out UInt<2>) {
 }
 ```
 
-第 3 行第 5 列的诊断为 `duplicate hardware driver for idx(word,0)`，两个关联位置分别从第 2 行第 5 列和第 3 行第 5 列开始。这里的 `idx(word,0)` 表示源码里的 `word[0]`。
+编译器在第 3 行第 5 列报告 `duplicate hardware driver for idx(word,0)`，关联位置指向第 2 行与第 3 行。展开器会将驱动目标规范化为比特区间（`idx(word,0)` 即 `word[0]`）：
 
-逐行列出驱动范围。`word := 0` 驱动这个两位字的全部位，`word[0] := low` 又驱动了第 `0` 位。整字赋值依然有效，后面的单个位赋值不会覆盖先前的驱动。
+- `word := 0` 认领了两位字的全部区间 `[1:0]`；
+- `word[0] := low` 再次认领第 `0` 位。
 
-可以交换两行的顺序再试一次。错误码保持不变，但消息里显示的目标变成了 `word`，因为现在整字赋值排在后面。主诊断中写出的目标范围可能比实际重叠的范围更大，需要对照两处位置找出共有的位。
+由于 `:=` 描述并发硬件等式，整字赋值与单比特赋值同时生效，不存在“后写覆盖先写”。若将第 2、3 行对调，错误码仍为 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，只是主消息目标变为后出现的 `word`。对照两处关联位置求交集即可锁定重叠的第 `0` 位。拒绝隐式覆写使每一位的扇入在局部一目了然，无需向下翻阅数百行代码排查某一位是否被后续分支意外改写。
 
-## 让两条赋值分别驱动不同的位
+## 按互不相交的比特区间精确划分驱动
 
-把常量赋值的范围缩小到需要保持低电平的那一位。
+将常量赋值收窄到需要固定清零的高位比特，使两条语句各司其职：
 
 ```syl
 cell Pack(low: in Bit, word: out UInt<2>) {
@@ -89,13 +97,11 @@ cell Pack(low: in Bit, word: out UInt<2>) {
 }
 ```
 
-两条赋值的驱动范围互不重叠，检查通过。`low` 为零时，`word` 是 `00`。`low` 为一时，`word` 是 `01`。每一位都有且仅有一个来源。
+检查通过：第 `1` 位恒为 `0`，第 `0` 位跟随 `low`（输出 `00` 或 `01`）。重叠检查与完整性检查共同构成输出向量的精确划分不变量：若直接删掉其中一行，虽无重叠却会漏驱一半比特，立即触发 `E_MIDDLE_UNDRIVEN_OUT`。每位输出都必须**至少有一个驱动**且**至多有一个有效驱动**，详见[缺失驱动](/zh/docs/explanation/missing-drivers)。
 
-直接删除其中任意一条赋值也能消除重叠，但会漏掉一位输出，触发 `E_MIDDLE_UNDRIVEN_OUT`。因此修复冲突后还要确认所有需要驱动的位都已接好。详见[缺失驱动](/zh/docs/explanation/missing-drivers)。
+## 使用 `select unique` 验证分支互斥约束
 
-## 检查唯一选择器的分支条件
-
-即使只有一条赋值，也可能对分支条件提出额外要求。这里约定两个请求 `a` 和 `b` 互斥。
+当多路信号收敛进单个 `select` 后，焦点转向各分支守卫条件是否互斥。若上游协议约定请求 `a` 与 `b` 绝不同时有效，可用 `select unique` 直接表达这一契约：
 
 ```syl
 cell Grant(a: in Bit, b: in Bit) -> winner: UInt<2> {
@@ -107,28 +113,22 @@ cell Grant(a: in Bit, b: in Bit) -> winner: UInt<2> {
 }
 ```
 
-运行 `sylc check example.syl`，检查通过。`winner` 只有一个驱动。即使把第二个条件 `b` 改成另一个 `a`，这项静态检查也能通过。下面的仿真使用原始代码。
+`sylc check example.syl` 以退出码 `0` 通过，因为 `winner` 只有一个结构驱动（即便将第二个守卫改成重复的 `a` 也能通过静态检查，因为动态信号互斥性取决于全系统可达状态）。
 
-当输入都取零或一时，两个请求都无效会得到 `00`，仅有 `a` 时得到 `01`，仅有 `b` 时得到 `10`。剩下的一种组合正好可以检验违反互斥约定时的行为。将 `[{"drive":{"a":1,"b":1}}]` 保存到 `example.syl` 同目录下的 `input.json`。
+原生仿真器在每次求值时实时监控 `select unique`。合法独热输入下，无请求得 `00`，仅 `a` 得 `01`，仅 `b` 得 `10`。将违例激励 `[{"drive":{"a":1,"b":1}}]` 保存为 `input.json` 并运行仿真：
 
-运行 `sylc --diagnostics-format json sim example.syl --top Grant --stimulus input.json`。原生仿真器返回退出码 `0`，在标准输出中打印 `winner=01`，本次仿真选中了第一个条件成立的分支。标准错误流中的 `W_SIM_UNIQUE` 指向第 2 行第 5 列，提示在周期 `0` 有多个条件同时成立。这个单元是组合逻辑，无需时钟边沿就能观察到警告。
+- **默认警告模式**（`sylc --diagnostics-format json sim example.syl --top Grant --stimulus input.json`）：退出码为 `0`，按首个成立分支打印 `winner=01`，并在标准错误流第 2 行第 5 列报告周期 `0` 的 `W_SIM_UNIQUE` 守卫重叠警告（组合逻辑无需时钟边沿即可捕获）。
+- **严格断言模式**（追加 `--strict-unique`）：退出码变为 `1`，在同一位置和周期报告致命错误 `E_SIM`，指明 `Grant.winner` 发生重叠的分支。
 
-如果希望同一组输入导致仿真失败，运行 `sylc --diagnostics-format json sim example.syl --top Grant --stimulus input.json --strict-unique`。命令返回退出码 `1`，在相同的源码位置和周期报告 `E_SIM`。消息中会指出 `Grant.winner` 的多个分支条件同时成立。
+若协议允许同时请求且 `a` 优先，应改用 `select priority`（严格模式下亦干净输出 `winner=01`）；若同时请求属于协议违例，则保留 `select unique` 并在测试中覆盖反例。详见[原生仿真](/zh/docs/how-to/native-simulation)。在四态仿真中，监控器仅统计确定为 `1` 的守卫并传播未知态 `x`：将激励改为 `[{"drive":{"a":"x","b":1}}]` 时，仅 `b` 确定为高，不触发唯一性警告，但因候选结果 `01` 与 `10` 两位均不同，输出精确求值为 `winner=xx`。
 
-如果允许同时请求，而且应当优先响应 `a`，可以把 `select unique` 换成 `select priority`。这时即使启用严格检查，也会得到 `winner=01`，没有条件重叠警告。如果同时请求违反协议，就保留唯一选择器，在测试中覆盖这组输入。更多激励选项见[原生仿真](/zh/docs/how-to/native-simulation)。
+## 组合默认分支、展开条件与编译器实现
 
-在四态仿真中，重叠检查统计确定为真的条件。将 `input.json` 改为 `[{"drive":{"a":"x","b":1}}]`，对原始的唯一选择器重复第一次仿真命令。输出为 `winner=xx`，没有唯一性警告。只有 `b` 确定为高电平，而两个可能的结果 `01` 和 `10` 在两位上都不同。仅凭没有警告，无法断定输出值已知。
+组合 `select` 的 `default` 分支用于给出空闲值（如 `primary` 或 `0`）。切勿用 `default => s` 让组合信号 `s`“保持旧值”：在 `s` 的声明初始化中自引用会触发 `E_MIDDLE_UNRESOLVED_NAME`，在后续组合赋值中自引用则会构成无时钟异步反馈环并触发 `E_MIDDLE_COMBINATIONAL_CYCLE`。跨周期保持状态必须使用寄存器：`next q := select priority { en => d, default => q, }`，详见[时序逻辑](/zh/docs/reference/sequential-logic)。
 
-## 根据功能选择默认值
+此外，驱动重叠检查器还会识别两类合法共存结构：
 
-组合逻辑选择器的默认值取决于电路功能。`Route` 默认传递 `primary`，`Grant` 在没有请求时返回零。如果想用 `default => s` 让组合信号 `s` 保持上一次的值，就会引入另一个问题。
+- **编译期互斥分支**：由 `bool` 参数控制的展开期 `if` 与 `else` 在同一配置下只会保留其一，两分支可分别驱动同一输出；若把 `else` 中的赋值移到条件块外变成无条件驱动，则会重新引发冲突。
+- **互补三态总线**：在 `inout Bit` 引脚上，若两处驱动均以 `z<Bit>()` 为默认高阻回退，且使用互补使能 `en` 与 `not en`，三态分析器可证明两者互斥；若共用同一使能 `en`，则照常报告多驱动冲突。
 
-在 `s` 声明的初始化表达式里引用它自身，会得到 `E_MIDDLE_UNRESOLVED_NAME`。先单独声明 `s`，再在后面的组合赋值中引用自身，会得到 `E_MIDDLE_COMBINATIONAL_CYCLE`。如果需要跨时钟边沿保留一个值，可以使用寄存器。假设已声明一位寄存器 `q` 和一位输入 `en`、`d`，那么 `next q := select priority { en => d, default => q, }` 会在使能无效时沿用寄存器的当前值。详见[时序逻辑](/zh/docs/reference/sequential-logic)。
-
-## 判断两路驱动能否同时生效
-
-前面的冲突都来自无条件驱动。如果用布尔参数作为展开条件，`if` 和 `else` 两个分支在每种配置中只会保留一个。两个分支可以分别驱动同一输出。把 `else` 里的赋值移到条件语句外面会使它变成无条件驱动，可能再次引起冲突。
-
-三态驱动还要看各自的使能条件。假设一个 `inout Bit` 引脚接了两个驱动，两者的默认值都是 `z<Bit>()`。在这个简单例子中，使用互补的使能条件 `en` 和 `not en` 时，检查器可以判定两者互斥。如果都使用 `en`，两个驱动就可能同时生效，检查器会报告多驱动冲突。
-
-实现中，`crates/syl_elab/src/driver/drc/checker.rs` 检查驱动对及其展开条件，`crates/syl_elab/src/driver/place/overlap.rs` 比较位范围，`crates/syl_elab/src/driver/drc/tristate.rs` 分析三态驱动的使能条件。原生仿真器在 `crates/syl_sim/src/runtime/expr.rs` 检查分支条件，命令行工具通过 `crates/sylc/src/sim.rs` 报告结果。运行 `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 或 `sylc explain W_SIM_UNIQUE` 可以查阅对应的说明。报告格式见[诊断参考](/zh/docs/reference/diagnostics)。
+底层实现中，`crates/syl_elab/src/driver/drc/checker.rs` 核查驱动对与展开守卫，`crates/syl_elab/src/driver/place/overlap.rs` 计算位区间交集，`crates/syl_elab/src/driver/drc/tristate.rs` 分析三态使能互斥性，`crates/syl_sim/src/runtime/expr.rs` 与 `crates/sylc/src/sim.rs` 执行仿真期唯一性核验。终端可运行 `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 或 `sylc explain W_SIM_UNIQUE` 查阅速查说明，JSON 报告格式见[诊断参考](/zh/docs/reference/diagnostics)。

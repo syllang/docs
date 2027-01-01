@@ -1,23 +1,31 @@
 ---
 title: Cycles and Name Disambiguation
-description: Trace constant dependencies, check recursive layouts, and follow a Syl cell name into emitted SystemVerilog.
+description: Understand how Syl detects cyclic constants and recursive physical layouts, bounds compile-time evaluation, and disambiguates SystemVerilog module names.
 ---
 
 # Cycles and Name Disambiguation
 
-A width calculation can refer to a later declaration. A compile-time function can even call itself. What happens when two constants need each other's values, or when a field contains another copy of its enclosing type? The compiler must find a value for the width and a finite representation for the field.
+Hardware synthesis imposes two unforgiving finiteness constraints that general-purpose software languages rarely have to confront simultaneously: every elaborated wire and port must resolve to a **concrete, finite bit width** before a single logic gate can be emitted, and every surviving module in a flat SystemVerilog namespace must carry a **globally unique, keyword-safe identifier** without breaking hierarchical instance references. At the same time, Syl deliberately empowers expressive parameterized design: declarations can reference constants defined later in a file, compile-time `fn` helpers can call themselves recursively, and distinct packages or source files can freely define cells that share clean, idiomatic short names like `Stage` or even names that collide with SystemVerilog reserved words like `module`.
 
-The exercises use Syl preview revision `58b6424`. They also trace a case where two valid cells compete for the same SystemVerilog identifier. Both cells survive, and the compiler rewrites the instance to refer to the correct child. Following that example helps distinguish a change in the emitted name from a failure to resolve a source name.
+Supporting order-independent declarations and compile-time recursion without allowing non-terminating elaboration requires the compiler to draw sharp graph-theoretic boundaries. Whenever two constants demand each other's values in a closed loop, or a value-semantic `bundle` embeds another copy of itself directly inside its own bit layout, no finite hardware representation exists—and `sylc` diagnoses the exact dependency edge forming the cycle. Conversely, when a recursive function terminates within its step budget, or when two valid cells compete for the same target SystemVerilog identifier, elaboration resolves every constant to a static integer and deterministically rewrites colliding module and instance names using canonical path hashing.
 
-## Run the examples separately
+## Running the Five Standalone Exercises
 
-Save each block as `example.syl` in its own empty directory and run `sylc check example.syl` there. The first and third examples return status `1`. The others return `0`. Run `sylc emit example.syl` on each passing example to inspect the resulting ports and instances.
+All five listings in this guide target `sylc` revision `58b6424`. Save each block separately as `example.syl` inside its own empty directory and execute `sylc check example.syl`. Listings 1 and 3 intentionally form unresolvable cycles (exiting with status `1`), while Listings 2, 4, and 5 pass static analysis (exiting with status `0`) and can be compiled all the way to SystemVerilog via `sylc emit example.syl` so you can inspect the materialized port ranges and disambiguated instance targets directly.
 
-Diagnostics go to `stderr`. Use `sylc --diagnostics-format json check example.syl` to see individual source ranges. For an explanation of the first error, try `sylc explain E_MIDDLE_CONST_CYCLE`. The `diagnostics.explainable_codes` field in `sylc capabilities --json` lists the codes supported by `explain` in your installation.
+Diagnostics stream to `stderr`. Pass `--diagnostics-format json` (`sylc --diagnostics-format json check example.syl`) whenever you want exact byte and one-based `line:column` spans, and run `sylc explain E_MIDDLE_CONST_CYCLE` to view the built-in CLI explanation (supported codes are cataloged under `diagnostics.explainable_codes` in `sylc capabilities --json`).
 
-## Constant dependencies and terminating recursion
+| Kind of Dependency or Collision | Structural Outcome | Diagnostic / Resolution | Compiler Subsystem |
+| --- | --- | --- | --- |
+| Mutual `const` cycle (`A -> B -> A`) | No fixed integer value exists | `E_MIDDLE_CONST_CYCLE` on each edge | Const dependency graph |
+| Terminating `fn` recursion (`bits(7)`) | Evaluates to `8` (`[7:0]` hardware ports) | Emits flat wire assignment (`0` errors) | Const MIR evaluator (`eval.rs`) |
+| Direct/indirect value recursion (`Node -> Node`) | Infinite packed bit width | `E_MIDDLE_RECURSIVE_BUNDLE` / `_STRUCT` | Layout cycle checker (`cycles.rs`) |
+| Combinational feedback (`hold := not hold`) | Zero-delay logic loop without flop | `E_MIDDLE_COMBINATIONAL_CYCLE` | Elaboration netlist DRC |
+| SV keyword or cross-module cell collision | Distinct canonical module paths | Deterministic `syl_` / `__` / `__h<hex>` rename | `EirModule::disambiguate` |
 
-The first example uses `A` as the width of both ports. The initializer of `A` depends on `B`, and the initializer of `B` takes you straight back to `A`.
+## Constant Dependency Cycles vs Terminating Compile-Time Recursion
+
+Syl declarations are order-independent at module scope: a port signature or constant initializer is completely free to reference a `const` or `fn` declared further down in the file. Order independence means the compiler resolves constant initializers by traversing their **value dependency graph** on demand rather than scanning top-to-bottom. What happens when that dependency graph closes back on itself?
 
 ```syl
 const A: nat = B
@@ -25,9 +33,9 @@ const B: nat = A
 cell Lane(x: in UInt<A>, y: out UInt<A>) { y := x }
 ```
 
-The checker reports `E_MIDDLE_CONST_CYCLE` twice. The first location, `1:16`, points to `B` in the initializer of `A`. The second, `2:16`, points to `A` in the initializer of `B`. Each range identifies a dependency you could change. Swapping the two declarations leaves both dependencies intact. Use lowercase `nat` for the type. Writing `Nat` introduces `E_MIDDLE_UNKNOWN_TYPE` and can cause further errors at uses of the constants.
+Running `sylc check example.syl` reports `E_MIDDLE_CONST_CYCLE` twice—first at `1:16` pointing to `B` inside `const A`'s initializer, and second at `2:16` pointing to `A` inside `const B`'s initializer. Reporting both edges is deliberate: either dependency could be the unintended back-edge in a larger parameter table, and swapping the textual order of lines 1 and 2 leaves the underlying two-node cycle completely unchanged. *(When experimenting with variations, remember that the built-in compile-time natural-number type is spelled lowercase `nat`; capitalizing `Nat` triggers `E_MIDDLE_UNKNOWN_TYPE` before constant evaluation even runs.)*
 
-Keep the forward reference to `B` and change how `B` gets its value.
+Now keep the forward reference `const A: nat = B`, break the back-edge from `B` to `A`, and instead compute `B` via a self-recursive compile-time function `bits`:
 
 ```syl
 fn bits(n: nat) -> nat {
@@ -42,11 +50,13 @@ const B: nat = bits(7)
 cell Lane(x: in UInt<A>, y: out UInt<A>) { y := x }
 ```
 
-Each call to `bits` reduces a positive argument by one. The call with `n == 0` returns `1`. Seven additions on the way back give `bits(7)` a result of `8`. Both constants now have a value, and `Lane` has two `[7:0]` ports. Its entire data path is the assignment of `x` to `y`. There are no recursive instances in the emitted hardware.
+Why is self-reference inside `fn bits` legal when mutual reference between `const A` and `const B` was rejected? Because a function definition does not evaluate to a single static constant—each recursive call `bits(n - 1)` is parameterized by a strictly decreasing natural number `n` that reaches the base case `n == 0` (returning `1`) after seven recursive steps. Unwinding those seven `1 + ...` frames yields `bits(7) == 8`, so `B` resolves to `8`, `A` resolves its forward reference to `8`, and `sylc emit example.syl` materializes `Lane` with concrete 8-bit SystemVerilog ports (`[7:0]`) connected by a single continuous assignment from `x` to `y`. No recursive module instances or runtime loops exist anywhere in the generated hardware.
 
-## A finite layout for a node
+## Ensuring Finite Physical Bit Layouts for Bundles
 
-A `bundle` stores its fields by value. To lay out the next example, start with eight bits for `value` and add the width of `link`. Computing that width takes you back to the same calculation.
+Software languages routinely build linked lists and trees by storing heap pointers (`Box<Node>` or `*const Node`) inside a struct, because every pointer occupies a fixed machine word regardless of how deep the runtime chain grows. Hardware `bundle` types in Syl have no heap and no pointer indirection: a `bundle` is packed **by value** directly onto physical wires, meaning its total bit width equals the sum of the bit widths of all its fields.
+
+Try computing the bit width of `Node` below: allocate `8` bits for `value`, then add the bit width of `link`—which is itself a full `Node`:
 
 ```syl
 bundle Node {
@@ -55,9 +65,9 @@ bundle Node {
 }
 ```
 
-The checker reports `E_MIDDLE_RECURSIVE_BUNDLE` at `3:5` on `link: Node` even though no cell uses `Node`. The field name matters if you try variations. Calling it `next` uses a reserved word and causes `E_SYNTAX_PARSE` before the layout check.
+Attempting $W(\text{Node}) = 8 + W(\text{Node})$ has no finite solution. Even without a single `cell` referencing `Node`, `sylc check example.syl` immediately flags `link: Node` at `3:5` with `E_MIDDLE_RECURSIVE_BUNDLE`. *(If you experiment with renaming the link field, avoid calling it `next`—`next` is a reserved sequential-assignment keyword in Syl and triggers `E_SYNTAX_PARSE` during parsing before semantic layout analysis begins.)*
 
-A fixed-width index gives the hardware a finite representation. Here the index has four bits.
+In hardware architecture, linked data structures—such as packet-buffer descriptor rings, free-list allocators, and scatter-gather DMA chains—represent links as **fixed-width table indices** addressing an explicit register file or SRAM bank. Replacing the recursive `Node` value with a 4-bit index (`UInt<4>`) immediately yields a finite 12-bit physical layout:
 
 ```syl
 bundle Node {
@@ -67,11 +77,13 @@ bundle Node {
 cell Read(n: in Node, y: out UInt<8>) { y := n.value }
 ```
 
-In the emitted `Read` module, `n` is a twelve-bit input. The field `n.value` occupies bits `[11:4]` and drives the eight-bit output `y`. The low four bits hold `link`. For example, input words `0xA53` and `0xA5F` both produce `0xA5`. Changing the index has no effect on this reader. A design that follows links must also supply the storage, the lookup logic and a convention for marking the end of a chain. Reserving one of the sixteen possible indices for that marker leaves fifteen usable indices.
+Run `sylc check example.syl` and `sylc emit example.syl` to inspect the lowered bit layout of `Read`. The input port `n` compiles to a 12-bit vector (`[11:0]`): `n.value` occupies the upper eight bits `[11:4]` and drives the 8-bit output `y`, while `n.link` occupies the lower four bits `[3:0]`. Feeding either `0xA53` (`value = 0xA5`, `link = 0x3`) or `0xA5F` (`value = 0xA5`, `link = 0xF`) onto `n` produces `0xA5` on `y`, confirming that `Read` extracts `[11:4]` cleanly independent of the index bits. In a complete hardware linked-list engine, a 4-bit index addresses a 16-entry `mem` or array; reserving one sentinel encoding (such as `0xF`) to mark end-of-chain leaves `15` addressable node slots with deterministic single-cycle lookup latency.
 
-## Following a renamed instance
+## Tracing Deterministic SystemVerilog Name Disambiguation
 
-The last example deliberately occupies a name that the compiler would otherwise use when converting a SystemVerilog keyword into an identifier.
+Source-level name resolution errors (such as referencing an undeclared cell) fail early during semantic checking. Once a design *passes* semantic checking and elaboration, however, the SystemVerilog backend faces a completely different naming challenge: Syl allows identifiers that are reserved keywords in IEEE 1800 SystemVerilog (such as `module`, `wire`, or `reg`), and multi-file Syl projects routinely define distinct internal cells that share the same local name. The backend must rewrite any illegal or colliding SystemVerilog module identifiers **without** accidentally colliding with another valid cell in the same compilation—and rewrite every `place` instantiation target to match.
+
+Listing 5 constructs a surgical collision test: the child cell is named `module` (a SystemVerilog keyword that the emitter normally escapes by prefixing `syl_` to form `syl_module`), while the parent cell *already* claims the identifier `syl_module`:
 
 ```syl
 cell module(x: in Bit, y: out Bit) {
@@ -82,38 +94,48 @@ cell syl_module(x: in Bit, y: out Bit) {
 }
 ```
 
-Inspect both `module` declarations and the instance inside the parent. The Syl child named `module` needs a different spelling in SystemVerilog. The initial candidate, `syl_module`, already belongs to the parent. The parent keeps it. The child gets a name starting with `syl_module__h` followed by eight hexadecimal digits. The target before the instance label `module_0_inst` matches the child's declaration.
+Run `sylc emit example.syl` and compare both `module` headers alongside the instantiation inside `syl_module`:
 
-Two files can also declare cells with the same short name. When `a.syl` and `b.syl` each define `Stage`, emitting both files together produces `a__Stage` and `b__Stage` in either input order. The canonical path distinguishes these definitions. Moving a file can change that path. Check the generated names again before updating any constraints that refer to a hierarchy.
+1. **Unique valid identifiers win first**: Because `syl_module` is already a legal SystemVerilog identifier and uniquely owned by the parent cell, the parent keeps `module syl_module` verbatim.
+2. **Escaped collisions fall back to canonical path hashing**: When the child cell `module` tries to escape to `syl_module`, it discovers that `syl_module` is already reserved. Instead of overwriting the parent or failing emission, the disambiguator appends `__h` followed by an 8-digit lowercase hexadecimal hash derived from the child's canonical path (`syl_module__h...`).
+3. **Instance targets stay synchronized**: Inside `module syl_module`, the emitted child instantiation before the instance label `module_0_inst` is rewritten to that exact `syl_module__h...` module name, keeping the SystemVerilog hierarchy 100% self-consistent.
 
-## Other cycles and evaluation limits
+Cross-file collisions follow the exact same deterministic discipline. When `a.syl` and `b.syl` each declare `cell Stage`, emitting them together produces `a__Stage` and `b__Stage` regardless of file argument order on the command line, because each cell is anchored by its canonical module path (`a::Stage` versus `b::Stage`). Keep this canonical-path rule in mind whenever you relocate or rename `.syl` files in a project whose downstream synthesis or physical-implementation scripts reference generated SystemVerilog module names: moving a file changes its canonical path and therefore updates any path-qualified emitted module names.
 
-The location of the repeated dependency determines what needs repair. In a cell, declaring `signal hold: Bit` and driving it with `hold := not hold` feeds a combinational result back into itself. This produces `E_MIDDLE_COMBINATIONAL_CYCLE`. If you meant to invert the previous cycle's value, introduce a register and define its initial state and next value.
+## Other Structural Cycles and Compile-Time Step Budgets
 
-An enum with `Idle = Busy` and `Busy = Idle` fails with `E_MIDDLE_REQUIRES_NAT` when the checker needs a numeric discriminant for `Idle`. Two `map` definitions that expand into each other during hardware lowering can produce `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`. Trace calls from the cell that uses the map.
+Beyond `const` initializers and `bundle` fields, cyclic dependencies can appear in four other places across compile-time and hardware layers, each producing a targeted diagnostic:
 
-Recursive storage can also hide inside an array element or a generic argument. A `struct` containing a wrapper around another copy of itself can trigger `E_MIDDLE_RECURSIVE_STRUCT`. The checker follows field types after generic substitution. It tracks active definitions and their arguments and guards expansion at a depth of 64 in `crates/syl_sema/src/tir/check/cycles.rs`.
+- **Combinational logic loops (`E_MIDDLE_COMBINATIONAL_CYCLE`)**: Inside a `cell`, declaring `signal hold: Bit` and driving `hold := not hold` creates an unclocked zero-delay feedback loop through an inverter. Because combinational loops oscillate or latch nondeterministically on silicon, elaboration DRC rejects any signal feedback cycle that does not cross a sequential storage boundary (`reg` or synchronous `mem` read). To invert the previous clock cycle's state, declare a `reg` with an explicit `reset` clause and drive `next hold := not hold`.
+- **Cyclic enum discriminants (`E_MIDDLE_REQUIRES_NAT`)**: Writing mutually dependent explicit enum encodings such as `Idle = Busy` and `Busy = Idle` prevents the checker from reducing `Idle`'s discriminant to a concrete `nat` constant, surfacing `E_MIDDLE_REQUIRES_NAT`.
+- **Mutually recursive hardware maps (`E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`)**: Unlike compile-time `fn` helpers that reduce to constants before hardware generation, `map` definitions inline directly into combinational hardware expressions; two `map` declarations that expand into each other cannot lower to a finite circuit tree and report `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` when traced from an enclosing `cell`.
+- **Indirect generic and struct recursion (`E_MIDDLE_RECURSIVE_STRUCT`)**: Value recursion is caught even when hidden behind arrays or generic wrapper structs (`Wrapper<T>`). In `crates/syl_sema/src/tir/check/cycles.rs`, the layout cycle checker substitutes generic type arguments as it traverses field trees, tracks the active expansion stack of `(definition, type_args)`, and enforces a maximum generic type-expansion depth of `64` levels to prevent unbounded monomorphization chains (`T -> Wrapper<T> -> Wrapper<Wrapper<T>> -> ...`).
 
-A terminating function can still exhaust its evaluation budget. The constant evaluator starts a top-level expression with a budget of 10,000 evaluator steps. A single loop iteration can consume several steps. A function counting to `20000` to compute a port width reaches `E_MIDDLE_CONST_STEP_LIMIT` and prevents emission. The limit and its accounting are in `crates/syl_sema/src/ir/const_mir/mod.rs` and `crates/syl_sema/src/ir/const_mir/eval.rs`.
+Even a mathematically terminating compile-time function must complete within a bounded resource budget so compilation and IDE background checking remain responsive. In `crates/syl_sema/src/ir/const_mir/mod.rs` and `eval.rs`, the Const MIR interpreter allocates a budget of `10000` evaluator steps per top-level constant evaluation. Because each loop iteration executes multiple MIR instructions (condition check, addition, branch), a compile-time loop counting up to `20000` to compute a port width exhausts the `10000`-step budget and halts emission cleanly with `E_MIDDLE_CONST_STEP_LIMIT`.
 
-## Imports and module identity
+## Module Imports vs Value Cycles and Duplicate Module Identities
 
-Consider two files that each import an independent function defined by the other. The imports form a loop, yet both bodies can return literal values and the files can pass checking. If the files instead define constants whose initializers read each other, both files can report `E_MIDDLE_CONST_CYCLE`. Trace the values needed to compute each initializer.
+Beginners coming from languages with strict single-pass header inclusion are often surprised to discover that **mutual file imports do not automatically constitute an error in Syl**. Suppose file `alpha.syl` imports helper `f_beta` from `beta.syl`, while `beta.syl` imports helper `f_alpha` from `alpha.syl`. As long as `f_alpha` and `f_beta` return independent values without calling each other infinitely, both files pass `sylc check` without issue! Cycles are judged at the **symbol dependency level**, not the file `use` level: only when `alpha.syl` and `beta.syl` define constants (or functions) whose *evaluations* mutually depend on each other does `E_MIDDLE_CONST_CYCLE` fire across the package boundary.
 
-For `E_MIDDLE_UNKNOWN_IMPORT` on a `use` declaration followed by `E_MIDDLE_UNRESOLVED_NAME` at a use site, check the member spelling and its visibility from the importing package. Fix the import first, then recheck the references.
+When diagnosing cross-file import issues, separate symbol lookup failures from module-identity collisions:
 
-A different failure occurs when distinct file URIs map to the same canonical module path. Even empty modules can trigger `E_DUPLICATE_MODULE_FILE`. The session sorts the URIs lexically and reports each later file at its start, with a related location pointing to the first file. Check how the source roots map each file to a module. Two files with the same stem under different module paths can coexist.
+1. **Broken `use` target (`E_MIDDLE_UNKNOWN_IMPORT` + `E_MIDDLE_UNRESOLVED_NAME`)**: When a `use` statement names a symbol that is misspelled or private to another package, `sylc` reports `E_MIDDLE_UNKNOWN_IMPORT` on the `use` line and `E_MIDDLE_UNRESOLVED_NAME` at downstream expressions referencing that name. Always fix the `use` declaration first; once the import resolves, downstream unresolved-name cascades vanish automatically.
+2. **Colliding module file URIs (`E_DUPLICATE_MODULE_FILE`)**: If workspace source-root configuration maps two distinct physical `.syl` file URIs onto the exact same canonical module path, the session layer flags `E_DUPLICATE_MODULE_FILE` even if both files are completely empty. The session sorts colliding URIs lexicographically, reports the error at the top of every file after the first, and attaches a related location pointing back to the first file so you can reconcile your workspace source roots. Files that merely share a filename stem under *different* module directories (such as `rx/stage.syl` and `tx/stage.syl`) have distinct canonical paths and coexist naturally.
 
-## Inside the compiler
+## Compiler Architecture: Stage Gating, Salsa Cycles, and FNV-1a Hashing
 
-For each analysis unit, `crates/syl_session/src/query/lower.rs` takes diagnostics from the first stage that has any, in order of high-level IR (HIR), typed IR (TIR) and elaboration. Parsing has its own diagnostics. Correcting an unresolved name may expose a type error on the next run. When merging reports across packages, `crates/syl_session/src/snapshot/model.rs` removes duplicate diagnostics.
+Looking under the hood of `syl_session` and `syl_elab` reveals how diagnostic staging and name disambiguation stay deterministic across incremental builds:
 
-The incremental query engine also has a dependency graph. A probe in `crates/syl_session/src/query/cycle_probe.rs` deliberately makes a Salsa query call itself without a recovery handler. The expected outcome is an internal panic with no Syl diagnostic code. `crates/syl_session/src/cutover_tests/cycle_tests.rs` exercises this separately from the source-level recursion cases.
+- **Stage-gated diagnostic reporting (`crates/syl_session/src/query/lower.rs`)**: Aside from syntax/parse errors (which are collected immediately during parsing), each semantic analysis unit advances through High-Level IR (HIR), Typed IR (TIR), and Elaboration in sequence, returning diagnostics from the **first stage that produces any**. Gating later stages on earlier invariants prevents noisy phantom errors—which also explains why fixing an unresolved identifier in HIR may uncover a genuine width mismatch in TIR on your very next `sylc check` run. When aggregating diagnostics across multi-package workspaces, `crates/syl_session/src/snapshot/model.rs` deduplicates shared reports cleanly.
+- **Compiler query cycles vs user source cycles**: Syl's incremental compilation engine is built on Salsa queries. User-written source cycles (`const`, `bundle`, `map`, combinational nets) are explicitly modeled and caught as structured `E_MIDDLE_*` diagnostics before they can loop inside Salsa. By contrast, `crates/syl_session/src/query/cycle_probe.rs` (tested separately in `crates/syl_session/src/cutover_tests/cycle_tests.rs`) contains an internal regression probe where a Salsa query intentionally invokes itself without cycle recovery—verifying that internal compiler query bugs surface immediately as loud internal panics rather than masquerading as user source errors.
+- **Exact `EirModule::disambiguate` algorithm (`crates/syl_elab/src/eir/disambiguate.rs`)**:
+  1. External module names (`extern cell`) and unique internal cell identifiers that are already legal SystemVerilog names are reserved unchanged.
+  2. Internal cells whose short names collide are expanded by joining their canonical path segments with double underscores (`__`), replacing any character outside ASCII `[A-Za-z0-9_]` with `_`, and prepending `syl_` if the resulting string starts with a digit or matches a SystemVerilog reserved keyword.
+  3. If a candidate identifier is still occupied or shared by multiple canonical paths, the pass sorts the competing canonical paths deterministically, hashes each path's `NUL`-separated segments with **64-bit FNV-1a**, and appends `__h` followed by the lower `32` bits formatted as eight lowercase hexadecimal digits (appending `_1`, `_2`, ... only in the astronomical case of a 32-bit hash collision). Finally, every instance target—including instances nested inside static elaboration `if` branches and `for` loops—is rewritten by canonical path lookup.
 
-For emitted names, `EirModule::disambiguate` in `crates/syl_elab/src/eir/disambiguate.rs` reserves external names and unique internal identifiers that can stay unchanged. Repeated internal names use the canonical path components joined by `__`. The pass replaces characters outside ASCII letters, digits and underscores with `_` and prefixes unsuitable identifiers with `syl_`.
+## Further Reading
 
-If a candidate is taken or shared, the pass sorts the competing paths. It computes 64-bit FNV-1a over each path's NUL-separated components and uses the low 32 bits for the eight lowercase hexadecimal digits after `__h`. Further collisions get `_1`, `_2` and so on. The pass rewrites instance targets by canonical path, including instances nested in static branches and loops.
-
-## Further reading
-
-See [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) for evaluation and [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) for query dependencies. Follow module names through [Elaboration and EIR](/docs/explanation/elab-and-eir) and [SystemVerilog Emission](/docs/how-to/systemverilog-emission). The [Diagnostic Index](/docs/explanation/diagnostic-index) groups related errors.
+- [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) examines how compile-time functions and combinational maps are lowered, interpreted, and step-bounded.
+- [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) explains how Syl caches fine-grained compiler queries across edits.
+- [Elaboration and EIR](/docs/explanation/elab-and-eir) and [SystemVerilog Emission](/docs/how-to/systemverilog-emission) trace modules from parameterized cells to final `.sv` netlists.
+- [Diagnostic Index](/docs/explanation/diagnostic-index) catalogs every syntax, import, semantic, and elaboration error code in one place.

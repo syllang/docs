@@ -1,29 +1,43 @@
 ---
 title: What is Syl
-description: Learn what Syl is, how clocked digital hardware works in one small cell, and how to check, simulate, and trace it locally.
+description: Understand Syl's design philosophy for synchronous digital hardware, and build, check, simulate, and trace a clocked register cell locally.
 ---
 
 # What is Syl
 
-## The Engineering Problem
+Syl is an open-source hardware description language (HDL) designed for synchronous digital circuits at the register-transfer level (RTL). Instead of treating hardware generation as a side effect of executing a general-purpose host program, or inheriting the permissive implicit conversions and procedural quirks of legacy HDLs, Syl models ports, wires, state elements, and clock domains as first-class static constructs. You declare the structural boundaries of each circuit block and the rules that govern state transitions; the `sylc` compiler verifies width consistency, driver exclusivity, and domain safety before emitting standard SystemVerilog for downstream synthesis and implementation tools.
 
-Syl is an open-source hardware description language for digital circuits. You describe the connections between blocks and the rules for updating their state. The compiler checks the design, and can emit SystemVerilog for use with other hardware tools. You can also simulate a Syl design directly and follow a signal through its recorded waveform.
+Because the compiler understands hardware semantics natively, you do not need an external EDA stack just to check or exercise an RTL block. A single `sylc` binary parses and elaborates your design, runs an integrated four-state simulator against declarative JSON stimulus, dumps Value Change Dump (VCD) waveforms, and queries signal transitions directly from the command line.
 
-Consider a register with a data input and a reset input. What should the output be if both inputs are high at the next rising clock edge? A type checker can detect a width mismatch or conflicting drivers. To check that reset takes priority as intended, drive both inputs high and test the resulting output. On this page you will do both checks with a single register.
+All examples on this page target `sylc` at revision `58b6424` and run inside an empty directory without a project manifest or third-party simulator.
 
-The examples use `sylc` from revision `58b6424`. With that executable on your search path, you can run the checks, simulation and waveform queries below in an empty directory. These commands need no project manifest or external hardware tools.
+## Hardware Concurrency and the RTL Mental Model
 
-## Purpose of an HDL and Synthesizable Design
+Writing software and designing digital hardware start from fundamentally different execution models. In a sequential program, statements run one after another, updating memory locations in source order. In physical silicon, every logic gate and every flip-flop exists simultaneously on the die and operates concurrently.
 
-A hardware description language (HDL) lets you describe parts of a circuit that operate concurrently. Combinational logic responds to its inputs, which can change between clock edges. In physical hardware the result takes time to propagate. A register like the one below samples on a rising clock edge and holds the captured value between rising edges. This way of describing registers and the logic between them is called register-transfer level (RTL) design.
+Register-transfer level design tames continuous physical concurrency by partitioning a circuit into two cooperating roles:
 
-Suppose two such registers share a clock and the second samples the output of the first. At each rising edge the second captures the value the first held just before the edge. Their order in the source file does not change the sampling order. In a real implementation, the data also has to meet the receiving register's timing requirements. A functional simulation helps check the sampled values. Timing analysis checks the physical paths.
+- **Combinational paths** compute output values purely as a function of their current inputs. Whenever an upstream signal changes between clock edges, voltage transitions propagate continuously through logic gates until downstream wires settle to their new steady state.
+- **Sequential state elements (registers)** sample their data inputs only at a discrete timing event—typically the rising edge of a periodic clock—and hold that captured value steady across the entire clock period until the next active edge arrives.
 
-Syl describes a block with a `cell`. Its ports form the block's interface, `reg` declares state, `next` specifies the next value, and `:=` connects a driver to its destination. For a synthesizable cell, a synthesis tool can map the emitted RTL to logic and storage on a target device. It can also simplify constant expressions and remove unused logic, so a source declaration alone tells you little about resource use.
+Consider two registers that share the same clock, where the output of the first feeds the input of the second. On every rising clock edge, both registers sample simultaneously: the second register captures the value that the first register held *immediately before* the edge, while the first register updates to its own new input. Reordering those two connections in a Syl source file never alters the hardware behavior, because connections describe physical topology rather than an imperative execution sequence. Functional simulation verifies the discrete values captured across clock cycles, while downstream static timing analysis (STA) verifies that combinational propagation finishes within the physical setup and hold windows of each receiving flip-flop.
 
-## Reproducing One Small Clocked Design
+Syl maps directly onto this hardware model through concise, unambiguous primitives:
 
-Start in an empty working directory. Save the single-bit register cell below as `capture.syl`.
+| Construct | Hardware Role | Static Contract |
+| --- | --- | --- |
+| `cell` | Structural module boundary | Declares typed `in`/`out` ports and optional named return ports |
+| `reg` | Edge-triggered storage element | Requires an associated clock domain and explicit `reset(...)` policy |
+| `next` | Register next-state input | Driven by at most one next-state assignment across the cell |
+| `:=` | Continuous structural connection | Binds exactly one hardware driver expression to a target wire or port |
+
+When a cell adheres to synthesizable constructs, downstream synthesis engines map `reg` declarations to physical flip-flops and lower combinational expressions (`select priority`, `match`, arithmetic, and bitwise operators) into lookup tables or standard-cell logic gates.
+
+## Building and Verifying a Clocked Register Cell
+
+Even a single-bit register embodies a critical architectural contract: when both the synchronous reset line and the data line are asserted at a rising clock edge, which input wins? Type checking confirms that port widths match and every output has a single driver, while cycle-accurate simulation confirms that synchronous reset takes precedence over normal data capture.
+
+Create an empty working directory and save the following design as `capture.syl`:
 
 ```syl
 cell Capture(clk: in Clock, rst: in Reset, d: in Bit) -> q: Bit {
@@ -33,9 +47,13 @@ cell Capture(clk: in Clock, rst: in Reset, d: in Bit) -> q: Bit {
 }
 ```
 
-`Capture` takes three inputs. The clock `clk` has type `Clock`, the active-high synchronous reset `rst` has type `Reset`, and the data input `d` has type `Bit`. The return port `q` is also a `Bit`. On each rising edge of `clk`, the declaration `reg held: Bit reset(rst, 0)` gives the register a reset value of `0` if `rst` is high. Otherwise, `next held := d` makes it capture `d`. The connection `q := held` continuously exposes the stored bit. Changing `d` between rising edges leaves `q` unchanged.
+Every token in `Capture` corresponds to a specific piece of RTL structure:
 
-Save this stimulus array as `capture.json` in the same directory. In each of these four steps the simulator applies `drive`, pulses the clock listed in `clocks` high and then low, and checks `expect` against the settled output at the end of the step.
+1. **Typed Domain and Data Ports**: `clk` carries the dedicated `Clock` type rather than a raw wire, and `rst` carries `Reset`. Distinguishing clock and reset trees in the type system prevents accidental arithmetic on clock lines and allows the compiler to track synchronous domain relationships automatically. The data input `d` and the named return output `q` both carry the single-bit hardware type `Bit`.
+2. **State and Reset Specification**: `reg held: Bit reset(rst, 0)` allocates a 1-bit flip-flop clocked by the cell's implicit single clock (`clk`) and governed by active-high synchronous reset `rst`. Whenever `rst` evaluates to `1` at a rising edge of `clk`, `held` loads the literal `0`.
+3. **Next-State and Continuous Output Wiring**: When `rst` is `0` at a rising edge, `next held := d` routes `d` into the flip-flop's data input. Meanwhile, `q := held` wires the flip-flop output directly to the cell's output port `q` without introducing an extra pipeline stage. Any toggles on `d` *between* rising clock edges leave `held`—and therefore `q`—untouched.
+
+Next, define a four-cycle test vector sequence and save it as `capture.json` in the same directory:
 
 ```json
 [
@@ -46,16 +64,18 @@ Save this stimulus array as `capture.json` in the same directory. In each of the
 ]
 ```
 
-Read the array in order. An input omitted from a later `drive` keeps its previous value. In particular, `rst` stays low for the last two pulses. The first two pulses use identical data so that only the reset input changes.
+Each JSON object describes one discrete simulation step. Within a step, the native simulator drives the specified top-level inputs, pulses every clock listed in `clocks` (a rising edge followed by a falling edge), waits for combinational logic to settle, and compares top-level outputs against `expect`. Inputs omitted from subsequent `drive` objects retain their previously driven state, so `rst` remains `0` throughout steps 3 and 4.
 
-| Pulse | `rst` | `d` | Expected `q` | Reason |
+Notice how the first two steps isolate reset priority: both hold `d` at `1`, changing only `rst` from `1` to `0`.
+
+| Cycle | Driven `rst` | Driven `d` | Expected `q` | Hardware Behavior Verified |
 | --- | --- | --- | --- | --- |
-| 1 | 1 | 1 | 0 | Reset overrides the data input. |
-| 2 | 0 | 1 | 1 | The register captures the high data bit. |
-| 3 | 0 | 0 | 0 | The next edge captures the low bit. |
-| 4 | 0 | 1 | 1 | The output returns high. |
+| `1` | `1` | `1` | `0` | Synchronous reset overrides the active high data input `d` at the rising edge. |
+| `2` | `0` | `1` | `1` | With reset released, the flip-flop samples and holds `d = 1`. |
+| `3` | `0` | `0` | `0` | The next rising edge updates the stored state to `0`. |
+| `4` | `0` | `1` | `1` | The flip-flop transitions cleanly back to `1`. |
 
-Run the three commands below in that directory to type-check `capture.syl`, simulate it with `capture.json`, and inspect the recorded waveform transitions.
+Run static analysis, four-state simulation, and VCD transition tracing with three commands:
 
 ```bash
 sylc check capture.syl
@@ -63,46 +83,67 @@ sylc sim capture.syl --top Capture --stimulus capture.json --fail-on-x --vcd cap
 sylc trace --vcd capture.vcd --signal Capture.q --changes
 ```
 
-## Reading the Compiler, Simulator, and Trace Output
+## Interpreting Compiler, Simulator, and Waveform Output
 
-The first command, `sylc check capture.syl`, parses the source, resolves names, checks types and runs design-rule checks during elaboration. It exits with status `0` and prints nothing. The stimulus file plays no part in this check.
+Each command inspects a distinct layer of the design:
 
-The second command selects `Capture` as the top cell, reads `capture.json` and writes a Value Change Dump (VCD) waveform to `capture.vcd`. The built-in four-state simulator represents zero, one, unknown (`X`) and high impedance (`Z`). Here `--fail-on-x` rejects `X` or `Z` on a top output at the end of any step. All four expectations match. The command exits with status `0` and prints `Capture cycles=4` and `q=1`. The last line gives the final value only.
+### 1. Static Verification (`sylc check`)
 
-The third command reads the recorded waveform. It prints `capture.vcd  ticks 0..=11  sample #11` and `Capture.q = 1  (1 bits, code "s3")`, followed by `#0 x`, `#1 0`, `#4 1`, `#7 0` and `#10 1`. The first entry is the initial value. The other four mark changes. Use the path `Capture.q` to select the output. The short identifier `s3` belongs to this recording.
+`sylc check capture.syl` parses the source text, resolves identifiers, verifies type and domain rules, elaborates the `Capture` cell, and runs structural design-rule checks (DRC) to confirm that `held` and `q` each have exactly one complete driver. Following Unix convention, a clean check exits with status `0` and produces no terminal output.
 
-Why does `#0 x` appear in a passing run? At tick zero, reset is high but the register has yet to sample it. The first rising edge at tick 1 clears the register, and the clock returns low at tick 2. By the end of that step the output is known. In this recording, each pulse occupies three VCD ticks for the input drive, rising edge and falling edge. The `#` numbers identify ticks. The simulator reports four cycles separately.
+### 2. Cycle-Driven Four-State Simulation (`sylc sim`)
 
-## Practical Exercises
+`sylc sim` elaborates `Capture` as the top-level design, executes the stimulus sequence in `capture.json`, and records all signal transitions into `capture.vcd`. Syl's native simulator evaluates signals in four-state logic:
 
-Keep a copy of the original `capture.json`. Rerun the full simulation command after each edit so the waveform reflects the new stimulus. Writing to `capture.vcd` again replaces the previous recording, even when an expectation fails.
+- `0` and `1`: known low and high digital logic levels.
+- `X`: unknown or uninitialized logic state (such as a register prior to its first reset edge).
+- `Z`: high-impedance undriven bus state.
 
-### Verify Reset Precedence
+Passing `--fail-on-x` enforces a strict post-step invariant: if any top-level output still evaluates to `X` or `Z` when a step finishes, simulation fails immediately with a non-zero exit code. Because our first step pulses `clk` while `rst` is asserted, `held` initializes deterministically to `0` before the first step concludes. All four `expect` assertions succeed, and the simulator prints a concise summary showing the total clock pulses executed and the final settled port state: `Capture cycles=4` followed by `q=1`.
 
-In the first object, change only the expected value of `q` from `0` to `1`. The simulation exits with status `1` and reports `E_SIM` with `step 0, Capture.q: expected 1, observed 0`. Step indices start at zero. The location `capture.syl:1:58` identifies the output port, while the incorrect expectation is in the first JSON object. The trace now ends at tick 2. Restore the expected `0` and rerun the simulation before continuing.
+### 3. Waveform Transition Query (`sylc trace`)
 
-### Observe a Steady Output in the Trace
+Rather than opening an external GUI viewer to check a single signal, `sylc trace --vcd capture.vcd --signal Capture.q --changes` queries the generated VCD directly. It prints the recording header (`capture.vcd  ticks 0..=11  sample #11` and `Capture.q = 1  (1 bits, code "s3")`), followed by the exact timestamps where `Capture.q` changed value: `#0 x`, `#1 0`, `#4 1`, `#7 0`, and `#10 1`.
 
-In the third object change both the driven `d` and the expected `q` to `1`. Run the simulation and trace commands again. The summary still shows `Capture cycles=4` and `q=1`, but the trace now lists only `#0 x`, `#1 0` and `#4 1`. The last two rising edges capture the same high bit. Restore both values in the third object to `0` and regenerate the waveform.
+Understanding how VCD ticks relate to clock cycles makes waveform debugging effortless. For every clocked step, the simulator allocates three VCD ticks:
 
-For another check, insert `{"drive":{"d":0},"expect":{"q":1}}` between the second and third objects. This extra step changes the input without pulsing the clock. The output holds until the next edge. The run has five steps and four cycles, and the last two output changes move to ticks 8 and 11. Restore the original array when finished.
+- **First tick (`0`, `3`, `6`, `9`)**: Top-level `drive` values are applied while `clk` is low. At tick `#0`, `rst` and `d` are both driven to `1`, yet `clk` has not risen, so the uninitialized flip-flop still outputs `x`.
+- **Second tick (`1`, `4`, `7`, `10`)**: `clk` transitions from `0` to `1` (the rising edge). The register samples its inputs immediately: tick `#1` clears `q` to `0` under reset, tick `#4` captures `1`, tick `#7` captures `0`, and tick `#10` captures `1`.
+- **Third tick (`2`, `5`, `8`, `11`)**: `clk` returns from `1` to `0` (the falling edge), completing the cycle without disturbing the positive-edge-triggered state.
 
-## A Concrete Debugging Strategy
+## Guided Experiments: Perturbing Stimulus and Timing
 
-Use the failure message to decide what to inspect next.
+Small, targeted edits to `capture.json` reveal how the simulator diagnoses mismatches and distinguishes combinational input changes from clocked state updates. Keep a copy of the original `capture.json` so you can restore it after experimenting. Note that re-running `sylc sim` with `--vcd capture.vcd` overwrites the waveform file up to the point where simulation terminates.
 
-1. For a source error, run `sylc check capture.syl --diagnostics-format json`. The diagnostics go to stderr. For a code listed in `diagnostics.explainable_codes` by `sylc capabilities --json`, `sylc explain CODE` offers an example correction.
+### Proving Reset Precedence Through Failure Injection
 
-2. For an unexpected value, keep the stimulus up to and including the first failing step. Run `sylc inspect capture.syl --top Capture --signal Capture.q` to see the driver `Capture.held` and the register boundary.
+Open `capture.json` and change `expect` in the first step from `{"q":0}` to `{"q":1}`, expressing the faulty hypothesis that data `d = 1` overrides `rst = 1`. Re-run the `sylc sim` command.
 
-3. For a suspected sampling error, repeat `--signal` in the trace command to include `Capture.clk`, `Capture.rst`, `Capture.d` and `Capture.held`. Compare the data before the rising edge with the output after it.
+The simulator halts immediately at step `0`, exits with status `1`, and emits diagnostic `E_SIM`: `step 0, Capture.q: expected 1, observed 0`, pointing to the output port declaration at `capture.syl:1:58`. Because execution aborts on the failing step, `capture.vcd` terminates at tick `2`. Restore `"q":0` and re-run `sylc sim` to confirm the clean baseline.
 
-## Where Syl Fits and Current Boundaries
+### Observing State Retention Across Redundant and Unclocked Steps
 
-Syl targets digital RTL design. The compiler and language server share an analysis engine for source diagnostics. In addition to the local checks above, `sylc emit` writes SystemVerilog as a single file or a set of modules. Inspect the example with `sylc emit capture.syl --top Capture` and look for `always @(posedge clk)` and the reset branch.
+Two further edits highlight how edge-triggered storage filters input activity:
 
-Further checks use external tools. `sylc synth` invokes Yosys for synthesis. `sylc prove` and `sylc cover` use SymbiYosys and a solver to check assertions and search for reachable events. `sylc import-sv` uses Verilator to bind supported external modules. A passing run of this example establishes the four sampled results for the supplied inputs.
+1. **Idempotent Captures**: In the third JSON object, change both driven `"d"` and expected `"q"` from `0` to `1`, then re-run `sylc sim` and `sylc trace`. The simulation still executes four clock cycles (`Capture cycles=4`), but `--changes` now reports only `#0 x`, `#1 0`, and `#4 1`. Capturing `1` into a flip-flop that already holds `1` produces no voltage transition on `q` at ticks `7` or `10`.
+2. **Mid-Cycle Input Changes Without a Clock Edge**: Restore the third object to `0`, then insert an unclocked step `{"drive":{"d":0},"expect":{"q":1}}` between the second and third objects (notice the absence of `"clocks":["clk"]`). When you run `sylc sim`, `d` drops to `0` during that inserted step, yet `q` continues to hold `1` because no rising clock edge occurred to sample the new input. The run executes five stimulus steps containing four clock cycles, shifting the final two output transitions by one unclocked tick to `#8 0` and `#11 1`. Restore `capture.json` when finished.
+
+## Systematic Workflow for Debugging Sequential Cells
+
+When bringing up a new Syl module, isolate defects in order from static structure to cycle-level timing:
+
+1. **Resolve Static Diagnostics First**: Run `sylc check capture.syl --diagnostics-format json` when integrating with scripts or editors; structured spans and error codes stream to `stderr`. Run `sylc capabilities --json` to inspect `diagnostics.explainable_codes`, and invoke `sylc explain <CODE>` for detailed offline remediation patterns.
+2. **Trace Structural Drivers**: When an output carries an unexpected value, trim the stimulus array down to the first failing step and run `sylc inspect capture.syl --top Capture --signal Capture.q`. The inspector prints the immediate driving net (`Capture.held`) and identifies register boundaries so you know whether to look in combinational logic or next-state wiring.
+3. **Compare Pre-Edge Inputs Against Post-Edge State**: Pass multiple `--signal` flags to `sylc trace`—covering `Capture.clk`, `Capture.rst`, `Capture.d`, and `Capture.held`—and compare the values present on the tick *before* the rising clock edge against the register value on the rising-edge tick itself.
+
+## How Syl Integrates with the Hardware Ecosystem
+
+Syl focuses squarely on digital RTL design, static verification, and fast inner-loop simulation, while interoperating cleanly with established open-source and commercial EDA flows:
+
+- **Unified Compiler and IDE Engine**: `sylc` and the language server (`syl-lsp`) share the same incremental query engine, giving your editor instant, exact diagnostics as you type.
+- **Readable SystemVerilog Emission**: Running `sylc emit capture.syl --top Capture` lowers your checked cell into clean, deterministic SystemVerilog featuring a standard `always @(posedge clk)` sequential block with explicit synchronous reset branching.
+- **Synthesis, Formal Verification, and Foreign IP**: Once a cell passes native checks, `sylc synth` drives Yosys for gate-level synthesis and resource estimation; `sylc prove` and `sylc cover` orchestrate SymbiYosys and SMT solvers for bounded model checking and reachability proofs; and `sylc import-sv` uses Verilator to generate typed Syl bindings for existing SystemVerilog IP blocks.
 
 ## Next Steps
 
-Continue to [Basic Types](/docs/reference/basic-types) to learn how Syl separates hardware signals from compile-time parameters, explore [Native Simulation](/docs/how-to/native-simulation) for deeper stimulus workflows, or consult the [CLI Reference](/docs/reference/cli) for all `sylc` subcommands.
+Continue to [Basic Types](/docs/reference/basic-types) to see how Syl separates physical hardware wires from compile-time elaboration parameters, explore [Native Simulation](/docs/how-to/native-simulation) for multi-signal stimulus and testbench workflows, or consult the [CLI Reference](/docs/reference/cli) for the complete `sylc` command suite.

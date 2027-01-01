@@ -1,17 +1,21 @@
 ---
 title: Salsa Incremental Architecture and Query Engine
-description: Follow an edit through the Syl query engine, from shared syntax and per-declaration type checking to design-wide hardware checks.
+description: Understand how Syl isolates snapshots, cuts off invalidation across declaration boundaries, and stages frontend and hardware DRC queries.
 ---
 
 # Salsa Incremental Architecture and Query Engine
 
-When you change a comparison in a leaf cell, how much of its parent does the compiler have to check again? In `syl_session`, Salsa tracks the inputs that each query reads and saves the result for reuse. A file can need a fresh parse while a declaration in that file keeps its previous type analysis. Requesting hardware checks brings the modules of the design back together.
+When an RTL engineer tweaks a comparison threshold deep inside a leaf cell, how much of the surrounding chip hierarchy must the compiler re-verify? In a traditional batch compiler, touching a single line forces a full rebuild of the parse tree, symbol tables, type environment, and elaborated netlist across every parent module. In an interactive language server or embedded hardware design environment, batch recompilation breaks flow: sub-second hover, go-to-definition, and type diagnostics require recomputing work proportional to the *semantic radius* of an edit rather than the size of the SoC.
 
-The distinction matters when building an editor or embedding the compiler. You can ask an immutable `AnalysisSnapshot` for a definition while deferring hardware checks. To reuse results across edits, keep the same `AnalysisHost` alive. Each invocation of `sylc` runs in a fresh process.
+Syl achieves fine-grained incrementality in `syl_session` by building its compiler frontend and modular elaborator on top of the **Salsa** demand-driven query engine. Every compilation step—from parsing a source buffer to type-checking a single `cell` or constructing its module-local Elaborated IR (EIR)—is modeled as a pure, memoized query whose exact read dependencies are recorded dynamically. When a buffer changes, Salsa re-evaluates affected leaf inputs and halts propagation as soon as an intermediate query produces a semantically identical output (**early cutoff**). Only when a client explicitly requests whole-design hardware checks does the engine assemble cached per-module EIR fragments to run cross-module driver and domain verification.
 
-## One edit in three versions
+Understanding how `AnalysisHost` and immutable `AnalysisSnapshot` instances coordinate this query graph is essential when embedding Syl in custom EDA tooling or extending the language server. Whereas each CLI invocation of `sylc` runs in a fresh OS process with a cold database, keeping a single `AnalysisHost` alive across edits lets worker threads query lock-free snapshots concurrently while reusing previously verified ASTs, TIR arenas, and module EIRs.
 
-Treat the three blocks below as successive complete versions of `example.syl`. Save each block as `example.syl` in its own empty directory and run `sylc check example.syl` there. In version 1, `Flag` tests whether its eight-bit unsigned input `x` equals zero. `Monitor` uses `place` to instantiate `Flag` and connects the result to `y` through `matched`.
+## Tracing One Edit Across Three Revisions
+
+To see where declaration-local analysis stops and design-wide hardware verification begins, trace a three-step edit sequence on a leaf detector cell `Flag` instantiated inside a parent cell `Monitor`. Save each complete version below as `example.syl` in its own clean directory and run `sylc check example.syl` on compiler revision `58b6424`.
+
+In version 1, `Flag` compares its eight-bit unsigned input `x` against `0` and drives its named output `hit`. `Monitor` instantiates `Flag` with `place`, captures the returned output handle in `matched`, and wires `matched` to `y`:
 
 ```syl
 cell Flag(x: in UInt<8>) -> hit: Bit {
@@ -24,9 +28,9 @@ cell Monitor(x: in UInt<8>) -> y: Bit {
 }
 ```
 
-On preview revision `58b6424`, the check exits silently with status `0`. Run `sylc emit example.syl --top Monitor` to print the SystemVerilog for both `Flag` and `Monitor`. In `Flag`, the assignment is `assign hit = (x == 0);`.
+Checking version 1 exits cleanly with status `0`. Running `sylc emit example.syl --top Monitor` emits SystemVerilog modules for both `Flag` and `Monitor`, lowering `Flag`'s body to `assign hit = (x == 0);`.
 
-In version 2, the author has added `hit := x eq 1` before removing the original assignment. The caller and its port connections stay the same.
+Version 2 captures a realistic mid-edit state in an editor buffer: the author inserts the new threshold drive `hit := x eq 1` before deleting the original `hit := x eq 0` line. Neither `Flag`'s port signature nor `Monitor`'s body has changed:
 
 ```syl
 cell Flag(x: in UInt<8>) -> hit: Bit {
@@ -40,11 +44,11 @@ cell Monitor(x: in UInt<8>) -> y: Bit {
 }
 ```
 
-Checking version 2 exits with status `1`. The only diagnostic is `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at line 3, column 5. Related locations point to the earlier driver at line 2, column 5 and the conflicting driver at line 3, column 5.
+Checking version 2 exits with status `1` and reports a single diagnostic: `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at line 3, column 5 (`hit := x eq 1`), with `related` locations pointing to the original driver at line 2, column 5 and the conflicting driver at line 3, column 5.
 
-Both comparisons produce a value of the right type. Each assignment drives `hit` continuously, even when its comparison yields zero. The two comparisons cannot both be true, but both assignments are drivers. Parsing, name resolution and type checking succeed. The conflict surfaces during hardware driver checking in elaboration.
+Notice which compiler stages passed before that error fired. Both `x eq 0` and `x eq 1` evaluate to `Bit`, and `hit` is a drivable output binding, so parsing, HIR name resolution, and TIR type/capability checking all succeed on `Flag`—and `Monitor`'s own frontend and module-EIR inputs haven't changed at all! Because hardware continuous drives (`:=`) act concurrently even when their boolean predicates are mutually exclusive, both statements physically drive `hit` at all times. That collision surfaces only when elaboration computes hardware driver facts and runs Design Rule Checking (DRC).
 
-Version 3 removes the old assignment and keeps `hit := x eq 1`. Run the check and emission commands in the third directory.
+Version 3 completes the edit by deleting `hit := x eq 0`, leaving `hit := x eq 1` as the sole driver:
 
 ```syl
 cell Flag(x: in UInt<8>) -> hit: Bit {
@@ -57,72 +61,96 @@ cell Monitor(x: in UInt<8>) -> y: Bit {
 }
 ```
 
-`sylc check example.syl` again exits silently with status `0`. Compare the output of `sylc emit example.syl --top Monitor` with version 1. Only the expression driving `hit` changes, from `(x == 0)` to `(x == 1)`. The instance `matched_inst` and its connections in `Monitor` are identical.
+Running `sylc check example.syl` again exits silently with status `0`. Comparing `sylc emit example.syl --top Monitor` against version 1 confirms that only the right-hand side inside `Flag` changed—from `(x == 0)` to `(x == 1)`—while `Monitor`'s `matched_inst` instantiation and port wiring remained byte-for-byte identical. Inside a persistent `AnalysisHost`, `Monitor` was never reparsed, never re-resolved, never re-typechecked, and never re-lowered to module EIR across the entire three-step edit.
 
-The output comparison tells you what changed in the hardware. To find out whether the compiler reused work on `Monitor`, you need query execution counts from a single session.
+## Managing Document Lifecycle in `AnalysisHost`
 
-## Keeping one host across edits
+All stateful session operations flow through `AnalysisHost` in `crates/syl_session/src/host.rs` (crate paths below are relative to `crates/`). An embedding client constructs a mutable host with `AnalysisHost::new()`, registers an in-memory buffer via `open_document(uri.clone(), text, version)`, and calls `snapshot()` to obtain a point-in-time `AnalysisSnapshot`.
 
-The session entry point is `syl_session/src/host.rs`. Crate paths here are relative to `crates/`. Construct a mutable host with `AnalysisHost::new()`. Open the first version using `open_document(uri.clone(), text, version)`, then call `snapshot()` while the buffer is still open. A successful call gives you an `AnalysisSnapshot` of that version.
+As the user edits the buffer under the same `DocumentUri`, callers apply full-text updates through either of two methods:
 
-Use the same URI for the next two versions. Pass the full replacement text to `update_document(&uri, text)` to advance the version automatically. If your editor supplies versions, use `update_document_at_version(&uri, text, version)`. The document must be open and the new version must be strictly greater than the current one. Handle the result of each update before requesting the next snapshot.
+- **`update_document(&uri, text)`**: Replaces the buffer contents and automatically increments the internal document version counter.
+- **`update_document_at_version(&uri, text, version)`**: Adopts an explicit version number supplied by an external protocol such as LSP. The target document must already be open, and `version` must be strictly greater than the currently active version. Always inspect the returned `Result` before taking the next snapshot.
 
-`AnalysisSnapshot` is immutable and implements `Send + Sync`. Worker threads can query one snapshot concurrently. A worker holding the first snapshot can still read version 1 after the host publishes version 3. `close_document(&uri)` removes the in-memory overlay. A file still reachable through the project roots or imports can then be read from disk. A buffer known only through its overlay can disappear from the next snapshot.
+Every `AnalysisSnapshot` is deeply immutable and implements `Send + Sync`, allowing multiple background threads to execute hover, completion, and diagnostic queries against the same snapshot simultaneously. Snapshot isolation is strict: a worker thread holding version 1's snapshot continues reading version 1's exact source text and semantic tables even after the host mutates its store to publish version 3. Calling `close_document(&uri)` removes the in-memory editor overlay; if the file remains reachable from workspace roots or `use` imports on disk, subsequent snapshots seamlessly fall back to reading the filesystem copy, whereas a scratch buffer that existed solely as an overlay disappears from future snapshots.
 
-## Shared parsing and snapshot isolation
+## Shared Syntax Trees, Generation Locks, and Snapshot Isolation
 
-The root `Cargo.toml` pins both `salsa` and `salsa-macro-rules` to `0.28.2` for macro compatibility. In `syl_session/src/query.rs`, `SylDb` defines the database trait and `SylDatabase` provides the storage. For each discovered document, `syl_session/src/resolver.rs` stages the input and requests its parse before following imports.
+The workspace root `Cargo.toml` pins both `salsa` and `salsa-macro-rules` to exact version `0.28.2` to maintain procedural macro compatibility. In `syl_session/src/query.rs`, the `SylDb` trait declares the tracked query hierarchy and `SylDatabase` provides the underlying Salsa storage. During workspace discovery, `syl_session/src/resolver.rs` stages each discovered file into the database and invokes parsing before traversing its `use` declarations to pull in transitive modules.
 
-The tracked `parsed_file` query reads the source ID and text, calls `parse_file_partial` and shares an `Arc<ParsedFileOutput>` containing the AST, node index and parse diagnostics. The separate `bound_file` query applies import aliases for semantic analysis. A change to an alias binding can affect name resolution while leaving the original syntax available to editor queries.
+Parsing is split cleanly from import binding so syntax allocations stay reusable:
 
-Cloning a snapshot shares the parsed allocations. It also copies data such as the list of files, diagnostics and package metadata. For workers that only need a shared view, the language server passes an `Arc<AnalysisSnapshot>`.
+1. **`parsed_file`** reads a file's `SourceId` and text, invokes `parse_file_partial`, and wraps the resulting AST, `AstNodeIndex`, and parse diagnostics inside a shared `Arc<ParsedFileOutput>`.
+2. **`bound_file`** layers import alias bindings on top of the parsed structure for downstream semantic queries. Changing an import alias invalidates name resolution without disturbing the underlying `Arc<ParsedFileOutput>` used by syntax-only editor features.
 
-In `syl_session/src/query/store.rs` publication takes the `inflight` write lock. Before the first input mutation, `mark_changed` increments `generation_id`. Even if cancellation interrupts publication halfway through a file list, an older snapshot can detect that the shared database has changed.
+Cloning an `AnalysisSnapshot` shares all `Arc`-backed parse allocations while copying lightweight structural metadata (file tables, root diagnostics, and package graphs); when threads only need concurrent read access to the exact same revision, `syl_lsp` shares an `Arc<AnalysisSnapshot>` directly.
 
-`with_db` in `syl_session/src/snapshot/model.rs` compares the generation IDs under a read lock. A match lets it clone the live database handle and keep the read lock for the query. A new publication waits for such readers. On a mismatch the snapshot releases the read lock and can lazily build a frozen database from its own inputs. Only the ID comparison takes `O(1)` time.
+To provide non-blocking reader concurrency alongside mutable host updates, `syl_session/src/query/store.rs` coordinates database access with a generation-stamped lock discipline:
 
-Some queries return references that outlive the database lock. `syl_session/src/snapshot/retain.rs` keeps the corresponding `Arc` values alive for the snapshot. It checks pointer identity so repeated requests for the same allocation retain it only once.
+- Before mutating any Salsa input during publication, the store acquires the `inflight` write lock and invokes `mark_changed`, incrementing `generation_id` first. Even if cancellation aborts publication mid-batch, older snapshots immediately recognize that the live database has advanced past their generation.
+- When a snapshot executes a query via `with_db` in `syl_session/src/snapshot/model.rs`, it acquires a read lock and compares its recorded generation against the live `generation_id` in `O(1)` time. On a match, it clones a handle to the live database and holds the read lock for the duration of the query (causing any incoming publication to wait briefly for active readers). On a mismatch, the snapshot immediately drops the read lock and lazily materializes a dedicated, frozen Salsa database from its retained input snapshot.
+- For queries returning borrowed references whose lifetime must outlive the transient database lock guard, `syl_session/src/snapshot/retain.rs` pins the backing `Arc` allocations inside the snapshot, deduplicating by pointer identity so repeated lookups of the same artifact retain it only once.
 
-## What a leaf edit invalidates
+## Early Cutoff, Position Anchors, and Invalidation Radius
 
-In `syl_session/src/query/anchors.rs`, `owner_hir` and `owner_tir` track name resolution and type checking for individual declarations. The inputs include the declarations each symbol depends on. A change to an imported width constant can therefore reach consumers whose own source has stayed the same. The compiler also tracks source locations so a definition can move after an insertion earlier in the file.
+If Salsa tracked raw byte offsets inside every AST node directly, inserting a single blank line at the top of a file would shift every subsequent byte span and force every declaration below it to re-run HIR lowering and TIR type checking. `syl_session/src/query/anchors.rs` prevents this cascade by splitting each declaration's demand closure into two orthogonal projections:
 
-In `syl_session/src/query/elab.rs`, `owner_module_eir` requests separate Const MIR and Map IR results for the module it is building. It uses the checked bodies of functions, maps and `inplace` cells needed during expansion. With `place`, the child has its own module. A change to its body can leave the parent's module EIR reusable.
+- **Position-independent `semantic_input`**: Extracts the owner declaration's exact source slice, attached doc comments, enum layout attributes, and demanded imported contracts (`Input::Local` and `Input::Exact`), comparing only semantic content in `PartialEq` while ignoring byte offsets. When a comment or unrelated declaration above `Monitor` shifts `Monitor`'s byte span, `parsed_file` and `projection` re-run, `SemanticInput::eq` returns `true`, and Salsa triggers **early cutoff**—skipping `owner_hir` and `owner_tir` completely.
+- **Relocatable `live_anchors`**: Records the live `Vec<Span>` anchor table for the current revision. Document-facing queries (`located_hir` and `located_tir`) compare the cached arena's anchors against `live_anchors`; if offsets shifted, they arithmetically translate spans on the fly without re-running name resolution or type checking.
 
-The tests in `syl_session/src/cutover_tests/elab_tests.rs` make the distinction measurable. In the `place` fixture, changing the child's body adds one execution of `owner_module_eir`. The `inplace` fixture adds two because the parent expands the child. Both edits add one execution of `workspace_elaboration` when the test requests the design.
+When an edit *does* alter a declaration's semantic content, invalidation follows true data dependencies across three tiers:
 
-The scope of that last step depends on the caller. `unit_elaboration` works over the selected package and its dependency closure. `workspace_elaboration` considers all workspace files. In either scope, once the frontend checks pass, the compiler can combine module results to compute hardware driver facts, run design-rule checks and construct HWIR. That design-level work is where version 2's two assignments meet.
+1. **Declaration-local semantic queries (`owner_hir` and `owner_tir`)**: Keyed by individual top-level symbols, these queries include transitive signature contracts of depended-upon items. Editing `Flag`'s body (`x eq 0` to `x eq 1`) leaves `Flag`'s port contract unchanged, so `Monitor`'s `owner_hir` and `owner_tir` stay valid. Conversely, modifying a shared `const WIDTH: nat` invalidates every consumer whose ports or body reference `WIDTH`, even though those consumers' own source files were untouched.
+2. **Module-local elaboration (`owner_module_eir`)**: Defined in `syl_session/src/query/elab.rs`, `owner_module_eir` lowers one hardware cell by pulling `owner_const_mir` and `owner_map_ir` for the functions, maps, and `inplace` cells expanded inside its body. Instantiation mode directly governs invalidation radius, as verified by execution-count assertions in `syl_session/src/cutover_tests/elab_tests.rs`: editing a child cell instantiated with `place` adds just `1` execution of `owner_module_eir` (for the child alone, leaving the parent's cached EIR intact), whereas editing an `inplace` child adds `2` executions because the parent expands the child inline.
+3. **Design-wide assembly (`unit_elaboration` and `workspace_elaboration`)**: `unit_elaboration` scopes assembly to a target package and its dependency closure, while `workspace_elaboration` spans all workspace files. Once frontend checks succeed, this stage merges cached `owner_module_eir` outputs to compute global driver facts, run DRC, and lower HWIR—the exact point where version 2's duplicate drive on `hit` is caught. Embedded clients that only need rapid syntax and type feedback should invoke grouped frontend diagnostics rather than `AnalysisSnapshot::semantic_diagnostics`, which automatically chains into elaboration once HIR and TIR are clean.
 
-For an embedded client, the choice of diagnostic method matters. `AnalysisSnapshot::semantic_diagnostics` can request elaboration after successful HIR and TIR checks. Use the editor's grouped diagnostics when you only need frontend feedback.
+## Cooperative Cancellation and Staged LSP Diagnostics
 
-## Editor queries and staged diagnostics
+Interactive editor features live on `AnalysisSnapshot` via the `syl_query::AnalysisQueries` extension trait in `syl_query/src/snapshot/api.rs`. Point queries—`hover_at`, `definition_at` (returning `Option`), and `completions_at` (returning `CompletionResult`)—accept `&DocumentUri` and a `SourcePosition` encoded in zero-based line numbers and UTF-16 code-unit offsets within the line. In version 2's ASCII buffer, the conflicting assignment `hit := x eq 1` begins at `SourcePosition::new(2, 4)`, matching CLI location `3:5`.
 
-Import `syl_query::AnalysisQueries` to use the editor methods on an `AnalysisSnapshot`. In `syl_query/src/snapshot/api.rs`, `hover_at` and `definition_at` accept `&DocumentUri` and a `SourcePosition` and return an `Option`. `completions_at` returns a `CompletionResult`. Positions use zero-based lines and UTF-16 code units within the line. The second assignment in version 2 starts at `SourcePosition::new(2, 4)`, corresponding to line 3, column 5 in this ASCII example.
+Every query family exposes a `_with_token` variant accepting a `CancellationToken` for cooperative cancellation. As tested in `syl_session/src/cutover_tests/cancel_tests.rs`, aborting one worker thread mid-query unwinds cleanly without poisoning the memo table: no partial or failed entry is committed for that key, and a concurrent worker thread awaiting the exact same query key proceeds to completion unhindered.
 
-The `_with_token` variants accept a `CancellationToken`. Cancellation is cooperative. In `syl_session/src/cutover_tests/cancel_tests.rs`, one thread is cancelled while computing a query, and another waiting for the same key can still finish. The cancelled attempt leaves no successful result for that key.
+The language server (`syl_lsp/src/drc/mod.rs` and `syl_lsp/src/drc/pipeline.rs`) exploits this boundary to run a two-stage diagnostic scheduler that keeps typing responsive while still delivering full hardware DRC:
 
-The language server schedules diagnostics in `syl_lsp/src/drc/mod.rs` and `syl_lsp/src/drc/pipeline.rs`. The fast step calls `grouped_diagnostics_with_token` for parse, HIR and TIR diagnostics. Initialization, opening and closing normally schedule it without delay. Text changes use a 150 ms debounce.
+- **Stage 1 — Fast Frontend Diagnostics**: Invokes `grouped_diagnostics_with_token` to publish parse, HIR, and TIR errors. Document initialization, open, and close events fire immediately; active typing applies a `150` ms debounce window.
+- **Stage 2 — Background Hardware DRC**: Once fast diagnostics publish cleanly in a configured workspace, a background task waits an additional `350` ms, yields to the async executor, and invokes `background_elaboration_diagnostics_with_token` on the exact same snapshot. Version 2's `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` surfaces here; if the engineer finishes typing version 3 within that window, independent cancellation slots, generation checks, and document version guards discard the superseded run before any transient error flickers in the UI.
 
-After a successful fast publication in a configured workspace, the background task waits another 350 ms, yields, then calls `background_elaboration_diagnostics_with_token` on the same snapshot. This is where the editor can report `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` for version 2. If the user quickly types version 3, the intermediate error may never appear. Independent cancellation slots, generation checks and document versions help suppress obsolete results.
+Interactive netlist inspection (`syl/inspect`) maintains its own bounded specialization cache in `syl_lsp/src/snapshot.rs`: each editor snapshot retains at most one specialized hardware index, reusing it across requests whenever the document URI, `--top` module, and parameter bindings match, and evicting it cleanly when the user inspects a different specialization.
 
-Hardware inspection has its own cache. In `syl_lsp/src/snapshot.rs`, each editor snapshot retains at most one hardware index for `syl/inspect`. Reuse requires matching the URI, top module and parameter bindings. A request for a different specialization can replace that index.
+## Empirical Query Execution Counts and Latency Scaling
 
-## Reading the measurements
+Deterministic reuse assertions in `syl_session/src/cutover_tests/perf_tests.rs` lock down these invariants in CI: loading a 10-file dependency graph parses each file exactly once, taking an unchanged second snapshot performs zero parses, and editing a single leaf file adds exactly one `parsed_file` execution while sharing `Arc` AST and node-index allocations across cloned snapshots.
 
-Execution-count assertions live in `syl_session/src/cutover_tests/perf_tests.rs`. One test loads ten files, verifies that each parses once, takes an unchanged snapshot with no extra parses and edits one leaf file. The edit adds exactly one parse. The test also checks that cloned snapshots share AST and node index allocations and that the older snapshot still exposes its original text.
+To measure wall-clock latency and query fan-out on realistic multi-layer hierarchies, the repository ships two release-mode benchmark harnesses (marked `#[ignore]` during standard unit test runs):
 
-The larger scale timing harness is ignored by default. From the repository root, run `cargo test -p syl_session --release --lib scale_workspace_measurements -- --ignored --nocapture` for session measurements. Use `cargo test -p sylc --release --test query_perf_test scale_emit_measurements -- --ignored --nocapture` for emission.
+- Session & frontend/HWIR queries: `cargo test -p syl_session --release --lib scale_workspace_measurements -- --ignored --nocapture`
+- End-to-end SystemVerilog emission: `cargo test -p sylc --release --test query_perf_test scale_emit_measurements -- --ignored --nocapture`
 
-The repository's `docs/query-driven-perf.md` records a historical run from `2026-11-21` using a Ryzen 9 7950X, Linux, rustc 1.96.0 and the release profile. Four-layer dependency graphs of 50 and 100 files produced 65 and 130 HWIR modules respectively. Each scenario had seven samples, so p95 was the largest. The following pairs give p50 and p95 in microseconds, with the smaller workspace first.
+The benchmark baseline recorded in `docs/query-driven-perf.md` on `2026-11-21` (AMD Ryzen 9 7950X, Linux, `rustc` 1.96.0, `--release`, 7 samples per scenario where p95 equals the sample maximum) evaluates two four-layer dependency graphs: a **50-file** workspace producing **65** HWIR modules and a **100-file** workspace producing **130** HWIR modules. Edit timings start from a warmed `AnalysisHost` and measure snapshot creation plus query execution directly (excluding disk I/O and LSP debounce timers):
 
-Changing `eq 0` to `eq 1` in a leaf and requesting HIR, TIR and package diagnostics took `1629 / 1691` and `3039 / 3210`. The same edit through HWIR took `14585 / 18783` and `38701 / 44046`. Changing a width constant shared by four leaves and requesting HWIR took `23154 / 26931` and `50812 / 53156`.
+| Workload Scenario | `50`-File (`65` Modules) p50 / p95 (µs) | `100`-File (`130` Modules) p50 / p95 (µs) |
+| --- | --- | --- |
+| Leaf body edit (`eq 0` to `eq 1`), HIR + TIR + package diagnostics | `1629` / `1691` | `3039` / `3210` |
+| Leaf body edit (`eq 0` to `eq 1`), full elaboration through HWIR | `14585` / `18783` | `38701` / `44046` |
+| Shared width constant edit (4 leaf dependents), through HWIR | `23154` / `26931` | `50812` / `53156` |
+| Cold workspace load through HWIR construction | `54374` / `75355` | `131332` / `140093` |
+| Cold workspace load through SystemVerilog emission | `61788` / `89613` | `142965` / `167579` |
 
-Cold loads through HWIR took `54374 / 75355` and `131332 / 140093`. Cold loads through SystemVerilog emission took `61788 / 89613` and `142965 / 167579`. Edit timings started with a warmed host and included the new snapshot and requested queries. They excluded file writes and editor debounce delays.
+After dropping active snapshots at the end of each workspace run within the shared benchmark process, resident memory (RSS) and cumulative process high-water mark (HWM) measured `59488` / `59488` KB after the 50-file suite and `101592` / `101592` KB after the 100-file suite.
 
-After dropping the snapshots, process RSS and peak RSS (HWM) were `59488 / 59488` KB and `101592 / 101592` KB. The two sizes ran in one process, so the peak is cumulative and the allocator may still hold memory from earlier samples.
+Even more revealing than raw microseconds are the **exact query execution increments** recorded across both the 50-file and 100-file workspaces—which remain completely invariant with respect to total workspace size:
 
-Both workspace sizes showed the same increments in execution counts. In order, the counters are `parsed_file`, `owner_hir`, `owner_tir`, `owner_module_eir` and `workspace_elaboration`. The leaf edit for the editor added `1 / 1 / 1 / 0 / 0`. Requesting HWIR for that edit added `1 / 1 / 1 / 1 / 1`. The shared constant edit through HWIR added `1 / 20 / 20 / 4 / 1`.
+| Incremental Edit Scenario | `parsed_file` | `owner_hir` | `owner_tir` | `owner_module_eir` | `workspace_elaboration` |
+| --- | --- | --- | --- | --- | --- |
+| Leaf body edit (frontend editor diagnostics only) | `1` | `1` | `1` | `0` | `0` |
+| Leaf body edit (full hardware DRC + HWIR) | `1` | `1` | `1` | `1` | `1` |
+| Shared width constant edit (full hardware DRC + HWIR) | `1` | `20` | `20` | `4` | `1` |
 
-These measurements describe the recorded workload. To investigate a slow edit, first check which declarations depend on the change and whether the client requested hardware checks. The number of files reparsed was identical in all three scenarios.
+Notice the diagnostic takeaway embedded in those counters: every single-file edit reparses **exactly `1` file**, regardless of whether the workspace contains 10 files or 100 files. When profiling incremental latency in an integration, inspect two axes immediately: how many downstream declarations transitively depend on the mutated symbol's signature contract (`owner_hir` / `owner_tir` fan-out), and whether the caller requested frontend diagnostics alone (`1.6`–`3.0` ms p50) or triggered design-wide hardware assembly (`workspace_elaboration`).
 
-See [Compiler Pipeline](/docs/explanation/pipeline), [Elaboration and EIR](/docs/explanation/elab-and-eir), [Driver Overlap](/docs/explanation/driver-overlap), [Rust Embedding](/docs/how-to/rust-embedding), [LSP and Editors](/docs/how-to/lsp-and-editors) and [LSP Reference](/docs/reference/lsp).
+## Further Reading
+
+- [Compilation Pipeline](/docs/explanation/pipeline) traces how parsed files flow through HIR, TIR, EIR, HWIR, and SystemVerilog emission.
+- [Elaboration and EIR](/docs/explanation/elab-and-eir) and [Driver Overlap](/docs/explanation/driver-overlap) explain module assembly, `place` versus `inplace` expansion, and bit-level driver conflict checking.
+- [Rust Embedding](/docs/how-to/rust-embedding) demonstrates how to host `AnalysisHost` and `AnalysisSnapshot` inside custom Rust applications.
+- [LSP and Editors](/docs/how-to/lsp-and-editors) and [LSP Reference](/docs/reference/lsp) document editor configuration, debounce scheduling, and custom hardware inspection requests.

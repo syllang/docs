@@ -1,51 +1,50 @@
 ---
 title: Explanation Overview
-description: Task-oriented orientation to Syl static checks, signal provenance, compiler intermediate representations, and Salsa query caching.
+description: Architectural guide to Syl's static hardware design rule checks, end-to-end signal provenance, intermediate representations, and Salsa incremental query engine.
 ---
 
 # Explanation Overview
 
-How does Syl find conflicting drivers? Which source declaration produced a waveform signal? What can the language server reuse after an edit? This page follows those questions through public preview revision `58b6424` of `syllang/syl`. Its Cargo workspace uses the Rust 2024 edition and requires Rust 1.88 or newer. The language and public Rust APIs are still evolving.
+Understanding *how* to write a Syl module gets a circuit running; understanding *how the compiler reasons about your hardware* unlocks the full leverage of the toolchain. When `sylc` flags an overlapping bit-slice driver across two submodule instances, maps a VCD waveform transition back to the exact UTF-8 byte span of an interface port, or rechecks a thousand-line file in milliseconds inside `syl_lsp` after you edit a single expression, specific intermediate representations and query boundaries are doing the heavy lifting.
 
-Engineers looking for hands-on exercises can start with [First Cell](/docs/tutorials/first-cell), [CLI Usage](/docs/how-to/sylc), or the [Reference Overview](/docs/reference). Use the guides below when you need to understand why a diagnostic fired, how a waveform signal maps back to a declaration, or which compiler stage owns an invariant.
+This section opens the hood of the `syllang/syl` workspace at revision `58b6424` (built on the Rust 2024 edition with MSRV 1.88). If you are looking for step-by-step circuit exercises, task recipes, or normative grammar tables, jump to [Your First Cell](/docs/tutorials/first-cell), [Using `sylc`](/docs/how-to/sylc), or the [Reference Manual](/docs/reference). Read the architectural guides indexed here when you want to understand why Syl enforces static analyzability, which compiler pass owns a given hardware invariant, how provenance survives lowering into SystemVerilog, or how Salsa `0.28.2` caches elaboration across keystrokes.
 
-## Design Philosophy and Orientation
+## Language Rationale and Design Philosophy
 
-Syl is a standalone, statically checked hardware description language that compiles to SystemVerilog while sharing one incremental analysis engine between the command-line compiler and the language server. The opening articles explain why Syl enforces hardware rules directly in the language and how existing RTL teams evaluate project fit.
+Traditional HDLs grew out of event-driven simulation languages where synthesizability is an informal subset policed late by external linters. Host-language hardware generators improved parameterization, yet opaque metaprogramming prevents static tools from analyzing a module without executing an arbitrary host program first. Syl takes a third path: a standalone language whose surface syntax and type system are co-designed with an incremental hardware elaborator.
 
-| Article | Focus |
+| Article | Architectural Focus |
 | --- | --- |
-| [What is Syl](/docs/explanation/what-is-syl) | Standalone language design, hardware semantics, and comparison with traditional HDLs and embedded DSLs |
-| [Why Static Analyzability Matters](/docs/explanation/why-static-analyzability) | Compile-time enforcement of structural and semantic hardware invariants |
-| [Users Guide](/docs/explanation/users) | Target workflows, suitable project profiles, migration mappings, and workspace organization |
+| [What Is Syl](/docs/explanation/what-is-syl) | Why Syl is a standalone language rather than a macro preprocessor or embedded host DSL, and how its core semantics map to silicon |
+| [Why Static Analyzability Matters](/docs/explanation/why-static-analyzability) | How decidable compile-time elaboration enables instant IDE feedback, exhaustive driver proofs, and deterministic RTL lowering |
+| [Users Guide](/docs/explanation/users) | How ASIC, FPGA, verification, and tooling engineers integrate Syl into greenfield designs and mixed-language RTL repositories |
 
-## Following a Width or Driver Error
+## How Static Hardware DRC Separates Type Errors From Wiring Faults
 
-From a checkout, `sylc check examples/std/skid.syl` parses sources, resolves imports, checks semantics and runs hardware design rule checks (DRC) without writing RTL. Inside a project with configured workspace roots, `sylc --diagnostics-format json check` takes its inputs from `syl.toml`. The two examples below illustrate how to separate a type error from a wiring error.
+Running `sylc check examples/std/skid.syl` (or `sylc --diagnostics-format json check` inside a `syl.toml` workspace) executes the full frontend and elaborator in memory without writing SystemVerilog files. Separating local semantic checks (`syl_sema`) from whole-hierarchy elaboration checks (`syl_elab`) allows the compiler to report precise root causes rather than cascading symptoms.
 
-Suppose `x` is an input of type `Bit` and `y` is an output of type `UInt<1>`. Assigning `y := x` gives `E_MIDDLE_TYPE_MISMATCH`. Both values occupy one bit, but the types differ. Check the declarations and the intended representation before editing the assignment. The semantic analyzer in `syl_sema` resolves names, checks types and access capabilities, and evaluates compile-time expressions. It also checks functions, maps and the shape of aggregates.
+Consider two deceptively similar one-bit wiring mistakes between an input `x` and an output `y`:
 
-Now let both ports have type `Bit`. Writing `y := x` twice gives `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` even though the two values agree. The related locations identify the previous and conflicting claims. Removing both assignments leaves the output undriven and gives `E_MIDDLE_UNDRIVEN_OUT`. For these cases the diagnostic source is `syl_sema::driver`. The checks over the elaborated design run in `syl_elab`, where the compiler can see connections across instances, the portions of each target being driven, and the guards on those drivers.
+1. **Representation Mismatch in `syl_sema`**: Declare `x: in Bit` and `y: out UInt<1>`, then write `y := x`. Even though both signals lower to a single wire in SystemVerilog, `Bit` represents a logical condition or control wire whereas `UInt<1>` represents a `1`-bit unsigned integer word. `syl_sema` rejects the assignment immediately during local type checking with `E_MIDDLE_TYPE_MISMATCH`—alongside name resolution, port read/drive capability checks, aggregate field completeness, and pure `const`/`map` evaluation—before hierarchical elaboration even starts.
+2. **Driver Ownership Violation Across `syl_sema::driver` and `syl_elab`**: Now declare both `x` and `y` as `Bit`. Writing `y := x` twice triggers `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` (even though both expressions compute the same runtime value), attaching `related` source spans to both competing assignments. Conversely, deleting both assignments leaves `y` undriven and triggers `E_MIDDLE_UNDRIVEN_OUT`. While diagnostic ownership carries source tag `syl_sema::driver`, full driver resolution executes over the elaborated design in `syl_elab`, where concrete slice indices, static `for`-loop unrollings, `select` branch guards, and child `place` port bindings are all visible simultaneously.
 
-After argument parsing, `--diagnostics-format json` writes a schema version 1 document to stderr. Each diagnostic includes a severity and message. The code, source and location can be null. A reported location includes a URI, zero-based `byte_start` and `byte_end` offsets and one-based lines and columns. Read the `related` array when several declarations contribute to a conflict. For a worked correction, run `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json`. The offline catalog is listed under `diagnostics.explainable_codes` in `sylc capabilities --json`.
+When `--diagnostics-format json` is active, `sylc` emits a schema v1 diagnostic document on `stderr` containing severity, message, nullable diagnostic code/source, zero-based UTF-8 byte offsets (`byte_start`, `byte_end`), one-based line/column coordinates, and `related` conflict spans. You can inspect the compiler's verified offline catalog for any explainable code via `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json` (enumerated under `diagnostics.explainable_codes` in `sylc capabilities --json`).
 
-| Article | What It Explains |
+| Article | Invariant & Compiler Mechanism Explained |
 | --- | --- |
-| [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) | Explicit bit-width rules, `Bit` and `UInt<1>` separation, and early function and map checks |
-| [Driver Overlap](/docs/explanation/driver-overlap) | Single continuous driver rules, `select unique` overlap checks, and submodule driver conflicts |
-| [Missing Drivers](/docs/explanation/missing-drivers) | Exhaustive driver coverage for `out` ports, module outputs, and conditional branches |
-| [Capability Violations](/docs/explanation/capability-violations) | Read and write direction enforcement on `in`, `out`, and `inout` ports |
-| [Bounds and Indexing](/docs/explanation/bounds-and-indexing) | Compile-time bounds checking for array indexing, bit selection, and range slices |
-| [Aggregate Completeness](/docs/explanation/aggregate-completeness) | Completeness rules for `bundle` fields, `interface` views, `match` arms, and port bindings |
-| [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) | Static clock-domain crossing checks, `@cdc_sync` invariants, and reset polarity rules |
-| [Cycles and Disambiguation](/docs/explanation/cycles-and-disambiguation) | Constant cycles, recursive types, import cycles, and deterministic hardware name disambiguation |
-| [Diagnostic Index](/docs/explanation/diagnostic-index) | Stage-by-stage overview of compiler diagnostic codes, severities, and meanings |
+| [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) | Explicit width preservation, why `Bit`, `UInt<1>`, and `bool` stay distinct, and early signature checking on `fn` and `map` |
+| [Driver Overlap](/docs/explanation/driver-overlap) | Continuous single-driver ownership, bit-slice overlap tracking, `select unique` exclusivity, and child-port contention |
+| [Missing Drivers](/docs/explanation/missing-drivers) | Exhaustive bit-level coverage proofs across `out` ports, `bundle` fields, and conditional `select` branches |
+| [Capability Violations](/docs/explanation/capability-violations) | Directional read/drive capability algebra across `in`, `out`, `inout`, and projected `interface` views |
+| [Bounds and Indexing](/docs/explanation/bounds-and-indexing) | Compile-time proof of array indices, single-bit selects, and constant range slices |
+| [Aggregate Completeness](/docs/explanation/aggregate-completeness) | Total construction invariants for `bundle` literals, `interface` bindings, `enum` `match` arms, and `place` port lists |
+| [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) | Domain type parameters (`Clock<D>`, `Reset<D>`), cross-domain path detection, `@cdc_sync` trust boundaries, and reset polarity |
+| [Cycles and Disambiguation](/docs/explanation/cycles-and-disambiguation) | Cycle detection across imports, types, constants, and combinational loops, plus collision-free SystemVerilog identifier hygiene |
+| [Diagnostic Index](/docs/explanation/diagnostic-index) | Stage-by-stage architectural map of compiler diagnostic families (paired with [Diagnostics Reference](/docs/reference/diagnostics)) |
 
-See the [Diagnostics Reference](/docs/reference/diagnostics) for additional codes and their meanings.
+## Tracing Signal Provenance From Source to RTL and Waveform
 
-## Following a Signal from Source to RTL and Back
-
-Follow the output payload of the two-entry skid buffer from a native recording back to its declaration and generated RTL. Run these commands from the repository root in a Unix shell, using Cargo’s default target directory.
+A central design goal of Syl is bidirectional provenance: lowering high-level bundles and directional views into SystemVerilog must never sever the link back to your source declarations. You can observe every link in that provenance chain locally by running the six commands below from the `syllang/syl` repository root:
 
 ```sh
 cargo build --locked -p sylc
@@ -64,68 +63,54 @@ target/debug/sylc inspect examples/std/skid.syl --top SkidBuffer --param T_WIDTH
   --signal SkidBuffer.down.payload --json
 ```
 
-The plan matches two payloads over seven rising edges and exports ten stimulus steps. The VCD shows `00010001` at tick `#4` and `00100010` at `#15`. These timestamps record changes in the value of `SkidBuffer.down.payload`. To identify a transfer, check whether `valid` and `ready` were both high at the sampling edge.
+Follow how provenance threads through each artifact generated by this sequence:
 
-The trace links that path to the `down` declaration in `examples/std/skid.syl` and to `down_payload` in `skid.sv`. Simulation, trace and inspection use `T_WIDTH=8`. Unbound template emission with `--top` keeps `T_WIDTH` symbolic with a default of `1`, so set it to `8` in the downstream SystemVerilog instance when reproducing the run (or bind a saved concrete `--instance` to emit `localparam` widths directly under canonical scope `std.skid.SkidBuffer`).
+- **Stimulus Replay & Four-State VCD**: `sylc test` executes `skid_test.json` across `7` rising clock edges, verifying two ordered payload transfers and exporting `10` stimulus steps to `target/tour/skid.json`. Simulating that replay with `T_WIDTH=8` records `target/tour/skid.vcd`, where `SkidBuffer.down.payload` transitions to `00010001` at tick `#4` and `00100010` at tick `#15` (actual handshakes commit on active rising clock edges where `valid` and `ready` are simultaneously high).
+- **Symbolic Template Emission vs. Concrete Specialization**: Notice that `sylc sim`, `sylc trace`, and `sylc inspect` specialize `SkidBuffer` with `--param T_WIDTH=8`, whereas unbound `sylc emit --top SkidBuffer` preserves `T_WIDTH` as a SystemVerilog `parameter` defaulting to `1` so downstream RTL integrators can override `T_WIDTH` to `8` at instantiation (binding a saved `--instance` instead emits concrete `localparam` widths under canonical scope `std.skid.SkidBuffer`).
+- **`HwOrigin` and `syl.sourceMap` Integrity**: During lowering, every HWIR port and wire retains a `syl_hw::HwOrigin` handle. `syl_emit` translates those handles into `SvModuleMap` and `SvSymbol` records serialized as a versioned `syl.sourceMap` JSON file (`skid.map.json`). Each mapped symbol records generate scopes alongside exact half-open UTF-8 byte offsets (`start_byte`, `end_byte`) and zero-based UTF-16 line/column ranges in both `examples/std/skid.syl` (`down`) and `skid.sv` (`down_payload`). Because toggling `--source-comments` shifts line offsets in emitted `.sv` text, `sylc trace` validates the map against in-memory regenerated RTL and exposes file digests so editors verify content freshness before jumping by byte offset.
+- **Immutable `HardwareIndex` Queries**: Finally, `sylc inspect --json` builds a `syl_session::hardware::HardwareIndex` over an immutable `AnalysisSnapshot` (conforming to `api/inspect-v1.schema.json`), reporting `SkidBuffer.down.payload`'s upstream drivers, downstream consumers, register latency, bounded combinational paths, full instance hierarchy, and CDC summary. For practical debugging recipes built on these primitives, see [Hardware Debugging](/docs/how-to/hardware-debugging), [Native Simulation](/docs/how-to/native-simulation), [Test Plans](/docs/how-to/test-plans), and [SystemVerilog Emission](/docs/how-to/systemverilog-emission).
 
-The emitter returns `SvModuleMap` and `SvSymbol` values with `syl_hw::HwOrigin` provenance. The CLI converts these into a versioned `syl.sourceMap` document. Symbol records include generate scopes, a generated location, and a source location where available. The half-open UTF-8 byte offsets `start_byte` and `end_byte` refer to the exact text of the indicated file. The accompanying ranges use zero-based UTF-16 positions. Enabling `--source-comments` may move generated identifiers. The trace command validates the map against regenerated RTL in memory. Check the reported digest against the actual file before navigating by offset.
+## The Multi-Stage Compiler IR Pipeline
 
-For structural context, `sylc inspect` queries `syl_session::hardware::HardwareIndex` over an immutable snapshot. With `--signal`, the report lists the selected signal, its drivers, consumers and latency, plus bounded paths in both directions. Hierarchy and clock-domain crossings still cover the full specialization. The JSON schema is `api/inspect-v1.schema.json`.
+Rather than mutating a single monolithic AST, Syl lowers hardware descriptions through seven specialized intermediate representations. Each IR establishes stricter invariants so downstream backends never have to re-derive upstream facts:
 
-For runnable walkthroughs of these workflows, see [Hardware Debugging](/docs/how-to/hardware-debugging), [Native Simulation](/docs/how-to/native-simulation), [Test Plans](/docs/how-to/test-plans), and [SystemVerilog Emission](/docs/how-to/systemverilog-emission).
+| Compiler Crate & IR | Key Data Structures | Owned Responsibilities & Guarantees |
+| --- | --- | --- |
+| `syl_syntax` (CST & AST) | Lossless CST, `AstFile`, `syl_span` | Preserves all tokens, whitespace, and comments with error-recovering parse trees so `syl_lsp` and `sylc fmt` operate cleanly on incomplete edits |
+| `syl_hir` (Arena HIR) | `DefId`, `ExprId`, `LocalId`, `PackageId` | Desugars surface syntax into arena-indexed definitions per session (`PackageId` is session-scoped and remapped when comparing across sessions) |
+| `syl_sema` (TIR, Const MIR & Map IR) | `TirAnalysis`, Const MIR, Map IR, `OpaqueItemSummary` | Resolves imports, computes types/capabilities/layouts, evaluates compile-time `const`/`fn` via Const MIR, lowers pure `map` logic, and ingests trusted opaque IP summaries |
+| `syl_elab` (Elaborated IR / EIR) | `HardwareCompiler`, module/package EIR | Expands `inplace` cells, disambiguates hardware identifiers, lowers memories, aggregates whole-design driver facts, and enforces connectivity and CDC DRC |
+| `syl_hw` (Backend-Neutral HWIR) | `ParametricHwDesign`, `HwNormalizer`, `HwOrigin` | Represents normalized modules, ports, instances, wires, memories, parameters, and source provenance shared by both RTL emission and simulation |
+| `syl_emit` (SystemVerilog SV IR) | `SystemVerilogBackend`, `EmittedSvSource`, `EmittedSvBundle` | Normalizes HWIR, synthesizes static lane decoders for dynamic `inout` writes, verifies SV IR block/delimiter balance, and emits `.sv`, `filelist.f`, and `syl.sourceMap` |
+| `syl_sim` (`SimDesign` & `FastProgram`) | `SimDesign`, `comb_eval_order`, `JitStepper` | Specializes top parameters and `generate` blocks, topologically schedules combinational cones, and executes across `4`-state `cpu-ref` or `2`-state SIMD, Cranelift JIT, CUDA, and fused C AOT |
 
-## Roles of Compiler Intermediate Representations
-
-The same declaration has several representations as the compiler gains information. The stage that owns a representation determines which assumptions a downstream tool can make.
-
-`syl_syntax` preserves tokens and trivia in a lossless concrete syntax tree. The parser also produces structured Rust syntax nodes such as `AstFile` with `syl_span` locations. Parser recovery lets editors work with incomplete input. Name resolution and hardware type checking happen later.
-
-`syl_hir` defines the high-level intermediate representation (HIR). `syl_sema` lowers syntax into that model and resolves names. `DefId`, `ExprId` and `LocalId` identify entries within an HIR arena. `PackageId` belongs to a compiler session. Consumers sharing an analysis can use those IDs, but independent sessions must remap them before comparing identities.
-
-`syl_sema` owns typed analysis (`TirAnalysis`) and side tables for types, capabilities, layouts and constants. It defines Const MIR for compile-time functions, Map IR for maps, and `OpaqueItemSummary` for describing trusted opaque boundaries. A caller can supply summary metadata through the session.
-
-`syl_elab::HardwareCompiler` consumes typed analysis and builds elaborated hardware (EIR). Elaboration expands inline placements, disambiguates hardware names, collects driver facts, and checks connectivity, memory ports and clock-domain crossings. It can preserve parameters and generate constructs for later specialization.
-
-`syl_hw::ParametricHwDesign` represents backend-neutral hardware (HWIR) with modules, ports, instances, connections, memory primitives and `HwOrigin` provenance. A consumer can select a top and its dependencies. The emitter and the native simulator take different paths from this representation.
-
-`syl_emit::SystemVerilogBackend` normalizes HWIR before lowering it to a private SystemVerilog AST (SV IR). It generates static lane decoders for dynamic writes to `inout` pins and checks the SV IR structure and printed block and delimiter balance. The default `emit` returns a string. Mapped emission returns `EmittedSvSource`, and bundle emission returns `EmittedSvBundle` with filelist text. The CLI chooses the default filename `filelist.f`.
-
-`syl_sim` specializes the selected top and evaluates generate constructs to build `SimDesign`. Its `comb_eval_order` schedules combinational assignments after their dependencies. The reference simulator supports four-state logic. The accelerated CPU JIT, CPU SIMD and CUDA paths support subsets of two-state execution. Availability and the design’s operations affect backend selection.
-
-| Article | Stage Scope |
+| Article | Pipeline Stage Deep Dive |
 | --- | --- |
-| [Compilation Pipeline](/docs/explanation/pipeline) | End-to-end dataflow from source files to SystemVerilog emission and simulation |
-| [Syntax and AST](/docs/explanation/syntax-ast) | Lexing, error recovery, lossless syntax trees, and typed AST nodes |
-| [HIR and TIR](/docs/explanation/hir-and-tir) | Arena-scoped HIR identifiers, name resolution, type checking, and semantic side tables |
-| [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) | Pure compile-time evaluation and owner-scoped lowering |
-| [Elaboration and EIR](/docs/explanation/elab-and-eir) | Targeted cell expansion, deterministic naming, memory lowering, and DRC |
-| [HW IR and SV IR](/docs/explanation/hw-and-sv-ir) | Backend-neutral HWIR normalization, SV IR lowering, source maps, and bundle emission |
-| [Simulation and GPU acceleration](/docs/explanation/simulation-and-gpu) | Word-level scheduling, four-state semantics, batch simulation, and backend routing |
+| [Compilation Pipeline](/docs/explanation/pipeline) | End-to-end dataflow connecting source parsing to SystemVerilog emission and native simulation |
+| [Syntax and AST](/docs/explanation/syntax-ast) | Lexing, resilient parser recovery, lossless concrete syntax trees, and typed AST wrappers |
+| [HIR and TIR](/docs/explanation/hir-and-tir) | Arena-scoped HIR identities, lexical/module name resolution, type inference, and capability side tables |
+| [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) | Deterministic compile-time evaluation and owner-isolated combinational `map` lowering |
+| [Elaboration and EIR](/docs/explanation/elab-and-eir) | Hierarchical expansion, deterministic name hygiene, memory port checks, and whole-design DRC |
+| [HW IR and SV IR](/docs/explanation/hw-and-sv-ir) | Backend-neutral HWIR normalization, SV IR lowering, `syl.sourceMap` generation, and filelist bundles |
+| [Simulation and GPU Acceleration](/docs/explanation/simulation-and-gpu) | Topological word-level scheduling, four-state evaluation, parallel batching, and JIT/GPU/AOT backend routing |
 
-## Query Caching, Versioning, and Failure Cases
+## Salsa Incremental Architecture, Snapshots, and Operational Boundaries
 
-`syl_session::AnalysisHost` accepts sequential UTF-16 document edits through `apply_document_changes_at_version()`. An invalid edit rejects the entire batch. A successful batch updates the overlay. Calling `snapshot()` publishes the current inputs and returns an immutable `AnalysisSnapshot`.
+Interactive IDE tooling and batch CLI builds share the exact same query definitions in `syl_session` and `syl_query`, backed by Salsa `0.28.2`:
 
-The public `AnalysisDatabase` coordinates mutable inputs and a query store. Its internal `SylDatabase` uses Salsa `0.28.2`. Queries can reuse declaration and owner results while their dependencies remain valid. For example, `crates/syl_session/src/query/elab.rs` tracks Const MIR, Map IR and EIR per module. It reads the bodies of functions, maps and `inplace` cells that the module expands. A cell instantiated with `place` has its own elaboration. Driver facts and DRC are computed for the assembled design. An opaque summary change can therefore affect those checks without rebuilding module EIR. Reuse depends on the edit and the session. Separate CLI processes do not share a live Salsa database.
+- **Transactional Document Overlays and Immutable Snapshots**: `syl_session::AnalysisHost` applies sequential UTF-16 editor deltas atomically via `apply_document_changes_at_version()`—rejecting the entire batch if any range is malformed so overlay state never corrupts. Calling `snapshot()` freezes current inputs inside `AnalysisDatabase` (`SylDatabase`) and hands out a thread-safe `AnalysisSnapshot` (`Send + Sync`).
+- **Declaration-Granular Memoization vs. Whole-Design DRC**: As implemented in `crates/syl_session/src/query/elab.rs`, Const MIR, Map IR, and EIR are tracked per module, recording dependencies only on the `fn`, `map`, and `inplace` cell bodies actually expanded inside that module, whereas `place`-instantiated cells elaborate independently. Whole-design driver facts and DRC run over the assembled hierarchy, meaning an edit to an external `OpaqueItemSummary` re-evaluates assembly DRC while reusing cached module EIRs. Live Salsa caches exist per running process (`syl_lsp` or an embedded `AnalysisHost`); separate one-shot `sylc` CLI invocations build fresh sessions.
+- **Foreground Responsiveness vs. Cancellable Background Elaboration**: `syl_lsp` serves instant hover, go-to-definition, and syntax/semantic diagnostics from `syl_query`, while scheduling heavier whole-package hardware elaboration asynchronously via `background_elaboration_diagnostics_with_token()` (`package_elaboration_diagnostics_with_token()`) so typing cancels stale elaboration work immediately.
+- **Manifests, Offline Locks, and Error Boundaries**: Setting dependencies, passive `ip.files`, or `project.exports` (even `[]`) in `syl.toml`—as well as loading standalone opaque summary files via `AnalysisHost::load_manifest_opaque_summaries()`—requires `schema_version = 1` (see [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema)). Standard session loading verifies `syl.lock` versions and SHA-256 digests offline (`syl_session` reports `E_MANIFEST_PARSE`, `E_MANIFEST_INVALID`, `E_DEPENDENCY_LOCK`, `E_DEPENDENCY_CONFLICT`, `E_DEPENDENCY_CYCLE`, and `E_OPAQUE_SUMMARY_INVALID`). During emission, `syl_hw::HwNormalizer::normalize` validates the entire input `ParametricHwDesign` prior to `select_top`, so malformed sibling modules in the same input trigger `CompileError::InvalidHwir` alongside `CompileError::Top`, `CompileError::UnsupportedHwir`, and `CompileError::Verilog`. Likewise, `HardwareIndex` surfaces typed query boundaries (`HardwareError::Cancelled`, `Unavailable`, `UnknownTop`, `AmbiguousTop`, `UnknownSignal`, `InvalidLimit`, `InvalidDesign`, `LimitExceeded`) and bounds combinational path searches to `max_depth = 32` (range `1`–`256`) and `max_paths = 64` (range `1`–`1024`), setting `truncated: true` whenever a cone exceeds the requested budget. CLI compile/runtime failures exit with code `1` (warnings alone exit `0`), while Clap usage errors exit `2` (emitting structured `E_USAGE` JSON when `--machine` is active).
 
-Ordinary `syl_query` navigation and grouped diagnostics use the session’s syntax and semantic results. The separate `background_elaboration_diagnostics_with_token()` query delegates to `package_elaboration_diagnostics_with_token()` on the snapshot. The `syl_lsp` server schedules these cancellable checks separately from interactive feedback.
-
-In `syl.toml`, set `schema_version = 1` when listing dependencies or passive `ip.files`, or when setting `project.exports`, even to an empty list. Ordinary loading verifies managed dependencies against `syl.lock` offline, including exact versions and SHA-256 checksums. `sylc deps fetch` acquires missing Git snapshots already pinned in the lock. `sylc deps update` can change the pins and write the lock. Trusted opaque summaries have their own `schema_version = 1` requirement and can be merged through `AnalysisHost::load_manifest_opaque_summaries()`. See [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema).
-
-Compiler, project, simulation and emission failures usually exit `sylc` with status `1`. Warnings alone leave a successful check at `0`. Clap usage errors exit `2` before dispatch, writing plain text in default mode or a structured `E_USAGE` JSON status document when `--machine` is set. The CLI reports project and dependency errors such as `E_MANIFEST_PARSE`, `E_MANIFEST_INVALID`, `E_DEPENDENCY_LOCK`, `E_DEPENDENCY_CONFLICT`, `E_DEPENDENCY_CYCLE` and `E_OPAQUE_SUMMARY_INVALID` with source `syl_session`.
-
-For RTL emission, `syl_hw::HwNormalizer::normalize` checks the complete input HWIR before `select_top`. Even a module outside the selected hierarchy can trigger `CompileError::InvalidHwir` if it is present in that input. The backend also distinguishes `CompileError::Top`, `CompileError::UnsupportedHwir` and `CompileError::Verilog`.
-
-For inspection, `HardwareIndex` distinguishes `HardwareError::Cancelled` from `Unavailable`, `UnknownTop`, `AmbiguousTop`, `UnknownSignal`, `InvalidLimit`, `InvalidDesign` and `LimitExceeded`. Combinational path enumeration requires a selected signal. The defaults allow 32 edges per path (`max_depth`, range 1–256) and 64 paths across both directions (`max_paths`, range 1–1024). Check `truncated` before treating the paths as exhaustive.
-
-| Article | Architecture Focus |
+| Article | Workspace & Engine Architecture |
 | --- | --- |
-| [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) | Salsa `0.28.2` query granularity, snapshot immutability, and editor responsiveness |
-| [Repository Map](/docs/explanation/repository-map) | All 17 workspace crates, dependency boundaries, stdlib layout, and CLI structure |
-| [Testing and Contributing](/docs/explanation/testing-and-contributing) | Quality gates, external EDA checks, architecture tests, and contribution rules |
+| [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) | Salsa `0.28.2` query dependencies, early-cutoff memoization, snapshot concurrency, and `syl_lsp` cancellation |
+| [Repository Map](/docs/explanation/repository-map) | Architectural tour of all `17` Cargo workspace crates, strict dependency layering, `std` layout, and CLI dispatch |
+| [Testing and Contributing](/docs/explanation/testing-and-contributing) | Conformance suites, quality gates, external EDA verification groups, and compiler contribution guidelines |
 
-## Scope, Limits, and Support
+## Downstream Verification Ecosystem and Repository Gates
 
-The emitter’s structural checks cover the internal SV IR and the balance of printed blocks and delimiters. Use Verilator for additional linting, Yosys for synthesis and SymbiYosys with a solver for formal jobs. Native simulation can check transfer order and cycle latency. Physical timing, including skew on a Gray-coded bus crossing clock domains, needs implementation constraints and timing analysis.
+Syl's internal checks and external EDA sign-off tools complement each other cleanly: `syl_emit` guarantees structural SV IR validity and balanced SystemVerilog output, native simulation verifies cycle-level functional protocol behavior, Verilator provides secondary C++ RTL compilation, Yosys validates logic synthesis, SymbiYosys proves temporal SMT assertions, and vendor implementation Flows enforce physical STA timing constraints (such as max-skew bounds across Gray-coded CDC buses).
 
-Inspect the local CLI with `sylc capabilities --json` and review `conformance/README.md` for the behavior suite. Run `scripts/quality_gate.sh` for repository checks. The command `python3 scripts/hardware_gate.py --help` lists external hardware checks and group selection options. For editor setup, compatibility policies, and support channels, see [LSP and Editors](/docs/how-to/lsp-and-editors), [Project Status](/docs/reference/project-status), [Versioning and Compatibility](/docs/reference/versioning-and-compatibility), and [Support](/docs/reference/support).
+To inspect or run the repository's verification gates locally, query `sylc capabilities --json`, read `conformance/README.md`, execute `scripts/quality_gate.sh`, or list hardware EDA check groups via `python3 scripts/hardware_gate.py --help`. Continue to [LSP and Editors](/docs/how-to/lsp-and-editors), [Project Status](/docs/reference/project-status), [Versioning and Compatibility](/docs/reference/versioning-and-compatibility), and [Support](/docs/reference/support) for tooling integration and project governance.

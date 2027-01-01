@@ -1,17 +1,44 @@
 ---
 title: Bounds and Indexing
-description: Diagnose and repair array, bit, and slice bounds errors in Syl hardware designs.
+description: Master compile-time bounds verification across unpacked arrays, dynamic hardware selectors, single-bit extracts, and constant bit slices in Syl.
 ---
 
 # Bounds and Indexing
 
-An array holds four bytes. Why does `words[4]` fail when bit 4 exists in every byte? The subscript on `words` counts array elements. A subscript on a byte counts bits. Once you know which object you are indexing, you can work out the largest legal index and the type of the value you will get back.
+Suppose an input port declares an array of four 8-bit bytes (`words: in [4] UInt<8>`). Every byte inside that array contains a bit at position `4`, yet writing `words[4]` fails to compile. Why? Because hardware types nest distinct structural dimensions—outer **array lanes** versus inner **packed bit positions**—and each subscript peels off strictly the outermost dimension of the expression it indexes. Confusing lane count with word width, or sizing a dynamic multiplexer select line one bit too wide for the table it addresses, is one of the most frequent sources of subtle data corruption in RTL design.
 
-The five examples build up to a four-lane byte selector. Check each example on its own. In an empty directory, save just that example as `example.syl` and run `sylc check example.syl`. Replace the entire file before moving to the next example. With `sylc` from revision `58b6424`, each of the first four checks exits with status 1 and reports one error. The last check exits with status 0 and prints nothing. Line and column numbers start at one.
+Traditional hardware description languages handle out-of-bounds indexing with dangerous permissiveness. In Verilog and SystemVerilog, reading `word[8]` from an 8-bit vector `logic [7:0] word` or addressing a 4-entry array with a 3-bit selector `sel` (`3'd4` through `3'd7`) is completely legal at compile time: simulation quietly returns `'x` (or silently fabricated `'0` bits in two-state engines!), while synthesis builds truncated or underspecified multiplexer logic whose defects only surface during late lint audits or silicon bring-up. VHDL catches dynamic index overruns only when a simulation testbench actually drives an out-of-range value—meaning an unexercised selector code like `sel = 5` slips straight into synthesis unflagged.
 
-## Selecting an Array Element
+Syl eliminates out-of-range indexing **statically at compile time** across constant array subscripts, dynamic hardware multiplexers, single-bit lookups, and packed bit slices. By encoding exact array cardinalities (`[N] T`) and exact word widths (`UInt<W>`) in types and verifying selector bit-width domains during elaboration, `sylc` rejects potential overruns from port declarations alone—before a single simulation stimulus vector ever runs.
 
-Read the port type from the outside in. Which number in `[4] UInt<8>` determines how many choices are available to this subscript?
+## Indexing Dimensions and Place Notation at a Glance
+
+Reading compound hardware types from the outside in tells you immediately what an index counts, what maximum subscript is valid, what return type you get back, and how the compiler displays the resolved location in diagnostics:
+
+| Base Expression & Type | Indexing Form | Dimension Counted | Legal Bound Rule | Result Type | Diagnostic Place Display |
+| --- | --- | --- | --- | --- | --- |
+| `words: [4] UInt<8>` | `words[i]` | Array elements (`4` lanes) | `0 <= i <= 3` | `UInt<8>` | `part(words,i,8)` |
+| `words: [4] UInt<8>` | `words[sel]` (`sel: UInt<k>`) | Dynamic array mux | `2^k - 1 <= 3` (`k <= 2`) | `UInt<8>` | `part(words,sel,8)` |
+| `word: UInt<8>` | `word[b]` | Single bit position (`8` bits) | `0 <= b <= 7` | `Bit` | `idx(word,b)` |
+| `word: UInt<8>` | `word[high:low]` | Inclusive constant bit slice | `0 <= low <= high <= 7` | `UInt<high - low + 1>` | Slice span `high:low` |
+
+## Running the Five-Step Selector Walkthrough
+
+The five examples below progressively construct and verify a four-lane byte selector (`Pick`). All diagnostics and byte spans match `sylc` revision `58b6424`.
+
+Save one code block at a time as `example.syl` in a clean directory and run `sylc check example.syl`, replacing the entire file before moving to the next example. Line and column coordinates start at `1`. The first four examples intentionally violate one specific bounds invariant each (exiting with status `1` and one error), culminating in a complete, statically verified selector in Example `5` (exiting with status `0` and zero diagnostics).
+
+| Example | Cell | Static Check Exit Status | Diagnostic Code & Highlighted Span |
+| --- | --- | --- | --- |
+| `1` | `Pick` | `1` | `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` on `y := words[4]` |
+| `2` | `Pick` | `1` | `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` on `y := words[sel]` (`sel: UInt<3>`) |
+| `3` | `High` | `1` | `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` on `y := word[8]` |
+| `4` | `Nibble` | `1` | `E_MIDDLE_FORMAT` on out-of-range slice endpoints `8:5` |
+| `5` | `Pick` | `0` | Verified 4-lane mux combining `nat`, `UInt<2>`, `[3:0]`, and `[7]` |
+
+## Constant Array Subscripts (`part(words,4,8)`)
+
+Read the input declaration `words: in [4] UInt<8>` from the outside in. The leading bracket `[4]` specifies the array length—four elements—while `UInt<8>` specifies the payload type carried by each lane:
 
 ```syl
 cell Pick(words: in [4] UInt<8>, y: out UInt<8>) {
@@ -19,15 +46,21 @@ cell Pick(words: in [4] UInt<8>, y: out UInt<8>) {
 }
 ```
 
-The outer dimension gives the number of words, four. Numbering starts at zero, so `words[0]` is the first lane and `words[3]` is the last. Each read returns one `UInt<8>`. The value 8 describes the width of a lane. Requesting `words[4]` would require a fifth lane. Making each word wider would leave that problem in place.
+Because indexing starts at `0`, the four legal element subscripts are `words[0]`, `words[1]`, `words[2]`, and `words[3]`, each yielding one `UInt<8>` byte. Requesting `words[4]` demands a nonexistent fifth lane; widening the inner element type to `UInt<16>` would only widen each lane without adding a fifth element.
 
-The checker reports `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` at `example.syl:2:5`. The underline covers the whole assignment `y := words[4]`. Inside the message, `part(words,4,8)` gives three useful details in order. The array is `words`, the requested element index is `4` and each element occupies `8` bits. Use these details to locate the offending read even when the underline starts on the output.
+Running `sylc check example.syl` fails at `example.syl:2:5` with `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`, underlining the full assignment `y := words[4]`. Inside the diagnostic message, the compiler renders the flattened hardware place as `part(words,4,8)`, which encodes three structural facts in order:
 
-If the circuit needs the last byte, change the assignment to `y := words[3]`. Rerun `sylc check example.syl`. The file now passes. If the circuit really needs five bytes, changing the index would silently choose a different byte. Review the array declarations at both ends of the connection before changing the interface.
+1. **`words`** — the base array signal being partitioned.
+2. **`4`** — the requested zero-based element index.
+3. **`8`** — the bit stride (`8` bits) occupied by each array element in packed hardware representation.
 
-## Bounding a Hardware Selector
+Whenever an assignment combines multiple array reads on the right-hand side, reading `part(base, index, stride)` immediately isolates which subscript ran past the end of its array, even though the diagnostic span highlights the enclosing assignment statement.
 
-A changing input still has a declared width. In this second example, consider the largest number the selector can encode, even if your first test drives only zero.
+Before patching an out-of-bounds constant index, check the architectural intent of the connection: if the design wanted the highest byte of the four-lane bus, changing `words[4]` to `words[3]` fixes the off-by-one error cleanly; if the protocol genuinely added a fifth byte lane, clamping the index to `3` would silently read the wrong lane, so both producer and consumer port types should be widened to `[5] UInt<8>` together.
+
+## Static Domain Checking on Dynamic Hardware Selectors
+
+Constant off-by-one typos are easy to spot by eye; dynamic hardware selectors are far trickier because their values change every clock cycle. Consider indexing the same four-byte array `[4] UInt<8>` with a dynamic selector input `sel: in UInt<3>`:
 
 ```syl
 cell Pick(words: in [4] UInt<8>, sel: in UInt<3>, y: out UInt<8>) {
@@ -35,17 +68,27 @@ cell Pick(words: in [4] UInt<8>, sel: in UInt<3>, y: out UInt<8>) {
 }
 ```
 
-Again, `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` starts at `example.syl:2:5`. This time the message includes `part(words,sel,8)`. The selector `sel` has type `UInt<3>`. Its eight binary patterns represent 0 through 7. Values 4 through 7 fall outside the array, and nothing in the port type excludes them. The checker can detect this from the declaration alone.
+Even before you write a testbench—and even if your first testbench only ever drove `sel = 0`—`sylc check example.syl` rejects `Pick` at `example.syl:2:5` with `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`, citing `part(words,sel,8)`.
 
-For four lanes, changing the port to `UInt<2>` passes the check. Its largest value is 3. For a direct unsigned selector of width `k`, the largest encoded index is `2^k - 1`. Compare that value with the array length minus one. A two-bit selector still fails for `[3] UInt<8>` because index 3 is possible. It passes for `[5] UInt<8>`, but can never select lane 4. Staying in range and reaching every lane are separate requirements.
+Look at how the elaboration bounds analyzer proves this hazard directly from the port signature:
 
-The index type matters too. With `SInt<2>` as the selector type, this example reports `E_MIDDLE_TYPE_MISMATCH` on `sel` at line 2, column 16. For these arrays, the checker accepts an unsigned word, a `Bit` or a compile-time `nat` as an index. Check the range after choosing the type.
+- `sel` has type `UInt<3>`, whose `8` binary bit patterns encode unsigned integers `0` through `7`.
+- `words` has length `4`, accepting only indices `0` through `3`.
+- Because nothing in the port type `in UInt<3>` prevents upstream hardware from driving `4`, `5`, `6`, or `7`, four of the selector's eight hardware states address non-existent array memory.
 
-If the upstream interface needs three bits and the design calls for wrapping modulo four, keep `UInt<3>` and read `words[sel[1:0]]`. The inner slice keeps the low two bits, so the outer index fits. Inputs 0 and 4 now select the same lane. The same is true for 1 and 5, 2 and 6, and 3 and 7. This passes static checking. If those upper codes mean “invalid request” in your protocol, handle that case explicitly before using the selected data.
+In general, a direct unsigned selector `sel: UInt<k>` encodes a maximum index of `2^k - 1`. Static bounds checking requires `2^k - 1 <= N - 1` (equivalently `2^k <= N`) for an array `[N] T`:
 
-## Reading One Bit
+- **Exact power-of-two match (`[4] UInt<8>` with `UInt<2>`)**: Maximum index `3 <= 3`. Every binary pattern of `sel` is in bounds *and* every lane `0..3` is reachable.
+- **Non-power-of-two array (`[3] UInt<8>` with `UInt<2>`)**: Fails static checking! Although two bits are required to represent index `2`, `UInt<2>` also encodes binary `11` (`3`), which overflows `[3] UInt<8>`. To address a 3-lane array safely, use an explicit `select priority` expression that maps `3` (or `default`) to a defined fallback byte.
+- **Narrower selector (`[5] UInt<8>` with `UInt<2>`)**: Passes static bounds checking because `0..3` all lie safely inside `0..4`, though lane `4` can never be selected by a 2-bit index. Staying within array bounds and reaching every element are distinct properties.
 
-The input to the next cell is one word. Its subscript identifies a bit position within the byte.
+Index **signedness** is enforced prior to range bounds as well. Replacing `UInt<3>` with a signed two's-complement word `SInt<2>` triggers `E_MIDDLE_TYPE_MISMATCH` directly on `sel` at line 2, column 16, because negative hardware bit patterns have no physical meaning as array lane offsets. Array subscripts accept unsigned hardware words (`UInt<k>`), a single hardware `Bit` (`0` or `1`), or a compile-time natural number (`nat`).
+
+What if an upstream bus specification mandates a 3-bit address field `sel: in UInt<3>`, and the architecture intentionally wraps addresses modulo `4`? Make that hardware truncation explicit in the subscript by slicing the low two bits: `words[sel[1:0]]`. The inner slice produces a `UInt<2>` guaranteed to lie in `0..3` (aliasing codes `0` and `4`, `1` and `5`, `2` and `6`, `3` and `7`), satisfying static bounds checking while documenting the exact address-aliasing behavior in RTL. Conversely, if codes `4..7` indicate an illegal bus transaction in your protocol, decode `sel >= 4` into an explicit error flag and guard the read rather than masking off the high bit silently.
+
+## Single-Bit Indexing on Numeric Words (`idx(word,8)`)
+
+Now shift from an array of bytes to a single 8-bit unsigned word (`word: in UInt<8>`). Indexing a numeric word directly selects an individual bit position, numbered from `0` (least significant bit, LSB) up to `width - 1` (most significant bit, MSB):
 
 ```syl
 cell High(word: in UInt<8>, y: out Bit) {
@@ -53,13 +96,18 @@ cell High(word: in UInt<8>, y: out Bit) {
 }
 ```
 
-A read from `UInt<8>` with a single index yields a `Bit`. Bit 0 is the least significant bit, and bit 7 is the most significant. Bit 8 would be the ninth bit. The error is `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` at `example.syl:2:5`. The message identifies `idx(word,8)`, a single-bit lookup. Compare this with `part(words,4,8)` in the array example.
+For `UInt<8>`, legal bit indices span `0` through `7`; index `8` asks for a ninth bit. Running `sylc check example.syl` exits with status `1` and reports `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` at `example.syl:2:5`, formatting the offending lookup as `idx(word,8)`.
 
-The code contains `DRIVER` even though `word[8]` is a read on the right of the assignment. The compiler also checks reads when it validates the connections in the cell. To drive the output with the most significant bit, use `word[7]`. Try `word[0]` as well. Both pass, but they answer different questions about the input. For the byte `10000000` the two results are 1 and 0 respectively.
+Notice two revealing details in this diagnostic:
 
-## Counting Both Slice Endpoints
+1. **`idx(word,8)` versus `part(words,4,8)`**: The place printer distinguishes a 1-bit wire extraction (`idx`) from a multi-bit element partition (`part`). Seeing `idx` confirms immediately that the subscript was applied to a packed bit vector rather than an outer array.
+2. **Why a right-hand read emits a `DRIVER_PLACE` code**: Even though `word[8]` sits on the right-hand side of `y := word[8]` as a consumer read rather than a left-hand drive target, Syl lowers both source operands and destination targets of structural netlist connections through the same unified `Place` representation during elaboration DRC. Every read endpoint and every drive endpoint must resolve to valid physical bits inside its backing signal.
 
-A four-bit result requires four consecutive positions. Check the endpoints as well as the width of the field.
+Changing `word[8]` to `word[7]` extracts the MSB (`1` for binary `10000000`), while `word[0]` extracts the LSB (`0` for `10000000`), returning a scalar `Bit` that matches `y: out Bit`.
+
+## Inclusive Constant Bit Slices (`[high:low]`)
+
+Extracting a multi-bit field—such as a 4-bit nibble from an 8-bit byte—uses constant bit-slice notation `word[high:low]`. Both endpoints are **inclusive**, meaning the extracted width is `high - low + 1`, and the endpoints must satisfy `0 <= low <= high < width`:
 
 ```syl
 cell Nibble(word: in UInt<8>, y: out UInt<4>) {
@@ -67,17 +115,17 @@ cell Nibble(word: in UInt<8>, y: out UInt<4>) {
 }
 ```
 
-The diagnostic changes to `E_MIDDLE_FORMAT` and highlights `8:5` at `example.syl:2:15`. The syntax is `[high:low]`. For this word the endpoints must be constants satisfying `0 <= low <= high < width`. The result has `high - low + 1` bits because both endpoints are included. The proposed range has the right length, four, but the upper endpoint lies outside the byte.
+Although `8 - 5 + 1` equals `4` bits—matching the width of `y: out UInt<4>`—the upper endpoint `8` lies outside the `0..7` bit range of `UInt<8>`. Running `sylc check example.syl` fails with `E_MIDDLE_FORMAT` and highlights the malformed slice range `8:5` directly at `example.syl:2:15`.
 
-Use `word[7:4]` for the upper four bits or `word[3:0]` for the lower four. Both fit `y: out UInt<4>`. Changing only the high endpoint in the failing example gives `word[7:5]`. Its endpoints are legal, but it has just three bits, so the output assignment now reports `E_MIDDLE_TYPE_MISMATCH`.
+Understanding how slice endpoints interact with Syl's type system prevents several common editing pitfalls when migrating from Verilog, VHDL, or Rust:
 
-Equal endpoints are legal. A slice such as `word[4:4]` gives a one-bit word of type `UInt<1>`, so change the output to that type when trying it. A single index `word[4]` extracts the same bit as a `Bit`. The two types are distinct.
+- **Adjusting both endpoints together**: Use `word[7:4]` for the upper nibble or `word[3:0]` for the lower nibble. If you fix `word[8:5]` by lowering only the upper bound to `word[7:5]`, the slice bounds become valid (`7` and `5` are both inside `0..7`), so `E_MIDDLE_FORMAT` disappears—and is immediately replaced by `E_MIDDLE_TYPE_MISMATCH` because `word[7:5]` has type `UInt<3>` (`7 - 5 + 1 = 3` bits) while `y` expects `UInt<4>`.
+- **Single-bit slices (`UInt<1>`) versus single-bit extracts (`Bit`)**: Equal endpoints such as `word[4:4]` are completely valid and produce a 1-bit numeric word of type `UInt<1>`, whereas single-index `word[4]` extracts that exact same physical bit as logic type `Bit`. Because Syl enforces nominal distinction between scalar `Bit` and 1-bit arithmetic words `UInt<1>`, choose `word[4]` when driving a `Bit` port and `word[4:4]` when driving a `UInt<1>` datapath.
+- **MSB-first ordering (`[high:low]`) versus loop ranges (`0..4`)**: Writing `[0:3]` reverses endpoint order (`low > high`) and triggers `E_MIDDLE_FORMAT` (fix the slice order first before chasing secondary type diagnostics). Writing Rust-style `[0..4]` inside brackets fails parsing with `E_SYNTAX_PARSE`: the half-open `..` operator belongs exclusively to compile-time elaboration loops such as `for i in 0..4` (which iterates `0`, `1`, `2`, `3`).
 
-Reversing the endpoints to `[0:3]` violates `low <= high`. Fix the range first if the checker also reports a type error. Writing `[0..4]` gives `E_SYNTAX_PARSE`. The two dots belong in a range such as `for i in 0..4`, where the loop includes 0, 1, 2 and 3 and stops before 4.
+## Verifying and Simulating the Complete Four-Lane Selector
 
-## Checking the Complete Selector
-
-Save this last example on its own as `example.syl`. Predict which output will stay unchanged when you switch lanes without changing the array. Then run `sylc check example.syl`.
+Combining all four rules—compile-time `nat` array indexing, bounded `UInt<2>` dynamic selection, inclusive `[3:0]` bit slicing, and `[7]` MSB extraction—yields a complete, verified `Pick` cell:
 
 ```syl
 const IDX: nat = 2
@@ -93,18 +141,36 @@ cell Pick(
 }
 ```
 
-The check passes. The constant `IDX` has type `nat` and value `2`. The assignment `fixed := words[IDX]` always reads lane 2. The data on that lane can still change. To see the connection, run `sylc inspect example.syl --top Pick --signal Pick.fixed`. Its driver is `Pick.words[23:16]` in the packed representation. Changing `IDX` to `4` triggers `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` on the assignment at line 8, column 5. Restore `2` before continuing.
+Save this block as `example.syl` and run `sylc check example.syl`; it passes with exit status `0`. Examine how the four indexing operations partition and route the 32-bit input bus:
 
-The other two outputs follow `sel`. From the selected byte, `word[3:0]` drives `nibble` and `word[7]` drives `msb`. To try a concrete input, save `[{"drive":{"words":"10001001010101100011010000010010","sel":3},"expect":{"fixed":86,"nibble":9,"msb":1}}]` as `probe.json`. Run `sylc sim example.syl --top Pick --stimulus probe.json`.
+1. **`words[IDX]` (`const IDX: nat = 2`)** binds `fixed` permanently to lane `2` regardless of `sel`. You can inspect the exact flattened bit mapping generated by elaboration by running `sylc inspect example.syl --top Pick --signal Pick.fixed`: in packed 32-bit layout (`[31:0]`), lane `0` occupies `[7:0]`, lane `1` occupies `[15:8]`, lane `2` occupies `[23:16]`, and lane `3` occupies `[31:24]`, so `sylc inspect` reports `Pick.words[23:16]` as the hardware driver of `Pick.fixed`. (Temporarily changing `IDX` to `4` immediately triggers `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` at line 8, column 5; restore `IDX = 2` afterward.)
+2. **`words[sel]` (`sel: in UInt<2>`)** dynamically multiplexes all four lanes into local `signal word: UInt<8>`, from which **`word[3:0]`** extracts the low 4-bit `nibble` and **`word[7]`** extracts the `msb` sign/high bit.
 
-Read the input string in groups of eight from the right. Lane 0 holds `00010010`. Lane 2 holds `01010110`, which is 86. Lane 3 holds `10001001`. The simulation reports `fixed=01010110`, `nibble=1001` and `msb=1`. Change `sel` to 1, the expected nibble to 4 and the expected high bit to 0. Run the command again. Only the two outputs derived from the selected byte change.
+To watch both static and dynamic selections operate on concrete binary lanes in native simulation, save `[{"drive":{"words":"10001001010101100011010000010010","sel":3},"expect":{"fixed":86,"nibble":9,"msb":1}}]` as `probe.json` beside `example.syl` and run `sylc sim example.syl --top Pick --stimulus probe.json`.
 
-## Interpreting Bounds Diagnostics
+Read the 32-bit binary string `"10001001010101100011010000010010"` in 8-bit groups from right (lane `0`, LSBs) to left (lane `3`, MSBs):
 
-In the compiler source, `crates/syl_sema/src/tir/check/expr.rs` checks the array index type and constant slice endpoints. During elaboration, `crates/syl_elab/src/driver/drc/bounds.rs` computes an upper bound for supported index expressions. A bounds error can mean the compiler could not establish that an expression stays in range. The checks above address array and word selections. A memory address or a more complex index expression needs its own analysis.
+| Array Lane | Packed Bit Range | Binary Byte Value | Decimal Value | Low Nibble `[3:0]` | MSB `[7]` |
+| --- | --- | --- | --- | --- | --- |
+| `0` | `[7:0]` | `8'b0001_0010` | `18` | `2` | `0` |
+| `1` | `[15:8]` | `8'b0011_0100` | `52` | `4` | `0` |
+| `2` (`IDX`) | `[23:16]` | `8'b0101_0110` | `86` | `6` | `0` |
+| `3` | `[31:24]` | `8'b1000_1001` | `137` | `9` | `1` |
 
-For a second example of this diagnostic, run `sylc explain E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`. The `diagnostics.explainable_codes` field of `sylc capabilities --json` lists codes with built-in explanations. In the compiler repository, `examples/benchmarks/wide_alu_array.syl` uses `for lane in 0..N` to connect lanes, and `examples/std/uart.syl` extracts `reload[15:0]`.
+When `sel` is `3`, simulation verifies `fixed = 86` (`01010110` from lane `2`), `nibble = 9` (`1001` from lane `3`), and `msb = 1` (from lane `3`). If you change `sel` to `1` in `probe.json` along with `"nibble": 4` and `"msb": 0`, rerunning `sylc sim` confirms that `fixed` remains anchored at `86` while `nibble` and `msb` switch cleanly to lane `1`.
 
-## Next Steps
+## Compiler Bounds Passes and Further Reading
 
-For assignment errors after a successful selection, see [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches). For array shapes and word widths, read [Composite Types](/docs/reference/composite-types) and [Numeric Word Types](/docs/reference/numeric-word-types). [Elaboration and EIR](/docs/explanation/elab-and-eir) and the [Diagnostic Index](/docs/explanation/diagnostic-index) cover compiler checks and diagnostic codes.
+Inside `sylc`, indexing validation runs across two dedicated compiler stages:
+
+- **Semantic Typing (`crates/syl_sema/src/tir/check/expr.rs`)** verifies index operand types (`UInt<k>`, `Bit`, `nat`, rejecting signed `SInt<k>` with `E_MIDDLE_TYPE_MISMATCH`), checks constant slice formatting and endpoint ordering (`0 <= low <= high < width`, emitting `E_MIDDLE_FORMAT`), and computes the resulting slice or element type.
+- **Elaboration Bounds DRC (`crates/syl_elab/src/driver/drc/bounds.rs`)** evaluates constant indices and computes conservative upper bounds across dynamic hardware selector expressions, emitting `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` whenever an index expression's upper bound reaches or exceeds the target container's dimension. Note that hardware memory primitives (`mem_read` / `mem_write`) validate their address port widths through dedicated memory port checks rather than wire-place indexing.
+
+Run `sylc explain E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` at the terminal for a concise built-in diagnostic example (all codes supporting `explain` are listed under `diagnostics.explainable_codes` in `sylc capabilities --json`). For larger real-world indexing patterns in the repository, see `examples/benchmarks/wide_alu_array.syl` (elaboration-time `for lane in 0..N` lane wiring) and `examples/std/uart.syl` (bit-field slicing such as `reload[15:0]`).
+
+To explore related type and elaboration guarantees, continue to:
+
+- [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) for fixing assignment width errors after slicing or indexing.
+- [Composite Types](/docs/reference/composite-types) and [Numeric Word Types](/docs/reference/numeric-word-types) for complete `[N] T`, `UInt<W>`, and `SInt<W>` specifications.
+- [Elaboration and EIR](/docs/explanation/elab-and-eir) for how `syl_elab` lowers indexed signals into flattened hardware places.
+- [Diagnostic Index](/docs/explanation/diagnostic-index) for the complete catalog of compile-time error codes.

@@ -1,27 +1,39 @@
 ---
 title: Users and HDL Migration Guide
-description: Decide where Syl fits in a digital design flow, port a clocked counter, and follow a byte from a child instance to a wider output.
+description: Map existing Verilog, Chisel, and SpinalHDL workflows onto Syl, port a domain-typed synchronous counter, and verify a hierarchical datapath across width boundaries.
 ---
 
 # Users and HDL Migration Guide
 
-## Where Syl fits
+Adopting a new hardware description language rarely happens in a greenfield vacuum. Real silicon and FPGA projects depend on established synthesis pipelines, vendor IP blocks, timing signoff flows, and team-wide verification conventions. Syl is engineered to slot directly into existing digital hardware workflows: you author and statically verify RTL modules in Syl, exercise them rapidly in the built-in simulator, and emit clean, readable SystemVerilog (`sylc emit`) that drops straight into your current Verilator, Synopsys, Cadence, Xilinx, or Yosys/nextpnr flow.
 
-Syl describes digital circuits and compiles them to SystemVerilog. If you are evaluating it for an existing design, start with a block whose behavior you can predict at a few clock edges. Write down the port widths, who drives each signal, the reset behavior and the priority of competing updates. These decisions carry over from your existing HDL even when the syntax changes.
+When evaluating Syl on an existing codebase, start with a self-contained RTL block whose cycle-by-cycle behavior you already understand—a programmable counter, a skid buffer, an arbiter, or a control decoder. Write down four architectural invariants before translating any syntax:
 
-Students can compare an eight-bit counter with the RTL it generates. Hardware teams can prototype datapaths, state machines, stream interfaces and protocol logic, then run the emitted SystemVerilog through their existing tools. For language implementers, the compiler and language server share an incremental analysis engine. The repository includes the language server and a VS Code extension for navigating signals and generated RTL.
+1. **Port widths and numeric representations** (raw bit vectors versus unsigned or signed integers).
+2. **Driver ownership** (which module or combinational tree drives every wire and output slice).
+3. **Domain and reset contracts** (which clock samples each register, reset polarity, and synchronous versus asynchronous behavior).
+4. **Control arbitration order** (when reset, clear, and enable assert simultaneously, which signal wins).
 
-This guide uses Syl preview `58b6424`. The language and public APIs are evolving. Run `sylc capabilities --json` to see the installed compiler's commands, arguments and outputs. The field `diagnostics.explainable_codes` lists codes with offline explanations. For example, `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` describes how to compare overlapping driver locations.
+Those hardware decisions remain invariant across every HDL; Syl simply makes each one explicit and statically checked at compile time.
 
-Choose the check that answers your design question. Static analysis can catch direction mistakes, incompatible widths and conflicting drivers. Native simulation and verification plans exercise input sequences. VCD traces show how values changed. Formal commands use external tools such as SymbiYosys to check stated properties under their assumptions. A successful compile alone establishes neither functional correctness nor physical timing. Analog modeling and fabrication signoff require separate tools and evidence. See [project status](/docs/reference/project-status) and [static analyzability](/docs/explanation/why-static-analyzability) for the scope of the compiler's checks.
+## How Different Engineering Roles Use Syl
 
-## Run the examples
+Syl serves four distinct engineering workflows across hardware design, verification, education, and tooling:
 
-Save each block by itself as `example.syl` in a separate empty directory and run `sylc check example.syl` there. Examples 1 and 5 pass. Examples 2, 3 and 4 each have one intentional error. The line and column numbers below refer to the contents of each file, starting at the first `cell` declaration.
+- **Production RTL & FPGA Engineers**: Prototype and harden datapaths, finite-state machines, streaming handshakes, and bus peripherals with immediate compile-time checks for width mismatches, undriven bits, duplicate drivers, and clock-domain crossings (CDC), then integrate the emitted SystemVerilog modules into existing ASIC or FPGA build scripts.
+- **Hardware Generator Architects (Chisel & SpinalHDL Users)**: Express parameterized hardware structures, typed interfaces with directional views, and compile-time elaboration loops without spinning up a JVM host runtime or deciphering host-language stack traces when a circuit rule fails.
+- **Digital Design Educators & Students**: Pair concise RTL cells directly with `sylc emit` output and `sylc trace` VCD queries so learners can inspect the exact `always @(posedge clk)` blocks, multiplexers, and cycle-by-cycle transitions generated by their declarations.
+- **Compiler & IDE Tooling Engineers**: Build upon a unified Rust compiler workspace where `sylc` and `syl-lsp` share an incremental query engine for sub-second diagnostics, go-to-definition, and structural signal inspection.
 
-## Port a clocked counter
+All examples in this guide run against `sylc` revision `58b6424`. You can inspect your local binary's exact command set and offline diagnostic catalog at any time via `sylc capabilities --json` (under `diagnostics.explainable_codes`) and query specific remediation guides such as `sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`. For a broader overview of supported features and static guarantees, see [Project Status](/docs/reference/project-status) and [Why Static Analyzability Matters](/docs/explanation/why-static-analyzability).
 
-Start by deciding what happens when clear and enable arrive together. Here clear takes priority. The counter also has an active-high synchronous reset and must hold its value when disabled.
+## Running the Five Migration Examples
+
+To follow along locally, place each of the five `syl` code blocks below into its own empty directory as `example.syl` and run `sylc check example.syl`. Examples 1 and 5 compile cleanly (`0` exit code) and emit synthesizable SystemVerilog. Examples 2, 3, and 4 intentionally isolate three common migration mistakes so you can observe the exact diagnostic code and 1-based line/column span reported by the compiler.
+
+## Porting a Synchronous Counter from Verilog or SystemVerilog
+
+Consider a classic 8-bit synchronous counter with active-high synchronous reset `rst`, synchronous `clear`, and `enable`. When both `clear` and `enable` are high on a rising clock edge, `clear` takes priority; when both are low, the counter holds its stored count.
 
 ```syl
 cell Count<D: Domain>(
@@ -37,27 +49,59 @@ cell Count<D: Domain>(
 }
 ```
 
-For Verilog and SystemVerilog users, `cell` defines a module boundary. The four inputs declare their direction with `in`. The named result `-> value: UInt<8>` becomes an output port. The domain parameter `D` associates `Clock<D>` and `Reset<D>`. The caller still supplies the clock and reset signals.
+If you are coming from Verilog or SystemVerilog, each construct maps cleanly to familiar RTL concepts while tightening structural safety:
 
-Think of `count` as the current state. The right side of `next count :=` computes the value to store on the next rising edge. `select priority` uses the first matching condition. With reset inactive, clear selects zero even if enable is also high. Enable alone increments the stored value. The default feeds the current value back into the register. The eight-bit addition wraps from 255 to zero. The continuous connection `value := count` exposes the stored value without adding a second register.
+- **Module Boundary (`cell`)**: `Count` defines a synthesizable hardware module. Input ports carry an explicit `in` capability, and the named return signature `-> value: UInt<8>` declares an 8-bit unsigned output port.
+- **Clock and Reset Domain Binding (`<D: Domain>`)**: Parameterizing the cell over a domain `D` binds `clk: in Clock<D>` and `rst: in Reset<D>` into the same static clock domain. The instantiating parent still wires physical clock and reset nets into `clk` and `rst`, while the type system prevents wiring a reset from domain `A` into a register clocked by domain `B`.
+- **Explicit State vs. Next-State Separation (`reg` and `next`)**: Instead of inferring flip-flops from procedural `always_ff` blocks where blocking (`=`) and non-blocking (`<=`) assignments can be mixed accidentally, `reg count: UInt<8> reset(rst, 0)` explicitly allocates an 8-bit register with synchronous reset value `0`. Reading `count` anywhere in the cell always refers to the register's *current* output (`Q`), while `next count := ...` drives the register's *next-state* input (`D`).
+- **Priority Multiplexing and Modular Wrapping**: `select priority` evaluates branches top to bottom. Whenever `rst` is inactive (`0`), `clear` forces the next state to `0` even if `enable` is `1`; otherwise `enable` computes `count + 1` (wrapping cleanly from `255` back to `0` in 8-bit unsigned arithmetic), and `default` feeds `count` back to hold state. Finally, `value := count` wires the register output directly to the port without adding an extra cycle of latency.
 
-Run `sylc emit example.syl --top Count --out count.sv`. Find the `always` block sensitive to the rising edge of `clk`. Reset is checked before the expression for clear and enable. Asserting `rst` between edges leaves the current count visible until an edge samples the reset.
+Run `sylc emit example.syl --top Count --out count.sv` and open `count.sv`. You will see a clean `always @(posedge clk)` block where `rst` branches first, followed by the priority multiplexer for `clear` and `enable`. Because `rst` is synchronous, asserting `rst` mid-cycle leaves `value` unchanged until the next rising edge of `clk` samples it.
 
-A useful migration test takes four rising edges. Begin with reset and enable high and clear low. Release reset for the second edge. Lower enable for the third. Raise both clear and enable for the fourth. The expected outputs after those edges are 0, 1, 1 and 0. The third edge checks retention. The fourth distinguishes clear-first priority from enable-first priority. See the [Verilog migration guide](/docs/how-to/from-verilog) and [sequential counter simulation tutorial](/docs/tutorials/sequential-counter-sim) for more examples.
+When verifying a migrated counter, four rising edges suffice to test reset, increment, state retention, and control priority:
 
-## Translate Chisel and SpinalHDL idioms
+| Clock Edge | `rst` | `clear` | `enable` | Observed `value` | Invariant Checked |
+| --- | --- | --- | --- | --- | --- |
+| `1` | `1` | `0` | `1` | `0` | Synchronous reset overrides active `enable` and clears `count` to `0`. |
+| `2` | `0` | `0` | `1` | `1` | With reset released and `enable` high, the counter increments from `0` to `1`. |
+| `3` | `0` | `0` | `0` | `1` | Deasserting `enable` selects `default => count`, verifying state retention. |
+| `4` | `0` | `1` | `1` | `0` | Asserting `clear` and `enable` together proves `clear` outranks `enable`. |
 
-When porting Chisel, start with `signal` for a `Wire` and a `reg` with an explicit reset for `RegInit`. Check the source design's reset polarity and whether reset takes effect at an edge. For several updates to one register, put their priority in a single value expression as in `Count`. Adding another unconditional `next count := 0` after the existing update gives `E_MIDDLE_DUPLICATE_NEXT_DRIVER`.
+For side-by-side Verilog syntax translations and native simulation walkthroughs, continue to [Migrating from Verilog](/docs/how-to/from-verilog) and the [Sequential Counter Simulation Tutorial](/docs/tutorials/sequential-counter-sim).
 
-The same issue arises with combinational wiring. Two unconditional assignments to the whole of an ordinary output `y` produce `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`. Source order gives the later assignment no special priority. Drivers for separate slices can coexist where the checker can establish that they cover disjoint bits. For a bidirectional pad, declare `inout` explicitly and review the drive-enable logic separately. See [migrating from Chisel](/docs/how-to/from-chisel) and [driver overlap](/docs/explanation/driver-overlap).
+## Translating Chisel and SpinalHDL Idioms
 
-For SpinalHDL users, a hardware `Bool` corresponds to Syl `Bit`. Use lowercase `bool` for a choice made during elaboration. A control that can change on each cycle belongs on a hardware input. A parameter selecting whether an instance contains a register is a static choice. Use `Bits<W>` for a raw bit pattern and `UInt<W>` for unsigned arithmetic. An `Area` used to organize local logic can stay inside the enclosing cell. Introduce another `cell` and a `place` instance when the logic needs a distinct module boundary. See the [SpinalHDL migration guide](/docs/how-to/from-spinalhdl).
+Engineers migrating from Scala-embedded hardware generators will find Syl's type system and composite interfaces immediately natural, with two key structural shifts: **no "last-connect-wins" mutation** and a **strict type-level split between elaboration values and hardware wires**.
 
-## Diagnose three wiring errors
+| Hardware Concept | Verilog / SystemVerilog | Chisel | SpinalHDL | Syl |
+| --- | --- | --- | --- | --- |
+| Local combinational net | `logic [7:0] w;` | `val w = Wire(UInt(8.W))` | `val w = UInt(8 bits)` | `signal w: UInt<8>` |
+| Clocked register with reset | `always_ff @(posedge clk)` | `RegInit(0.U(8.W))` | `Reg(UInt(8 bits)) init(0)` | `reg r: UInt<8> reset(rst, 0)` |
+| Single-bit hardware wire | `logic` | `Bool()` | `Bool()` | `Bit` |
+| Compile-time boolean flag | `parameter bit` | Scala `Boolean` | Scala `Boolean` | `bool` |
+| Raw bit vector vs. unsigned | `logic [W-1:0]` | `UInt(W.W)` | `Bits(W bits)` / `UInt(W bits)` | `Bits<W>` / `UInt<W>` |
+| Priority conditional MUX | `if / else if / else` | `when / .elsewhen / .otherwise` | `when / elsewhen / otherwise` | `select priority { ... }` |
 
-The next three files isolate different parts of a connection. For each diagnostic, first identify the enclosing cell. Then check which side drives the value, what type it carries and where the receiving port gets its driver.
+### Moving Away from Last-Connect-Wins (Chisel)
 
-### Driving an input
+In Chisel, it is common to assign a default value (`count := count`) at the top of a module and conditionally overwrite `count := 0.U` inside a later `when (clear)` block. Syl deliberately forbids overwriting hardware drivers by statement order. Writing a second `next count := 0` statement after an existing `next count := ...` produces `E_MIDDLE_DUPLICATE_NEXT_DRIVER`; writing two unconditional continuous assignments to the same combinational wire or output produces `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`.
+
+Consolidating competing updates into a single `select priority` or `match` expression eliminates hidden mutation hazards where an early default gets accidentally shadowed two hundred lines further down a file. Separate drivers on the *same* signal are permitted only when they target provably disjoint bit slices (such as `word[3:0] := low` and `word[7:4] := high`), or on explicitly declared bidirectional `inout` pads with dedicated tri-state drive control. See [Migrating from Chisel](/docs/how-to/from-chisel) and [Driver Overlap](/docs/explanation/driver-overlap) for idiomatic patterns.
+
+### Separating Hardware `Bit` from Elaboration `bool` (SpinalHDL)
+
+In SpinalHDL, Scala's host `Boolean` controls elaboration-time circuit topology while SpinalHDL's `Bool` represents a physical 1-bit wire. Syl preserves that exact distinction directly in one language without a host runtime:
+
+- Uppercase `Bit` is a physical 1-bit hardware wire whose value can toggle every clock cycle.
+- Lowercase `bool` (alongside `nat` and `int`) is a compile-time value evaluated during elaboration—for example, a generic parameter deciding whether an optional pipeline register stage is instantiated via `elab if`.
+
+Similarly, Syl mirrors SpinalHDL's clean distinction between `Bits<W>` (uninterpreted bit patterns for masks, payloads, and shift registers) and `UInt<W>` / `SInt<W>` (unsigned and signed arithmetic types). Where SpinalHDL uses `Area` to group local signals without creating a Verilog submodule, you can simply keep local `signal` and `reg` declarations inside the enclosing `cell` (or use `inplace` composition), and introduce a `cell` instantiated with `place` whenever you want a preserved hierarchical module boundary in the emitted SystemVerilog. See [Migrating from SpinalHDL](/docs/how-to/from-spinalhdl).
+
+## Diagnosing Three Classic Migration Wiring Errors
+
+When porting existing RTL modules into Syl, most initial compiler diagnostics fall into three structural categories: port directionality, bus width mismatches, and hierarchical port connectivity. Whenever `sylc check` reports an error, identify the enclosing `cell`, inspect which side owns the driver, and verify the types on both ends of the wire.
+
+### 1. Driving an Input Port (`E_MIDDLE_NOT_DRIVABLE`)
 
 ```syl
 cell Miswired(button: in Bit) {
@@ -65,9 +109,9 @@ cell Miswired(button: in Bit) {
 }
 ```
 
-`E_MIDDLE_NOT_DRIVABLE` points at `button` on line 2, column 5. An input receives its value from the surrounding circuit or the testbench. To hold the input high in a test, drive it from the testbench. To generate a value inside the cell, drive a local signal or an output instead.
+Running `sylc check example.syl` reports `E_MIDDLE_NOT_DRIVABLE` at `2:5` (`button`). Inside `Miswired`, `button` carries the `in` capability: it is driven exclusively by an enclosing parent cell or a simulation stimulus vector, never from inside `Miswired` itself. If you want to hold `button` high during verification, drive `"button": 1` in your stimulus JSON or parent testbench cell; if `Miswired` needs an internal constant or derived wire, declare a `signal` or `out` port and drive that target instead.
 
-### Widening an unsigned value
+### 2. Implicit Bus Widening (`E_MIDDLE_TYPE_MISMATCH`)
 
 ```syl
 cell Widen(x: in UInt<8>) -> y: UInt<16> {
@@ -75,9 +119,11 @@ cell Widen(x: in UInt<8>) -> y: UInt<16> {
 }
 ```
 
-`E_MIDDLE_TYPE_MISMATCH` points at `x` on line 2, column 10. The destination expects `UInt<16>` and the expression supplies `UInt<8>`. Use `y := zext<16>(x)` to preserve the unsigned value. The argument 16 is the total result width, so this operation adds eight high zero bits. If a narrower destination is intentional, decide which bits to keep before choosing a slice or an explicit truncation. See [width and type mismatches](/docs/explanation/width-and-type-mismatches).
+Verilog silently pads `x` with eight upper zeros when assigning an 8-bit wire to a 16-bit wire—and silently drops eight upper bits in the reverse direction. Syl rejects `y := x` with `E_MIDDLE_TYPE_MISMATCH` at `2:10` (`x`), because `y` requires `UInt<16>` while `x` has type `UInt<8>`.
 
-### Leaving a parent output undriven
+Write `y := zext<16>(x)` to zero-extend the unsigned value explicitly to total width `16` (or `sext<16>(...)` for signed two's-complement values). When narrowing a wider bus, explicitly slice the desired bit range (such as `x[7:0]`) or apply an explicit conversion so every lost bit is intentional. See [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches).
+
+### 3. Leaving a Parent Output Undriven Across Hierarchy (`E_MIDDLE_UNDRIVEN_OUT`)
 
 ```syl
 cell BytePath(x: in UInt<8>, enable: in Bit, y: out UInt<8>) {
@@ -89,13 +135,13 @@ cell Top(x: in UInt<8>, y: out UInt<8>) {
 }
 ```
 
-`BytePath` drives its own output named `y`. The parent `Top` has a separate port with the same name. The instance connects only `x` and `enable`. Matching names do not create a wire between the two outputs. `E_MIDDLE_UNDRIVEN_OUT` points at the parent declaration on line 5, column 25.
+Here `BytePath` uses an explicit `y: out UInt<8>` port parameter (rather than a `->` return value) and drives its own `y` properly. However, in `Top`, `place BytePath(x: x, enable: 1)` omits the `y` port binding. Even though `Top` also declares an output named `y`, matching port names never create implicit hidden wires in Syl. Elaboration fails with `E_MIDDLE_UNDRIVEN_OUT` at `5:25` (`y: out UInt<8>` in `Top`).
 
-In this eight-bit version, adding `y: y` to the placement completes the path. The left name identifies the child's port. The right name identifies the destination in `Top`. Trying to use the parent output as a source for the child's input produces `E_MIDDLE_NOT_READABLE`. If other logic in the parent also needs the child's result, route it through a local signal. See [missing drivers](/docs/explanation/missing-drivers).
+When both parent and child outputs have the same `UInt<8>` type, binding `place BytePath(x: x, enable: 1, y: y)` completes the circuit: the left `y` names the child's `out` port, and the right `y` names `Top`'s `out` destination. Note that output ports are write-only capabilities inside their declaring cell—attempting to read `Top`'s `y` as an *input* expression triggers `E_MIDDLE_NOT_READABLE`. Whenever internal parent logic needs to inspect or transform a child's `out` port before driving a parent output, route the child output into a local `signal` first. See [Missing Drivers](/docs/explanation/missing-drivers).
 
-## Inspect the repaired datapath
+## Verifying the Repaired Hierarchical Datapath End-to-End
 
-The final example gives `Top` a sixteen-bit output and a button input. The child still processes one byte. Follow the signal across that width boundary.
+Combining an intermediate local `signal` with explicit zero-extension cleanly bridges the 8-bit child `BytePath` to a 16-bit parent output `Top.y` gated by `button`:
 
 ```syl
 cell BytePath(x: in UInt<8>, enable: in Bit, y: out UInt<8>) {
@@ -109,16 +155,20 @@ cell Top(x: in UInt<8>, button: in Bit, y: out UInt<16>) {
 }
 ```
 
-The connection `enable: button` lets the parent control the child. The child drives `byte_out` through `y: byte_out`. The parent reads that eight-bit signal and drives its own output with `zext<16>(byte_out)`. Both cells are combinational.
+Trace the signal ownership step by step:
 
-Save `[{"drive":{"x":255,"button":0},"expect":{"y":0}},{"drive":{"button":1},"expect":{"y":255}}]` as `steps.json` next to the final example. Run `sylc sim example.syl --top Top --stimulus steps.json --fail-on-x --vcd top.vcd`. The first step disables the path. The second keeps the same input byte and enables it. The simulator reports `Top cycles=0` and `y=0000000011111111`. Both checks ran without a clock pulse.
+1. `Top` forwards its inputs `x` and `button` into `BytePath` via `x: x` and `enable: button`.
+2. `BytePath` drives `Top`'s local 8-bit wire `byte_out` through `y: byte_out`.
+3. `Top` reads `byte_out`, zero-extends it from `UInt<8>` to `UInt<16>`, and drives its output port `y`.
 
-Run `sylc trace example.syl --top Top --vcd top.vcd --signal Top.byte_out --changes`. The wire changes from `00000000` to `11111111`. If the wire carries the correct byte but the top output is wrong, examine the conversion after the child. If the wire already has the wrong value, check the child inputs and the enable connection first.
+Because neither cell contains registers or clocks, the entire hierarchy is purely combinational. You can verify both the disabled and enabled paths immediately using `sylc sim`, `sylc trace`, and `sylc emit`:
 
-Run `sylc emit example.syl --top Top --out design.sv` to inspect the instance connections, the eight-bit wire and the sixteen-bit result. Review each child port, including control inputs. The simulator's `--fail-on-x` option can flag an unknown top output at the end of a step. A known output can still be wrong, which is why the stimulus includes expected values. Follow up with the intended SystemVerilog simulator and synthesis flow. See [SystemVerilog emission](/docs/how-to/systemverilog-emission) and [native simulation](/docs/how-to/native-simulation).
+1. **Simulate Combinational Steps**: Save `[{"drive":{"x":255,"button":0},"expect":{"y":0}},{"drive":{"button":1},"expect":{"y":255}}]` as `steps.json` alongside `example.syl`, and run `sylc sim example.syl --top Top --stimulus steps.json --fail-on-x --vcd top.vcd`. Step 1 holds `x` at `255` (`0xFF`) with `button = 0` and verifies `y = 0`; Step 2 asserts `button = 1` and verifies `y = 255`. The simulator prints `Top cycles=0` (confirming zero clock pulses) and `y=0000000011111111`.
+2. **Inspect Internal Hierarchical Nets**: Run `sylc trace example.syl --top Top --vcd top.vcd --signal Top.byte_out --changes`. Watching `Top.byte_out` transition from `00000000` to `11111111` gives you a clean fault-isolation boundary: if `Top.byte_out` is right while `Top.y` is wrong, the bug lies in `Top`'s post-processing conversion; if `Top.byte_out` is already wrong, focus on `BytePath` and its `enable` binding.
+3. **Inspect Emitted SystemVerilog**: Run `sylc emit example.syl --top Top --out design.sv` to review the generated `BytePath` submodule, the `Top` wrapper, the 8-bit interconnect wire `byte_out`, and the explicit `{8'd0, byte_out}` concatenation feeding `y`. From there, feed `design.sv` straight into your project's SystemVerilog testbench and synthesis tools. See [SystemVerilog Emission](/docs/how-to/systemverilog-emission) and [Native Simulation](/docs/how-to/native-simulation).
 
-## Move to a larger project
+## Scaling Up to Multi-File Projects
 
-Related cells can share a file. To try a split layout in a fresh directory without a manifest, put the last example's `BytePath` in `src/byte_path.syl` and `Top` in `src/top.syl`. Add `use src.byte_path.BytePath` above `Top`. From the directory containing `src`, run `sylc check src` and `sylc emit src --top Top --out design.sv`. The [multi-file project tutorial](/docs/tutorials/multi-file-project) covers a project with a manifest.
+As your migrated subsystem grows beyond a single file, split cells across dedicated module files. Even without a `Syl.toml` manifest, you can organize sources under a `src/` directory: place `BytePath` into `src/byte_path.syl`, place `Top` into `src/top.syl` prefixed with `use src.byte_path.BytePath`, and run `sylc check src` and `sylc emit src --top Top --out design.sv` from the parent directory. When you are ready for package manifests, dependencies, and workspace profiles, follow the [Multi-File Project Tutorial](/docs/tutorials/multi-file-project).
 
-Names such as `Count` and `byte_out` illustrate conventions for cells and signals. Use `//` for line comments. For additional designs, see `examples/mvp/counter.syl`, `examples/mvp/comb_alu.syl`, `examples/mvp/lane_array.syl`, `examples/mvp/stream_buffer.syl` and `examples/pipeline_user.syl`. Command and conversion details are in `crates/sylc/README.md` and `docs/hardware-values-and-memory.md`. The compiler builds instance connections in `crates/syl_elab/src/eir/build/connections/mod.rs`.
+By convention, Syl code uses `UpperCamelCase` for `cell`, `enum`, `struct`, and `interface` names (such as `Count` and `BytePath`), `snake_case` for ports, signals, and registers (such as `byte_out`), `SCREAMING_SNAKE_CASE` for `const` parameters, and `//` for comments. To study larger idiomatic designs in the repository, browse `examples/mvp/counter.syl`, `examples/mvp/comb_alu.syl`, `examples/mvp/lane_array.syl`, `examples/mvp/stream_buffer.syl`, and `examples/pipeline_user.syl`. Detailed CLI flags, hardware value semantics, and elaboration connection lowering live in `crates/sylc/README.md`, `docs/hardware-values-and-memory.md`, and `crates/syl_elab/src/eir/build/connections/mod.rs`.

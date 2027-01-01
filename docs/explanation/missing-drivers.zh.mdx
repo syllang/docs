@@ -1,25 +1,33 @@
 ---
 title: 缺失驱动
-description: 从两位状态字入手，定位未驱动的输出位、选择器遗漏的默认值和某种配置下缺失的局部信号驱动。
+description: 在编译期追踪 Syl 中漏接的输出比特、缺少默认分支的组合选择器，以及参数化配置下悬空的局部信号。
 ---
 
 # 缺失驱动
 
-代码里明明有 `flags[0] := busy`，编译器为什么还会提示 `out flags is not driven`？这条消息给出了未能通过完整性检查的输出端口名。要找出缺口，先看端口有多宽，再逐位查找提供该位值的硬件。
+在传统 RTL 设计中，“漏接驱动源”会引发两类最隐蔽的硬件缺陷：**悬空线网（Floating Nets）**与**意外推断锁存器（Inferred Latches）**。标准 Verilog 中，两位输出 `wire` 若只接了第 `0` 位，未赋值的第 `1` 位会静默悬空为高阻 `'z`；而在组合 `always @(*)` 或 VHDL `process` 中遗漏 `else` 或 `default` 分支时，综合工具会自动插入透明锁存器来“维持旧值”，引入异步时序路径与静态时序分析（STA）隐患。即便 SystemVerilog 的 `always_comb` 能检查单个过程块，也无法在编译前端统一拦截跨子模块端口与参数化 `generate` 分支之间的结构性漏接。
 
-假设软件需要读一个两位状态字。低位表示设备是否忙碌，高位在允许显示告警时反映故障状态。隐藏告警时，高位应当清零。即使某个产品配置完全关闭了告警功能，状态字的两位也都需要驱动。
+Syl 通过编译期**比特级驱动完整性检查（Bit-Exact Driver Completeness）**彻底杜绝悬空输出与意外锁存器。展开后的硬件配置中，每个 `out` 端口、命名返回值（`-> name: Type`）、被读取的信号位置及已声明的局部 `signal`，都必须在每个比特位上拥有静态可证的驱动源；所有组合选择表达式都必须显式提供默认回退分支。
 
-排查时可以从输出一路向前追溯。输出本身可能漏接了一位，生成该位的选择器可能遗漏了默认值，也可能两位都有赋值，但其中一位读取的局部信号仅在某个展开分支中有驱动。诊断代码和源码中标出的位置可以帮助区分这几种情况。
+因此，当代码里已有 `flags[0] := busy`，`sylc` 仍提示 `out flags is not driven` 时，说明输出 `flags` 在完整位区间 `[0..width)` 上存在缺口。从输出位宽出发，沿着位切片、子单元 `place` 连接、选择器及参数化 `if` 分支向回追溯，即可迅速锁定缺失的驱动。
 
-## 运行示例
+## 运行两位状态字递进示例
 
-本页示例使用修订版 `58b6424`。每个代码块都是一份独立的 `example.syl`，请在空目录里运行。包含两个单元的示例需要把两个定义保存在同一文件中。切换示例时替换整个文件，以免重复定义 `Status`。
+我们围绕一个两位硬件状态字（`flags: UInt<2>`）逐步演进：低位 `flags[0]` 反映忙碌状态 `busy`；高位 `flags[1]` 在允许暴露告警时反映故障 `failed`，隐藏或裁剪告警时清零为 `0`。
 
-在该目录运行 `sylc check example.syl`。失败的示例返回退出码 `1`，通过的示例返回 `0` 且没有输出。若要查看结构化诊断，运行 `sylc --diagnostics-format json check example.syl`。编译器会向标准错误流写入一份 JSON 文档。检查通过且没有警告时，其中的 `diagnostics` 数组为空。下文的行号和列号均从 1 开始。
+以下 5 个示例均基于 `sylc` 修订版 `58b6424`。请在空目录中每次将单个代码块保存为 `example.syl`（示例 `3` 的两个单元保存在同一文件中），切换示例时替换整个文件。运行 `sylc check example.syl` 查看终端高亮诊断；运行 `sylc --diagnostics-format json check example.syl` 可在标准错误流获取行列号从 `1` 起算的 JSON 诊断（通过时退出码为 `0`，`diagnostics` 数组为空）。
 
-## 找出漏接的位
+| 示例编号 | 顶层单元签名特征 | 静态检查退出码 | 触发诊断码或设计里程碑 |
+| --- | --- | --- | --- |
+| `1` | `Status(busy) -> flags` | `1` | `flags: UInt<2>` 第 `1` 位未覆盖，触发 `E_MIDDLE_UNDRIVEN_OUT` |
+| `2` | `Status(busy, failed, visible) -> flags` | `1` | 选择器缺少回退值，触发 `E_MIDDLE_SELECT_REQUIRES_DEFAULT` |
+| `3` | `Alarm` + `Status` | `0` | 父单元直接赋值与子单元 `out` 端口协同覆盖完整 `UInt<2>` |
+| `4` | `Status<WITH_ALARM: bool>` | `1` | 参数为假时漏驱，触发 `E_MIDDLE_UNDRIVEN_READ` 与 `E_MIDDLE_UNDRIVEN_SIGNAL` |
+| `5` | `Status<WITH_ALARM: bool>` | `0` | 补齐互斥 `else` 分支，两种配置下均满足完整驱动覆盖 |
 
-先接入忙碌标志。`->` 后的命名返回值声明了一个名为 `flags` 的输出。
+## 在打包输出字上定位未覆盖的比特
+
+首先用 `->` 声明命名返回输出 `flags: UInt<2>`，并将 `busy` 接到第 `0` 位：
 
 ```syl
 cell Status(busy: in Bit) -> flags: UInt<2> {
@@ -27,15 +35,13 @@ cell Status(busy: in Bit) -> flags: UInt<2> {
 }
 ```
 
-`E_MIDDLE_UNDRIVEN_OUT` 指向第 1 行第 30 列的 `flags: UInt<2>`，消息是 `out flags is not driven`。从标出的声明可以看出，`UInt<2>` 需要覆盖第 `0` 位和第 `1` 位。第 2 行已经驱动第 `0` 位，但没有任何赋值或子单元输出接到第 `1` 位。
+检查返回退出码 `1`，在第 1 行第 30 列标出 `flags: UInt<2>` 并报告 `E_MIDDLE_UNDRIVEN_OUT`（`out flags is not driven`）。命名返回值与显式 `out` 端口遵循相同的覆盖规则：`UInt<2>` 包含 `{0, 1}` 两位，第 2 行覆盖了第 `0` 位，而第 `1` 位没有任何赋值或子单元输出驱动。
 
-命名返回值和端口列表中显式声明的 `out` 端口都要满足相同的驱动覆盖要求。一个空实现 `cell Status() -> flags: UInt<2> { }` 也会收到这条诊断。单看错误码无法判断是全部位都缺少驱动，还是只漏了一位。补写赋值前，先检查整字赋值、单个位的赋值和子单元输出连接。
+空实现 `cell Status() -> flags: UInt<2> { }` 与部分覆盖都会在输出声明处触发同一错误码。修复前应先盘点单元内已有的整字赋值、位切片赋值和子单元输出连接，切勿盲目添加整字 `flags := 0`（那会在第 `0` 位产生多驱动冲突）。若永远无需上报故障，补上 `flags[1] := 0` 即可；若需在运行时按需暴露故障，则需引入组合选择器。
 
-如果这个版本永远不显示故障，可以补上 `flags[1] := 0`，让高位恒为零。这里还要支持按需显示故障，因此高位需要随输入变化。
+## 为组合选择器补齐默认分支以杜绝锁存器
 
-## 为选择器补上默认值
-
-增加两个输入。`failed` 表示是否发生故障，`visible` 决定是否显示告警。
+增加故障输入 `failed` 与显示控制输入 `visible`，用 `select priority` 驱动高位：
 
 ```syl
 cell Status(busy: in Bit, failed: in Bit, visible: in Bit) -> flags: UInt<2> {
@@ -46,15 +52,13 @@ cell Status(busy: in Bit, failed: in Bit, visible: in Bit) -> flags: UInt<2> {
 }
 ```
 
-这次的错误码是 `E_MIDDLE_SELECT_REQUIRES_DEFAULT`。诊断从第 3 行第 17 列的 `select priority` 开始，延伸到第 5 行的右花括号。考虑 `visible = 0` 时的情况。唯一的条件分支没有选中，表达式也没有提供默认值。
+检查报告 `E_MIDDLE_SELECT_REQUIRES_DEFAULT`，高亮跨度从第 3 行第 17 列的 `select priority` 延伸到第 5 行右花括号。当 `visible = 0` 时，唯一条件分支未命中，表达式没有回退值。
 
-在现有分支后面加上 `default => 0,` 就能在隐藏告警时将高位清零。如果只补一条条件互补的 `not visible => 0,`，检查仍会报告缺少默认分支。编译器会检查表达式中是否显式写出了 `default`。
+在后面补上 `default => 0,` 即可在隐藏告警时清零高位。注意，即便手工补一条互补条件 `not visible => 0,`，不写 `default` 仍无法通过——语义检查器要求语法上显式存在默认分支，从结构上封死锁存器推断。此外，`visible` 是运行期动态翻转的硬件 `Bit`；若在单元体内写语句级 `if visible`，会触发 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`，因为语句级 `if` 用于编译期裁剪网表结构，必须接收 `bool` 参数。详见[展开期与硬件期](/zh/docs/how-to/elaboration-vs-hardware)。
 
-控制条件的类型决定了该怎样表达这个选择。这里的 `visible` 是硬件输入，类型为 `Bit`，电路运行期间可以改变。若在单元体中直接写语句级的 `if visible`，会收到 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`。这个位置的 `if` 用来决定展开哪些硬件结构，需要一个编译期的 `bool` 值。详见[展开期与硬件期](/zh/docs/how-to/elaboration-vs-hardware)。
+## 跨单元层级协同驱动不同比特
 
-## 把子单元输出接到第 1 位
-
-补齐默认分支后，可以把选择器留在 `Status` 中。下面把它移到 `Alarm` 中，展示怎样用子单元输出驱动父单元状态字中的一位。
+下面将补齐默认分支的选择器抽离到子单元 `Alarm` 中，展示如何用子单元输出驱动父单元宽输出字的单独一位：
 
 ```syl
 cell Alarm(failed: in Bit, visible: in Bit, alarm: out Bit) {
@@ -70,15 +74,16 @@ cell Status(busy: in Bit, failed: in Bit, visible: in Bit) -> flags: UInt<2> {
 }
 ```
 
-检查通过。理解 `alarm: flags[1]` 这条连接时，先看子单元里的端口声明。左边的 `alarm` 是子单元的端口名，方向为 `out`，因此子单元向右边的 `flags[1]` 输出数据。另外两个连接把输入值送进子单元。父单元直接驱动 `flags[0]`，子单元驱动 `flags[1]`。此时如果再在父单元里写 `flags[1] := 0`，就会触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。详见[多驱动冲突](/zh/docs/explanation/driver-overlap)。
+检查以退出码 `0` 通过。对照 `Alarm` 的端口声明阅读 `alarm: flags[1]`：左侧 `alarm` 是方向为 `out` 的子单元端口，负责驱动右侧父单元的 `flags[1]`；父单元第 9 行直接驱动 `flags[0]`，两者恰好无遗漏、无重叠地覆盖整个 `UInt<2>`（若再在父单元写 `flags[1] := 0`，会触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，详见[多驱动冲突](/zh/docs/explanation/driver-overlap)）。
 
-可以用一次简短的仿真核对高低位。在这份含有两个单元的示例旁边创建 `input.json`，内容为 `[{"drive":{"busy":1,"failed":1,"visible":0},"expect":{"flags":"01"}},{"drive":{"visible":1},"expect":{"flags":"11"}}]`。运行 `sylc --diagnostics-format json sim example.syl --top Status --stimulus input.json`。两步的期望值都能通过检查。第二步只改变了 `visible`，低位保持为一，高位从零变成一。最终输出中会出现 `flags=11`。
+可用原生仿真验证高低位与四态行为：
 
-即使写明了默认值，四态仿真中也可能出现未知值。将 `input.json` 替换为 `[{"drive":{"busy":1,"failed":1,"visible":"x"}}]`，再执行同一条命令。此时两个分支给出的告警值不同，输出是 `flags=x1`。把 `failed` 改成 `0` 后，两个分支都给出零，输出随之变为 `flags=01`。两次仿真中高位都有驱动，能否确定它的值还取决于输入。
+1. **二态激励**：将 `[{"drive":{"busy":1,"failed":1,"visible":0},"expect":{"flags":"01"}},{"drive":{"visible":1},"expect":{"flags":"11"}}]` 保存为 `input.json`，运行 `sylc --diagnostics-format json sim example.syl --top Status --stimulus input.json`。两步均通过，`visible` 拉高后高位由 `0` 变 `1`，输出 `flags=11`。
+2. **四态未知态收敛**：将 `input.json` 改为 `[{"drive":{"busy":1,"failed":1,"visible":"x"}}]` 重跑仿真。因两候选分支 `1` 与 `0` 不同，输出 `flags=x1`；若将 `failed` 改为 `0`，两分支均输出 `0`，结果收敛为确定的 `flags=01`。
 
-## 从两条诊断追溯到同一处遗漏
+## 从两条诊断回溯参数化配置下的同一处漏驱
 
-如果某款产品在编译时就能确定是否需要告警功能，可以用参数控制告警通路。下面的版本显式声明了 `out` 端口，并引入一个局部信号。
+若用编译期参数 `WITH_ALARM: bool` 控制是否包含告警通路，并引入局部信号 `alarm`：
 
 ```syl
 cell Status<WITH_ALARM: bool>(
@@ -93,18 +98,16 @@ cell Status<WITH_ALARM: bool>(
 }
 ```
 
-`WITH_ALARM` 是 `bool` 类型的参数。`alarm` 的声明以及读取它的赋值都在条件语句外，无论参数取何值都会保留。只有当 `WITH_ALARM` 为真时，展开结果中才有 `alarm := failed` 这条驱动。
+`alarm` 的声明与第 9 行读取语句都在条件块外，在所有配置下常驻；唯独驱动 `alarm := failed` 仅在 `WITH_ALARM` 为真时存在。编译器依次报告两条错误：
 
-编译器依次报告两条错误。
+- **`E_MIDDLE_UNDRIVEN_READ`** 标出第 9 行第 5 列的 `flags[1] := alarm`：关闭告警时仍要读取 `alarm`，但此时它无驱动源；
+- **`E_MIDDLE_UNDRIVEN_SIGNAL`** 标出第 4 行第 5 列的 `signal alarm: Bit`：普通局部信号只要在当前配置下声明了就必须有驱动（即便未被读取也会触发）。
 
-- `E_MIDDLE_UNDRIVEN_READ` 标出第 9 行第 5 列的 `flags[1] := alarm`。关闭告警功能时，这里仍要读取 `alarm`，但此时没有硬件给它提供值。
-- `E_MIDDLE_UNDRIVEN_SIGNAL` 标出第 4 行第 5 列的 `signal alarm: Bit`。这种普通局部信号只要在当前配置中声明了，就需要驱动。即使没有代码读取它，也可能收到这条诊断。
+沿高位赋值右侧往前追一步即可定位缺口：删掉读取会让 `flags[1]` 悬空，而在条件块外无条件写 `alarm := 0` 又会在 `WITH_ALARM=true` 时产生多驱动冲突。
 
-输出的两位都出现在赋值左侧。沿高位赋值的右侧再往前追一步，就能找到缺失的驱动。删掉读取语句会让 `flags[1]` 失去驱动。如果保留现有条件赋值，再无条件写一条 `alarm := 0`，启用告警时又会产生多驱动冲突。
+## 补全两种配置并查阅编译器实现
 
-## 补全两种配置
-
-在关闭告警的分支里给 `alarm` 赋零。
+在互斥的 `else` 分支中为 `alarm` 赋零即可覆盖全部配置：
 
 ```syl
 cell Status<WITH_ALARM: bool>(
@@ -121,19 +124,13 @@ cell Status<WITH_ALARM: bool>(
 }
 ```
 
-检查返回退出码 `0`。两个分支互斥。`WITH_ALARM=true` 时高位跟随 `failed`，`WITH_ALARM=false` 时高位恒为零。两种配置下，低位都由 `busy` 决定。
+检查返回退出码 `0`。将 `input.json` 设为 `[{"drive":{"busy":1,"failed":1}}]`，运行 `sylc --diagnostics-format json sim example.syl --top Status --param WITH_ALARM=false --stimulus input.json` 输出 `flags=01`，改传 `--param WITH_ALARM=true` 则输出 `flags=11`（参数在仿真施加激励前就决定了网表拓扑，因此通过命令行传入）。注意“读取前未完全驱动”并非语句先后顺序问题：在示例 `5` 中即使把两条 `flags` 赋值移到 `if` / `else` 之前，检查依然通过，因为硬件网表并发存在且两条展开分支均提供了驱动。
 
-要比较同一组输入在两种配置下的结果，把 `input.json` 替换为 `[{"drive":{"busy":1,"failed":1}}]`。运行 `sylc --diagnostics-format json sim example.syl --top Status --param WITH_ALARM=false --stimulus input.json`，输出中会出现 `flags=01`。再把参数换成 `--param WITH_ALARM=true`，就能看到 `flags=11`。参数写在命令行里，因为仿真器施加输入之前就要确定电路结构。
+终端可运行 `sylc explain E_MIDDLE_UNDRIVEN_OUT` 或 `sylc explain E_MIDDLE_UNDRIVEN_READ` 查阅说明。编译器内部由以下模块分层把关：
 
-诊断中的“读取前未完全驱动”容易让人联想到语句顺序。可以把两条对 `flags` 的赋值移到 `alarm` 声明之后、完整的 `if` 和 `else` 之前。检查依然通过，因为声明仍在作用域内，两个分支也都提供了驱动。上一版如果只调整语句顺序，参数为假时缺失的驱动仍然不存在。
+- `crates/syl_sema/src/tir/check/expr.rs`：检查硬件选择器的 `default` 默认分支；
+- `crates/syl_elab/src/driver/drc/coverage.rs`：核查输出位区间及读取位置的驱动覆盖（跳过黑盒 `extern` 单元实现体）；
+- `crates/syl_elab/src/driver/drc/activity.rs`：核查局部信号在其声明生效条件下的驱动覆盖；
+- `crates/sylc/tests/driver_overlap_test.rs`：覆盖打包输出部分驱动与完整驱动的回归测试。
 
-## 查阅诊断与实现
-
-在终端运行 `sylc explain E_MIDDLE_UNDRIVEN_OUT` 或 `sylc explain E_MIDDLE_UNDRIVEN_READ` 可以查看相应说明。若要进一步了解检查依据，可以按报错位置查找实现。
-
-- `crates/syl_elab/src/driver/drc/coverage.rs` 检查输出的位范围，以及读取所需的驱动覆盖情况。输出完整性检查会跳过 `extern` 单元的实现体。
-- `crates/syl_elab/src/driver/drc/activity.rs` 检查局部信号在其声明生效的条件下是否具备所需驱动。
-- `crates/syl_sema/src/tir/check/expr.rs` 检查硬件选择器的默认分支。
-- `crates/sylc/tests/driver_overlap_test.rs` 包含打包输出部分覆盖和完整覆盖的测试。
-
-结构化值的相关规则见[聚合完整性](/zh/docs/explanation/aggregate-completeness)。诊断输出格式见[诊断参考](/zh/docs/reference/diagnostics)。
+结构化类型的覆盖规则见[聚合完整性](/zh/docs/explanation/aggregate-completeness)，报告格式见[诊断参考](/zh/docs/reference/diagnostics)。

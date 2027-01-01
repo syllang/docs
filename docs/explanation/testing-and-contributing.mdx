@@ -1,15 +1,21 @@
 ---
 title: Testing and Contributing
-description: Choose a regression test for a Syl compiler change, run the workspace checks, and validate a commit or pull request.
+description: Understand Syl's layered compiler verification architecture, place targeted regression tests across pipeline stages, run EDA quality gates, and validate commit scopes.
 ---
 
 # Testing and Contributing
 
-A two-bit output can pass type checking and still leave one bit undriven. Once both bits have drivers, the circuit can still produce the wrong value. These failures call for different regression tests. Start by finding the earliest stage that can detect the problem. Then choose a test that checks the specific behavior you want to preserve.
+Engineering a hardware compiler demands a higher verification bar than a conventional software tool. A two-bit output bus can parse cleanly and pass full type checking while still leaving one physical bit undriven. Even after every bit has a unique driver, swapping two bit-slice assignments produces a structurally sound circuit that silently corrupts data on the wire. And even when Syl's internal intermediate representations agree, the emitted SystemVerilog still has to lint cleanly in Verilator and synthesize without unintended latches or memory inference regressions in Yosys.
 
-## From a missing driver to a passing test
+Because different classes of defects first become visible at different points in the compilation and execution pipeline, Syl organizes quality engineering around a simple principle: **anchor every regression test at the earliest compiler or simulation stage capable of observing the invariant, and back behavioral changes with end-to-end hardware verification.**
 
-Treat the two blocks below as separate files. For each block, create an empty directory, save just that block as `example.syl` and run the indicated commands there. In the first version, `Pair` accepts two bits, `low` and `high`. It declares a two-bit unsigned output `word` and drives only `word[0]`.
+## Tracing a Defect from Missing Driver to Behavioral Test
+
+To see how static elaboration checks and runtime behavioral assertions complement one another, test the two standalone `syl` examples below using `sylc` at revision `58b6424`. Place each block in its own empty directory as `example.syl` and run the commands there.
+
+### Stage 1: Catching Partial Slice Coverage During Elaboration
+
+In our first version, `Pair` accepts two 1-bit inputs (`low` and `high`) and returns a 2-bit unsigned integer `word: UInt<2>`, but only wires `word[0]`:
 
 ```syl
 cell Pair(low: in Bit, high: in Bit) -> word: UInt<2> {
@@ -17,13 +23,19 @@ cell Pair(low: in Bit, high: in Bit) -> word: UInt<2> {
 }
 ```
 
-On preview revision `58b6424`, `sylc check example.syl` exits with status `1`. Bit 1 has no driver. The only diagnostic, `E_MIDDLE_UNDRIVEN_OUT`, points to the result declaration at line 1, column 41. There is no assignment to the missing bit for the compiler to highlight.
+Running `sylc check example.syl` exits with status `1` and emits `E_MIDDLE_UNDRIVEN_OUT`, pointing to `word: UInt<2>` at line `1`, column `41`. Notice *why* the span lands on the return port declaration rather than inside the cell body: there is no erroneous statement driving `word[1]` to underline—the bug is the absence of a driver for bit `1`.
 
-Run `sylc --diagnostics-format json check example.syl` to inspect the code and source range on `stderr`. The JSON uses one-based lines and columns, zero-based byte offsets and an exclusive end. For help on this code, run `sylc explain E_MIDDLE_UNDRIVEN_OUT`. The `diagnostics.explainable_codes` field in `sylc capabilities --json` lists the codes for which your binary offers explanations.
+Pass `--diagnostics-format json` (`sylc --diagnostics-format json check example.syl`) to inspect the machine-readable payload on `stderr`, which reports 1-based line and column indices alongside 0-based half-open byte offsets (`byte_start..byte_end`). You can also inspect built-in offline documentation for any code listed under `diagnostics.explainable_codes` in `sylc capabilities --json` by running `sylc explain E_MIDDLE_UNDRIVEN_OUT`.
 
-The source parses and passes semantic analysis. Elaboration catches the gap, so a regression for this behavior belongs in `conformance/elab/negative`. Compare `partial_output.syl` and `partial_output.codes` there. That fixture uses an explicit `out` port and checks the same diagnostic.
+Think about where this check lives in the compiler pipeline:
 
-The second version drives `word[1]` from `high` and adds a native testbench. `TestPair` instantiates `Pair` with `low` set to `1` and `high` set to `0`. The assertion checks the bit order. Swapping the two assignments would still drive every bit but would give the value `2`.
+- The file is syntactically well-formed, so `syl_syntax` produces a clean AST.
+- `word[0]` and `low` both have type `Bit`, so semantic type checking (`syl_sema` HIR/TIR) succeeds cleanly.
+- Bit-granular driver completeness is resolved when `syl_elab` flattens expressions and checks per-bit driver coverage across every output port. Consequently, a compiler regression test for partial output coverage belongs in `conformance/elab/negative/` (see `conformance/elab/negative/partial_output.syl` and its companion `partial_output.codes`, which lock down this exact `E_MIDDLE_UNDRIVEN_OUT` invariant on an explicit `out` port).
+
+### Stage 2: Verifying Bit-Ordering Semantics with `sylc test`
+
+Supplying the missing `word[1] := high` driver satisfies elaboration DRC, yet static driver completeness alone cannot catch a lane-swap bug where someone accidentally writes `word[0] := high` and `word[1] := low`. Locking down bit ordering requires a behavioral assertion evaluated by the native test runner:
 
 ```syl
 cell Pair(low: in Bit, high: in Bit) -> word: UInt<2> {
@@ -37,54 +49,65 @@ cell TestPair(clk: in Clock) {
 }
 ```
 
-Now `sylc check example.syl` exits silently with status `0`. Run `sylc test example.syl` in the second directory. The native runner looks for names starting with `Test` or `test_`, skipping external cells and imported dependency sources. Here it finds `TestPair`, supplies its clock and evaluates `observed` as `1`. The command exits with status `0` and prints `PASS TestPair cycles=17`, a variable duration and `1 passed, 0 failed`.
+In this second directory, `sylc check example.syl` exits silently with status `0`. Now execute `sylc test example.syl`. The built-in test runner scans top-level cells in your package whose names start with `Test` or `test_` (skipping `extern` bindings and imported third-party dependencies). It discovers `TestPair`, automatically synthesizes a clock source for `clk` (plus automatic reset pulsing for any recognized reset input ports), and evaluates `Pair(low: 1, high: 0)`.
 
-The default run allocates one cycle for reset and 16 subsequent cycles. `TestPair` has no reset input, so the first cycle still counts and its assertion is active. The runner supplies one clock and drives recognized reset inputs. Give any other inputs to the design under test explicit stimulus inside the testbench.
+Because bit `0` carries weight `1` (`2^0`) and bit `1` carries weight `2` (`2^1`), `observed` evaluates to `1`. The runner prints `PASS TestPair cycles=17` along with elapsed wall time and `1 passed, 0 failed`, exiting with status `0`. By default, `sylc test` runs `1` initialization/reset cycle followed by `16` active evaluation cycles (`17` cycles total); since `TestPair` declares no reset port, assertions are active right from cycle `1`, while non-clock/reset DUT inputs receive explicit stimulus inside the testbench body.
 
-To see a runtime failure, change `observed eq 1` to `observed eq 2` on line 8. Static checking still succeeds. Running `sylc test example.syl` now exits with status `1`, prints `cycle 1, TestPair.assert[0]: assert failed` and `0 passed, 1 failed` on `stdout`, and reports `E_TEST` on `stderr`. Restore the assertion and rerun the test. In a regression for the simulator, check the failure cycle and assertion identity as well as the exit status. A missing test cell can also produce `E_TEST`.
+To watch how the harness reports a behavioral regression, temporarily change `assert(observed eq 1)` on line `8` to `assert(observed eq 2)`. Static `sylc check` still passes with `0` because `2` fits in `UInt<2>`, while `sylc test example.syl` exits with status `1`, prints `cycle 1, TestPair.assert[0]: assert failed` and `0 passed, 1 failed` on `stdout`, and emits diagnostic code `E_TEST` on `stderr`. Restore `observed eq 1` and re-run `sylc test` to confirm the clean pass. Note that when writing Rust regression tests for `sylc test` itself, always assert both the failure cycle/assertion index and `E_TEST`, because invoking `sylc test` on a file with zero matching test cells also reports `E_TEST`.
 
-## Where to put a regression
+## Choosing the Right Regression Suite
 
-Keep Rust tests out of implementation files. Put unit tests for private helpers in a separate submodule, such as `foo/tests.rs` beside `foo/mod.rs`. The implementation can declare the submodule with `#[cfg(test)] mod tests;`. Put integration tests for a crate's public interface in `crates/<crate>/tests/`. Every test filename must contain `test`.
+Syl enforces strict modularity in how tests are organized across the Rust workspace and the `conformance/` corpus:
 
-Run Cargo commands from the repository root. Start with `cargo test -p syl_syntax` for parser work, or choose the corresponding crate for another stage. For a language diagnostic or emitted SystemVerilog, run `cargo test -p sylc --test conformance_test`. To focus on the output driver example, append the test filter `conformance_elab_cases_assert_stable_codes`. This selects the elaboration test, which visits all its fixtures.
+- **No Inline Rust Tests**: Never place `#[cfg(test)] mod tests { ... }` blocks inline inside production `.rs` implementation files. Unit tests for private module internals live in a sibling `tests.rs` file (for example, `foo/tests.rs` declared via `#[cfg(test)] mod tests;` inside `foo/mod.rs`). Crate-level integration tests targeting public APIs live under `crates/<crate>/tests/`, and every test filename across the repository must include the substring `test`.
+- **Fast Crate-Scoped Iteration**: Run Cargo commands from the workspace root. When modifying parser recovery, iterate quickly with `cargo test -p syl_syntax`; when modifying TIR inference or elaboration DRC, target `-p syl_sema` or `-p syl_elab` directly before running workspace-wide suites.
 
-The driver in `crates/sylc/tests/conformance_test.rs` reads fixture files directly from the `positive` and `negative` subdirectories of each stage under `conformance/`. It scans one directory level. Place new cases alongside existing files and keep each Syl case self-contained.
+For language diagnostics and SystemVerilog codegen parity, `crates/sylc/tests/conformance_test.rs` drives a single-level fixture directory scan under `conformance/<stage>/{positive,negative}`:
 
-The `parse` stage uses partial parsing so it can compare diagnostics after error recovery. The `sema` stage requires a clean parse, resolves HIR and then checks TIR. A negative semantic case compares the error returned by that chain. Both positive and negative `elab` cases must pass semantic checking before they reach the hardware compiler.
+| Conformance Stage | Preconditions Enforced by Runner | Positive Fixture Contract | Negative Fixture Contract |
+| --- | --- | --- | --- |
+| `parse` | Invokes error-recovering parser | Clean parse with `0` syntax diagnostics | Self-contained `.syl` paired with `.codes` listing recovered codes |
+| `sema` | Requires `0` parse errors first | Passes HIR name resolution and TIR type check | Fails HIR/TIR check; `.codes` matches exact diagnostic sequence |
+| `elab` | Requires `0` parse and `0` sema errors | Elaborates cleanly into EIR and passes DRC | Fails elaboration/DRC; `.codes` matches exact diagnostic sequence |
+| `backend` | Requires valid lowered hardware IR | `.syl` paired with expected `.sv` output | Malformed `.hwir` paired with `.codes` to test backend invariants |
 
-For each negative case, supply a matching `.codes` file with the same stem. Write one code per line and preserve order and duplicates. The driver compares codes only. To protect the position or the wording of an error, add a separate assertion in a Rust test. Positive Syl fixtures need no `.codes` file. In `backend/positive`, pair the `.syl` input with expected `.sv` text. In `backend/negative`, pair malformed `.hwir` data with `.codes` to exercise backend validation directly.
+Keep every `.syl` conformance case self-contained in a single file at the top level of its `positive/` or `negative/` folder. Every negative fixture requires a sibling `<stem>.codes` file containing one diagnostic code per line in exact emission order (preserving duplicates). Because `.codes` fixtures assert diagnostic stability independent of prose rewording, add a dedicated Rust integration test whenever you also need to pin exact byte spans or diagnostic message text. You can run the entire conformance suite with `cargo test -p sylc --test conformance_test`, or filter to elaboration cases via `cargo test -p sylc --test conformance_test conformance_elab_cases_assert_stable_codes`.
 
-## Architecture and golden files
+## Architectural Contracts and Golden RTL Parity
 
-The architecture tests are separate integration targets in `crates/sylc/tests/`. Run `cargo test -p sylc --test architecture_contracts_test` to check the declared crate boundaries, manifest dependencies and absence of cycles. Choose `architecture_markers_test` for dependency restrictions and the Rust file size check. It flags files with more than 700 code lines, excluding blank lines and comments.
+Beyond individual language features, dedicated integration targets in `crates/sylc/tests/` enforce compiler architecture invariants so the codebase stays fast, modular, and maintainable as it grows:
 
-For editor changes, `architecture_query_lsp_test.rs` covers package-scoped invalidation and navigation. Stage-specific tests include `architecture_frontend_test.rs` and `architecture_elaboration_test.rs`. The emitter test in `architecture_backend_emit_test.rs` compares text verbatim with `golden/backend_child_top.sv`. Review the actual diff before updating the golden file. If a change affects the circuit, add a behavioral check alongside the text comparison.
+- **Crate Dependency & Size Contracts**: `cargo test -p sylc --test architecture_contracts_test` verifies the layered DAG across workspace `Cargo.toml` manifests and forbids circular or upward dependencies between compiler stages. `cargo test -p sylc --test architecture_markers_test` enforces dependency-restriction markers and rejects any Rust source file exceeding `700` lines of code (excluding blank lines and comments), keeping modules cohesive and reviewable.
+- **Incremental Salsa & LSP Invalidation**: `architecture_query_lsp_test.rs` verifies package-scoped query invalidation, hover types, and go-to-definition across edits so `syl-lsp` stays responsive in large workspaces.
+- **Pipeline Stage & Golden SV Contracts**: `architecture_frontend_test.rs` and `architecture_elaboration_test.rs` test cross-crate IR handoffs, while `architecture_backend_emit_test.rs` compares emitted SystemVerilog verbatim against `golden/backend_child_top.sv`. Always inspect the exact structural diff before updating a golden `.sv` file, and pair any intentional codegen change that alters circuit semantics with a simulation behavioral test.
 
-## Toolchains and workspace checks
+## Toolchains, Quality Gates, and Downstream EDA Verification
 
-The workspace uses Rust 2024. The root `Cargo.toml` declares Rust `1.88` as the minimum supported version. The `msrv` job in `.github/workflows/ci.yml` reads that value and runs `cargo +1.88.0 check --locked --workspace --all-targets --all-features` on Linux. This checks compilation, including test targets. The tests themselves run in the `baseline` job on stable Rust, matching the channel in `rust-toolchain.toml`. The separate hardware and packaging workflows pin Rust `1.96.0`.
+The Syl workspace uses Rust Edition `2024` with a three-tier toolchain verification model across GitHub Actions workflows:
 
-`CONTRIBUTING.md` calls for `scripts/quality_gate.sh` before releases or broad API changes. For a local run, have Bash, Git, Python 3, ripgrep, Verilator, GNU Make and a C++17 compiler available alongside Rust, rustfmt and Clippy. The script starts with Python `unittest` discovery under `tests/` using the pattern `test_*.py`. It then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --all-targets --no-fail-fast`.
+1. **Minimum Supported Rust Version (MSRV `1.88`)**: Declared in the root `Cargo.toml` and verified on Linux by the `msrv` job in `.github/workflows/ci.yml` via `cargo +1.88.0 check --locked --workspace --all-targets --all-features`.
+2. **Primary Stable Test Suite**: The `baseline` CI job compiles and executes all unit, architecture, and conformance tests on the stable Rust channel matching `rust-toolchain.toml`.
+3. **Hardware & Packaging Workflows**: Dedicated hardware verification and release-packaging workflows pin Rust `1.96.0` alongside open-source EDA binaries.
 
-Next come the parser corpus smoke test, example checks, documentation syntax checks, the Rust public API check and `cargo doc --workspace --no-deps`. The final steps check whitespace, scan for unresolved debt markers and stray files, and report the largest Rust sources. The size report counts physical lines. The architecture test applies the code-line limit.
+### Running the Full Local Quality Gate (`scripts/quality_gate.sh`)
 
-`scripts/check_examples.sh` emits SystemVerilog, runs Verilator lint, then invokes `scripts/check_std_sim.sh`, the Python and Rust model checks and `scripts/check_icebreaker.sh`. The standard library checks require Verilator to build and run C++ testbenches from `tests/sim/` for FIFOs, RAM, SPI and I2C, among others.
+Before cutting a release or landing a cross-cutting compiler or API change, run `scripts/quality_gate.sh` locally. Ensure your environment provides Rust (`rustfmt` and `clippy`), Bash, Git, Python 3, `ripgrep` (`rg`), GNU Make, a C++17 compiler, and Verilator. The gate executes an end-to-end sequence:
 
-With Yosys on `PATH`, the scripts also check RAM inference, look for latches in selected controllers and synthesize selected iCE40 designs. Look for `SKIP` lines before reporting synthesis results. To route and pack the iCEBreaker design, run `scripts/check_icebreaker.sh --bitstream target/icebreaker-check` with a fresh output path and Yosys, `nextpnr-ice40` and `icepack` installed. This builds an image without flashing a board.
+1. **Python Tooling Tests & Rust Hygiene**: Runs Python `unittest` suites under `tests/test_*.py`, followed by `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace --all-targets --no-fail-fast`.
+2. **Parser Corpus & Example Verification**: Runs parser smoke tests, invokes `scripts/check_examples.sh` (which emits SystemVerilog for `examples/`, lints every generated module with Verilator, executes `scripts/check_std_sim.sh` C++ Verilator testbenches under `tests/sim/` for standard-library FIFOs, RAMs, SPI, and I2C controllers, runs Python/Rust reference model comparisons, and validates the iCEBreaker FPGA target via `scripts/check_icebreaker.sh`), and checks Markdown code blocks with `scripts/check_docs_syl.py` (`--expect-clean` parser validation across `examples/` and `.md` `syl` fences).
+3. **Synthesis & FPGA Bitstream Checks**: When `yosys` is present on `PATH`, the example checks also verify block-RAM inference, confirm absence of unintended latches in control modules, and synthesize selected Lattice iCE40 targets (always check log output for `SKIP` lines if optional EDA tools are absent). With `yosys`, `nextpnr-ice40`, and `icepack` installed, you can run full place-and-route and bitstream packing without hardware attached via `scripts/check_icebreaker.sh --bitstream target/icebreaker-check` (supplying a fresh target path). For grouped RTL signoff runs requiring Verilator, Yosys, and Icarus Verilog, inspect `python3 scripts/hardware_gate.py --help`, run `python3 scripts/hardware_gate.py --group rtl --preflight` to verify tool availability, and omit `--preflight` to execute the suite.
+4. **Public Rust API Surface & Repository Hygiene**: Runs `scripts/check_public_api.py --check` (which invokes rustdoc JSON generation with `RUSTC_BOOTSTRAP=1` in its subprocess, forbids public glob re-exports, and verifies both `api/public-surface.txt` and `api/public-api-consumers.md`), verifies `cargo doc --workspace --no-deps`, scans for trailing whitespace, stray artifacts, or untracked debt markers, and prints a physical line-count report of the largest Rust files. When making an intentional public Rust library API change, run `scripts/check_public_api.py --bless`, document the downstream consumer rationale in `api/public-api-consumers.md`, review both diffs carefully, and re-run `--check`.
 
-For the separate hardware workflow, `python3 scripts/hardware_gate.py --help` lists the available groups. Use `python3 scripts/hardware_gate.py --group rtl --preflight` to check tool availability before running the RTL group. This group requires Yosys and Icarus Verilog as well as Verilator. Remove `--preflight` to run the checks.
+## High-Signal Bug Reports, Commit Scopes, and Pull Requests
 
-`scripts/check_docs_syl.py` sends `examples/` sources and `syl` fences from repository `.md` files to the parser with `--expect-clean`. Type checking and the separate MDX documentation site have their own checks.
+When filing an issue, include a minimal self-contained `.syl` reproduction (and stimulus JSON if applicable), your `sylc` revision and OS/tool versions, exact expected versus observed behavior, and the verbatim diagnostic output—clearly distinguishing a wrong exit status from an inaccurate diagnostic code or source span.
 
-`scripts/check_public_api.py --check` extracts the public surface of workspace libraries from rustdoc JSON. The script defaults `RUSTC_BOOTSTRAP` to `1` in the rustdoc subprocess for the unstable JSON option. It checks `api/public-surface.txt` and the matching entries in `api/public-api-consumers.md` and rejects public glob re-exports. For an intentional Rust API change, run `scripts/check_public_api.py --bless`, review the diff in both files and rerun `--check`. Explain who will use the new interface.
+Keep every pull request focused on one coherent engineering change, and format both commit headers and PR titles using `type(scope): subject` against the path rules defined in `.commit-scope.json`:
 
-## Issues, commit scopes and pull requests
+- **Select the Narrowest Valid Scope**: Pick the most specific scope covering your modified paths. A fix touching `crates/syl_elab/` and adding a fixture under `conformance/` uses `syl_elab+conformance`. You may join up to `3` distinct scopes with `+`; if a change requires more, split unrelated work into separate atomic commits.
+- **Breaking Changes**: Mark intentional breaking changes with `!` (`type(scope)!: subject`). Supporting migration edits across downstream crates or docs are permitted in the same commit provided the chosen scope covers at least one modified path and names the narrowest scope of the primary breaking change.
+- **Local Scope Validation**: Run `python3 scripts/validate_commit_scope.py commit HEAD` before pushing. CI validates every individual commit against its touched file paths, and validates PR titles for header syntax and legal scope expressions.
 
-For a bug report, include observed and expected behavior, a minimal reproduction, environment details and exact diagnostics. For the `Pair` example, include the full input and distinguish an unexpected exit status from a diagnostic pointing at the wrong span. Keep each pull request focused on one coherent change. Explain why it is needed, how you verified it and what changes for users or API consumers.
+## Further Reading
 
-Commit headers and pull request titles use `type(scope): subject`. Choose the narrowest scope in `.commit-scope.json` that covers the changed paths. For example, a fix confined to `crates/syl_elab/` and its regression fixture under `conformance/` can use `syl_elab+conformance`. Join at most three distinct members with `+`. Split unrelated changes into separate commits.
-
-Run `python3 scripts/validate_commit_scope.py commit HEAD` to check the latest commit against its changed paths. CI checks each commit separately. For the pull request title it checks only the header, including the validity of the scope expression. Breaking changes use `type(scope)!: subject` and may include supporting edits elsewhere. The scope must cover at least one changed path and remain the narrowest valid description of the primary breaking change.
-
-For related material, see [Missing Drivers](/docs/explanation/missing-drivers), [Repository Map](/docs/explanation/repository-map), [Compiler Pipeline](/docs/explanation/pipeline), [Native Simulation](/docs/how-to/native-simulation), [Verilator and Yosys](/docs/how-to/verilator-and-yosys), [CLI Reference](/docs/reference/cli) and [Diagnostics Reference](/docs/reference/diagnostics).
+Explore [Missing Drivers](/docs/explanation/missing-drivers) for elaboration DRC mechanics, tour the crate layout in [Repository Map](/docs/explanation/repository-map) and [Compiler Pipeline](/docs/explanation/pipeline), or consult [Native Simulation](/docs/how-to/native-simulation), [Verilator and Yosys](/docs/how-to/verilator-and-yosys), [CLI Reference](/docs/reference/cli), and [Diagnostics Reference](/docs/reference/diagnostics).

@@ -1,17 +1,22 @@
 ---
 title: HIR 与 TIR
-description: 从 Syl 表达式中的名字出发，追踪对应的声明、类型、语义阶段和硬件读写权限。
+description: 解析 Syl 如何将语法树降级为基于 Arena 索引的 HIR 与侧表驱动的 TIR，在定义处执行词法作用域、求值阶段与端口读写能力检查。
 ---
 
 # HIR 与 TIR
 
-为什么没有调用的映射也会触发类型错误？为什么赋值两端的类型相同，编译器仍然拒绝写入？要解释这些现象，可以从两种中间表示入手。Syl 的高层中间表示（HIR）记录声明、表达式的每次出现以及名字的解析结果。带类型的中间表示（TIR）为这些结构补充类型、求值阶段和绑定信息。`syl_sema` 的语义检查器还会检查语句是否有权读取或驱动相应的硬件对象。
+为什么一段从未被调用的 `map` 也会触发类型错误？为什么赋值两端同为 `Bit` 类型，编译器仍会拒绝写入？答案在于 `syl_sema` 的两层语义中间表示：
 
-以下示例采用预览修订 `58b6424`。每个代码块都是一份完整的独立文件。每次在新的空目录中将一个代码块保存为 `example.syl`，运行 `sylc check example.syl`。如需机器可读的诊断文档，可执行 `sylc --diagnostics-format json check example.syl`，从标准错误流读取结果。成功时退出码为 `0`，诊断列表为空。每个失败示例都只有一条错误，退出码为 `1`。下文的行号和列号均从 1 开始。
+1. **高层中间表示（HIR）** 剥离语法标点，为顶层声明、局部绑定与每处表达式分配紧凑句柄（`DefId`、`LocalId`、`ExprId`），完成词法作用域与 `use` 导入解析。
+2. **带类型的中间表示（TIR）** 通过 `Arc<HirDesign>` 共享底层 HIR，以外挂侧表记录规范化类型（`TypeId`）、求值阶段（`Const`、`Comb`、`Hardware`）、编译期常量值以及硬件**读写能力（Capabilities）**。
 
-## 两个作用域中的同名绑定
+不同于延迟到例化时才报错的弱类型模板生成器，Syl 在声明定义处即对照签名契约独立校验每个泛型函数、`map` 与 `cell`，从而实现模块化报错与按声明粒度的 Salsa 增量缓存。
 
-`twice` 和 `Copy` 都声明了名为 `x` 的参数。前者参与编译期计算，后者是硬件输入端口。沿着各处对 `x` 的引用，可以看到编译器如何区分这两个名字。
+下文五个独立示例均基于预览版本 `58b6424` 验证。每次在空目录中将任一代码块保存为 `example.syl`，运行 `sylc check example.syl`（或运行 `sylc --diagnostics-format json check example.syl` 从标准错误流读取 JSON 诊断）。合法设计以退出码 `0` 结束且诊断为空；每个失败示例均报告一条错误并以退出码 `1` 结束。下文行列号均从 `1` 起算。
+
+## 跨求值阶段的词法作用域与表达式标识
+
+下面这段设计中，编译期函数 `twice` 与硬件单元 `Copy` 都声明了名为 `x` 的形参：
 
 ```syl
 const BASE: nat = 4
@@ -27,13 +32,15 @@ cell Copy(x: in UInt<WIDTH>, y: out UInt<WIDTH>) {
 }
 ```
 
-检查通过。`twice` 中 `x + x` 的左右操作数位于不同的源码位置，因此各有一个 `ExprId`。名字解析将两次引用都关联到 `twice` 形参的同一个 `LocalId`。`y := x` 右侧的引用属于 `Copy`，解析到该单元输入端口自己的 `LocalId`。工具根据这些标识查找引用，就能单独高亮函数中的两处用法。
+检查顺利通过。顺着 HIR 句柄可以看到编辑器如何精准区分同名绑定：
 
-`twice(BASE)` 中的 `twice` 和 `BASE` 都指向顶层定义。将 `BASE` 的值 `4` 传给函数，得到 `WIDTH` 的值 `8`。运行 `sylc emit example.syl` 可以查看对应的硬件。输出中只有一个 `Copy` 模块，包含两个范围为 `[7:0]` 的端口和一条连续赋值 `assign y = x`。函数的计算结果体现在端口位宽上。
+- 在 `twice` 中，`x + x` 的左右操作数位于不同源码区间，各分配一个独立的 `ExprId`，并在 `HirDesign::expr_resolutions()` 中同时解析到代表 `twice` 形参的同一个 `LocalId`。
+- 在 `Copy` 中，`y := x` 右侧的 `x` 拥有独立 `ExprId`，解析到输入端口专属的另一个 `LocalId`。高亮函数内的 `x` 不会波及硬件端口。
+- `twice(BASE)` 中的 `twice` 与 `BASE` 均指向顶层 `DefId`。编译期求值以 `BASE = 4` 算出 `WIDTH = 8`；运行 `sylc emit example.syl`，输出仅含端口为 `[7:0]` 且内部为 `assign y = x;` 的 `Copy` 模块。
 
-## 检查未调用的映射
+## 在定义处校验未调用的组合映射
 
-下面的文件包含一条合法的连线和一个独立的 `map` 声明。对照 `echo` 的返回类型和 `=` 后面的表达式，仅凭这份声明就能判断两者是否匹配。
+`TypePhaseChecker` 仅凭声明签名即可独立核验映射体。观察下方未被 `Copy` 调用的 `echo`：
 
 ```syl
 map echo(x: Bit) -> UInt<8> = x
@@ -43,9 +50,9 @@ cell Copy(x: in Bit, y: out Bit) {
 }
 ```
 
-检查在第 1 行第 31 列报告 `E_MIDDLE_RETURN_TYPE_MISMATCH`。末尾的 `x` 引用类型为 `Bit` 的形参，映射声明的返回类型却是 `UInt<8>`。尽管 `Copy` 从未调用 `echo`，检查器依然会访问映射体，指出与返回类型冲突的表达式。只改动 `Copy` 无法解决这个问题。
+检查在第 1 行第 31 列报告 `E_MIDDLE_RETURN_TYPE_MISMATCH`，直指末尾表达式 `x`：形参 `x` 为 `Bit`，而返回类型声明为 `UInt<8>`。即便 `Copy` 从未调用 `echo`，检查器仍会校验映射体，只修改 `Copy` 无法消除该错误。
 
-将返回类型改成 `Bit` 就能修复声明。下面的示例还调用了 `echo`，因此编译器也会在调用处检查实参与赋值目标的类型。
+将返回类型修正为 `Bit`，并在 `Copy` 中调用 `echo(x)`：
 
 ```syl
 map echo(x: Bit) -> Bit = x
@@ -55,11 +62,11 @@ cell Copy(x: in Bit, y: out Bit) {
 }
 ```
 
-这一版检查通过。实参、映射结果和 `y` 的类型均为 `Bit`。映射体是组合表达式，单元可以用它的结果驱动输出端口。展开期间，编译器将输入表达式代入映射形参。再次执行 `sylc emit example.syl`，可在 `Copy` 中看到直接连线 `assign y = x`。
+修正后检查通过：实参、映射返回值与 `y` 均为 `Bit`。展开期间编译器将输入表达式代入映射形参，`sylc emit example.syl` 依然在 `Copy` 内生成 `assign y = x;`。
 
-## 判断谁可以驱动端口
+## 类型与端口读写能力的正交验证
 
-类型决定绑定可以承载什么值，读写能力决定当前作用域中可以对它执行哪些操作。对比 `Capture` 内部的两处 `x` 引用。
+数据类型决定绑定承载的值域，读写能力则决定当前作用域允许对该硬件对象执行何种操作。对比 `Capture` 内对 `x` 的两处使用：
 
 ```syl
 cell Capture<D: Domain>(clk: in Clock<D>, x: in Bit, y: out Bit) {
@@ -70,9 +77,9 @@ cell Capture<D: Domain>(clk: in Clock<D>, x: in Bit, y: out Bit) {
 }
 ```
 
-检查器在第 3 行第 5 列报告 `E_MIDDLE_NOT_DRIVABLE`，指向 `x := held` 的目标。`x` 和 `held` 都是 `Bit`。在这个单元中，输入端口 `x` 可以向 `next held := x` 提供数值。从 `Capture` 内部驱动同一端口却违反了它声明的方向。两次引用解析到同一个绑定，请求的操作各不相同。
+`x` 与 `held` 同为 `Bit`，但检查器在第 3 行第 5 列对 `x := held` 的左值报告 `E_MIDDLE_NOT_DRIVABLE`。两处 `x` 解析到同一个输入端口绑定，却请求了不同能力：`next held := x` 读取输入端口完全合法，而从单元内部反向驱动 `in` 端口 `x` 则违反了端口方向契约。
 
-删去对 `x` 的驱动，保留寄存器更新和输出连线。输入时钟的上升沿决定 `held` 何时采样 `x`。
+删去对 `x` 的非法驱动，保留寄存器更新与输出连线：
 
 ```syl
 cell Capture<D: Domain>(clk: in Clock<D>, x: in Bit, y: out Bit) {
@@ -82,40 +89,36 @@ cell Capture<D: Domain>(clk: in Clock<D>, x: in Bit, y: out Bit) {
 }
 ```
 
-修正后的单元检查通过。运行 `sylc emit example.syl`，可以看到 `always @(posedge clk)` 进程内的 `held <= x`，以及进程外的 `assign y = held`。这解释了为什么在两个上升沿之间改变 `x`，`y` 不会立即跟着变化。`held` 没有复位逻辑或初始赋值。四态仿真中，在首次采到已知值之前，输出可能为未知值。
+修正后检查通过。执行 `sylc emit example.syl` 可见 `always @(posedge clk)` 进程内的 `held <= x;` 以及进程外的 `assign y = held;`：两个上升沿之间改变 `x` 不会立即影响 `y`；因 `held` 未配置复位或初值，四态仿真在首次有效采样前输出为未知态 `X`。
 
-## HIR 保留哪些信息
+## `HirDesign` 的结构保留与跨查询 ID 重映射
 
-`crates/syl_hir/src/model.rs` 定义了 `HirDesign`，它保存包、导入项、定义、局部绑定、表达式记录、类型引用和声明主体。`crates/syl_sema/src/hir/lower/mod.rs` 中的 `HirResolver` 构建索引，`crates/syl_sema/src/hir/resolve/mod.rs` 中的 `HirNameResolver` 遍历作用域并记录名字解析结果。此时设计已经保留了 `UInt<WIDTH>` 等类型标注。确定 `WIDTH` 指向哪条声明和算出最终类型是两个不同的操作。
+`crates/syl_hir/src/model.rs` 定义 `HirDesign`，统一收纳包、导入项、定义、局部绑定、表达式、类型引用与声明体。`crates/syl_sema/src/hir/lower/mod.rs` 中的 `HirResolver` 构建 Arena 索引，`resolve/mod.rs` 中的 `HirNameResolver` 遍历作用域写入绑定结果（此时 `UInt<WIDTH>` 仅保留对 `WIDTH` 的引用，具体数值留待 TIR 求值）。
 
-要跟踪某次标识符引用，可以用它的 `ExprId` 查询 `HirDesign::expr_resolutions()`。`HirResolution::Def` 保存定义的 `DefId`，`HirResolution::Local` 保存作用域内绑定的 `LocalId`。`x + x` 的两个操作数说明了为什么这张表用表达式标识作为键。两条记录的解析结果可以相同，而各自的源码位置仍可用于导航。
+- **语句与具名返回区分**：`crates/syl_hir/src/model/body.rs` 以 `HirStmt::Assign`、`HirStmt::Drive` 与 `HirStmt::Next` 区分变量赋值、连续驱动与次态更新；`model/item.rs` 中的 `HirCallableItem` 在形参与主体外单独保留可选的具名结果绑定。
+- **导入独立校验**：未使用的合法导入 `use lib.helper` 可直接通过；若模块 `lib` 存在但缺少符号 `missing`，哪怕文件中只有一行 `use lib.missing` 也会立即报告 `E_MIDDLE_UNKNOWN_IMPORT`（见 `crates/syl_session/src/cutover_tests/owner_tests.rs`）。
+- **句柄作用域与重映射**：`crates/syl_hir/src/ids.rs` 中 `PackageId` 归属编译会话，而 `DefId`、`LocalId`、`ExprId` 仅在分配它们的 HIR Arena 内有效。编辑后应在新分析结果中重新解析名字；合并各声明独立缓存的结果时，`crates/syl_sema/src/pipeline/aggregate_remap.rs` 与 `aggregate_tir.rs` 会同步重映射所有 HIR 句柄、TIR 侧表键及嵌套在类型内部的 ID。
 
-`crates/syl_hir/src/model/body.rs` 还保留了语句之间的区别。`HirStmt::Assign` 表示变量赋值，`HirStmt::Drive` 表示连续驱动，`HirStmt::Next` 表示次态更新。单元还可以声明有名字的返回结果。`crates/syl_hir/src/model/item.rs` 中的 `HirCallableItem` 会在参数和主体之外保留这个可选的结果绑定。
+## 通过 Rust 接口读取 `TirDesign` 与 `SemanticFacts`
 
-`crates/syl_hir/src/ids.rs` 定义数值标识。`PackageId` 属于一次编译会话，`DefId`、`LocalId` 和 `ExprId` 只在分配它们的 HIR 存储区中有效。使用标识时请保留对应的分析结果。文件修改后，应先在新结果中重新解析名字，再与原来的结果比较。编译器合并分别分析的声明时，在 `crates/syl_sema/src/pipeline/aggregate_remap.rs` 中重新映射 HIR 标识。类型侧表的键和类型内部引用的标识也要转换，这部分工作由 `crates/syl_sema/src/pipeline/aggregate_tir.rs` 完成。
+在 `crates/syl_sema/src/pipeline/session.rs` 与 `analysis.rs` 中，严格模式依次调用 `SemanticSession::resolve_hir()` 与 `HirAnalysis::check_tir()`；面向编辑器的容错模式则调用 `resolve_hir_partial()`、`check_tir_partial()` 或合并入口 `SemanticSession::check()`（若 HIR 失败则 `tir()` 为 `None`；存在类型错误时仍可能保留部分 TIR，故展开硬件前须先确认 `diagnostics()` 为空）。
 
-导入项即使未被使用也会经过解析。例如，若模块 `lib` 提供 `helper`，文件可以写下 `use lib.helper` 而不引用它。若该模块存在但没有名为 `missing` 的声明，即便文件中只有 `use lib.missing` 这一行，也会触发 `E_MIDDLE_UNKNOWN_IMPORT`。这两种情况在 `crates/syl_session/src/cutover_tests/owner_tests.rs` 中都有对应测试。
+`TirAnalysis::design()` 返回共享 `Arc<HirDesign>` 的 `TirDesign`（`crates/syl_sema/src/tir/design.rs`），通过侧表提供精确查询：
 
-## 通过 Rust 接口读取分析结果
+| `TirDesign` 侧表与接口 | 键值映射 | 架构语义与查询规则 |
+| --- | --- | --- |
+| `expr_types()` 与 `type_table()` | `ExprId` -> `TypeId` -> `TirType` | 两步查类型；无条目代表未访问，查得 `TirType::Unknown` 代表类型尚未消解 |
+| `expr_phases()` | `ExprId` -> `Phase` | 区分 `Phase::Const`、`Phase::Comb` 与 `Phase::Hardware`（`tir/phase.rs`） |
+| `binding_types()` | `BindingRef` -> `TypeId` | 以 `BindingRef::Def` 或 `BindingRef::Local` 查询绑定类型 |
+| `binding_kinds()` | `BindingRef` -> `BindingKind` | 区分 `Const`、`Generic`、`Port` 与 `Local`（`tir/binding.rs`）；结合 `design.hir().local(id)` 的 `HirLocalKind` 区分 `Signal` 与 `Reg` |
+| `TirAnalysis::facts()` | `SemanticFacts` 视图 | 在 `facts/semantic_facts.rs` 中聚合解析、类型、读写能力、常量、布局、协议与不透明摘要 |
 
-严格检查从 `crates/syl_sema/src/pipeline/session.rs` 中的 `SemanticSession::resolve_hir()` 开始。成功时可取得 `HirAnalysis`，通过 `design()` 和 `resolution()` 读取设计与解析结果。接下来调用 `HirAnalysis::check_tir()`，成功时从返回的 `Result` 中取得 `TirAnalysis`。分析对象的方法定义在 `crates/syl_sema/src/pipeline/analysis.rs`。
-
-用户仍在输入时，编辑器也可能需要跳转到定义。`SemanticSession::resolve_hir_partial()` 返回 `HirAnalysisOutput`，可通过 `stage()` 访问已有结果，通过 `diagnostics()` 读取诊断。`HirAnalysis::check_tir_partial()` 返回 `StageOutput<TirAnalysis>`，其中包含可选的阶段结果和诊断。合并入口 `SemanticSession::check()` 返回 `SemanticOutput`。若 HIR 解析失败，`tir()` 为 `None`。类型错误发生后仍可能留有部分 TIR，因此在使用结果展开硬件前，请先检查 `diagnostics()`。
-
-`TirAnalysis::design()` 返回 `TirDesign`。在 `crates/syl_sema/src/tir/design.rs` 中，它通过 `Arc<HirDesign>` 与 HIR 分析共享同一份设计，并附加多张侧表。若已有表达式标识 `id`，先用 `design.expr_types().get(&id)` 查找类型标识。取得 `type_id` 后，再用 `design.type_table().get(*type_id)` 查找对应的 `TirType`。两次查询都返回可选值。缺少条目表示该表没有对应记录，查到 `TirType::Unknown` 则表示表中记录了尚未确定的类型。展示部分分析结果时应区分这两种情况。
-
-`expr_phases()` 表记录检查表达式时所在的语义环境。`crates/syl_sema/src/tir/phase.rs` 定义了编译期表达式的 `Phase::Const`、组合映射表达式的 `Phase::Comb` 和硬件表达式的 `Phase::Hardware`。连续驱动和寄存器更新都可以包含硬件表达式。要判断哪条语句会更新存储状态，还要查看语句种类。
-
-`binding_types()` 和 `binding_kinds()` 以 `BindingRef::Def` 或 `BindingRef::Local` 为键。`crates/syl_sema/src/tir/binding.rs` 定义了 `Const`、`Generic`、`Port` 和 `Local` 四种绑定类别。从 `BindingRef::Local(local_id)` 取得 `LocalId` 后，可以用 `design.hir().local(local_id)` 查询声明记录，通过其中的 `HirLocalKind` 区分 `Signal` 和 `Reg`。
-
-`TirAnalysis::facts()` 单独提供收集后的 `SemanticFacts`。`crates/syl_sema/src/facts/semantic_facts.rs` 将解析、类型、读写能力、常量、布局、协议和不透明摘要组织在一起。追踪前面的错误时，可从 `crates/syl_sema/src/tir/checker.rs` 入手。遍历声明时，检查器调用 `crates/syl_sema/src/tir/check/mod.rs` 中的 `check_fn` 和 `check_map`。只有前面的检查没有收集到错误时，才运行能力检查器。因此修复类型错误后，再次运行检查可能会发现端口方向错误。
-
-跨时钟域检查也取决于当前能取得的信息。检查声明时，`crates/syl_sema/src/tir/check/cdc_attr.rs` 核对 `@cdc_sync` 的三个名字是否依次指向输入端口、输出端口和输入时钟。随后，`crates/syl_elab/src/driver/drc/cdc.rs` 才会根据展开设计中的连接分析跨域路径。仅凭属性参数合法，还无法判断两个端点之间的实际连线是否满足要求。
+在 `crates/syl_sema/src/tir/checker.rs` 中，检查器先执行 `tir/check/mod.rs` 下的 `check_fn`、`check_map` 及单元类型检查，**仅当前置检查零错误时才运行能力检查器**——因此修复位宽错误后，下一次检查可能会显露出端口方向错误。同理，`crates/syl_sema/src/tir/check/cdc_attr.rs` 在声明期核对 `@cdc_sync` 的三个参数是否依次为输入、输出与输入时钟，随后由 `crates/syl_elab/src/driver/drc/cdc.rs` 在展开网表上验证跨域物理路径。
 
 ## 相关阶段
 
-- 阅读 [语法与 AST](/zh/docs/explanation/syntax-ast)，了解语法树在进入 HIR 降级前的结构。
+- 阅读 [语法与 AST](/zh/docs/explanation/syntax-ast)，了解语法树进入 HIR 降级前的结构。
 - 继续阅读 [常量 MIR 与 Map IR](/zh/docs/explanation/const-mir-and-map-ir)，查看 `TirAnalysis` 如何驱动编译期求值与组合映射降级。
-- 参考 [能力违规](/zh/docs/explanation/capability-violations)，了解驱动权限与 `E_MIDDLE_NOT_DRIVABLE` 诊断细节。
-- 查阅 [CDC 与复位域](/zh/docs/explanation/cdc-and-reset-domains)，查看在 TIR 之后执行的跨时钟域检查。
-- 浏览 [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture)，了解按所有者划分的查询缓存与 ID 重映射。
+- 参考 [能力违规](/zh/docs/explanation/capability-violations)，深入了解驱动权限与 `E_MIDDLE_NOT_DRIVABLE`。
+- 查阅 [CDC 与复位域](/zh/docs/explanation/cdc-and-reset-domains)，了解 TIR 之后的全设计跨时钟域检查。
+- 浏览 [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture)，查看按声明所有者缓存与 ID 重映射机制。

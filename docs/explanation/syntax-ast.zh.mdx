@@ -1,17 +1,19 @@
 ---
 title: 语法与 AST
-description: 追踪一条 Syl 驱动语句如何变成词法记号、抽象语法树和无损语法树，定位语法错误并查看编辑器仍能取得的解析结果。
+description: 解析 Syl 如何通过单次词法扫描同时构建容错类型化 AST 与字节级无损语法树，并结合 UTF-16 映射与锚点索引支撑增量编辑。
 ---
 
 # 语法与 AST
 
-编译器需要知道哪个表达式驱动了输出。源码编辑器可能还需要知道表达式与行尾注释之间有哪些字符。针对同一份输入，Syl 可以构建两棵树。抽象语法树（AST）记录声明、语句和表达式。无损语法树保留原始写法、空白和注释。两棵树都记录源码区间，工具可以据此找到相应的原文。
+编译器前端需要同时服务两类诉求相反的消费者：语义分析与硬件展开器需要剥离空白、注释与标点的强类型**抽象语法树（AST）**；格式化器与语言服务器（LSP）则需要保留每一处空格、换行与注释前缀的**无损具体语法树（Lossless CST）**，以便逐字节还原或改写源码。
 
-以下四个示例相互独立。每次选取一段代码，在没有项目清单的空目录中保存为 `example.syl`。运行 `sylc check example.syl` 查看文本诊断，或运行 `sylc --diagnostics-format json check example.syl` 获取 JSON。在版本 `58b6424` 上，第 1、3、4 个示例均检查通过，第 2 个示例特意保留了一处语法错误。下文中，除以 `crates/` 开头的路径外，源码路径都相对于 `crates/syl_syntax/src/`。
+借鉴 `rust-analyzer` 等双树前端架构，`syl_syntax` 在单次词法扫描上同时构建这两种视图：类型化的 `AstFile` 通过显式错误占位节点（`Stmt::Error`、`Item::Error`）实现容错恢复；`LosslessSyntaxFile` 完整保留所有词素与空白注释；`AstNodeIndex` 则分配游程锚定（Run-Anchored）节点 ID 并预计算父指针与 UTF-16 坐标。
 
-## 字符、记号与注释
+下文四个独立示例均基于版本 `58b6424` 验证。每次任选一段代码，在无清单的空目录中保存为 `example.syl`，运行 `sylc check example.syl` 查看文本诊断，或运行 `sylc --diagnostics-format json check example.syl` 获取 JSON。第 1、3、4 个示例检查通过；第 2 个示例包含刻意构造的语法错误。除 `crates/` 开头的路径外，下文源码路径均相对于 `crates/syl_syntax/src/`。
 
-先看一条单比特连接。文件中有两条注释，其中只有一条为单元提供文档。
+## 双层词法视图：语法记号与无损词素
+
+先看一条包含外层文档注释（`///`）与行尾普通注释（`//`）的单比特直连单元：
 
 ```syl
 /// Forward one bit.
@@ -20,33 +22,44 @@ cell Link(x: in Bit, y: out Bit) {
 }
 ```
 
-这条声明包含 18 个具有语法意义的词法记号。关键字 `cell` 对应 `KwCell`，两处类型名 `Bit` 都对应 `Ident("Bit")`。驱动运算符 `:=` 是一个完整的 `ColonEq` 记号。解析器把 `y := x` 中的三个记号组合成一条 `Stmt::Drive` 语句，分别记录驱动目标和驱动值。
+`Link` 共包含 `18` 个语法记号：`cell` 对应 `KwCell`，两处 `Bit` 对应 `Ident("Bit")`，连续驱动符 `:=` 为单个 `ColonEq`。解析器将 `y := x` 的三个记号折叠为 `Stmt::Drive`，分别挂载目标 `y` 与值 `x`。
 
-在 `token.rs` 中，`Token` 包含记号种类 `TokenKind` 和源码区间 `Span`。有些记号还在 `TokenKind` 中携带具体内容，例如标识符的名称或解码后的整数值。要取得原始写法，可以查看 `lexer/lossless.rs` 中的 `Lexeme`。每个词素都带有原文、种类和源码区间。无损词法分析器还记录空白、普通注释、文档注释和无法识别的片段。
+`syl_syntax` 将语法记号与无损词素解耦为两套结构：
 
-`parser/doc.rs` 从完整的词素序列中提取语法记号，同时收集文档。在本例中，外层文档注释的正文 `Forward one bit.` 会附在 `Link` 声明上。行尾的 `// direct connection` 是普通注释。无损语法树保留两条注释的原文，包括各自的前缀和行尾注释前的空格。
+| 词法表示 | 所在模块 | 携带载荷 | 核心消费方 |
+| --- | --- | --- | --- |
+| `Token` | `token.rs` | `TokenKind`（已解码标识符与整数值）+ 字节 `Span` | 语法解析器（构建 `AstFile`） |
+| `Lexeme` / `LosslessToken` | `lexer/lossless.rs` 与 `lossless.rs` | 原始文本切片、空白/注释分类与 `Span` | 格式化器（`format_source`）与无损 CST |
 
-## 定位一个记号
+`parser/doc.rs` 在提取纯净 `Token` 流的同时收集文档注释：外层 `Forward one bit.` 挂载到 `Link` 的 `doc` 字段，行尾 `// direct connection` 不进入 AST；而无损树则原样保留两条注释及其前缀与前导空格。
 
-`crates/syl_span/src/lib.rs` 中的 `Span` 由一个 `SourceId` 和两个字节偏移量组成。区间包含起点，不包含终点。若按上例原样保存 `Link` 并使用 LF 换行，`:=` 占用的字节区间就是 `[62, 64)`。从原始 UTF-8 输入中截取这个区间，就能得到运算符的两个字符。整条驱动语句的区间还会包含目标和驱动值。
+## 字节区间 `Span` 与 UTF-16 坐标转换
 
-编辑器可用 `SourceFile::utf16_range` 将属于该文件的源码区间转换为行号和行内位置。两者都从 0 开始计数，行内位置按 UTF-16 码元计算。在这套坐标中，运算符的起点位于第 `2` 行、行内位置 `6`。换成命令行从 1 开始的行列号，就是 `3:7`。当源码中包含非 ASCII 字符时，即使在同一行内，字节偏移量和 UTF-16 偏移量也可能不同。转换时要使用产生这个区间的那份源码。
+`crates/syl_span/src/lib.rs` 中的 `Span` 由 `SourceId` 与左闭右开的 UTF-8 字节区间 `[start, end)` 组成。按 LF 换行保存 `Link` 时，`:=` 占据字节 `[62, 64)`，切片即可取出运算符字符，而外层 `Stmt::Drive` 的区间覆盖整条 `y := x`。
 
-## 选择解析入口
+不同工具采用各自的行列坐标约定：
 
-在 `parser.rs` 中，`SourceParser::new(source)` 使用默认的源码标识。为多个文件建立索引时，可以用 `SourceParser::new_in(source, source_id)` 显式指定每个文件的标识。解析方法则决定了调用方能得到哪些结果。
+| 坐标系 | 行列起始基准 | 水平计量单位 | `Link` 中 `:=` 的位置 |
+| --- | --- | --- | --- |
+| `Span`（`syl_span`） | 文件偏移从 `0` 起算 | UTF-8 字节 | `[62, 64)` |
+| LSP（`SourceFile::utf16_range`） | `0` 基行号，`0` 基字符位置 | UTF-16 码元 | 第 `2` 行，位置 `6` |
+| CLI 终端诊断（`sylc`） | `1` 基行号，`1` 基列号 | 文本列 | `3:7` |
 
-- `parse_file_partial()` 返回 `ParseOutput`。其中 `file` 保存解析器能够构建的 AST，`diagnostics` 保存收集到的诊断，调用 `node_index()` 可以取得语法节点索引。
-- `parse_file()` 先调用允许保留部分结果的解析入口，再调用 `parser/output.rs` 中的 `ParseOutput::into_result`。诊断列表为空时返回文件，否则返回包含诊断列表的 `Err`。
-- `parse_file_with_lossless()` 返回 `(ParseOutput, LosslessSyntaxFile)`。一次词法扫描同时提供语法解析所需的记号，以及无损语法树需要保留的源码文本。
+同一行出现多字节非 ASCII 字符时，UTF-8 字节偏移与 UTF-16 码元偏移会产生分歧（如常见汉字占 3 个 UTF-8 字节、1 个 UTF-16 码元），因此转换时必须调用产生该 `Span` 的原始 `SourceFile::utf16_range`。
 
-在 `parser/lossless_tree.rs` 中，无损语法树的根节点 `File` 下是各个顶层声明节点。构建时，解析器按照 AST 中各声明的源码区间对保留下来的记号分组。声明前的空白和注释归入随后的声明，最后一个声明之后剩下的记号则归入尾部的 `Trivia` 节点。`Link` 中的行尾注释位于右花括号之前，因此属于单元的记号序列。右花括号之后的文件末尾换行符则属于 `Trivia`。
+## 解析入口与无损 CST 构建
 
-调用 `LosslessSyntaxFile::source_text()` 可以逐字节还原输入。`crates/syl_session/src/query.rs` 中的会话查询 `parsed_file` 调用 `parse_file_partial()`，缓存 AST、索引和诊断。还需要无损语法树的调用方可以使用 `parse_file_with_lossless()`。
+`parser.rs` 中的 `SourceParser::new(source)` 使用默认文件标识，多文件索引则使用 `SourceParser::new_in(source, source_id)` 显式指定 `SourceId`。三种解析方法按需返回不同产物：
 
-## 语法错误与恢复
+- **`parse_file_partial()`**：返回 `ParseOutput`，始终提供尽力构建的 `file`（AST）、`diagnostics` 与 `node_index()`，供 `crates/syl_session/src/query.rs` 中的 `parsed_file` 查询缓存。
+- **`parse_file()`**：调用容错解析后经 `parser/output.rs` 的 `ParseOutput::into_result` 转换，仅在零诊断时返回 `Ok(AstFile)`，否则返回 `Err`。
+- **`parse_file_with_lossless()`**：单次词法扫描同时产出 `(ParseOutput, LosslessSyntaxFile)`。
 
-如果信号声明在驱动运算符后就中断了，工具还能读到后面的代码吗？
+在 `parser/lossless_tree.rs` 中，构建器按 AST 顶层声明区间对无损记号分组：前导空白与注释归入随后的声明，`Link` 右花括号前的行尾注释留在单元记号序列内，末尾剩余换行符归入尾部 `Trivia` 节点。调用 `LosslessSyntaxFile::source_text()` 可逐字节还原原始源码。
+
+## 容错解析与定界符平衡恢复
+
+当局部信号声明在 `:=` 后意外中断时，观察解析器如何隔离错误并保护后续代码：
 
 ```syl
 cell Top(x: in Bit, y: out Bit) {
@@ -59,13 +72,14 @@ cell Tail(a: in Bit, b: out Bit) {
 }
 ```
 
-解析器在 `:=` 后期待一个表达式，却读到了分号。命令行工具以状态码 `1` 退出，在 `2:30` 处报告一条 `E_SYNTAX_PARSE` 诊断，消息为 `expected expression`。使用 LF 换行时，JSON 中的 `byte_start` 为 `63`，`byte_end` 为 `64`。这个区间恰好覆盖分号。
+解析器在 `:=` 后期待表达式却读到分号，CLI 以退出码 `1` 在 `2:30` 报告 `E_SYNTAX_PARSE`（`expected expression`）；LF 换行下 JSON 定位为 `byte_start: 63`、`byte_end: 64`（恰好覆盖分号）。
 
-命令行显示错误位置。要查看恢复后的语法树，可以调用 `parse_file_partial()`。在 `parser/stmt.rs` 中，若语句块中的一项解析失败，解析器会插入 `Stmt::Error` 占位节点。在这个例子中，解析器能从 `Top` 内的 `y := x` 继续解析，并保留下一个顶层声明 `Tail`。如果整个顶层声明解析失败，`parser.rs` 可以用 `Item::Error(ErrorItem)` 表示该声明。
+调用 `parse_file_partial()` 可见完整的恢复机制：
 
-`parser/recovery.rs` 在寻找语句边界时，会跟踪花括号、圆括号和方括号的嵌套层次。分号、下一条语句的起点或当前语句块的右花括号都可能成为恢复位置。定界符不配对时，解析器跳过的源码范围可能会发生变化。`parser/tests.rs` 分别覆盖了语句块内部和顶层声明之间的恢复场景。
+1. **定界符深度同步（`parser/recovery.rs`）**：恢复器向前寻找语句边界时实时跟踪 `{}`、`()`、`[]` 嵌套深度。未嵌套的分号、下一条语句起点或当前块右花括号均可作为恢复点（定界符不配对时跳过范围亦随之调整）。
+2. **类型化错误占位节点（`parser/stmt.rs` 与 `parser.rs`）**：失败语句生成 `Stmt::Error` 占位，解析器旋即从 `Top` 内的 `y := x` 恢复，并完整保留下一个顶层单元 `Tail`（顶层声明损坏则封装为 `Item::Error(ErrorItem)`，详见 `parser/tests.rs`）。
 
-补上缺失的表达式，再让输出读取局部信号。
+补上缺失表达式并让输出读取该局部信号：
 
 ```syl
 cell Top(x: in Bit, y: out Bit) {
@@ -78,13 +92,13 @@ cell Tail(a: in Bit, b: out Bit) {
 }
 ```
 
-两个单元都能通过检查。对照最初的 `Link`，这里的 `Top` 多了一条声明 `signal forwarded: Bit := x`。它会解析为 `Stmt::Signal`，其中记录名称、类型注解和值表达式。下一条语句是读取 `forwarded` 的 `Stmt::Drive`。运行 `sylc emit example.syl` 并查看 `Top` 模块，可以看到 `wire forwarded` 声明和两条连续赋值 `assign forwarded = x`、`assign y = forwarded`。信号声明中的值描述了这条连接，无需寄存器存储。
+此时两个单元均通过检查。`signal forwarded: Bit := x` 解析为记录名称、类型与初值表达式的 `Stmt::Signal`，下一行解析为 `Stmt::Drive`。运行 `sylc emit example.syl`，`Top` 模块内生成 `wire forwarded;` 与两条连续赋值 `assign forwarded = x;`、`assign y = forwarded;`，表明带值信号声明仅描述纯组合连线，不含寄存器存储。
 
-## 从源码注解到硬件
+## 从源码标注到时序硬件进程
 
-`ast.rs` 中的 AST 和 `parser/item.rs` 中的解析器支持十种顶层语法形式，分别为 `use`、`const`、`fn`、`enum`、`struct`、`bundle`、`interface`、`map`、`cell` 和 `extern cell`。以单元为例，`Item::Cell` 包含一个 `CallableItem`，记录属性、文档、名称、泛型参数、参数、端口、可选的具名结果绑定 `ResultBinding` 和单元体。源码中写出的类型会先记录为类型语法。名称解析和类型检查在语法解析之后进行。
+`ast.rs` 与 `parser/item.rs` 支持十种顶层语法项：`use`、`const`、`fn`、`enum`、`struct`、`bundle`、`interface`、`map`、`cell` 与 `extern cell`。其中 `Item::Cell` 封装 `CallableItem`，记录属性、文档、名称、泛型参数、参数、端口、可选具名结果 `ResultBinding` 与主体。
 
-下一个单元使用了一个时钟域、低电平有效的异步复位和两级寄存器。可以从生成的寄存器进程反推哪些信息来自端口类型，哪些来自寄存器声明。
+下面通过两级跨时钟域同步器 `Sample`，追踪各处语法节点如何决定生成的寄存器进程：
 
 ```syl
 @cdc_sync(async_in, clean, clk)
@@ -100,23 +114,21 @@ cell Sample<D: Domain>(
 }
 ```
 
-运行 `sylc emit example.syl`。两个寄存器进程都会在 `posedge clk or negedge rst_n` 时触发，并用 `if (!rst_n)` 判断是否复位。对照源码，可以分别找到各项信息的出处。
+运行 `sylc emit example.syl`，两个寄存器进程均以 `posedge clk or negedge rst_n` 触发并用 `if (!rst_n)` 判定复位：
 
-- `@cdc_sync(async_in, clean, clk)` 解析为 `Attribute`，记录属性名 `cdc_sync` 和三个参数表达式。随后，`crates/syl_sema/src/tir/check/cdc_attr.rs` 检查这三个端点是否分别为输入、输出和时钟输入。展开后的跨时钟域连接由 `crates/syl_elab/src/driver/drc/cdc.rs` 检查。
-- 端口类型 `Reset<D, Async, ActiveLow>` 指定异步复位和低电平有效的极性。因此生成的进程会响应 `rst_n` 的下降沿，并对复位信号取反后进行判断。
-- 每条 `Stmt::Reg` 都可以带一个 `RegReset`。本例中的 `reset(rst_n, 0)` 指定复位信号和复位值 `0`。两条子句都省略了可选的复位模式和极性限定符。
-- 两条 `next` 语句都解析为 `Stmt::Next`，指定复位无效时寄存器在时钟沿采样的值。输出连接 `clean := second` 则解析为 `Stmt::Drive`，生成 `assign clean = second`。
+- **`@cdc_sync(async_in, clean, clk)`** 解析为 `Attribute`，后续由 `crates/syl_sema/src/tir/check/cdc_attr.rs` 核验输入、输出与输入时钟角色，并由 `crates/syl_elab/src/driver/drc/cdc.rs` 校验展开后的跨域同步拓扑。
+- **`Reset<D, Async, ActiveLow>`** 在端口类型中编码了异步模式与低有效极性，直接对应生成进程中的 `negedge rst_n` 与 `!rst_n`。
+- **`Stmt::Reg` 与 `RegReset`**：`reset(rst_n, 0)` 指定复位信号与初值 `0`，省略可选局部模式与极性限定符以继承端口配置。
+- **`Stmt::Next` 与 `Stmt::Drive`**：两条 `next` 语句指定有效时钟沿采样值（生成非阻塞赋值），`clean := second` 则生成进程外的 `assign clean = second;`。
 
-## 编辑后查找节点
+## 编辑后节点查找与游程锚定 ID
 
-`node_index.rs` 构建的索引将 AST 节点与字节区间、UTF-16 范围和父节点关联起来。`node_index/model.rs` 中的 `AstNodeIndex::record` 用标识符查找节点记录，`find_by_span` 则返回第一个完全匹配指定区间的节点，匹配时也会比较 `SourceId`。在 `Link` 中，运算符所占的区间与整条驱动语句的区间不同。要按区间查找驱动语句，需要传入语句本身的区间。
+`node_index.rs` 将 AST 节点关联至字节区间、UTF-16 范围与父节点。`node_index/model.rs` 中 `AstNodeIndex::record` 按 ID 查表，`find_by_span` 查找首个匹配 `SourceId` 与起止区间的节点（查找驱动语句需传入整条语句的 `Span` 而非运算符区间）。
 
-`node_index/anchor.rs` 中的算法根据节点种类与名称等局部信息来区分节点。在同一父节点下，算法将这两项信息相同且位置连续的节点分到一组。计算节点 ID 时，还会考虑前后相邻两组的特征、当前节点在组内的序号以及父节点的 ID。
-
-在声明前插入注释可能会移动声明的区间，同时保留原来的 ID。修改相邻声明，或在同一组中较早的位置插入同类节点，都可能改变 ID。编辑后应在新索引中查找节点，使用当前的源码范围。`parser/tests/node_index_test.rs` 中的测试展示了文件标识的匹配规则，以及修改前导注释对节点的影响。
+为避免顶部插入代码导致全文件节点 ID 失效，`node_index/anchor.rs` 采用**游程锚定（Run-Anchored）**算法：结合节点种类与名称生成局部特征，将同一父节点下特征相同且紧邻的兄弟归为一组连续游程（Run），综合父节点 ID、前后相邻游程特征及组内序号计算 `AstNodeId`。因此，在声明前插入注释仅平移区间而不改变 ID；修改相邻声明或在同组前部插入同类兄弟才会更新 ID（详见 `parser/tests/node_index_test.rs`）。编辑后应在新索引中查询节点以获取最新源码范围。
 
 ## 延伸阅读
 
-- [编译流水线](/zh/docs/explanation/pipeline) 和 [HIR 与 TIR](/zh/docs/explanation/hir-and-tir) 介绍语义分析如何使用 AST。
-- [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture) 说明会话如何缓存查询结果。
-- [词法规则](/zh/docs/reference/lexical-syntax) 和 [语法](/zh/docs/reference/grammar) 列出记号与产生式。[跨时钟域与复位域分析](/zh/docs/explanation/cdc-and-reset-domains) 介绍 `@cdc_sync` 的语义规则。
+- [编译流水线](/zh/docs/explanation/pipeline) 与 [HIR 与 TIR](/zh/docs/explanation/hir-and-tir) 说明语法树如何降级至语义分析。
+- [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture) 介绍会话层如何共享语法树并缓存查询结果。
+- [词法规则](/zh/docs/reference/lexical-syntax) 与 [语法](/zh/docs/reference/grammar) 列出完整记号与产生式；[跨时钟域与复位域分析](/zh/docs/explanation/cdc-and-reset-domains) 详述 `@cdc_sync` 的域检查规则。

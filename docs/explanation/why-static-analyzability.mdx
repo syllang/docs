@@ -1,25 +1,29 @@
 ---
 title: Why Static Analyzability Matters
-description: Diagnose four errors in an accumulator, then see how two designs that pass the same checks can give different sums.
+description: Understand how Syl catches structural RTL bugs directly at compile time, and walk through four accumulator diagnostics plus a five-cycle datapath precision analysis.
 ---
 
 # Why Static Analyzability Matters
 
-An accumulator has a sixteen-bit output. After reset you add `250`, then `10`. Should the output be `260` or `4`? Both results are possible in a design that passes `sylc check`. The answer depends on where the addition takes place and how many bits the register stores.
+Consider an accumulator with a 16-bit output port `total`. Immediately after reset, you feed `250` on the first active cycle and `10` on the next. Should `total` read `260` or `4`?
 
-In Syl preview revision `58b6424`, you can investigate that question in two stages. First use the compiler to find inconsistent widths, competing drivers, repeated port bindings and incomplete control logic. Then follow a sequence of clock edges to check whether a legal circuit implements the arithmetic and control priorities you intended.
+Remarkably, two different RTL implementations can both pass `sylc check` cleanly and yet disagree on that sum. Whether the circuit produces `260` or `4` depends on a microarchitectural choice: does zero-extension happen *before* the adder with a 16-bit state register, or does an 8-bit state register wrap modulo 256 before zero-extending onto the 16-bit output port?
 
-Syl parses hardware declarations directly. It resolves names, checks types and compile-time expressions, elaborates cells and analyzes driver and clock relationships. An embedded hardware DSL can use a host program to construct a circuit graph, with checks distributed across the host type system, the hardware library and backend passes. Conventional HDL tools also provide compilation and lint checks. In Syl, the declarations you write give the checker source locations for hardware concepts such as a port binding or a driver. Reading its diagnostics requires understanding what each of those declarations promises.
+Understanding why a hardware compiler rejects certain circuits immediately—and how to reason clearly about the valid circuits it accepts—is the central theme of static analyzability. In legacy HDLs like Verilog, mismatched bit widths silently truncate or zero-pad, multiple procedural assignments overwrite one another by source order, and incomplete case statements quietly infer unintended latches. At the opposite extreme, host-embedded hardware DSLs construct circuit graphs by executing Scala or Python programs at runtime: errors surface midway through host execution as dynamic stack traces divorced from hardware declarations, and unexecuted generator branches remain unchecked until someone instantiates that exact parameter combination.
 
-## Run the five examples
+Syl takes a direct compiler architecture approach. The compiler parses hardware declarations natively, resolves types and compile-time parameters in Typed IR (TIR), elaborates cell hierarchies into Elaborated IR (EIR), and checks every driver, port capability, enum pattern, and clock domain directly against exact source spans. Static analysis eliminates entire classes of structural wiring defects up front, freeing you to focus simulation and formal verification on microarchitectural intent—such as arithmetic precision and control priority.
 
-Save each block as `example.syl` in its own empty directory and run `sylc check example.syl` there. Each of the first four examples intentionally produces a single error and returns status `1`. The fifth passes without warnings and returns `0`.
+## Running the Five Diagnostic Examples
 
-Diagnostics go to `stderr`. Use `sylc --diagnostics-format json check example.syl` to see source ranges and related locations. The line and column numbers below start at one. For help with the first example, try `sylc explain E_MIDDLE_TYPE_MISMATCH`. The `diagnostics.explainable_codes` field in `sylc capabilities --json` lists the codes that your installed compiler can explain.
+Using `sylc` at revision `58b6424`, you can reproduce every step of this investigation locally. Place each of the five `syl` blocks below into its own empty directory as `example.syl` and run `sylc check example.syl`.
 
-## Where widening happens
+The first four blocks isolate four classic RTL wiring and control mistakes; each exits with status `1` and emits one targeted diagnostic on `stderr`. The fifth block integrates all four fixes into a complete parameterized accumulator that passes `sylc check` with status `0`.
 
-`Widen` has an eight-bit input `x` and a sixteen-bit output `y`. The assignment leaves the meaning of the upper eight bits unspecified.
+To inspect machine-readable byte offsets, 1-based line/column spans, and related source locations, pass `--diagnostics-format json`: `sylc --diagnostics-format json check example.syl`. You can also query `sylc capabilities --json` (under `diagnostics.explainable_codes`) and run `sylc explain E_MIDDLE_TYPE_MISMATCH` to read built-in remediation examples offline.
+
+## 1. Explicit Width Conversions Over Silent Truncation
+
+In hardware, changing the bit width of a bus is never free: widening requires choosing between zero-extension (unsigned) and sign-extension (two's complement), while narrowing discards upper bits that may hold carries or sign information. In `Widen` below, an 8-bit input `x` is wired directly to a 16-bit output `y` without stating how to populate the upper byte:
 
 ```syl
 cell Widen(x: in UInt<8>) -> y: UInt<16> {
@@ -27,13 +31,13 @@ cell Widen(x: in UInt<8>) -> y: UInt<16> {
 }
 ```
 
-The checker reports `E_MIDDLE_TYPE_MISMATCH` at `2:10` on the right-hand side `x`. It expected `UInt<16>` and received `UInt<8>`. If the output should represent the same unsigned number, use `y := zext<16>(x)`. The assignment now passes. The low eight bits come from `x` and the high eight bits are zero.
+Running `sylc check example.syl` rejects the assignment with `E_MIDDLE_TYPE_MISMATCH` at `2:10` (`x`), reporting that the destination expects `UInt<16>` while the expression provides `UInt<8>`. Replacing the right-hand side with an explicit zero-extension, `y := zext<16>(x)`, satisfies the type checker: bits `[7:0]` come from `x` and bits `[15:8]` are tied explicitly to `0`.
 
-The position of this conversion matters. Extending both operands before addition gives the sum room to grow. Extending a stored eight-bit result preserves only the bits already in the register. This distinction accounts for the two possible answers to the opening question.
+Refusing implicit width coercions forces every precision boundary into plain sight in the source text. As we will see in the complete accumulator, *where* `zext<16>(...)` sits along a datapath determines whether carries survive across clock cycles or wrap inside a narrower register.
 
-## Concurrent drivers and port directions
+## 2. Single-Driver Exclusivity and Port Capabilities
 
-Suppose you want to forward a value or force it to zero. What hardware would choose between these two assignments?
+In sequential software, writing `y = x;` followed by `y = 0;` simply overwrites a variable in memory. In digital hardware, `:=` creates a continuous physical connection. What physical circuit would `DoubleDrive` represent?
 
 ```syl
 cell DoubleDrive(x: in UInt<8>) -> y: UInt<8> {
@@ -42,15 +46,15 @@ cell DoubleDrive(x: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-Both statements drive all eight bits of `y` concurrently. The checker reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at `3:5`. A related location at `2:5` points to the earlier driver. In a larger design, inspect both ranges before changing either statement. The second statement has no priority over the first.
+Both statements attempt to drive all eight bits of `y` simultaneously—the digital equivalent of shorting two gate outputs onto the same metal trace. Instead of silently applying "last assignment wins" semantics, Syl's elaboration checker reports `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at `3:5` (`y := 0`) and attaches a secondary span pointing back to the first driver at `2:5` (`y := x`). Neither statement takes precedence over the other.
 
-Remove `y := 0` for unconditional forwarding. If you need both outcomes, add a control input and drive `y` once with a selection expression. The accumulator below uses `select priority` to choose among operations in one place.
+When two data sources legitimately compete for one destination, hardware requires an explicit multiplexer controlled by a selection condition. Syl expresses multiplexing at a single drive site using `select priority` or `match`, ensuring every bit of a net has one unambiguous circuit tree driving it.
 
-Direction is a separate check. A single assignment can fail even when it has no competition. For instance, `x := 1` on an ordinary `in UInt<8>` port produces `E_MIDDLE_NOT_DRIVABLE`. On an interface, the chosen view supplies the direction of each field.
+Port directionality is enforced as an independent capability rule alongside driver counting. Even if a signal has no competing driver, writing `x := 1` to an input port (`x: in UInt<8>`) triggers `E_MIDDLE_NOT_DRIVABLE`, because input ports are driven exclusively by the enclosing parent cell. On composite `interface` ports, the active `view` similarly governs which fields are drivable and which are readable inside each cell.
 
-## One signal, two input ports
+## 3. Complete and Unambiguous Structural Instantiation
 
-A caller can route one signal to several inputs. To see what goes wrong here, read the argument names on the left of each binding.
+Hierarchical hardware design connects child modules into parent datapaths. While fan-out—routing one parent signal into multiple child input ports—is completely valid hardware, binding the *same* formal child port twice in an instantiation is almost always a copy-paste wiring bug where another input was meant to be named:
 
 ```syl
 cell Add(a: in UInt<8>, b: in UInt<8>) -> sum: UInt<8> {
@@ -63,13 +67,13 @@ cell Wrap(x: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-In `Wrap`, the second binding of `a` triggers `E_MIDDLE_DUPLICATE_ARGUMENT` at `6:37`. Replace the call with `place Add(a: x, b: x)`. This passes. Each formal input has one connection, and both read the same `x`. The child drives its named result `sum`. The caller binds that result to `result` with `let` and drives `y` from it. A child remains responsible for driving its ordinary output ports even when the parent has no use for a particular output.
+In `Wrap`, repeating `a: x` triggers `E_MIDDLE_DUPLICATE_ARGUMENT` at `6:37` on the redundant `x`. Changing the placement to `let result = place Add(a: x, b: x)` resolves the structural error: formal inputs `a` and `b` each receive a single binding, both reading `x`, while the child cell's named return port `sum` binds to `result` and drives `y`.
 
-This correction implements doubling in eight bits. If the intended operation was adding two distinct values, the corrected call still has a functional error. Named arguments help a reviewer spot the repeated source. The types alone give the compiler no reason to expect a different source for `b`.
+Notice the clean division between static structural soundness and functional intent here. Connecting `x` to both `a` and `b` forms a completely legal 8-bit doubler (`x + x`). If the architect actually intended to add two distinct buses (`x + z`), named port arguments make the repeated `x` immediately conspicuous during code review, whereas functional simulation or equivalence checking verifies the arithmetic specification.
 
-## Covering the declared operations
+## 4. Exhaustive Control Decoding Without Inferred Latches
 
-An accumulator can hold its previous value, add an input or clear the sum. The enum declares all three operations, but the decoder below handles only two.
+Control datapaths regularly represent decoded commands with enumerations. If an instruction or state enum gains a new variant during design evolution, every downstream decoder must handle it; in Verilog, omitting a branch in a combinational `case` block without a default silently synthesizes a level-sensitive latch. Consider `Update`, where `Action` defines three commands but `match` only covers two:
 
 ```syl
 enum Action { Hold, Add, Clear }
@@ -82,13 +86,13 @@ cell Update(op: in Action, q: in UInt<8>, x: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-`E_MIDDLE_INVALID_MATCH` points to `op` at `4:16` and names the missing `.Clear` case. Add `.Clear => 0,` to the `match` expression. Each declared operation now produces an eight-bit value. The result type matters as well as coverage. The zero literal takes its type from the context.
+The compiler rejects `Update` with `E_MIDDLE_INVALID_MATCH` at `4:16` (`op`), explicitly naming the uncovered `.Clear` variant. Adding `.Clear => 0,` makes the combinational decoder total over all declared variants—and contextual type inference automatically types the literal `0` as `UInt<8>` to match `q` and `q + x`.
 
-The dot in `.Hold` introduces a pattern for a variant of the matched type. To produce a value in an expression, use its qualified name, such as `Action.Hold`. An explicit arm for each variant makes a missing case visible when you add an operation. A final wildcard can define a fallback for unused encodings, but it can also cover a newly added variant. Review that fallback when the enum changes.
+Notice Syl's syntactic distinction between patterns and expressions: inside `match`, `.Hold` uses a leading dot to match a variant of `op`'s known enum type, whereas value expressions construct a variant using its qualified path `Action.Hold`. Writing explicit arms for every enum variant guarantees a compile-time error whenever someone extends `Action` later. When an enum uses a sparse wire encoding (such as `@layout(onehot)`), you add a wildcard fallback `_ => ...` only after covering the named variants to define safe hardware recovery for unused bit patterns on physical wires.
 
-## Follow the sum across five clock edges
+## 5. Static Soundness vs. Microarchitectural Intent Across Five Clock Edges
 
-The complete design fixes the data width with `const W: nat = 8`. The input `din`, the state `q` and the update result all use this width. Only `total` has sixteen bits. The register samples the update on each rising edge. Its synchronous active-high reset takes precedence over the selected operation. With reset inactive, `select priority` chooses `clear` before `en`.
+Combining explicit width extension, single-site priority selection, clean structural placement, and exhaustive pattern decoding yields our complete parameterized accumulator:
 
 ```syl
 const W: nat = 8
@@ -121,22 +125,32 @@ cell Accumulator<D: Domain>(
 }
 ```
 
-Run `sylc emit example.syl`. In the generated SystemVerilog, trace the eight-bit register `q` through `Update` and back through the eight-bit wire `step`. The connection to `total` extends `q` on a separate output path. This is the RTL before synthesis.
+Save this fifth block as `example.syl`, verify that `sylc check example.syl` exits with `0`, and run `sylc emit example.syl` to inspect the generated SystemVerilog. Tracing the emitted wires reveals the exact datapath topology: `const W: nat = 8` sizes `din`, the state register `q`, and the `Update` adder at 8 bits (`step`), while `total := zext<16>(q)` zero-extends the stored 8-bit register value onto the 16-bit output port.
 
-To reproduce the arithmetic, start with `en` high, `clear` low and `din` set to `250`. Assert `rst` for the first rising edge and deassert it for the remaining four. Keep the input at `250` for the second edge, then change it to `10` and leave it there. Lower `en` for the fourth edge. Raise `clear` and `en` together for the fifth. After each edge the observed values of `total` are `0`, `250`, `4`, `4` and `0`.
+Now trace five rising edges of `clk` through this circuit—and compare it side by side against changing `const W: nat = 16`:
 
-On the third edge the mathematical sum is `260`. Its low eight bits represent `4`. That is what `q` stores, and zero extension preserves it. To keep the carry for this sequence, change `W` to `16` and repeat. This widens the input, the addition and the register together. The third and fourth totals are now `260`. Changing only `din` to `UInt<16>` leaves the update input at eight bits and triggers `E_MIDDLE_TYPE_MISMATCH` at `x: din`.
+| Edge | `rst` | `clear` | `en` | `din` | Decoded `op` | `total` (`W = 8`) | `total` (`W = 16`) | Architectural Explanation |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `1` | `1` | `0` | `1` | `250` | `Action.Add` | `0` | `0` | Synchronous `reset(rst, 0)` overrides `next q := step`. |
+| `2` | `0` | `0` | `1` | `250` | `Action.Add` | `250` | `250` | `0 + 250 = 250`, which fits in both 8-bit and 16-bit registers. |
+| `3` | `0` | `0` | `1` | `10` | `Action.Add` | `4` | `260` | `250 + 10 = 260`; 8-bit addition wraps modulo `256` to `4` before `zext<16>(q)`. |
+| `4` | `0` | `0` | `0` | `10` | `Action.Hold` | `4` | `260` | Both `clear` and `en` are low; `default` holds `q` steady. |
+| `5` | `0` | `1` | `1` | `10` | `Action.Clear` | `0` | `0` | `clear` precedes `en` in `select priority`, clearing `q` to `0`. |
 
-For a separate experiment, restore `W` to `8` and swap the `clear` and `en` arms of `select priority`. This also passes checking. On the final edge the adder now wins and the stored value becomes `14`. A test that never asserts both controls together would miss the change.
+This table answers our opening puzzle completely:
 
-## Declared encodings and values on wires
+- **Datapath Width Placement**: With `W = 8`, `q + x` performs 8-bit modular addition (`260 mod 256 = 4`), stores `4` in `q`, and zero-extends `4` to 16 bits. Widening `const W: nat = 16` widens `din`, `Update`, and `q` together in lockstep so the carry into bit 8 (`256 + 4 = 260`) is computed and stored. If you mistakenly widened *only* `din: in UInt<16>` while leaving `W = 8`, `sylc check` would immediately flag `E_MIDDLE_TYPE_MISMATCH` at `x: din` rather than silently truncating `din`'s upper byte.
+- **Control Arbitration Order**: Look at Edge `5`, where `clear` and `en` are asserted simultaneously. Because `clear => Action.Clear` appears above `en => Action.Add` inside `select priority`, `clear` wins and outputs `0`. If you swap those two arms while keeping `W = 8`, the circuit remains 100% statically valid (`sylc check` exits `0`), yet Edge `5` now computes `4 + 10 = 14`. Static checking proves that your priority tree is total, single-driven, and type-safe; directed simulation or formal assertions verify that clear-over-enable matches your specification.
 
-`@layout(onehot)` gives `Hold`, `Add` and `Clear` the values `1`, `2` and `4`. A three-bit input can represent eight distinct binary values. In the accumulator the selector produces only the three named operations. If you exercise `Update` separately, its final `_ => q,` arm holds the old value for the other five codes. For example, with `q` equal to `99` and `x` equal to `6`, operation `2` yields `105` and operation `3` yields `99`.
+## Wire Encodings and Physical Bit Representations
 
-Both `@layout(flags)` and `@layout(onehot)` assign powers of two by default. The flags layout also allows an explicit `0`. For an ordinary ordinal enum, `Nop = 0, Load, Store = 8, Halt` gives the values `0`, `1`, `8` and `9`. The largest value requires four bits even though there are only four variants. Declaring `UInt<4>` supplies that width explicitly.
+Notice `@layout(onehot)` above `enum Action`. In physical hardware, enums travel over multi-bit buses whose binary encodings affect synthesis area, decoding depth, and fault recovery:
 
-See `crates/syl_sema/src/tir/enum_layout.rs` for discriminants, `crates/syl_sema/src/tir/check/pattern.rs` for pattern coverage and `crates/syl_elab/src/driver/drc/checker.rs` for driver checks. Compare the control logic in `examples/mvp/job_controller.syl` with the combinational operations in `examples/mvp/comb_alu.syl`.
+- **One-Hot and Flags Layouts**: `@layout(onehot)` assigns powers of two to each variant in declaration order—`Hold = 1` (`3'b001`), `Add = 2` (`3'b010`), and `Clear = 4` (`3'b100`). Because a 3-bit bus physically carries `8` binary states (`0` through `7`), five bit patterns (`0`, `3`, `5`, `6`, `7`) do not correspond to any named `Action` variant. Inside `Accumulator`, `select priority` only ever drives `1`, `2`, or `4`. When `Update` is synthesized or tested standalone, its `_ => q` arm ensures that any of those five unused codes safely preserves `q` (for example, with `q = 99` and `x = 6`, code `2` outputs `105` while invalid code `3` outputs `99`). `@layout(flags)` similarly defaults to powers of two while permitting an explicit `0` mask.
+- **Ordinal Enum Layouts**: Standard enums assign sequential integers starting from `0` or continuing from explicit discriminants. Writing `Nop = 0, Load, Store = 8, Halt` assigns `0`, `1`, `8`, and `9`. Even though the enum has only four variants, representing discriminant `9` requires `4` physical wires, which you can pin explicitly with an underlying representation type (`UInt<4>`).
 
-## Further reading
+If you want to explore how `sylc` implements these guarantees internally, inspect discriminant layout resolution in `crates/syl_sema/src/tir/enum_layout.rs`, exhaustiveness checking in `crates/syl_sema/src/tir/check/pattern.rs`, and elaboration driver DRC in `crates/syl_elab/src/driver/drc/checker.rs`. You can also compare the control state machine in `examples/mvp/job_controller.syl` against the combinational datapath in `examples/mvp/comb_alu.syl`.
 
-[Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) covers conversions. For wiring errors, see [Driver Overlap](/docs/explanation/driver-overlap), [Capability Violations](/docs/explanation/capability-violations) and [Aggregate Completeness](/docs/explanation/aggregate-completeness). [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) follows the paths between registers in different domains.
+## Further Reading
+
+Dive deeper into each static guarantee in [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches), [Driver Overlap](/docs/explanation/driver-overlap), [Capability Violations](/docs/explanation/capability-violations), and [Aggregate Completeness](/docs/explanation/aggregate-completeness), or see how the type system tracks clock boundaries in [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains).

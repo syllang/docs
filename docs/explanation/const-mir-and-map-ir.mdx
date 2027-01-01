@@ -1,17 +1,28 @@
 ---
 title: Const MIR and Map IR
-description: Follow a width calculation and a conditional increment from Syl source to RTL, then inspect the Rust APIs for Const MIR, Map IR, and incremental elaboration.
+description: Understand how Syl separates compile-time control-flow evaluation (Const MIR) from combinational value-tree substitution (Map IR) across type checking, elaboration, and Salsa caching.
 ---
 
 # Const MIR and Map IR
 
-What survives a call in the generated circuit? A compile-time `fn` can choose the width of a port. The compiler uses Const MIR to follow the control flow of the function and compute a value. A `map` can choose what to drive onto the port from one moment to the next. Map IR represents its body as an expression tree, which the elaborator substitutes into the calling cell. The two examples of `Bus` below let you compare the results in SystemVerilog.
+Hardware description languages routinely blur two fundamentally different kinds of abstraction: computing fixed circuit parameters before any wire exists, and reusing combinational expressions across live hardware signals. Traditional SystemVerilog forces designers to juggle constant functions, preprocessor macros, and module instantiations, often leaving it unclear until synthesis whether a helper call vanishes at compile time, expands into inline gates, or creates a physical module boundary.
 
-For revision `58b6424`, save each block separately as `example.syl` in its own empty directory. Run `sylc check example.syl` there, or use `sylc --diagnostics-format json check example.syl` for machine-readable diagnostics. The first and third examples exit with status `0` and no diagnostics. The second and fourth each produce one error and exit with status `1`. Line and column numbers start at 1.
+Syl resolves this ambiguity at the language and intermediate-representation level by splitting callable helpers into two distinct compiler pipelines after [HIR and TIR](/docs/explanation/hir-and-tir) construction:
 
-## Compute a bus width
+- **Const MIR** lowers imperative compile-time `fn` definitions into a basic-block control-flow graph (`ConstMirProgram`). The compiler interprets this graph during type checking and elaboration to compute scalar constants such as bus widths, table sizes, and address masks—leaving zero hardware behind in the emitted RTL.
+- **Map IR** lowers pure combinational `map` definitions into algebraic expression trees (`MapIrProgram`). During hardware elaboration, the compiler substitutes formal parameters with live caller signals and splices the resulting value expression directly into the enclosing `cell`, producing combinational logic without introducing a child module instance.
 
-The first `Bus` must carry a payload and meet a minimum width. The arguments and result of `port_width` use the compile-time natural number type `nat`. Both ports depend on the same constant `WIDTH`, so the compiler needs the result of the call to determine their types.
+| Construct | Compiler IR | Semantic Domain | Execution Phase | Emitted SystemVerilog Footprint |
+| --- | --- | --- | --- | --- |
+| `fn` | Const MIR (`ConstFunction` CFG) | Unbounded `nat`, `int`, `bool` locals and control flow | Type checking & elaboration (`ConstEvaluator`) | Folded literal parameters and port ranges (`[7:0]`); no logic gates |
+| `map` | Map IR (`MapExpr` tree) | Pure hardware value expressions (`UInt<W>`, `Bit`, bundles, enums) | Elaboration inline substitution (`eir/build/maps.rs`) | Inlined combinational expression inside caller (`assign`); no module |
+| `cell` | EIR / HWIR (`EirModule`) | Stateful or structural hardware (`reg`, `mem`, `place`, `Clock<D>`) | Structural elaboration & DRC (`HardwareCompiler`) | Dedicated `module` (via `place`) or tracked cell expansion (via `inplace`) |
+
+To reproduce every check and RTL inspection below against `syllang/syl` revision `58b6424`, save each fenced code block as `example.syl` in its own empty directory and run `sylc check example.syl` (or `sylc --diagnostics-format json check example.syl` for structured JSON output). Examples 1 and 3 pass with exit status `0`, while examples 2 and 4 demonstrate static diagnostics and exit with status `1` using 1-based line and column coordinates.
+
+## Evaluating Compile-Time Control Flow with Const MIR
+
+Consider a parameterized bus adapter that must carry a variable payload width while enforcing a minimum physical floor. Because both the input port `d` and output port `q` declare their types as `UInt<WIDTH>`, the type checker cannot even finish constructing the typed signature of `Bus` until it evaluates `port_width(5, 8)`.
 
 ```syl
 fn port_width(payload: nat, minimum: nat) -> nat {
@@ -29,13 +40,15 @@ cell Bus(d: in UInt<WIDTH>) -> q: UInt<WIDTH> {
 }
 ```
 
-In `port_width(5, 8)` the test `payload > minimum` is false. The function returns `minimum`, so both occurrences of `UInt<WIDTH>` resolve to `UInt<8>`. The values `5` and `8` are available before the circuit has any input on `d`. Changing the bits driven onto `d` can only change the data on `q`.
+When `syl_sema` processes `port_width`, it verifies that all inputs and return values inhabit compile-time types—here the unbounded natural-number type `nat`—and lowers the imperative `if` / `else` control flow into Const MIR. Calling `port_width(5, 8)` binds `payload = 5` and `minimum = 8`, evaluates `5 > 8` to `false`, follows the false branch to `return minimum`, and binds `WIDTH` to `8`. Both port types resolve cleanly to `UInt<8>` before hardware elaboration begins.
 
-Run `sylc inspect --top Bus --signal q example.syl` to see the eight-bit output and its continuous driver from `Bus.d`. The reported latency of zero cycles describes the absence of intervening clocked storage. It says nothing about physical propagation delay. With `sylc emit example.syl` you can see the two `[7:0]` ports and `assign q = d`. Because the compiler evaluated the comparison, the module needs no comparator or `port_width` instance.
+Running `sylc inspect --top Bus --signal q example.syl` confirms that `Bus.q` is an `8`-bit port driven continuously by `Bus.d` with `0` cycles of sequential latency (meaning zero clocked storage elements sit along the path between `d` and `q`). Emitting RTL with `sylc emit example.syl` reveals the exact boundary between compile-time evaluation and hardware generation: `Bus` compiles down to two `[7:0]` ports connected by `assign q = d`. Neither a magnitude comparator nor any trace of `port_width` exists in the generated SystemVerilog because the comparison ran entirely inside the Const MIR interpreter.
 
-## Choose between a map and a cell
+## Enforcing the Pure Value Boundary in Map IR
 
-Consider an eight-bit incrementer. Even when a `cell` contains only combinational logic, calling it creates hardware structure. A `map` body must be a value expression. The following file tests that boundary without calling `advance` anywhere.
+Unlike a `fn`, a `map` operates on live hardware bit-vectors whose values change dynamically every clock cycle. At the same time, a `map` is strictly a pure value transformation rather than a structural hardware generator. Even when a `cell` happens to contain purely combinational logic, instantiating a `cell` allocates structural identity—ports, hierarchical paths, and driver ownership—that belongs inside another `cell`, never inside a value expression.
+
+The second example tests this architectural boundary directly by attempting to invoke a `cell` inside a `map` body:
 
 ```syl
 cell Increment(d: in UInt<8>) -> q: UInt<8> {
@@ -45,9 +58,9 @@ cell Increment(d: in UInt<8>) -> q: UInt<8> {
 map advance(d: UInt<8>) -> UInt<8> = Increment(d: d)
 ```
 
-The checker reports `E_MIDDLE_HW_GENERATOR_CALL_IN_MAP` at `Increment` on line 5, column 38. The location identifies the call inside the map. Changing the arithmetic in the child would leave that call in place. If a distinct child instance matters to your design, use `place` inside a parent `cell` and connect the child there.
+Even without any `cell` calling `advance`, `sylc check example.syl` rejects the definition immediately with `E_MIDDLE_HW_GENERATOR_CALL_IN_MAP` pointing to `Increment` at line `5`, column `38`. Semantic checking enforces this separation on definition types rather than inspecting what lies inside `Increment`: if your architecture needs a distinct structural sub-block in the hierarchy, instantiate `Increment` inside a parent `cell` using `place`; if you want a reusable combinational transfer function that composes cleanly inside expressions, express the arithmetic directly in the `map`.
 
-To reuse the expression, write the addition directly in `advance`. This version also lets the caller enable the increment with `step`. In a `select priority`, the first true guard wins. The `default` arm supplies the result when every guard is false. Priority determines which value reaches the output, with no clock cycles between arms.
+Rewriting `advance` as a pure expression tree unlocks clean combinational reuse. Extending `advance` with a live `step: Bit` enable signal illustrates how `select priority` encodes runtime multiplexing inside Map IR:
 
 ```syl
 map advance(d: UInt<8>, step: Bit) -> UInt<8> =
@@ -61,15 +74,21 @@ cell Bus(d: in UInt<8>, step: in Bit) -> q: UInt<8> {
 }
 ```
 
-Here `step` is a live input of `Bus`. Its value can change after elaboration, so the choice remains in hardware. Run `sylc emit example.syl` to find `assign q = /* priority */ (step ? (d + 1) : d)` inside `Bus`. The emitted file contains no separate `advance` module.
+In this design, `step` is a physical input pin of `Bus` whose logic level varies while the chip runs. Because `step` is unknown during elaboration, the choice between `d + 1` and `d` must survive into silicon as a multiplexer. In `select priority`, guards evaluate simultaneously in combinational hardware, with the first active guard winning and `default` supplying the fallback value. Running `sylc emit example.syl` produces a single `Bus` module containing `assign q = /* priority */ (step ? (d + 1) : d)` and no separate `advance` module—Map IR substituted the caller's `d` and `step` signals straight into the priority tree.
 
-To exercise both arms and the width boundary, save `[{"drive":{"d":42,"step":0},"expect":{"q":42}},{"drive":{"d":42,"step":1},"expect":{"q":43}},{"drive":{"d":255,"step":1},"expect":{"q":0}}]` as `steps.json` next to this example. Run `sylc sim --top Bus --stimulus steps.json example.syl`.
+You can verify both branches and fixed-width arithmetic wraparound with native simulation. Save `[{"drive":{"d":42,"step":0},"expect":{"q":42}},{"drive":{"d":42,"step":1},"expect":{"q":43}},{"drive":{"d":255,"step":1},"expect":{"q":0}}]` as `steps.json` alongside `example.syl` and run `sylc sim --top Bus --stimulus steps.json example.syl`:
 
-With `d` held at `42`, enabling the increment changes `q` from `42` to `43`. Adding one to `255` leaves `0` in the low eight bits. This wraparound follows from the fixed width of the hardware result. The `nat` calculation that chose a width in the first example has no such eight-bit constraint. The simulator reports `cycles=0` because these three checks use no clock edges.
+| Stimulus Step | Driven `d` | Driven `step` | Selected Arm | Expected `q` | Fixed-Width Hardware Behavior |
+| --- | --- | --- | --- | --- | --- |
+| `0` | `42` | `0` | `default => d` | `42` | Hold path forwards input unchanged |
+| `1` | `42` | `1` | `step => d + 1` | `43` | Priority guard selects 8-bit increment |
+| `2` | `255` | `1` | `step => d + 1` | `0` | Modular `UInt<8>` addition wraps `256` to `0` |
 
-## Account for the evaluation budget
+Notice the contrast between the two worlds: `nat` arithmetic in Const MIR operates on unbounded mathematical integers so intermediate width calculations never silently truncate, whereas `UInt<8>` addition in Map IR models physical 8-bit hardware wires that wrap modulo `256`. Because all three stimulus steps settle purely combinational logic without pulsing a clock, `sylc sim` completes with `cycles=0`.
 
-A compile-time loop can have a clear stopping condition and still exceed the evaluator’s step limit. Here `count_to` takes one trip through the loop for every unit of the requested width.
+## Bounding Compile-Time Execution with Step Budgets
+
+Because `fn` bodies permit general `var` mutation, `while` loops, and recursion, an unconstrained compile-time evaluator could hang the compiler—and any attached LSP editor session—on an accidental infinite loop or pathological `O(N)` iteration. Syl guarantees responsive type checking and elaboration by enforcing a deterministic step budget on every top-level constant evaluation.
 
 ```syl
 fn count_to(n: nat) -> nat {
@@ -87,42 +106,28 @@ cell Bus(d: in UInt<WIDTH>) -> q: UInt<WIDTH> {
 }
 ```
 
-`E_MIDDLE_CONST_STEP_LIMIT` points to `i + 1` on line 4, column 13. That is where the evaluator runs out of steps on this input. It does not imply that the addition itself is invalid.
+Although `count_to(20000)` terminates mathematically, `sylc check example.syl` aborts evaluation with `E_MIDDLE_CONST_STEP_LIMIT` at `i + 1` on line `4`, column `13`—the exact sub-expression being evaluated when the step counter hit zero.
 
-Each invocation of `ConstEvaluator::expr_value` starts with 10,000 steps. Visiting a basic block, performing an assignment and evaluating an expression all consume steps. The evaluator visits the condition and its operands on each test, then spends more steps evaluating the addition and updating `i` on each successful iteration. Nested calls share the same budget. Dividing a long loop into helper functions cannot reset the counter within that evaluation.
+Every root invocation of `ConstEvaluator::expr_value` begins with a fixed budget of `10,000` evaluation steps. Entering a basic block, reading or binary-combining expressions (`i < n` and `i + 1`), and executing local assignments (`i = ...`) each decrement that shared counter. Helper calls invoked from inside `count_to` inherit and decrement the same active budget rather than receiving a fresh `10,000`-step allowance, ensuring call-graph factoring never circumvents termination guarantees. Reducing `20000` to `8` finishes well within the budget and emits `Bus` with `[7:0]` ports; better yet, replacing iterative counting with closed-form `nat` arithmetic (`return n`) finishes in constant steps regardless of bus width.
 
-Change `20000` to `8` and repeat `sylc check example.syl` and `sylc emit example.syl`. The loop now finishes within the limit and `Bus` has two `[7:0]` ports. For this particular function, returning `n` directly would also remove the repeated work.
+## Inside the Compiler: Lowering, Evaluation, and Substitution
 
-## Trace the two representations
+Understanding where Const MIR and Map IR live in the Rust workspace makes it straightforward to trace or extend middle-end passes:
 
-The Rust types for Const MIR live in `crates/syl_sema/src/ir/const_mir/mod.rs`. In `crates/syl_sema/src/ir/const_mir/builder.rs`, `ConstMirBuilder` constructs a `ConstMirProgram`. Each `ConstFunction` records parameters, locals, an entry block and a collection of `BasicBlock` values. A block holds zero or more `ConstStmt::Assign` statements and ends with one `Terminator`. A `Goto` continues at another block, a `Branch` chooses a successor and a `Return` ends the call.
+1. **Const MIR CFG Construction and Interpretation (`syl_sema`).** Defined in `crates/syl_sema/src/ir/const_mir/mod.rs` and lowered by `ConstMirBuilder` (`builder.rs`), a `ConstMirProgram` stores each compile-time function as a `ConstFunction` containing typed parameters, mutable locals, an entry block ID, and an array of `BasicBlock` nodes. Every basic block executes a sequence of `ConstStmt::Assign` statements before ending in a single `Terminator` (`Goto`, conditional `Branch`, or `Return`). In `port_width`, the entry block branches to two return blocks, while `FunctionLowerer` also allocates a structural fallthrough exit block during lowering. During type checking (`crates/syl_sema/src/tir/consts/call_eval.rs`, `const_call_value`) and elaboration, the interpreter in `crates/syl_sema/src/ir/const_mir/eval.rs` steps through those blocks in an ephemeral local environment—mutating `i` in memory without ever synthesizing storage elements.
+2. **Map IR Expression Trees and Caller Splicing (`syl_sema` -> `syl_elab`).** Defined in `crates/syl_sema/src/ir/map_ir/mod.rs`, `MapIrBuilder` indexes each combinational helper by `DefId` as a `MapFunction` holding generic parameters, value parameters, and a purely functional `MapExpr` tree (`Select`, `Match`, `Binary`, `Unary`, `Ident`, `Int`, `Bool`, `Str`, `Aggregate`, `Field`, `Index`, `BitCall`, and nested `Call`). In `advance`, the root `MapExpr::Select` holds an `Ident("step")` guard, a `Binary` addition node (`Ident("d")` + `Int(1)`), and an `Ident("d")` fallback. When `Bus` calls `advance(d, step)`, the elaborator in `crates/syl_elab/src/eir/build/maps.rs` binds formal parameters to the caller's argument expressions and lowers the `MapExpr` tree directly into an `EirExpr` owned by `Bus`. By the time EIR finishes building, the `advance` call boundary has completely dissolved into the caller's continuous assignment.
 
-Start at the entry of `port_width` and follow the reachable paths. One branch leads to `return payload` and the other to `return minimum`. The block count in a debug dump can be larger than that sketch suggests because `FunctionLowerer` also creates an exit for control flow that reaches the end of the function.
+## Pipeline APIs and Incremental Salsa Invalidation
 
-The evaluator in `crates/syl_sema/src/ir/const_mir/eval.rs` binds the arguments and follows the edges for the given input. An assignment such as `i = i + 1` updates a local in the evaluation environment. It creates no register in `Bus`. Type checking itself can need a call result. In `crates/syl_sema/src/tir/consts/call_eval.rs`, `const_call_value` uses Const MIR while building the typed design.
+Embedders driving compilation from Rust interact with both representations through `HardwareCompiler` in `crates/syl_elab/src/pipeline/compiler.rs`:
 
-In `crates/syl_sema/src/ir/map_ir/mod.rs`, `MapIrBuilder` constructs a `MapIrProgram` keyed by `DefId`. Each `MapFunction` stores generic parameters, value parameters and a `MapExpr` tree. Trace `advance` from its root, a `Select`. The guard `step` and the fallback `d` are `Ident` nodes. The addition is a `Binary` node with another `Ident` and the `Int` literal `1` as children. Other expression forms include `Bool`, `Str`, `Unary`, `Match`, `Aggregate`, `Field`, `Index`, `BitCall` and `Call`.
+- **Stage Construction and Metrics.** Both `const_mir_stage(&tir)` and `map_ir_stage(&tir)` consume `&TirAnalysis` (reading typed semantic tables alongside the underlying `HirDesign`) to return `ConstMirStage` and `MapIrStage` wrappers defined in `crates/syl_elab/src/pipeline/output.rs`. Both expose `debug_dump()` textual summaries. `MapIrStage` reports `map_count()` and value `param_count()` (listing generic parameters separately in the dump header), while `ConstMirStage` reports `functions=` in its summary and exposes a structural `node_count()` metric (`crates/syl_sema/src/ir/const_mir/metrics.rs`, which hashes AST/CFG footprint including identifier lengths for coarse change tracking). On the CLI, `sylc inspect` and `sylc emit` inspect the post-elaboration signal graph and surviving RTL operations.
+- **Per-Module Incremental Queries vs. Whole-Design Runs.** To elaborate an individual hardware module incrementally, `HardwareCompiler::module_eir_stage` (orchestrated in `crates/syl_elab/src/pipeline/runner.rs`) accepts `&TirAnalysis`, `&ConstMirStage`, `&MapIrStage`, and the target module's canonical path. Inside `crates/syl_session/src/query/elab.rs`, Salsa tracks `owner_const_mir` and `owner_map_ir` per elaborated hardware owner via `elab_tir`, recording fine-grained dependencies on every transitive `fn`, `map`, and `inplace` body that owner touches. Editing a shared `fn` or `map` helper invalidates only the modules whose `elab_tir` depends on it. Similarly, editing a child cell instantiated via `place` reuses the parent module's EIR, whereas editing an `inplace` child rebuilds the parent (verified in `crates/syl_session/src/cutover_tests/elab_tests.rs` by `place_child_body_edit_reuses_the_parent_module` and `inplace_child_body_edit_rebuilds_the_parent_module`). Because `output_from_modules` keeps Const MIR and Map IR scoped inside per-owner Salsa queries, `ElaborationOutput::const_mir()` and `map_ir()` return `None` on assembled incremental outputs; call `HardwareCompiler::output_for_tir` when your tool needs whole-design stage handles directly.
 
-To find where the call disappears, follow the binding code in `crates/syl_elab/src/eir/build/maps.rs`. The elaborator binds each formal parameter to the corresponding argument expression, then lowers the map body into an `EirExpr` in the caller. In `Bus` the condition now refers to the caller’s input `step` and both arms read its input `d`. The SystemVerilog emitter receives the expanded expression.
+## Further Reading
 
-## Inspect stages and understand reuse
-
-For a Rust integration, start with `HardwareCompiler` in `crates/syl_elab/src/pipeline/compiler.rs`. Both `const_mir_stage` and `map_ir_stage` take `&TirAnalysis`. The builders use the typed design and its underlying HIR. On success you get a `ConstMirStage` and a `MapIrStage`. To elaborate a single module with `module_eir_stage`, supply the same TIR, references to both stages and the module’s canonical path. The implementation in `crates/syl_elab/src/pipeline/runner.rs` brings the three inputs together for EIR construction.
-
-The stage wrappers in `crates/syl_elab/src/pipeline/output.rs` both provide `debug_dump()`. For Map IR, `map_count()` and `param_count()` count map definitions and their value parameters. Generic parameters are counted separately in the debug summary. For Const MIR, look for `functions=` in the debug summary. The `node_count()` metric includes contributions such as the lengths of function and parameter names, as shown in `crates/syl_sema/src/ir/const_mir/metrics.rs`. You cannot infer a function count or an evaluation cost from it.
-
-The CLI has no dedicated dump command for either stage. Use `sylc inspect` to check the resulting signal widths and drivers, and `sylc emit` to see which operations survive in the generated module.
-
-In an incremental session the unit of reuse is the hardware module being elaborated. In `crates/syl_session/src/query/elab.rs`, the tracked queries `owner_const_mir` and `owner_map_ir` share `elab_tir` for that module. Its dependencies include the required `fn`, `map` and `inplace` bodies. Changing a shared helper can therefore invalidate the results for several modules.
-
-A child instantiated with `place` has its own query. If only the child’s body changes, the parent’s EIR can be reused. With `inplace`, the child’s body contributes directly to the parent and the same edit can force a rebuild. Compare `place_child_body_edit_reuses_the_parent_module` and `inplace_child_body_edit_rebuilds_the_parent_module` in `crates/syl_session/src/cutover_tests/elab_tests.rs`.
-
-This distinction matters when inspecting `ElaborationOutput`. The `output_from_modules` path leaves Const MIR and Map IR with the per-module queries, so `const_mir()` and `map_ir()` on the combined output return `None` even when elaboration succeeds. Use `output_for_tir` for a whole-design run that exposes the stages through those optional accessors.
-
-## Further reading
-
-- Review [HIR and TIR](/docs/explanation/hir-and-tir) to trace how `TirAnalysis` and `HirDesign` feed both IR builders.
-- Follow [Elaboration and EIR](/docs/explanation/elab-and-eir) to see how `module_eir_stage` consumes `Const MIR`, `Map IR`, and TIR.
-- Read [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware) for practical guidance on choosing among `fn`, `map`, and `cell`.
-- Check [Native Simulation](/docs/how-to/native-simulation) to run value-level checks on elaborated modules such as `Bus`.
-- Inspect [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) for owner-level invalidation rules across helpers and placed children.
+- [HIR and TIR](/docs/explanation/hir-and-tir) — trace how name resolution, capability checking, and `TirAnalysis` prepare input for `ConstMirBuilder` and `MapIrBuilder`.
+- [Elaboration and EIR](/docs/explanation/elab-and-eir) — follow how `module_eir_stage` consumes Const MIR, Map IR, and TIR to expand hierarchy and run design rule checks.
+- [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware) — practical patterns for partitioning real designs cleanly across `fn`, `map`, and `cell`.
+- [Native Simulation](/docs/how-to/native-simulation) — drive JSON stimulus vectors and cycle-accurate assertions against elaborated cells.
+- [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) — deep dive into owner-scoped query caching and invalidation across `syl_session`.

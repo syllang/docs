@@ -1,93 +1,63 @@
 ---
 title: 仓库地图
-description: 面向维护者的 Syl 17 个 workspace crate 职责、依赖边界、标准库模块、CLI 命令与验证门禁导览。
+description: 面向维护者的 Syl 17 个 workspace crate 分层架构、单向依赖防火墙、标准库发现顺序、CLI 命令入口与自动化门禁全景指南。
 ---
 
 # 仓库地图
 
-本页以 `syllang/syl` 公开预览修订 `58b6424` 为准，介绍源码位置、crate 依赖边界与本地验证命令。Cargo 工作区采用 Rust 2024 edition，声明的最低 Rust 版本为 1.88，许可证为 Apache-2.0。后续修订可能调整 API 与内部模块布局。
+大型硬件编译器一旦让词法语法解析、编辑器增量查询、硬件结构展开、SystemVerilog 发射与原生仿真相互穿透，就会迅速退化为耦合泥球：微小的语法改动会击穿后端测试，外部 Rust 工具也无法在不引入整套编译器与 LSP 服务的前提下消费硬件图。
 
-如需从概念层面了解各编译阶段的数据流，请配合阅读[编译流水线](/zh/docs/explanation/pipeline)与[测试与贡献指南](/zh/docs/explanation/testing-and-contributing)。
+为此，`syllang/syl` 将工作区全部 `17` 个 Rust crate 划分为 `0` 至 `9` 共 `10` 个严格单向无环的架构层级（Rank），由清单白名单与公共 API 契约测试在 CI 中自动守护。本页基于修订版 `58b6424`（Rust 2024 edition，最低支持 Rust `1.88`，Apache-2.0 许可证），梳理目录布局、crate 边界、标准库定位与本地验证命令。建议配合[编译流水线](/zh/docs/explanation/pipeline)与[测试与贡献指南](/zh/docs/explanation/testing-and-contributing)一并阅读。
 
-## 顶层目录结构
+## 顶层目录布局与标准库定位顺序
 
-仓库将 17 个 Rust workspace crate 与标准库源码、硬件示例、多语言验证绑定、RISC-V Linux SoC 平台套件、一致性测试套件、编辑器扩展、接口模式文件及自动化脚本清晰分开。
+仓库将 `17` 个 Rust crate 与标准库源码、参考设计、多语言验证 SDK、RISC-V Linux SoC 实验平台、一致性套件及 JSON Schema 清晰分离：
 
-| 目录或文件 | 仓库职责 |
+| 目录或文件 | 架构职责 |
 | --- | --- |
-| `Cargo.toml`、`crates/` 与 `cpu-lab/native-sim` | Workspace 清单与全部 17 个 Rust crate |
-| `examples/std/` | 25 个内置标准库模块，共包含 124 个顶层声明 |
-| `examples/` | 语言示例、验证计划、形式验证、参考模型、CSR、DSP、DMA 与 SoC 设计 |
+| `Cargo.toml`、`crates/` 与 `cpu-lab/native-sim` | Workspace 根清单与全部 `17` 个 crate（`15` 个公开 crate 与 `2` 个私有测试运行器） |
+| `examples/std/` | `25` 个内置标准库 `.syl` 模块，导出 `124` 个顶层声明 |
+| `examples/` | 语言样例、验证计划、形式验证、参考模型、CSR、DSP、DMA、RV32 与 SoC 设计 |
 | `bindings/` | 共用 JSON Lines 验证协议的 Python、Rust 与 Scala `syltest` 验证 SDK |
-| `cpu-lab/` | 64 位 RISC-V SoC（`SystemCore`）、Linux 差分验证套件与 `native-sim`（`syl-linux-board`） |
-| `conformance/` | 编译器行为一致性测试套件，说明见 `conformance/README.md` |
-| `scripts/` 与 `.github/workflows/hardware.yml` | 质量门禁脚本、示例检查脚本与锁定版本的外部 EDA 硬件门禁 |
-| `editors/vscode` | 连接 `syl_lsp` 的 VS Code 扩展，支持诊断、信号与 RTL 导航 |
-| `api/` | 机器可读的接口契约，包括 `api/inspect-v1.schema.json`、`api/trace-v1.schema.json`、`api/cli-result-v1.schema.json`、`api/native-test-v1.schema.json` 与 `api/test-case-v1.schema.json` |
+| `cpu-lab/` | 64 位 RISC-V `SystemCore` SoC、Linux 启动差分套件与 `native-sim`（`syl-linux-board`） |
+| `conformance/` | 编译器行为一致性套件（见 `conformance/README.md`） |
+| `scripts/` 与 `.github/workflows/hardware.yml` | 质量门禁、示例检查、公开 API 校验及锁定版本的外部 EDA 硬件门禁 |
+| `editors/vscode` | 对接 `syl_lsp` 的 VS Code 扩展，提供实时诊断、信号追踪与 RTL 导航 |
+| `api/` | 版本化 JSON Schema（`inspect-v1`、`trace-v1`、`cli-result-v1`、`native-test-v1`、`test-case-v1`） |
 
-该修订的标准库有 25 个 `.syl` 文件、124 个顶层声明，统计范围包括单元、外部单元、映射、函数、常量、接口、bundle 和枚举。传输与流水线可从 `std.stream`、`std.skid`、`std.stage`、`std.pipeline` 入手。`std.contract` 系列为仲裁、FIFO 顺序、流水线与 AXI4-Lite 提供独立检查器。其他模块覆盖总线（`std.bus`、`std.axi`）、串行外设（`std.uart`、`std.spi`、`std.i2c`）、选择辅助原语（`std.selection`）、定点数运算（`std.fixed`）、存储与时钟域（`std.fifo`、`std.mem`、`std.cdc`）。
+`examples/std/` 收录了 `25` 个文件共 `124` 个顶层声明：流控与流水线位于 `std.stream`、`std.skid`、`std.stage`、`std.pipeline`；协议监视器位于 `std.contract`（覆盖仲裁、FIFO、流水线与 AXI4-Lite）；其余涵盖总线（`std.bus`、`std.axi`）、串行外设（`std.uart`、`std.spi`、`std.i2c`）、选择与定点数（`std.selection`、`std.fixed`）以及存储与跨时钟域（`std.fifo`、`std.mem`、`std.cdc`）。
 
-标准库源码在 `examples/std/`。`crates/syl_session/std` 链接指向该目录，`crates/syl_session/build.rs` 在构建时收集源码快照。显式指定的 `--std-root` 或清单中的 `std_roots` 优先。若未指定，`syl_session` 会依次检查 `SYL_STD_ROOT`，再从工作区根目录与可执行文件所在位置向上查找 `share/syl/std` 或 `examples/std`，最后才在会话持有的临时目录中解包内嵌快照。未被修改的内嵌资源在源码映射中可以使用 `syl-std:///<sha256>/<path>` URI。`--no-std` 关闭自动发现，显式配置的根目录依然有效。用法见[标准库参考](/zh/docs/reference/standard-library)。
-
-除 `examples/std/` 之外，`examples/` 目录还收录了 `examples/mvp`、`examples/minimal_features.syl`、`examples/onboarding`、`examples/verification`、`examples/formal`、`examples/models`、`examples/csr`、`examples/dsp`、`examples/dma`、`examples/soc/serial_logger.syl`、`examples/boards/icebreaker`、`examples/rv32`、`examples/benchmarks`，以及无需外部模型服务的自动化排错脚本 `examples/agent/diagnose.py`。
+修改标准库请直接编辑 `examples/std/`（`crates/syl_session/std` 链接至此，`crates/syl_session/build.rs` 在构建期打包内嵌快照）。运行时，`syl_session` 按以下优先级定位标准库：显式 `--std-root` 或 `syl.toml` 的 `std_roots` 优先；未指定且未加 `--no-std` 时，依次读取 `SYL_STD_ROOT` 并从工作区与可执行文件向上查找 `share/syl/std` 或 `examples/std`；最后解包内嵌快照至会话临时目录（源码映射中记为 `syl-std:///<sha256>/<path>`）。详见[标准库参考](/zh/docs/reference/standard-library)。此外，`examples/` 下还包含 `mvp`、`minimal_features.syl`、`onboarding`、`verification`、`formal`、`models`、`csr`、`dsp`、`dma`、`soc/serial_logger.syl`、`boards/icebreaker`、`rv32`、`benchmarks` 及离线诊断脚本 `agent/diagnose.py`。
 
 ## 按层级划分的全部 17 个 Workspace Crate
 
-架构测试为每个工作区成员分配 0 到 9 的层级。工作区内的直接常规依赖必须指向更低层级。开发依赖单独核对白名单，可以指向更高层级。以下依赖列表描述工作区成员间的关系，外部软件包会另行说明。
+所有生产代码直接依赖均严格指向更低层级：
 
-### 基础层（层级 0）
+| 层级 | Crate 路径（`包名`） | 核心职责 | 直接常规 Workspace 依赖 |
+| --- | --- | --- | --- |
+| `0` | `crates/syl_span` (`syl_span`) | `SourceId`、`Span`、源码表与跨 crate `Diagnostic`（仅依赖标准库） | *（无）* |
+| `0` | `crates/syl_sv_names` (`syl_sv_names`) | SV 保留字 `is_reserved` 与简单标识符检查 `is_simple_identifier` | *（无）* |
+| `1` | `crates/syl_syntax` (`syl_syntax`) | 词法分析、错误恢复解析器、无损 CST 与类型化 AST | `syl_span`、`syl_sv_names` |
+| `2` | `crates/syl_hir` (`syl_hir`) | 存储区索引 HIR（`DefId`、`ExprId`、`LocalId`）、`PackageId` 与 `syl_hir::math` | `syl_span`、`syl_syntax` |
+| `2` | `crates/syl_csr` (`syl_csr`) | 校验 `schema_version = 1` TOML 寄存器表并生成 `SimpleBus` Syl / C / Rust / Markdown | `syl_span`、`syl_syntax` |
+| `3` | `crates/syl_sema` (`syl_sema`) | 名字解析、类型/能力检查、TIR（`TirAnalysis`）、Const MIR、Map IR、`OpaqueItemSummary` | `syl_hir`、`syl_span`、`syl_syntax` |
+| `3` | `crates/syl_hw` (`syl_hw`) | 后端无关 HWIR 契约（`ParametricHwDesign`、`HwItem`、`HwExpr`、`HwOrigin`、`HwNormalizer`） | `syl_span` |
+| `4` | `crates/syl_elab` (`syl_elab`) | `HardwareCompiler`、私有 EIR、`place`/`inplace` 展开、驱动/存储口/环路/CDC DRC、HWIR 构建 | `syl_hir`、`syl_hw`、`syl_sema`、`syl_span`、`syl_sv_names` |
+| `4` | `crates/syl_fuzz` (`syl_fuzz`) | 私有（`publish = false`）解析与语义模糊冒烟测试程序 `parser_fuzz` | `syl_sema`、`syl_span`、`syl_syntax` |
+| `5` | `crates/syl_emit` (`syl_emit`) | `SystemVerilogBackend`、私有 SV IR、`inout` 通道驱动、双重校验、分文件包与符号偏移 | `syl_hw`、`syl_sv_names` |
+| `5` | `crates/syl_sim` (`syl_sim`) | `SimDesign`、`comb_eval_order`、四态 `cpu-ref`、SIMD、Cranelift JIT、CUDA 与 Linux C AOT | `syl_elab`、`syl_hw`、`syl_span` |
+| `6` | `crates/syl_session` (`syl_session`) | `Vfs`/`FsVfs`、`syl.toml`/`syl.lock`、私有 Salsa `0.28.2` `SylDatabase`、`AnalysisSnapshot`、`HardwareIndex` | `syl_elab`、`syl_hw`、`syl_sema`、`syl_span`、`syl_syntax` |
+| `7` | `crates/syl_query` (`syl_query`) | 基于 `AnalysisSnapshot` 的协议无关悬停、定义、补全、符号与前后台分离诊断 | `syl_hir`、`syl_sema`、`syl_session`、`syl_span`、`syl_syntax` |
+| `8` | `crates/syl_lsp` (`syl_lsp`) | `tokio` + `tower-lsp` 服务、UTF-16 坐标转换及异步可取消后台 DRC | `syl_query`、`syl_session`、`syl_span` |
+| `9` | `crates/syl` (`syl`) | 顶层 Rust 嵌入门面，重导出解析、会话、查询、诊断与 SV 发射 API | `syl_emit`、`syl_query`、`syl_session`、`syl_span`、`syl_syntax` |
+| `9` | `crates/sylc` (`sylc`) | CLI 主程序（`dispatch.rs` 分发 `22` 个命令）与 `syl.sourceMap` 写入器（`source_map.rs`） | `syl_csr`、`syl_emit`、`syl_session`、`syl_sim`、`syl_span`、`syl_sv_names`、`syl_syntax` |
+| `9` | `cpu-lab/native-sim` (`syl-linux-board`) | 私有（`publish = false`）64 位 RISC-V `SystemCore` Linux 板级运行器与差分验证器 | `syl_session`、`syl_sim`、`syl_span` |
 
-`crates/syl_span`（`syl_span`）定义 `SourceId`、`Span`、源码映射与跨 crate 共享的 `Diagnostic` 数据结构。它仅依赖 Rust 标准库，供 workspace 中绝大多数 crate 引用。
+跨层协作有三条核心不变量：第一，`DefId`/`ExprId`/`LocalId` 隶属单次 HIR 存储区、`PackageId` 隶属单次会话，跨独立分析实例比对前须先按规范路径重映射，且 Salsa 数据库封装在 `syl_session` 内部（见[Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture)）；第二，`syl_hw` 与 `syl_emit` 完全不依赖前端与私有 EIR，而 `syl_sim` 统一路由四态与两态加速后端（见[原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu)）；第三，`sylc` 与 `syl_lsp` 生产代码仅经 `syl_session`（及 `syl_query`）消费编译结果（白盒测试按白名单声明 `dev-dependencies`）。`sylc capabilities --json` 公布的 `22` 个子命令覆盖前端（`check`、`fix`、`fmt`）、RTL 与结构审视（`instance`、`emit`、`inspect`、`trace`、`build`、`synth`、`report`）、验证（`sim`、`test`、`prove`、`cover`、`replay`）、IP 与寄存器（`import-sv`、`deps`、`csr`）、脚手架（`init`、`new`）及离线自省（`capabilities`、`explain`），详见 [Rust 嵌入集成](/zh/docs/how-to/rust-embedding) 与 [CLI 参考](/zh/docs/reference/cli)。
 
-`crates/syl_sv_names` 仅使用 Rust 标准库，提供 `is_reserved` 和 `is_simple_identifier` 两个判断函数。转义、改名或拒绝某个名字的策略由调用方决定。例如，`syl_syntax` 在校验综合属性键时会调用标识符检查函数。
+## Workspace 常规依赖关系图
 
-### 语法层（层级 1）
-
-`crates/syl_syntax`（`syl_syntax`）负责词法分析、带错误恢复的语法解析、无损语法树与类型化语法 AST。其直接 workspace 依赖为 `syl_span` 与 `syl_sv_names`。
-
-### HIR 与 CSR 层（层级 2）
-
-`crates/syl_hir` 定义 HIR 数据结构与解析记录。`DefId`、`ExprId`、`LocalId` 对应特定 HIR 存储区，`PackageId` 在一次会话内有效。比较独立构建的分析结果时，需要先重新映射标识。`syl_hir::math` 还为常量折叠和展开提供共用的自然数内建函数。直接依赖为 `syl_span` 与 `syl_syntax`。
-
-`crates/syl_csr`（`syl_csr`）校验带 `schema_version = 1` 的 TOML 寄存器映射，并生成 `SimpleBus` Syl 外设、C 头文件、Rust 常量与 Markdown 寄存器参考文档。其直接 workspace 依赖为 `syl_span` 与 `syl_syntax`，外部依赖包括 `serde` 与 `toml`。
-
-### 语义分析与 HWIR 层（层级 3）
-
-`crates/syl_sema`（`syl_sema`）负责名字解析、类型与能力检查、常量求值、TIR（`TirAnalysis`）、常量 MIR、Map IR、语义侧表以及 `OpaqueItemSummary` 定义。其常规 workspace 依赖为 `syl_hir`、`syl_span` 与 `syl_syntax`，同时在测试专用的开发依赖中引入 `syl_elab`、`syl_emit` 与 `syl_hw`。
-
-`crates/syl_hw`（`syl_hw`）定义后端无关的展开硬件图契约，包含 `ParametricHwDesign`、模块、端口、实例、连接、存储器原语、`HwOrigin` 溯源与 `HwNormalizer`。其唯一的直接 workspace 依赖为 `syl_span`。
-
-### 展开与模糊测试层（层级 4）
-
-`crates/syl_elab`（`syl_elab`）负责硬件展开流水线（`HardwareCompiler`）、单元展开追踪、驱动与跨时钟域设计规则检查、存储器端口校验以及 HWIR 构建。其常规 workspace 依赖为 `syl_hir`、`syl_hw`、`syl_sema`、`syl_span` 与 `syl_sv_names`，开发依赖包含 `syl_syntax`。
-
-`crates/syl_fuzz`（`syl_fuzz`）是私有 workspace 成员（`publish = false`），通过 `crates/syl_fuzz/src/bin/parser_fuzz.rs` 提供 `parser_fuzz` 可执行程序，用于解析与语义冒烟及模糊测试。其直接 workspace 依赖为 `syl_sema`、`syl_span` 与 `syl_syntax`。
-
-### 后端层（层级 5）
-
-`crates/syl_emit` 实现 `SystemVerilogBackend`、私有 SystemVerilog AST（SV IR）、动态 `inout` 写入的静态通道驱动以及树结构和输出文本检查。带映射的发射返回包含 `SvModuleMap` 和 `SvSymbol` 记录的 `EmittedSvSource`。多文件发射返回 `EmittedSvBundle`，其中含有排序后的文件及清单文本。命令行工具默认将清单写入 `filelist.f`。直接依赖为 `syl_hw` 与 `syl_sv_names`。
-
-`crates/syl_sim` 特化指定顶层，构造 `SimDesign`，并按 `comb_eval_order` 调度组合赋值。参考仿真器支持四态执行。Cranelift CPU JIT、CPU SIMD 与 CUDA 加速各自支持部分两态设计。后端选择逻辑位于 `crates/syl_sim/src/backend.rs`。常规依赖为 `syl_elab`、`syl_hw` 与 `syl_span`，测试还依赖 `syl_emit`、`syl_sema` 与 `syl_syntax`。详见[原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu)。
-
-### 会话与查询层（层级 6 与层级 7）
-
-`crates/syl_session`（层级 6）管理工作区加载、`Vfs` 与 `FsVfs`、清单和锁文件校验、被动 IP 文件跟踪、标准库发现、不透明摘要加载和 `hardware::HardwareIndex`。`AnalysisHost` 与公开的 `AnalysisDatabase` 管理变更并发布不可变的 `AnalysisSnapshot`。Salsa 数据库实现 `SylDatabase` 保持私有。工作区将 `salsa` 和 `salsa-macro-rules` 固定为 `0.28.2`。直接依赖为 `syl_elab`、`syl_hw`、`syl_sema`、`syl_span` 与 `syl_syntax`。详见[Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture)。
-
-`crates/syl_query`（层级 7）基于 `AnalysisSnapshot` 提供协议无关的悬停提示、定义跳转、补全、文档符号和分组诊断查询。后台硬件检查使用独立的诊断查询。直接依赖为 `syl_hir`、`syl_sema`、`syl_session`、`syl_span` 与 `syl_syntax`。
-
-### LSP、门面与 CLI 层（层级 8 与层级 9）
-
-`crates/syl_lsp`（层级 8）基于 `tokio` 和 `tower-lsp` 将查询和会话接口适配到 LSP，处理 UTF-16 坐标并分开调度交互请求与可取消的后台 DRC。标准输入输出传输使用 `SylLspServerRunner::stdio()`，进程内服务使用 `SylLanguageServer::service(no_std)`。直接依赖为 `syl_query`、`syl_session` 与 `syl_span`。
-
-`crates/syl`（`syl`，层级 9）是面向外部嵌入方的顶层 Rust 库门面，统一导出解析、会话、查询、诊断和 SystemVerilog 发射接口。其直接 workspace 依赖为 `syl_emit`、`syl_query`、`syl_session`、`syl_span` 与 `syl_syntax`。用法见[Rust 嵌入集成](/zh/docs/how-to/rust-embedding)。
-
-`crates/sylc`（`sylc`，层级 9）构建命令行编译器可执行文件（`crates/sylc/src/main.rs`）与源码映射导出模块（`crates/sylc/src/source_map.rs`）。其常规 workspace 依赖为 `syl_csr`、`syl_emit`、`syl_session`、`syl_sim`、`syl_span`、`syl_sv_names` 与 `syl_syntax`，白盒集成测试在开发依赖中引入 `syl_elab`、`syl_hw`、`syl_query` 与 `syl_sema`。`crates/sylc/src/dispatch.rs` 分发 `sylc capabilities --json` 列出的 22 个 CLI 命令，涵盖检查、候选修复与格式化（`check`、`fix`、`fmt`）、实例锁定、RTL 输出与硬件检查（`instance`、`emit`、`inspect`、`trace`、`build`、`synth`、`report`）、仿真与验证（`sim`、`test`、`prove`、`cover`、`replay`）、外部 IP 与寄存器映射（`import-sv`、`deps`、`csr`）、项目初始化（`init`、`new`）以及离线自述（`capabilities`、`explain`）。命令详情见[CLI 参考](/zh/docs/reference/cli)。
-
-`cpu-lab/native-sim`（`syl-linux-board`）是私有 workspace 成员（`publish = false`），承载面向 `SystemCore` 的原生 64 位 RISC-V Linux SoC 板级运行器与差分验证器。其直接常规 workspace 依赖为 `syl_session`、`syl_sim` 与 `syl_span`。
-
-## Workspace 依赖关系图
-
-下图展示了全部 17 个 workspace crate 的常规依赖图，仅包含直接的常规 workspace 依赖边，排除开发依赖与构建依赖，箭头从消费方指向被依赖方。
+下图展示全部 `17` 个 workspace crate 的直接常规依赖边（排除开发依赖与构建依赖，箭头由消费方指向被依赖方）：
 
 ```mermaid
 flowchart TB
@@ -110,44 +80,28 @@ flowchart TB
   syl_fuzz --> syl_syntax & syl_sema & syl_span
 ```
 
-## 层级边界与架构契约测试
+## 架构契约测试、改动速查与验证门禁
 
-主要契约测试位于 `crates/sylc/tests/architecture_contracts_test.rs`。辅助模块 `crates/sylc/tests/architecture_contracts_test/metadata_test.rs` 读取 `cargo metadata --format-version 1 --offline --no-deps --locked` 的结果，按照软件包名称识别依赖，覆盖改名、可选及特定目标平台的依赖。主要检查以下五个问题。
+`crates/sylc/tests/architecture_contracts_test.rs`（基于 `metadata_test.rs` 解析离线 `cargo metadata`）与 `architecture_ir_boundaries_test.rs` 自动守护五道边界：
 
-1. **精确清单依赖核对。** `architecture_manifests_match_dependency_contract` 逐项比对每个 workspace 成员的常规依赖与开发依赖白名单，并禁止任何 workspace 构建依赖。
-2. **依赖方向。** `architecture_workspace_dependencies_stay_one_way_and_acyclic` 对常规依赖与构建依赖检查层级顺序和依赖环，开发依赖不参与这项检查。例如，`syl_elab` 的生产代码使用 `syl_sema`，而 `syl_sema` 的测试可以反向依赖 `syl_elab`。
-3. **README 覆盖。** `architecture_readmes_cover_contract_sections` 检查 15 个公开 crate 的 README 是否包含八个指定标题和各自的关键词。标题覆盖职责、输入、输出、允许与禁止的依赖、允许与禁止的职责及公共接口策略。该修订中只有私有的 `syl_fuzz` 测试程序豁免此项检查。
-4. **展开层接口隔离。** `architecture_elab_public_surface_stays_out_of_frontend_semantic_api` 扫描 `crates/syl_elab/src/lib.rs`、`crates/syl_elab/src/pipeline/mod.rs` 与 `crates/syl_elab/src/pipeline/compiler.rs`，确认 `syl_elab` 对外暴露 `HardwareCompiler`，并且绝不重新导出前端语义阶段类型（`MiddleCompiler`、`HirStage`、`TirStage`、`HoverInfo`、`DefinitionInfo`）。
-5. **会话与查询边界。** `architecture_session_and_query_use_sema_accessors_not_elab_stage_api` 检查 `crates/syl_session/src/snapshot/model.rs`、`crates/syl_session/src/query.rs`、`crates/syl_session/src/query/elab.rs` 与 `crates/syl_query/src/snapshot/api.rs`。该测试查找语义分析访问器，检查查询层是否使用 `hir_analysis_for_uri_with_token` 与 `tir_analysis_for_uri_with_token`，并拒绝被检查的查询接口文件直接引用 `syl_elab`。
+1. **精确清单白名单（`architecture_manifests_match_dependency_contract`）：** 校验全部成员的常规与开发依赖白名单，禁止 workspace 构建依赖，并通过附加元数据测试拦截漏登记私有成员或包名别名绕过。
+2. **单向无环层级（`architecture_workspace_dependencies_stay_one_way_and_acyclic`）：** 证明常规依赖严格指向更低层级（测试 `dev-dependencies` 单独放行，如 `syl_sema` 测试可调用 `syl_elab`）。
+3. **公开 README 契约（`architecture_readmes_cover_contract_sections`）：** 核查 `15` 个公开 crate 的 README 完整包含职责、输入、输出、允许/禁止依赖与职责、公共接口策略等八个标题及专属术语（仅私有的 `syl_fuzz` 与 `syl-linux-board` 豁免）。
+4. **展开层前端隔离（`architecture_elab_public_surface_stays_out_of_frontend_semantic_api`）：** 确保 `syl_elab` 公开 `HardwareCompiler` 且不泄漏 `MiddleCompiler`、`HirStage`、`TirStage`、`HoverInfo`、`DefinitionInfo`。
+5. **查询层防火墙（`architecture_session_and_query_use_sema_accessors_not_elab_stage_api`）：** 确保 `syl_query` 通过 `hir_analysis_for_uri_with_token` 与 `tir_analysis_for_uri_with_token` 读取语义侧表，绝不直接耦合 `syl_elab`。
 
-另外两项测试覆盖元数据检查本身。`architecture_rejects_an_unregistered_private_workspace_member` 会发现未登记的成员，即使该成员已关闭发布。`architecture_dependencies_use_package_names_on_every_target` 检查不同依赖声明下的软件包身份。
-
-改动清单时，要区分直接依赖与传递依赖。`syl_hw` 不依赖前端，`syl_emit` 在工作区中直接使用 `syl_hw` 与 `syl_sv_names`。命令行工具通过 `syl_session` 获取语义分析结果和 HWIR，生产代码没有直接依赖 `syl_hir`、`syl_sema`、`syl_elab` 或 `syl_hw`。LSP 层同样通过 `syl_session` 和 `syl_query` 获取编译信息。新增跨 crate 接口前，请同时查阅调用方和提供方的 README。
-
-## 常见改动归属位置
-
-| 维护任务 | 对应目录或 Crate |
+| 工程改动任务 | 目标目录或 Crate |
 | --- | --- |
-| 词法、语法、无损语法树或错误恢复 | `crates/syl_syntax` |
-| HIR 存储区内的标识或 HIR 数据结构 | `crates/syl_hir` |
-| 类型检查、能力校验、常量求值或不透明摘要语义 | `crates/syl_sema` |
-| 单元展开、驱动规则、CDC 检查或 HWIR 数据契约 | `crates/syl_elab` 与 `crates/syl_hw` |
-| SystemVerilog 降级、多文件包或源码映射 | `crates/syl_emit` 与 `crates/sylc/src/source_map.rs` |
-| 原生仿真、JIT、SIMD 或 CUDA 内核 | `crates/syl_sim` |
-| 项目清单、`syl.lock`、Salsa 缓存或 `HardwareIndex` | `crates/syl_session` |
-| 悬停、跳转定义、补全或 LSP 协议处理 | `crates/syl_query`、`crates/syl_lsp` 与 `editors/vscode` |
-| 寄存器映射模式或 `SimpleBus` 外设生成 | `crates/syl_csr` |
-| CLI 子命令、退出码或 JSON 诊断输出 | `crates/sylc` |
-| 标准库硬件模块或一致性测试预期 | `examples/std/` 与 `conformance/` |
+| 词法、语法、无损 CST 或错误恢复 | `crates/syl_syntax` |
+| HIR 标识、节点定义或自然数内建运算 | `crates/syl_hir` |
+| 类型/能力检查、Const MIR、Map IR 或不透明摘要 | `crates/syl_sema` |
+| 单元展开、驱动/存储口/CDC DRC 或 HWIR 契约 | `crates/syl_elab` 与 `crates/syl_hw` |
+| SystemVerilog 降级、分文件包或 JSON 源码映射 | `crates/syl_emit` 与 `crates/sylc/src/source_map.rs` |
+| 四态仿真、SIMD、Cranelift JIT、CUDA 或 Linux C AOT | `crates/syl_sim` 与 `cpu-lab/native-sim` |
+| `syl.toml`/`syl.lock`、Salsa 缓存或 `HardwareIndex` | `crates/syl_session` |
+| 悬停、跳转定义、补全、LSP 或 VS Code 扩展 | `crates/syl_query`、`crates/syl_lsp` 与 `editors/vscode` |
+| TOML 寄存器表或 `SimpleBus` 生成 | `crates/syl_csr` |
+| CLI 子命令、退出码或 JSON 诊断 | `crates/sylc` |
+| 内置标准库模块或一致性测试基准 | `examples/std/` 与 `conformance/` |
 
-## 验证改动与获取支持
-
-使用 `cargo build --locked -p sylc -p syl_lsp` 构建编译器和语言服务器。执行 `cargo test --locked -p sylc --test architecture_contracts_test` 可检查上述契约。另一个测试套件 `cargo test --locked -p sylc --test architecture_ir_boundaries_test` 检查中间表示的归属。改动公共接口时，还应运行 `python3 scripts/check_public_api.py --check`。
-
-`scripts/quality_gate.sh` 汇总格式检查、Clippy、工作区测试、模糊测试与示例冒烟检查、文档和 API 检查，以及 Git 差异检查。需要 Rust 工具链、Python 3、Bash、Git 与 ripgrep。`scripts/check_examples.sh` 中的示例检查需要 Verilator、Make 与 C++ 编译器，涵盖 `examples/soc/serial_logger.syl`。
-
-外部硬件检查默认运行所有分组，要求所选分组的工具全部可用。`python3 scripts/hardware_gate.py --help` 列出分组选项。例如，`python3 scripts/hardware_gate.py --group formal --preflight` 可在执行形式验证前探测该组依赖的工具。固定版本见 `.github/workflows/hardware.yml`。
-
-若使用默认构建目录，可在仓库根目录运行 `target/debug/sylc capabilities --json` 或 `target/debug/sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，离线查看命令清单或诊断解释。在 Syl 项目目录中，将编译器加入 `PATH` 后，可执行 `sylc deps check --offline` 校验依赖。
-
-关于外部工具配置、兼容策略与问题反馈，请查阅[Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)、[项目状态](/zh/docs/reference/project-status)、[版本与兼容性](/zh/docs/reference/versioning-and-compatibility)以及[支持与反馈](/zh/docs/reference/support)。
+本地验证时，先执行 `cargo build --locked -p sylc -p syl_lsp`，再跑 `cargo test --locked -p sylc --test architecture_contracts_test` 与 `--test architecture_ir_boundaries_test`（变更公开 API 时加跑 `python3 scripts/check_public_api.py --check`）。`scripts/quality_gate.sh` 一键串联格式、Clippy、全量测试、模糊冒烟、`scripts/check_examples.sh`（需 Verilator、`make` 与 C++，含 `examples/soc/serial_logger.syl`）、文档与 Git 差异检查；外部 EDA 门禁可通过 `python3 scripts/hardware_gate.py --help` 查看分组，并用 `--group formal --preflight` 预检 `.github/workflows/hardware.yml` 锁定的外部工具。离线自检可运行 `target/debug/sylc capabilities --json`、`target/debug/sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 及项目目录下的 `sylc deps check --offline`。更多工具配置与支持策略见 [Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)、[项目状态](/zh/docs/reference/project-status)、[版本与兼容性](/zh/docs/reference/versioning-and-compatibility)与[支持与反馈](/zh/docs/reference/support)。

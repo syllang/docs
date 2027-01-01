@@ -1,17 +1,29 @@
 ---
 title: 跨时钟域（CDC）与复位域分析
-description: 追踪信号跨域路径，诊断同步器级数不足的问题，并明确仍需验证的复位和时序条件。
+description: 解析 Syl 如何在硬件展开阶段沿组合逻辑传播源时钟、验证同步器最短寄存器级数，并强制对齐时钟域与复位域。
 ---
 
 # 跨时钟域（CDC）与复位域分析
 
-一个寄存器在某个时钟沿发出信号，信号经过与门，进入由另一个时钟驱动的寄存器。这三个位置的值都可以是 `Bit` 类型。编译器如何发现跨时钟域（CDC）路径？它会追踪发出该值的时钟，并在每个采样点与采样时钟比较。加入同步器会改变目标域采样的数据。跨域检查能否通过，取决于同步器的实现。
+当一个由时钟 A 驱动的触发器发出信号，穿过与门进入由异步时钟 B 驱动的捕获触发器时，源端、门输出与目标端在值层面上都可以是合法的 `Bit` 类型。然而在硅片上，建立/保持时间窗口内的异步跳变会诱发亚稳态（metastability），导致收敛延迟失控与状态损坏。传统流程往往把跨时钟域（CDC）与跨复位域（RDC）检查推迟到后端外部 Lint 工具。
 
-五个示例使用 Syl 预览修订版 `58b6424`。为每段代码各建一个空目录，保存为 `example.syl`，然后在对应目录运行 `sylc check example.syl`。只有第三个示例通过，其余示例各产生一条诊断。运行 `sylc --diagnostics-format json check example.syl` 可查看从一开始的行列号及关联源码位置。前两个示例的错误可用 `sylc explain E_MIDDLE_CDC_VIOLATION` 查询。`sylc capabilities --json` 输出中的 `diagnostics.explainable_codes` 列出了 `explain` 支持的诊断码。
+Syl 将域推理直接纳入编译期静态分析：时钟与复位携带类型级 `Domain` 参数（`Clock<A>`、`Reset<B>`），数据信号保持简洁的值类型。在硬件展开（elaboration）阶段，编译器在展开中间表示（EIR）上追踪每个时序单元的发射时钟（launch clock），沿组合逻辑锥向前传播发射时钟集合，并在每处采样点比对采样时钟。跨域信号必须穿过经 `@cdc_sync` 结构验证且保留了层次实例边界的同步器。
 
-## 沿组合逻辑追踪信号来源
+## 运行五组对照实验
 
-在 `UnsafeLevel` 中，复位子句帮助编译器确定各寄存器使用的时钟。复位 `rst_a` 的类型为 `Reset<A>`，与 `clk_a` 匹配。复位 `rst_b` 的类型为 `Reset<B>`，与 `clk_b` 匹配。数据输入 `level_a` 和 `enable_b` 没有域参数。
+以下五段独立代码对应 `sylc` 版本 `58b6424`。请分别在独立空目录保存为 `example.syl` 并运行 `sylc check example.syl`。除第 3 段通过检查外，其余四段各触发一条诊断并以状态码 `1` 退出。附加 `--diagnostics-format json` 可查看从 1 开始计数的精确行列号与关联源码位置；也可运行 `sylc explain E_MIDDLE_CDC_VIOLATION` 查阅内置说明（支持列表见 `sylc capabilities --json` 的 `diagnostics.explainable_codes`）。
+
+| 示例单元 | 隔离的硬件架构缺陷 | 诊断码 | 检查阶段 |
+| --- | --- | --- | --- |
+| `UnsafeLevel` | 异步信号未经同步穿过与门进入 `Clock<B>` | `E_MIDDLE_CDC_VIOLATION` | 展开期 CDC 数据流（`cdc.rs`） |
+| `TooShort` | `@cdc_sync` 单元仅含 `1` 级目标域寄存器 | `E_MIDDLE_CDC_VIOLATION` | 同步器拓扑校验（`structure.rs`） |
+| `SampleLevel` | 先同步至 `Clock<B>`，再做目标域使能门控 | 通过检查（`0` 条诊断） | 子模块摘要组合（`cdc.rs`） |
+| `LostBoundary` | 用 `inplace` 内联同步器，抹除了跨域端口契约 | `E_MIDDLE_INPLACE_ON_CDC_SYNC` | 展开前实例边界检查 |
+| `WrongReset` | `Clock<B>` 驱动的普通寄存器绑定了 `Reset<A>` | `E_MIDDLE_RESET_DOMAIN_MISMATCH` | 复位域一致性校验（`reset.rs`） |
+
+## 沿组合逻辑追踪发射时钟
+
+在多时钟作用域中，寄存器的 `reset` 子句会协助编译器锁定所属时钟。`UnsafeLevel` 中，`rst_a: in Reset<A>` 将 `source` 绑定至 `clk_a`，`rst_b: in Reset<B>` 将 `capture` 绑定至 `clk_b`（若删去两条 `reset` 子句，作用域内并存两个时钟且无唯一归属，编译器会先报告 `E_MIDDLE_REGISTER_REQUIRES_CLOCK`）：
 
 ```syl
 cell UnsafeLevel<A: Domain, B: Domain>(
@@ -28,15 +40,13 @@ cell UnsafeLevel<A: Domain, B: Domain>(
 }
 ```
 
-检查器在第 10 行第 5 列的 `next capture := gated` 处报告 `E_MIDDLE_CDC_VIOLATION`，关联位置指向第 8 行第 5 列的 `next source := level_a`。把两处位置连起来看，就能还原路径。寄存器 `source` 由 `clk_a` 驱动。表达式 `source and enable_b` 将这个时钟依赖传到 `gated`，而 `capture` 用 `clk_b` 采样它。
+检查器在第 10 行第 5 列的 `next capture := gated` 处报告 `E_MIDDLE_CDC_VIOLATION`，关联位置指向第 8 行第 5 列的 `next source := level_a`：`source` 在 `clk_a` 下发射数据，依赖经 `source and enable_b` 传入 `gated`，最终被 `capture` 用 `clk_b` 非法采样。
 
-检查器会沿与门追踪可能存在的路径，无需仿真激励将 `enable_b` 拉高。若只把采样表达式换成 `next capture := enable_b`，文件就能通过检查。组合表达式仍然存在，但 `capture` 已不再读取它。这样改会丢掉源端数据，只适合用来定位问题路径。
+静态分析按拓扑结构追踪潜在路径，无需把 `enable_b` 拉高的仿真激励。若仅将第 10 行改为 `next capture := enable_b`，即便 `gated` 仍在模块内，因 `capture` 已切断对 `source` 的读取，检查即可通过。顶层输入 `enable_b` 在当前边界处尚无内部发射寄存器；接入上层系统后，展开器会自动传入调用方实参的真实发射时钟。
 
-`enable_b` 的名字体现了设计者的意图。在这个顶层输入处，编译器找不到可以追溯的源寄存器。接入系统时要核对信号的实际来源。如果移除两条 `reset` 子句，则会遇到另一个问题。作用域内有两个时钟，编译器无法为各寄存器选定唯一时钟，会在分析跨域路径前先报告 `E_MIDDLE_REGISTER_REQUIRES_CLOCK`。
+## 校验同步器最短路径级数（`@cdc_sync`）
 
-## 检查最短路径
-
-属性 `@cdc_sync` 指明要检查的跨域路径。三个参数依次为输入端口、输出端口或具名结果，以及输入时钟的标识符。引用接口视图的字段时，用展平后的 `port_field` 标识符。下例中，`dout` 是具名结果，`clk_dst` 是目标域时钟。
+`@cdc_sync(din, dout, clk_dst)` 声明受编译器审计的同步器契约，三个参数必须依次为：源输入端口、输出端口（或具名返回值）、目标域输入时钟（接口视图字段使用展平后的 `port_field` 标识符）。观察内部仅有一级寄存器的 `TooShort`：
 
 ```syl
 @cdc_sync(din, dout, clk_dst)
@@ -49,13 +59,11 @@ cell TooShort<D: Domain>(
 }
 ```
 
-属性参数合法，但 `TooShort` 的内部实现仍会触发 `E_MIDDLE_CDC_VIOLATION`。诊断覆盖带属性的单元，从第 1 行第 1 列开始。`din` 到 `dout` 的唯一路径只经过了 `first` 这一级目标寄存器。普通电平同步器至少需要两级。即使没有调用方，检查器也会检查这个定义。
+即便没有调用方，`TooShort` 本身也会从第 1 行第 1 列起触发 `E_MIDDLE_CDC_VIOLATION`：从 `din` 到 `dout` 仅穿过一级寄存器 `first`，而标准电平同步器要求至少两级串联的目标域触发器，为第一级亚稳态衰减留出一整拍恢复时间。若误将第三个属性参数写为 `rst_dst`，`crates/syl_sema/src/tir/check/cdc_attr.rs` 会在展开前直接拦截并报告 `E_MIDDLE_INVALID_CDC_ATTR`。
 
-若把属性的第三个参数改为 `rst_dst`，则会得到 `E_MIDDLE_INVALID_CDC_ATTR`。在展开器检查内部实现之前，`crates/syl_sema/src/tir/check/cdc_attr.rs` 中的类型检查器会先检查端口的用途是否匹配。
+## 先完成跨域同步，再施加使能
 
-## 先同步再应用使能信号
-
-在 `SampleLevel` 中，`source` 驱动 `LevelSync<B>` 的输入。同步器的两个寄存器都使用 `clk_b`。完成同步后，电路才把电平与 `enable_b` 做与运算，将结果写入 `capture`。
+正确做法是先让 `source` 直接穿过两级同步器 `LevelSync<B>` 切换至 `clk_b` 域，再与 `enable_b` 做与运算并装入 `capture`：
 
 ```syl
 @cdc_sync(din, dout, clk_dst)
@@ -85,17 +93,20 @@ cell SampleLevel<A: Domain, B: Domain>(
 }
 ```
 
-运行 `sylc emit example.syl`，从子单元实例沿 `synced` 追踪到目标寄存器。子单元输出的源时钟确定为 `clk_b`。调用方还需提供适合该时钟采样的使能信号。若使能来自其他时钟域，也要单独处理跨域问题。
+运行 `sylc emit example.syl` 可见 `synced` 由独立子模块输出，发射域确定为 `clk_b`（系统接入的 `enable_b` 也须属于 `clk_b` 域）。目标域数据通路共串联三级寄存器：假设双端同步复位有效并释放后保持 `enable_b` 为高，在释放后首个 `clk_b` 上升沿前将稳定的高电平打入 `source`，则各级推进如下：
 
-这条数据路径在目标域内共有三级寄存器。要在数字仿真中观察它们，先让两个同步复位在各自的时钟上升沿有效。释放复位，保持 `enable_b` 为高。在释放后的第一个 `clk_b` 上升沿到来前，用 `clk_a` 将稳定的高电平写入 `source`，并在观察期间保持该电平。
+| 复位释放后 `clk_b` 沿 | `first` | `second`（`synced`） | `capture`（`level_b`） | 目标域寄存器动作 |
+| --- | --- | --- | --- | --- |
+| 初始（复位释放后） | `0` | `0` | `0` | 三级目标寄存器均由 `rst_b` 清零 |
+| 第 `1` 个上升沿 | `1` | `0` | `0` | `first` 采到 `source`；后两级采到先前 `0` |
+| 第 `2` 个上升沿 | `1` | `1` | `0` | 稳定的 `1` 移入 `second`；`capture` 仍采到先前 `0` |
+| 第 `3` 个上升沿 | `1` | `1` | `1` | `synced and enable_b` 求值为 `1` 并写入 `capture` |
 
-目标域的第一个上升沿后，`first` 为高。第二个上升沿后，`second` 为高，但 `capture` 采到的仍是先前的低电平。第三个上升沿后，`capture` 才为高。因此 `level_b` 的读数依次为 `0`、`0`、`1`。将 `enable_b` 拉低后，与门输出零，`capture` 在下一个目标时钟上升沿清零。这里使能为低时不会保持原来的输出。
+注意两点硬件特性：第一，由于采用与门直驱，拉低 `enable_b` 会在下一目标沿将 `capture` 清零而非保持旧值；第二，异步跳变相对采样沿的相位会影响具体在哪个沿完成首次捕获，输入电平应稳定跨越至少两个目标时钟上升沿，落在两沿之间的窄脉冲则需改用握手同步器或异步 FIFO。
 
-同步器输入的电平应稳定跨越至少两个目标时钟上升沿。上述波形假定第一个沿就采到了新电平。实际硬件在哪个沿采到它，还取决于异步变化相对采样沿的时刻。若一个脉冲完全落在相邻采样沿之间，接收端就可能漏采。
+## 保留同步器实例边界（`place` 与 `inplace`）
 
-## 保留同步器实例边界
-
-`LostBoundary` 使用 `examples/std/cdc.syl` 中的标准两级电平同步器。问题出在父单元实例化它的方式上。
+`LostBoundary` 引入了 `examples/std/cdc.syl` 中的标准同步器 `std.cdc.TwoStageBitSync`，但误用了内联实例化 `inplace`：
 
 ```syl
 use std.cdc.TwoStageBitSync
@@ -110,13 +121,11 @@ cell LostBoundary<D: Domain>(
 }
 ```
 
-检查器在第 6 行第 17 列报告 `E_MIDDLE_INPLACE_ON_CDC_SYNC`。把 `inplace` 换成 `place` 即可通过。展开器将子单元的分析摘要与父单元连接时，需要保留 `std.cdc.TwoStageBitSync` 的输入、输出和时钟端口之间的对应关系。内联会消除这层边界，因此展开器会在内联前拒绝该请求。
+检查器在第 6 行第 17 列报告 `E_MIDDLE_INPLACE_ON_CDC_SYNC`；将 `inplace` 换为 `place` 即可通过。展开器拼接子单元跨域摘要时必须保留 `(async_in, 输出, dst_clk)` 的完整端口边界，且生成的独立 SystemVerilog 模块实例也为后端综合挂载 `ASYNC_REG` 与 SDC 时序约束提供了稳定锚点（对无内部实现体的 `extern cell` 误用 `inplace` 会另报 `E_MIDDLE_INPLACE_ON_EXTERN_CELL`）。
 
-生成的 SystemVerilog 中会保留一个实例。物理布局、时序约束和后续的层次展平仍由综合及实现工具处理。Syl 中的 `place` 表示逻辑上的实例化。尝试内联外部单元时，编译器找不到可展开的内部实现，会另外报告 `E_MIDDLE_INPLACE_ON_EXTERN_CELL`。
+## 对齐寄存器的时钟域与复位域
 
-## 匹配普通寄存器的时钟与复位
-
-`WrongReset` 只有一个时钟，属于域 `B`。复位却属于域 `A`，寄存器 `q` 直接使用了这个复位。
+`WrongReset` 唯一的时钟属于域 `B`，但寄存器 `q` 直接绑定了域 `A` 的复位：
 
 ```syl
 cell WrongReset<A: Domain, B: Domain>(
@@ -129,20 +138,16 @@ cell WrongReset<A: Domain, B: Domain>(
 }
 ```
 
-`E_MIDDLE_RESET_DOMAIN_MISMATCH` 指向第 5 行第 5 列。只修改 `rst_a` 的名称无法消除域不匹配。应提供为目标域生成的复位，将端口声明为 `rst_b: in Reset<B>`，寄存器使用 `reset(rst_b, 0)`。此时可以移除不再使用的域参数 `A`。
+第 5 行第 5 列触发 `E_MIDDLE_RESET_DOMAIN_MISMATCH`。仅改变量名无济于事，须传入属于目标域的 `rst_b: in Reset<B>` 并写成 `reset(rst_b, 0)`（随后可移除多余泛型参数 `A`）。
 
-`Reset<B>` 默认为同步高有效复位。类型中可以分别指定模式和极性。若像 `Reset<B, Sync, Async>` 这样指定两种模式，会触发 `E_MIDDLE_INVALID_RESET_QUALIFIER`。寄存器省略的模式和极性设置从端口类型继承。显式设置与类型冲突时，会报告 `E_MIDDLE_RESET_CONFIG_CONFLICT`。时钟断言若关联了复位，则在该复位有效期间受到屏蔽。相关实现见 `crates/syl_elab/src/eir/build/statements/reset.rs` 和 `crates/syl_elab/src/eir/build/statements/assertions.rs`。
+`Reset<B>` 默认为同步高有效；声明矛盾限定符（如 `Reset<B, Sync, Async>`）会触发 `E_MIDDLE_INVALID_RESET_QUALIFIER`，寄存器省略配置时继承端口类型，显式冲突则报告 `E_MIDDLE_RESET_CONFIG_CONFLICT`，且关联复位的时钟断言在复位有效期间自动屏蔽（见 `crates/syl_elab/src/eir/build/statements/reset.rs` 与 `assertions.rs`）。专用的异步复位同步释放桥在 `crates/syl_elab/src/driver/drc/cdc/structure/reset.rs` 中单独校验：检查器从输出反向验证至少两级目标时钟驱动的释放移位链后，才允许承接异域异步置位，且该豁免绝不延伸至直连原始异域复位的普通寄存器。
 
-显式声明的异步复位桥适用单独的规则。检查器验证了由目标时钟驱动的复位释放链后，可以接受来自其他域的异步复位。它从复位输出反向追踪至少两级寄存器，检查复位时各级装入的电平，以及如何逐级移入无效电平。这项例外只适用于通过验证的释放链，不能据此把原始复位直接接到目标域的其他寄存器。详见 `crates/syl_elab/src/driver/drc/cdc/structure/reset.rs`。
+## 展开器 CDC 分析的边界与组合模型
 
-## 展开器能验证什么
+- **全局不动点与最短路径**：`crates/syl_elab/src/driver/drc/cdc.rs` 消解时钟别名并迭代传播寄存器、同步存储读写（`mem_read_sync` / `mem_write`）及带时钟断言/日志的发射与采样关系。`crates/syl_elab/src/driver/drc/cdc/structure.rs` 按最短路径统计同步级数——若将 `LevelSync` 输出误改为 `dout := second or din`（`0` 级）或 `dout := second or first`（`1` 级），即便长路径仍在也会立即报错。
+- **双时钟同步 RAM 与外部黑盒 IP**：`examples/std/mem.syl` 中的 `DualClockSdpRam` 以写端口接收跨域数据、由目标域同步读端口发射输出，读写同址冲突由上层协议规避。对于 `extern cell`，编译器依据 `OpaqueItemSummary::cdc_crossings`（见 `crates/syl_elab/src/eir/module.rs` 与 `crates/syl_sema/src/summary/opaque/cdc.rs` 中的 `TwoFlopSync`、`Handshake`、`AsyncFifo`、`Custom`）将输出视为目标时钟发射；多比特一致性、握手活性与物理亚稳态裕量则由协议验证与后端时序签核共同闭环。
 
-在 `crates/syl_elab/src/driver/drc/cdc.rs` 中，检查器解析时钟别名，沿组合逻辑的依赖关系传播源时钟信息，并合并子模块摘要，重复执行直到不再产生新信息。寄存器和同步存储器读端口既采样输入，又输出由相应时钟驱动的值。写操作将存储内容与写时钟关联。带时钟的断言和日志也会采样所查看的信号。
+## 相关文档
 
-对普通数据跨域路径，`crates/syl_elab/src/driver/drc/cdc/structure.rs` 按经过的目标寄存器级数计算路径长度。试着把 `LevelSync` 的输出改为 `dout := second or din`，此时最短路径经过零级寄存器。改为 `dout := second or first` 时经过一级。即使原来更长的路径仍然存在，两种改法都无法通过检查。只有经过验证的入口才受同步器规则保护。
-
-同步 RAM 的跨域路径适用另一套规则。`examples/std/mem.syl` 中的 `DualClockSdpRam` 将声明的跨域输入用于写数据，输出来自目标域的同步读端口。调用方仍须避免两个时钟域对同一存储字发生访问冲突。
-
-对于 `extern cell`，检查器无法查看内部实现，只能信任声明的跨域信息，将相应输出视为由指定目标时钟驱动。`OpaqueItemSummary::cdc_crossings` 可以来自源码元数据或宿主端构建器。`crates/syl_elab/src/eir/module.rs` 优先使用非空的跨域摘要列表，再考虑模块自身的列表。`crates/syl_sema/src/summary/opaque/cdc.rs` 中的 `SummaryCdcKind` 包含 `TwoFlopSync`、`Handshake`、`AsyncFifo` 和 `Custom` 等标签。协议是否正确、多比特传输是否一致、脉冲是否送达以及硬件的亚稳态裕量都需要另外验证。
-
-实践示例见 [CDC 与异步复位](/zh/docs/how-to/cdc-and-async-reset)，外部模块接入见[外部单元与 IP 集成](/zh/docs/how-to/extern-and-ip)。[属性参考](/zh/docs/reference/attributes)和[诊断参考](/zh/docs/reference/diagnostics)分别介绍属性语法与错误查询。
+- [CDC 与异步复位](/zh/docs/how-to/cdc-and-async-reset) 与 [外部单元与 IP 集成](/zh/docs/how-to/extern-and-ip) 提供同步器、复位桥与外部摘要接入指南。
+- [属性参考](/zh/docs/reference/attributes) 与 [诊断参考](/zh/docs/reference/diagnostics) 详述 `@cdc_sync` 语法及 JSON 诊断查询。

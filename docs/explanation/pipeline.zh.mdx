@@ -1,17 +1,19 @@
 ---
 title: 编译流水线
-description: 从纯映射和单元实例追踪 Syl 源码如何变成硬件中间表示，定位驱动冲突，并核对生成的 SystemVerilog。
+description: 追踪 Syl 设计如何历经无损解析、类型化 IR、模块化展开与多驱动 DRC 校验，最终降级为 SystemVerilog 或原生仿真模型。
 ---
 
 # 编译流水线
 
-下面这段给输入加一的电路里既有 `map` 调用，也有 `cell` 实例。为什么实例层次里只看得到其中一个？可以用三条命令观察同一个设计。`sylc check` 检查源码和由此构建的硬件结构。`sylc inspect` 列出实例和信号之间的连接。`sylc emit` 把硬件中间表示（HWIR）转换为 SystemVerilog。原生仿真也从 HWIR 开始。
+硬件编译器解决的核心问题与软件编译器截然不同。软件编译器将顺序控制流降级为特定处理器指令集；硬件编译器则将参数化声明转化为由并发寄存器、组合数据通路与模块层次构成的静态拓扑图，并在生成任何一行 RTL 之前，静态证明单驱动独占性、位宽完备性与跨时钟域隔离等物理不变量。
 
-以下四个示例相互独立。每次选取一段代码，在没有项目清单的空目录里保存为 `example.syl`。运行 `sylc check example.syl` 查看文本诊断，或运行 `sylc --diagnostics-format json check example.syl` 获取 JSON。在版本 `58b6424` 上，第 1、3、4 个示例均检查通过。文本模式下没有输出，JSON 中的 `diagnostics` 数组为空。第 2 个示例的退出状态码为 `1`。
+在 Syl 中，两种语法结构可以执行相同的算术运算，却产生截然不同的物理拓扑：纯映射 `map` 直接内联折叠进调用方的组合通路，而 `place` 例化则在网表中保留独立的模块层次。结合 `sylc check`、`sylc inspect` 与 `sylc emit` 观察同一个设计，即可看清编译器各层中间表示（IR）的职责边界。
 
-## 纯映射与子实例
+下文四个独立示例均基于版本 `58b6424` 验证。每次任选一段代码，在无 `Syl.toml` 清单的空目录中保存为 `example.syl`，执行 `sylc check example.syl` 获取文本诊断，或执行 `sylc --diagnostics-format json check example.syl` 从标准错误流获取 JSON 诊断。示例 1、3、4 均通过全部前端与硬件检查（退出码 `0`，`diagnostics` 为空）；示例 2 触发多驱动冲突并以状态码 `1` 退出。
 
-顶层单元的输入和输出位宽都固定为 8 位。子单元 `Step` 的位宽默认为 8，它又把位宽参数传给了 `bump`。
+## 纯组合映射与层次化实例
+
+下面是一个由三项声明构成的 8 位加一电路：泛型纯映射 `bump`、默认位宽为 8 的参数化子单元 `Step`，以及固定 8 位端口的顶层单元 `Top`。
 
 ```syl
 map bump<W: nat>(x: UInt<W>) -> UInt<W> = x + 1
@@ -25,44 +27,62 @@ cell Top(x: in UInt<8>, y: out UInt<8>) {
 }
 ```
 
-运行 `sylc inspect --top Top example.syl`。实例层次里有 `Top` 和 `Top.Step_0` 两项，子实例的参数为 `W=8`。顺着信号列表，从 `Top.x` 经过 `Top.Step_0.x` 和 `Top.Step_0.y`，可以一路追踪到 `Top.y`。两端的连接来自 `place` 语句，子实例内部的连续驱动来自 `y := bump<W>(x)`。
+运行 `sylc inspect --top Top example.syl`，实例层次中只有 `Top` 与 `Top.Step_0` 两项，子实例带参数 `W=8`。信号路径从 `Top.x` 经 `Top.Step_0.x`、`Top.Step_0.y` 连通至 `Top.y`：两端的端口绑定来自 `place Step<8>(x: x, y: y)`，子单元内部的连续驱动来自 `y := bump<W>(x)`，而 `bump` 并未产生模块实例。
 
-接着运行 `sylc emit --top Top --out-dir rtl example.syl`。`rtl/filelist.f` 的第一行是 `Step.sv`，第二行是 `Top.sv`。对照这两个文件，可以看出映射和实例在生成代码中的差别。
+接着运行 `sylc emit --top Top --out-dir rtl example.syl`。清单 `rtl/filelist.f` 自底向上依次列出 `Step.sv` 与 `Top.sv`：
 
-- `Step.sv` 保留了参数声明 `parameter W = 8`。模块体中有一条赋值语句 `assign y = (x + 1)`。纯映射已经变成子模块内部的组合逻辑，因此没有单独的 `bump` 模块文件。
-- `Top.sv` 中的 `Step #(.W(8))` 显式指定了这个实例的参数，恰好与默认值相同。实例层次里能看到具体的位宽，模块定义本身仍然可以带参数。
+- **`Step.sv` 保留模块参数并内联映射**：模块头保留 `parameter W = 8`，模块体将 `y := bump<W>(x)` 降级为 `assign y = (x + 1);`。`map` 是无状态、无端口边界的纯组合抽象，展开器直接将其表达式代入调用方通路，不生成独立的 `bump.sv`。
+- **`Top.sv` 显式例化具体层次**：`Top` 以 `Step #(.W(8))` 显式传入参数。展开器在实例上记录具体位宽以执行位级检查，同时保持 `Step` 模块定义的参数化形态。
 
-## 语法与语义分析
+## 多层 IR 架构全景
 
-命令行工具在 `crates/sylc/src/project.rs` 中确定要分析的输入文件，随后由 `AnalysisHost` 加载文件并返回 `AnalysisSnapshot`。工具先汇总快照的初始诊断。当这些诊断中没有错误时，再请求语义诊断。
+为兼顾毫秒级 IDE 增量反馈与全设计硬件验证，Syl 将编译流程拆分为跨工作区 crate 的七个阶段：
 
-会话层的 `parsed_file` 查询位于 `crates/syl_session/src/query.rs`。它调用允许保留部分结果的解析入口，为每个文件缓存抽象语法树（AST）、语法节点索引和诊断。此时，树中已记录调用名 `bump`、实参 `x` 和显式泛型实参 `<W>` 的写法。接下来还要确定这些名字分别指向什么，并检查调用是否合法。
+| 阶段 | 核心 Crate | 核心表示 | 架构职责 |
+| --- | --- | --- | --- |
+| `1` | `syl_syntax` | `AstFile` 与 `LosslessSyntaxFile` | 容错解析、稳定节点锚点索引与保留空白注释的无损语法树 |
+| `2` | `syl_hir` / `syl_sema` | `HirDesign` | 声明去糖、词法作用域解析与 Arena 分配的 `DefId`/`ExprId` 句柄 |
+| `3` | `syl_sema` | `TirDesign` 与 `SemanticFacts` | 类型推导、求值阶段划分（`Const`、`Comb`、`Hardware`）与端口读写能力 |
+| `4` | `syl_sema` / `syl_elab` | Const MIR 与 Map IR | 编译期求值控制流图与 `map` 内联展开纯表达式树 |
+| `5` | `syl_elab` | 展开中间表示（EIR） | 实例层次组装、`inplace` 摊平、读写/驱动事实提取与硬件 DRC |
+| `6` | `syl_hw` | `ParametricHwDesign`（HWIR） | 通过 DRC 的规范化参数硬件网表 |
+| `7` | `syl_emit` / `syl_sim` | SV IR / `SimDesign` | SystemVerilog 文件束（含 `filelist.f`）或内存直连的原生/GPU 仿真模型 |
 
-`crates/syl_sema/src/pipeline/analysis.rs` 中的两种分析结果对应接下来的两层表示。`HirAnalysis` 在高层中间表示（HIR）中保留源码结构和名称解析结果。`TirAnalysis` 进一步提供带类型的中间表示（TIR），通过不同的表记录表达式类型、求值阶段和名称绑定。例如在 `Step` 中，`W` 是编译期参数，`x` 则为加法器提供输入数据。语义分析还会检查声明及相关操作权限，例如某个端口是否允许驱动。
+## 前端：语法解析、名称绑定与类型/能力检查
 
-在 `syl_session` 中，只有 HIR 和 TIR 的诊断列表均为空，`workspace_diagnostics` 查询才会请求展开。因此，`sylc check` 虽然在生成 SystemVerilog 前就已结束，仍能报告硬件结构问题。若有名称无法解析，应先处理这类错误，再查看完整的驱动诊断。
+`crates/sylc/src/project.rs` 解析输入文件后，将其载入 `AnalysisHost` 并生成不可变的 `AnalysisSnapshot`。在 `crates/syl_session/src/query.rs` 中，Salsa 查询 `parsed_file` 调用容错解析器缓存 `AstFile`、`AstNodeIndex` 与语法诊断。在 AST 层，`bump<W>(x)` 仅记录调用名 `bump`、泛型实参 `<W>` 与实参 `x`，尚未解析符号归属。
 
-## 两条展开路径
+随后，`crates/syl_sema/src/pipeline/analysis.rs` 依次构建两层语义表示：
 
-展开阶段用中间表示 EIR 记录硬件层次及连接。查看 `crates/syl_elab/src/pipeline/compiler.rs` 中 `HardwareCompiler` 的三个方法，可以了解调用方如何按需取得结果。
+1. **高层中间表示（`HirAnalysis`）**：完成词法作用域与 `use` 导入解析，将每处标识符引用（`ExprId`）绑定到顶层定义（`DefId`）或局部形参、信号与寄存器（`LocalId`）。
+2. **类型化中间表示（`TirAnalysis`）**：通过侧表记录表达式类型、求值阶段与绑定类别（如 `Step` 中 `W` 属于编译期参数，`x` 属于硬件输入），并由能力检查器核验端口读写方向（确认输出端口 `y` 允许被驱动）。
 
-- `compile_tir` 接收 `TirAnalysis`，成功时返回 `ParametricHwDesign`，失败时返回首个编译错误。
-- `output_for_tir` 接收相同的输入，返回 `ElaborationOutput`。即使后续步骤失败，调用方仍能查看诊断和已完成的阶段结果。
-- `output_from_modules` 接收各模块构建结果的引用和一个检查取消请求的回调函数。它负责组装模块，并执行面向整个设计的后续步骤。
+在 `syl_session` 中，`workspace_diagnostics` 仅在语法、HIR 与 TIR 均无错误时才触发展开。因此，`sylc check` 虽不写出 SystemVerilog，仍能捕获多驱动冲突等硬件结构缺陷；反之若存在未解析名称或类型失配，编译器会在进入中端前止步，避免衍生出伪驱动告警。
 
-前两个方法把 TIR 交给 `crates/syl_elab/src/pipeline/runner.rs` 中的共享流程。该流程先构建 Const MIR 和 Map IR，再利用两者构建原始 EIR。两种表示分别定义在 `crates/syl_sema/src/ir/const_mir/mod.rs` 和 `crates/syl_sema/src/ir/map_ir/mod.rs`。Const MIR 记录函数控制流，供编译期解释执行。Map IR 记录纯表达式。有了 `bump` 的表达式表示，展开时就能把它应用到 `x` 上，同时将加法保留为硬件逻辑。
+## 中端：通往模块化展开的双路径
 
-增量会话会在调用 `output_from_modules` 之前准备好模块输入。`crates/syl_session/src/query/elab.rs` 中的 Salsa 查询 `owner_const_mir`、`owner_map_ir` 和 `owner_module_eir` 分别以单个硬件声明为单位计算结果。这些查询的输入包括展开所需的函数体、映射表达式和 `inplace` 单元体。`Top` 中的 `place` 保留了 `Step` 实例，`Step` 有自己的模块查询。`inplace` 调用则将被调用单元的主体直接展开到当前设计中。走这条路径时，Const MIR 和 Map IR 留在各自的查询中，因此即使组合结果里的 `const_mir()` 和 `map_ir()` 为空，`hwir()` 也可能已有结果。
+`crates/syl_elab/src/pipeline/compiler.rs` 中的 `HardwareCompiler` 提供三个入口将 TIR 降级为 EIR：
 
-## EIR 校验与组合
+- **`compile_tir`**：批处理入口，接收 `TirAnalysis`，成功时返回 `ParametricHwDesign`，遇首个错误立即返回。
+- **`output_for_tir`**：接收 `TirAnalysis` 并返回 `ElaborationOutput`，即使后续步骤失败仍可读取已完成的阶段产物与全部诊断。
+- **`output_from_modules`**：增量组装入口，接收预构建的各模块 EIR 阶段引用与取消回调，执行跨模块组装与全设计检查。
 
-两条路径在 EIR 校验通过后汇合。输入完整 TIR 时，共享流程校验原始设计。按模块构建时，`crates/syl_elab/src/pipeline/module_stage.rs` 中的 `module_eir_stage` 先逐个校验模块，并标记已通过校验的结果。组装时，编译器在副本上处理模块重名问题，并改写实例引用的目标，保留缓存中的原始输入。对没有校验标记的输入，共享流程会在原模块中补做检查。
+前两个入口驱动 `crates/syl_elab/src/pipeline/runner.rs` 中的共享流水线：先构建 `crates/syl_sema/src/ir/` 下的 **Const MIR**（`const_mir/mod.rs`，供编译期解释函数控制流）与 **Map IR**（`map_ir/mod.rs`，表达纯映射表达式），再生成原始 EIR。借助 `bump` 的 Map IR，展开器得以在绑定 `W` 的同时将 `x + 1` 保留为硬件加法逻辑。
 
-这种做法可行，是因为 `crates/syl_elab/src/eir/validate.rs` 检查的是模块内部结构，包括表达式、赋值目标、默认值和边界表达式。校验通过后，编译器收集对象、驱动和读取记录，将它们和已校验的模块组合起来，再单独推导驱动事实。`crates/syl_elab/src/driver/drc/checker.rs` 中的设计规则检查器（DRC）利用这些结果检查驱动冲突、驱动覆盖情况、组合反馈、存储器端口以及跨时钟域连接。
+增量会话则通过 `crates/syl_session/src/query/elab.rs` 中的 `owner_const_mir`、`owner_map_ir` 与 `owner_module_eir` 按单个硬件声明独立构建。每个查询只拉取局部展开所需的函数体、映射与 `inplace` 单元体：`Top` 中的 `place` 保留了拥有独立模块查询的 `Step` 实例，而 `inplace` 则会将被调单元直接摊平进外层单元。在这条路径上，Const MIR 与 Map IR 留在各自声明的查询缓存中，因此组装结果的 `const_mir()` 与 `map_ir()` 为空时即可直接产出 `hwir()`。
 
-## 定位驱动冲突
+## EIR 局部校验与全设计硬件 DRC
 
-下面两条语句的右侧表达式都是 `Bit` 类型。它们同时驱动一个输出时会发生什么？
+两条路径在已校验 EIR 处汇合。整图路径直接校验原始设计；模块化路径由 `crates/syl_elab/src/pipeline/module_stage.rs` 中的 `module_eir_stage` 逐模块校验并打标。组装时，编译器在副本上消解特化模块重名并改写实例目标，完好保留缓存中的原始输入，同时为未打标模块补做检查。
+
+这种分层建立在两类正交的不变量之上：
+
+1. **模块内结构校验**（`crates/syl_elab/src/eir/validate.rs`）：局限于单模块内部，校验表达式、赋值左值、复位默认值与静态索引边界。
+2. **全设计事实收集与 DRC**（`crates/syl_elab/src/driver/drc/checker.rs`）：汇总对象、读取与驱动记录以推导 `DriverFactsStage`，统一检查驱动冲突、输出驱动覆盖、组合反馈环路、存储器端口与跨时钟域（CDC）连接。
+
+## 剖析多驱动总线冲突
+
+考察下面的 `Route` 单元，两条类型合法的 `Bit` 驱动语句同时指向同一输出 `y`：
 
 ```syl
 cell Route(x: in Bit, y: out Bit) {
@@ -71,9 +91,9 @@ cell Route(x: in Bit, y: out Bit) {
 }
 ```
 
-两条驱动都没有附加条件，源码中的先后顺序也没有赋予任何一条更高的优先级。检查器在 `3:5` 处为 `y` 报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。JSON 中的 `related` 列表分别指向 `2:5` 处的前一条驱动和 `3:5` 处与之冲突的驱动。若查看该设计的 `output_for_tir` 结果，可以读到 `driver_facts()`，但由于检查失败，`drc()` 和 `hwir()` 均为空。
+两条连续驱动均为无条件并发连线，源码书写顺序不赋予任何优先级。DRC 检查器在 `3:5` 处报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，JSON 的 `related` 列表同时指向 `2:5` 的首条驱动与 `3:5` 的冲突驱动。查看该设计的 `output_for_tir` 可见 `driver_facts()` 已生成，而 `drc()` 与 `hwir()` 因校验失败均为空。
 
-若希望在输入值和它的反相值之间选择，可以增加一个控制输入，把选择逻辑写在同一条驱动语句里。
+若设计意图是在原值与反相值间切换，应引入控制端口并在单条驱动中表达选择逻辑：
 
 ```syl
 cell Route(x: in Bit, invert: in Bit, y: out Bit) {
@@ -81,11 +101,11 @@ cell Route(x: in Bit, invert: in Bit, y: out Bit) {
 }
 ```
 
-`invert` 为 `0` 时，输出跟随 `x`。`invert` 为 `1` 时，输出为 `x` 的反相值。此时 `y` 只有一个驱动源。
+`invert` 为 `0` 时输出跟随 `x`，为 `1` 时输出 `x` 的反相值。此时 `y` 仅有唯一驱动源，DRC 顺利通过。
 
-## 外部单元与不透明摘要
+## 外部单元与不透明边界摘要
 
-外部单元声明了硬件接口，实现在 Syl 之外。编译器仍需把实例连接产生的读取和驱动计入整个设计。
+`extern cell` 用于声明实现位于 Syl 之外的硬件宏接口，其端口连线依然纳入全设计读写与驱动分析：
 
 ```syl
 extern cell VendorBuffer(i: in Bit, o: out Bit)
@@ -95,21 +115,20 @@ cell Wired(x: in Bit, y: out Bit) {
 }
 ```
 
-在这个示例中，`i` 是输入端口，因此实例读取 `x`。`o` 是输出端口，因此实例驱动 `y`。运行 `sylc emit --top Wired example.syl`，标准输出会显示包含 `VendorBuffer` 实例的 `Wired` 模块。将设计交给外部仿真器或综合工具时，还需提供相应的实现。
+形式端口 `i` 的输入方向使实例成为 `x` 的读取者，`o` 的输出方向使实例成为 `y` 的驱动源。运行 `sylc emit --top Wired example.syl` 会输出例化了 `VendorBuffer` 的 `Wired` 模块，在接入外部仿真器或综合工具时提供对应实现即可。
 
-`crates/syl_elab/src/eir/facts.rs` 收集实例读写信息时，会查找为该实例所属模块注册的不透明摘要，查不到时则依据形式端口的方向推导。`OpaqueItemSummary` 可以记录端点、被驱动和被读取的字段、跨时钟域信息、延迟类别以及信任边界。输入完整 TIR 时，编译器会将语义分析生成的摘要与调用方提供的覆盖信息合并。按模块组合时，编译器使用传入的摘要表。
+`crates/syl_elab/src/eir/facts.rs` 收集实例效应时会优先查询注册的 `OpaqueItemSummary`，未注册时再按形式端口方向推导。不透明摘要可刻画端点、受驱动与被消费字段、跨时钟域行为、延迟类别及信任边界；整图构建会合并语义摘要与调用方覆盖表，模块化路径则使用注入编译器的摘要表。
 
-## 从 HWIR 到输出
+## 从 HWIR 到 SystemVerilog 与原生仿真
 
-通过 DRC 后，返回全部阶段结果的路径还会尝试构建硬件元数据。即使生成元数据时出现诊断，编译器仍可能生成有效的硬件表示，因此应一起查看 `diagnostics()` 和 `hwir()`。`compile_tir` 跳过元数据生成。`crates/syl_elab/src/hw/lower.rs` 负责生成 `ParametricHwDesign`。
+通过 DRC 后，完整输出路径还会构建可选的 `HardwareMetadata`（`compile_tir` 直接跳过该步，读取 `ElaborationOutput` 时应同时检查 `diagnostics()` 与 `hwir()`），随后由 `crates/syl_elab/src/hw/lower.rs` 降级生成 `ParametricHwDesign`（HWIR）。
 
-生成 SystemVerilog 时，`crates/syl_hw/src/validate.rs` 中的 `HwNormalizer` 调用 `HwValidator`，再将借用的设计封装起来。正如 `Step.sv` 所示，规范化后仍可保留参数。在 `crates/syl_emit/src/` 下，`lib.rs` 先执行规范化，再按需选择顶层模块并转换为 SystemVerilog 中间表示。`check.rs` 检查后端结构，也会检查文本中定界符是否配对。生成多个文件时，`files.rs` 负责构建 `EmittedSvBundle`。外部静态检查和综合需另行执行。
-
-原生仿真通过 `crates/syl_sim/src/design.rs` 中的 `SimDesign::from_hwir` 直接按顶层模块和参数将硬件设计具体化，无需生成 SystemVerilog 文件。
+- **SystemVerilog 后端**：`crates/syl_hw/src/validate.rs` 中的 `HwNormalizer` 调用 `HwValidator` 完成校验并保留模块参数。`crates/syl_emit/src/lib.rs` 执行规范化与可选顶层裁剪后转换至 SV IR，经 `check.rs` 核验后端结构与定界符配对，多文件输出由 `files.rs` 打包为 `EmittedSvBundle`。
+- **原生与 GPU 仿真**：`crates/syl_sim/src/design.rs` 中的 `SimDesign::from_hwir` 直接按选定顶层与参数绑定在内存中特化硬件模型，无需经由 SystemVerilog 文件中转。
 
 ## 延伸阅读
 
-- [语法与 AST](/zh/docs/explanation/syntax-ast) 和 [HIR 与 TIR](/zh/docs/explanation/hir-and-tir) 介绍从解析源码到名称解析与类型检查的过程。
-- [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture) 解释查询之间的依赖关系。
-- [展开与 EIR](/zh/docs/explanation/elab-and-eir) 和 [多驱动冲突](/zh/docs/explanation/driver-overlap) 介绍硬件结构与驱动检查。
-- [硬件 IR 与 SV 后端](/zh/docs/explanation/hw-and-sv-ir)、[生成 SystemVerilog](/zh/docs/how-to/systemverilog-emission) 和 [原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu) 分别介绍 HWIR 的两条输出路径。
+- [语法与 AST](/zh/docs/explanation/syntax-ast) 与 [HIR 与 TIR](/zh/docs/explanation/hir-and-tir) 解析前端词法语法、名称绑定与类型/能力检查。
+- [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture) 说明按声明粒度的查询依赖与早期截断机制。
+- [展开与 EIR](/zh/docs/explanation/elab-and-eir) 与 [多驱动冲突](/zh/docs/explanation/driver-overlap) 详述硬件层次展开与位级驱动检查。
+- [硬件 IR 与 SV 后端](/zh/docs/explanation/hw-and-sv-ir)、[生成 SystemVerilog](/zh/docs/how-to/systemverilog-emission) 与 [原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu) 介绍 HWIR 的两条后端消费路径。

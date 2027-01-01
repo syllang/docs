@@ -1,17 +1,19 @@
 ---
 title: 硬件 IR 与 SV 后端
-description: 观察寄存器、参数分支和掩码存储器如何从硬件 IR 转换为 SystemVerilog，并从生成的标识符追溯 Syl 源码。
+description: 追踪通过设计规则检查的 Syl 电路如何经后端无关的 HWIR 与私有 SV IR 降级为可综合 SystemVerilog、拓扑文件清单与双向 JSON 源码映射。
 ---
 
 # 硬件 IR 与 SV 后端
 
-完成 [展开和设计规则检查](/zh/docs/explanation/elab-and-eir) 后，Syl 用硬件中间表示（HWIR）描述电路。有些选择仍取决于模块参数，SystemVerilog 后端会在生成的 RTL 中保留这些选择。还有些细节在硬件模型中已经确定，例如寄存器在哪个时钟边沿更新。
+完成[展开与设计规则检查](/zh/docs/explanation/elab-and-eir)后，所有类型、能力、多驱动、漏驱、组合环路与跨时钟域隐患均已在编译器中端消解。下游仿真与代码生成工具此时所需的不再是前端类型侧表或 Salsa 状态，而是一份自包含且与前端完全解耦的结构化硬件图契约。
 
-本页使用预览版 `58b6424`。每个代码块都是独立的示例，请分别在空目录中将一个代码块保存为 `example.syl`。四个示例均能通过 `sylc check example.syl`，没有诊断信息。在同一目录中运行 `sylc emit example.syl` 即可查看对应的 SystemVerilog。
+Syl 用独立的 `syl_hw` crate 定义**硬件中间表示（HWIR）**，并由 `syl_emit` 承载 **SystemVerilog 后端**：仅供静态校验的时钟域类型在此擦除，而未决模块值参数（如 `W: nat`、`BYPASS: bool`）、复位时序语义、字节写掩码存储原语及完整溯源链（`HwOrigin`）则精确降级为可综合 SystemVerilog RTL 与 JSON 源码映射。
 
-## 从寄存器看复位逻辑
+本页四个示例均基于 `syllang/syl` 修订版 `58b6424`。将各代码块分别存为空目录中的 `example.syl`，均可无诊断通过 `sylc check example.syl`（退出码 `0`），运行 `sylc emit example.syl` 即可打印生成的 SystemVerilog。
 
-先看一个带默认位宽的寄存器。阅读生成结果前，可以先想想两个泛型参数中哪一个会出现在 SystemVerilog 的模块声明里，哪些边沿会改变寄存器的值。
+## 时钟域擦除与寄存器复位逻辑降级
+
+Syl 的时钟与复位类型在编译期编码了所属时钟域、同步/异步方式及有效极性，既能在静态阶段拦截跨域误接，又不会污染生成的 RTL 参数表。观察带默认位宽 `8` 与异步低有效复位的寄存器 `Delay`：
 
 ```syl
 cell Delay<D: Domain, W: nat = 8>(
@@ -24,15 +26,21 @@ cell Delay<D: Domain, W: nat = 8>(
 }
 ```
 
-生成的 `Delay` 模块保留了 `parameter W = 8`。两个数据端口和名为 `held` 的 `reg` 都使用 `[(W)-1:0]` 作为位范围。Syl 通过时钟域 `D` 关联时钟和复位的类型。最终只有 `W` 成为 SystemVerilog 参数。
+审视 `sylc emit example.syl` 的输出可见两点核心机制：第一，泛型域参数 `D: Domain` 在完成 `clk` 与 `rst_n` 同源校验后被擦除，模块头仅保留 `parameter W = 8`，数据端口与 `reg` 声明 `held` 均采用 `[(W)-1:0]`；第二，`Reset<D, Async, ActiveLow>` 降级为 `always @(posedge clk or negedge rst_n)`，`rst_n` 下降沿立即异步清零 `held <= 0`，`clk` 上升沿则由 `if (!rst_n)` 保证复位优先于 `held <= d`，外部 `assign q = held` 直接引出存储值而不额外增加触发器。
 
-在输出中找到 `always @(posedge clk or negedge rst_n)`。`rst_n` 的下降沿可以立即将 `held` 清零，无需等待时钟边沿。时钟上升沿到来时，`if (!rst_n)` 分支保证复位优先。寄存器通过非阻塞赋值执行 `held <= 0` 或 `held <= d`。连续赋值 `assign q = held` 将寄存器的值送到输出，不会再增加一级寄存器。
+修改复位类型签名会精确重塑生成的标准 `always` 块：
 
-从原始文件出发，分别尝试两种修改。每次修改后，依次运行 `sylc check example.syl` 和 `sylc emit example.syl`。第一次把 `Async` 改为 `Sync`，可以看到敏感列表变为 `always @(posedge clk)`，条件仍是 `if (!rst_n)`。此时复位要等到时钟上升沿才生效。第二次把 `ActiveLow` 改为 `ActiveHigh`，并将端口声明和寄存器复位表达式中的 `rst_n` 都改名为 `rst`。此时敏感列表中有 `or posedge rst`，条件变为 `if (rst)`。三种写法都会生成普通的 `always` 块。
+| Syl 复位类型签名 | 寄存器声明 | 生成的敏感列表 | 复位判据 | 硬件时序语义 |
+| --- | --- | --- | --- | --- |
+| `Reset<D, Async, ActiveLow>` | `reset(rst_n, 0)` | `always @(posedge clk or negedge rst_n)` | `if (!rst_n)` | `rst_n` 下降沿立即异步清零 |
+| `Reset<D, Sync, ActiveLow>` | `reset(rst_n, 0)` | `always @(posedge clk)` | `if (!rst_n)` | 仅在 `clk` 上升沿同步清零 |
+| `Reset<D, Async, ActiveHigh>` | `reset(rst, 0)` | `always @(posedge clk or posedge rst)` | `if (rst)` | `rst` 上升沿立即异步清零 |
 
-## 用参数选择分支
+将 `Async` 改为 `Sync`，或将 `ActiveLow` 改为 `ActiveHigh`（同步把端口与复位引用改名为 `rst`）后重新运行 `sylc check` 与 `sylc emit`，即可逐一核验上表输出。
 
-下面的单元在绑定参数时决定使用哪条路径。实例化时如果没有指定 `BYPASS`，HDL 工具就会使用它的默认值。
+## 将未特化泛型条件保留为 `generate` 分支
+
+导出可复用参数化 IP 时，上层 SoC 往往需要在例化 SystemVerilog 模块时覆写参数。`ParametricHwDesign` 会保留依赖未绑定顶层参数的符号化分支，交由后端生成 `generate` 条件块：
 
 ```syl
 cell Path<W: nat = 8, BYPASS: bool = false>(
@@ -46,13 +54,13 @@ cell Path<W: nat = 8, BYPASS: bool = false>(
 }
 ```
 
-`Path` 的 SystemVerilog 模块同时声明了 `W` 和 `BYPASS`。编译器把两条连续赋值放在 `generate` 条件的两个分支中。`BYPASS` 为真时，选中的电路将 `d` 直接送到输出。否则，电路会给 `d` 加一。每个实例在展开时就确定了使用哪条路径。若要在电路运行时切换路径，可以改用控制信号和选择表达式。
+生成的 `Path` 同时声明 `parameter W = 8` 与 `parameter BYPASS = 0`，将 `assign q = d` 与 `assign q = (d + 1)` 分别置于 `generate` 正反分支中，在 HDL 展开期确定唯一电路（若需运行期逐拍切换通路，则应改用控制信号与 `select` 表达式）。
 
-运行 `sylc inspect --top Path --param BYPASS=true --param W=5 --signal q example.syl`，检查一组具体参数。报告显示输出 `q` 的位宽为 5，第 5 行的 `d` 直接驱动它。改用 `--param BYPASS=false` 再运行一次。上游输入仍是 `d`，驱动位置却移到了第 7 行的加法分支。两条路径的端点和结构延迟相同，可以根据行号分辨实际选中的分支。这里指定的参数只对这次检查生效。再次运行 `sylc emit example.syl`，生成的通用模块仍然保留原来的默认值。
+借助 `sylc inspect --top Path --param BYPASS=true --param W=5 --signal q example.syl` 可按指定参数即时特化审视：此时 `q` 位宽为 `5`，由第 `5` 行的 `d` 直接驱动；改用 `--param BYPASS=false` 时上游端点与 `0` 拍结构延迟不变，但驱动位置移至第 `7` 行的递增分支。再次运行 `sylc emit example.syl` 仍输出保留默认值的通用双分支模块。
 
-## 跟踪掩码写入和同步读取
+## 存储器初值镜像、字节写掩码与同步读拍序
 
-存储器中保存的内容和读端口上次采样的值可以不同。下面的单元有 4 个 16 位存储字、两个可以独立使能的字节通道，以及一个同步读端口。
+`Bytes` 声明了 `4` 个 `16` 位存储字（首字初值 `0x1234`）、双通道字节写掩码以及非写周期使能的同步读端口：
 
 ```syl
 cell Bytes<D: Domain>(
@@ -65,17 +73,19 @@ cell Bytes<D: Domain>(
 }
 ```
 
-存储器声明对应 `reg [15:0] words [0:3]`。`initial` 块将 `words[0]` 设为 `4660`，即 `0x1234` 的十进制值，其余三个字初始化为零。此时读寄存器 `words_rd_0` 尚未初始化。第一次读使能有效的 `clk` 上升沿到来时，寄存器采样所选地址的数据，`q` 随之更新。
+生成的 RTL 声明 `reg [15:0] words [0:3]`，由 `initial` 块将 `words[0]` 赋为 `4660`（即 `0x1234`）并清零其余三字。写时序块在 `we` 有效时按 `mask` 第 `0` 位与第 `1` 位分别更新低字节 `[7:0]` 与高字节 `[15:8]`；同步读寄存器 `words_rd_0` 初始未初始化，在 `!we` 的 `clk` 上升沿采样驱动 `q`。固定 `addr = 0`、`data = 0xABCD` 在[原生仿真](/zh/docs/how-to/native-simulation)中观察连续五个上升沿：
 
-写操作由 `we` 使能。`mask` 的第 0 位控制低字节，第 1 位控制高字节。独立的同步读逻辑使用 `not we` 作为使能信号，因此写入时读寄存器保持原值。
+| 上升沿序号 | `we` | `mask` | 当拍操作 | 边沿后 `words[0]` | 边沿后输出 `q`（`words_rd_0`） |
+| --- | --- | --- | --- | --- | --- |
+| `1` | `0` | `0` | 同步读（`!we`） | `0x1234` | `0x1234`（首次有效读装入读寄存器） |
+| `2` | `1` | `1` | 低字节掩码写 | `0x12CD` | `0x1234`（写周期读关闭，保持旧值） |
+| `3` | `0` | `0` | 同步读（`!we`） | `0x12CD` | `0x12CD`（采样更新后的低字节） |
+| `4` | `1` | `2` | 高字节掩码写 | `0xABCD` | `0x12CD`（写周期读关闭，保持旧值） |
+| `5` | `0` | `0` | 同步读（`!we`） | `0xABCD` | `0xABCD`（读出完整 `0xABCD`） |
 
-将 `addr` 固定为 `0`，`data` 固定为 `0xABCD`，观察连续五个上升沿。第一拍拉低 `we`，读出 `0x1234`。第二拍拉高 `we`，将 `mask` 设为 `1`。地址零的内容变为 `0x12CD`，而 `q` 仍为 `0x1234`。第三拍再读，得到 `0x12CD`。第四拍用 `mask` 为 `2` 的写操作更新高字节，`q` 保持 `0x12CD`。第五拍读出 `0xABCD`。
+## 顶层依赖裁剪、文件清单与双向 JSON 源码映射
 
-这段时序描述的是 [原生仿真](/zh/docs/how-to/native-simulation) 中的行为。综合器能否将数组映射到专用存储块，以及硬件能否实现这些初始值，取决于目标器件和工具支持。
-
-## 选择顶层并追溯生成的标识符
-
-最后一个文件声明了三个单元。从 `Top` 出发，只能访问到另外两个单元中的一个。
+下面的文件定义了三个单元，其中从 `Top` 出发仅引用 `Invert`，`Unused` 未被接入层次：
 
 ```syl
 cell Unused(x: in Bit) -> y: Bit {
@@ -92,30 +102,14 @@ cell Top(a: in Bit) -> b: Bit {
 }
 ```
 
-运行 `sylc emit example.syl`，标准输出中会出现 `Unused`、`Invert` 和 `Top`。接着运行 `sylc emit --top Top --out-dir out --source-map map.json --source-comments example.syl`。文件清单 `out/filelist.f` 先列出 `Invert.sv`，再列出调用它的 `Top.sv`。`Unused` 不在选定的层次中。在这个文件中，也可以通过规范路径 `--top example.Top` 指定顶层。
+直接运行 `sylc emit example.syl` 会打印全部三个模块。改用带顶层裁剪的分文件导出命令 `sylc emit --top Top --out-dir out --source-map map.json --source-comments example.syl`（亦可写规范路径 `--top example.Top`）：
 
-打开 `out/Top.sv`。源码注释分别指向 `example.syl` 第 9 行的模块声明、第 10 行的实例和第 11 行的赋值。在 `map.json` 中找到 `Top` 模块下名为 `inv_inst` 的实例符号。它的 `source_name` 是 `inv`，`target` 是 `Invert`。其中的 `generated` 位置指向 SV 文件里的标识符，`source` 位置指向 Syl 中的 `place` 表达式。
+- **拓扑依赖清单（`out/filelist.f`）：** 自动剔除 `Unused`，且先列出被依赖的 `Invert.sv`、再列出 `Top.sv`，可直接喂给单遍 HDL 工具。
+- **源码注释与 0 起始 UTF-16 映射（`map.json`）：** `out/Top.sv` 的注释标明模块、实例与赋值分别源自 `example.syl` 第 `9`、`10`、`11` 行。`crates/sylc/src/source_map.rs` 生成的 `map.json`（`kind: "syl.sourceMap"`、`schema_version: 1`、`layout: "split"`）中，`Top` 下的 `inv_inst` 记录 `source_name: "inv"`、`target: "Invert"`，以及字节偏移与 0 起始行列/UTF-16 区间（注释中的第 `10` 行对应映射中的第 `9` 行）。由于开关 `--source-comments` 会移动 `.sv` 标识符位置，导航与反标时应始终使用同次导出的 `map.json`。
 
-映射文件中的 `kind` 为 `syl.sourceMap`，`schema_version` 为 `1`，`layout` 为 `split`。在 `crates/sylc/src/source_map.rs` 中，每个位置都包含字节偏移和文本范围。范围中的行号和 UTF-16 字符位置从 0 开始计数。因此，源码注释中的第 10 行在映射文件里记作第 9 行。修改源码注释可能会改变生成文件中标识符的位置，定位时应使用与该文件对应的映射。
+## `syl_hw` 与 `syl_emit` 内部架构
 
-## HWIR 的接口
+`syl_hw` 仅依赖 `syl_span` 与 `strum_macros`，`syl_emit` 仅依赖 `syl_hw`、`syl_sv_names` 与 `thiserror`，彻底隔绝前端与私有 EIR：
 
-Rust crate `syl_hw` 依赖 `syl_span` 和 `strum_macros`。后端 crate `syl_emit` 依赖 `syl_hw`、`syl_sv_names` 和 `thiserror`。后端公开接口直接接收硬件数据，无需访问展开阶段内部的 EIR。
-
-在 `crates/syl_hw/src/parametric.rs` 中，`ParametricHwDesign` 持有一组 `ParametricHwModule`。`HwDesign` 和 `HwModule` 是 `crates/syl_hw/src/design.rs` 中另外定义的两个类型。每个 `ParametricHwItem` 都携带来源信息 `HwOrigin`。其中 `Core` 变体包含一个 `HwItem`，`StaticIf` 和 `StaticFor` 变体分别保留条件和重复结构。`HwPort` 记录端口方向、位宽表达式、域信息和可选的源码来源。
-
-`HwItem` 的变体包括 `SignalDecl`、`StorageDecl`、`ContinuousDrive`、`ClockedStorage` 和 `Instance`。前面的 `Bytes` 示例还用到了 `MemoryDecl`、`MemoryWrite` 和 `MemorySyncRead`。`crates/syl_hw/src/expr.rs` 中的表达式类型 `HwExpr` 包括用于选择值的 `Select` 和表示高阻态的 `HighZ`。后者在 SystemVerilog 中输出为 `'z`。
-
-在 `crates/syl_hw/src/validate.rs` 中，`HwNormalizer::normalize` 调用 `HwValidator` 检查名称、引用和绑定关系。它返回一个包装了原参数化设计引用的对象，表示该设计已通过校验。这也解释了为什么 `Path` 在规范化后仍保留两个分支。仿真器可以通过 `crates/syl_sim/src/design.rs` 中的 `SimDesign::from_hwir` 单独按具体参数进行特化。
-
-指定顶层输出时，后端在规范化后调用 `crates/syl_hw/src/selection.rs` 中的 `ParametricHwDesign::select_top`。遍历过程沿实例依赖前进，对条件尚未确定的分支两边都进行访问，对循环体访问一次。选中的模块集合可以包含外部接口。生成的 RTL 保留外部单元的实例，省略其模块定义，因此链接时需要另行提供外部 RTL。集成步骤见 [外部单元与 IP](/zh/docs/how-to/extern-and-ip) 和 [SystemVerilog 输出](/zh/docs/how-to/systemverilog-emission)。
-
-## 从私有 SV IR 到输出文件
-
-`crates/syl_emit/src/lib.rs` 中的公开类型 `SystemVerilogBackend` 提供了获取源码文本的 `emit` 方法和查看模块名称、数量摘要的 `debug_dump` 方法。在 `crates/syl_emit/src` 目录下，`lower.rs` 中的 `SvEmitter` 将 HWIR 转换为 `sv_ir.rs` 中定义的私有类型 `SvDesign`、`SvModule`、`SvItem` 和 `SvExpr`。随后，`sv_ir/printer.rs` 中的打印器将这些结构写成 SystemVerilog 文本。
-
-`check.rs` 中的两类检查分别处理不同的问题。`SvBackendValidator` 遍历表达式，拒绝不受支持的调用。`SvSourceValidator` 校验分隔符是否配对，并检查 `module` 与 `endmodule`、`generate` 与 `endgenerate`、`begin` 与 `end` 的配对情况。对于部分设计，`.github/workflows/hardware.yml` 会运行 `scripts/hardware_gate.py`，调用 Verilator 和 Yosys 等外部工具进一步验证。
-
-`files.rs` 中的 `emit_files`、`emit_files_with_options` 和 `emit_top_files_with_options` 方法成功时都返回 `EmittedSvBundle`。调用 `files()` 可以访问各个模块的文件，`filelist()` 按顺序列出文件名。指定顶层时，文件清单沿用 HWIR 的依赖遍历顺序。全量分文件输出时，后端根据转换后的 SV 模块重新计算依赖关系。`EmitOptions::with_source_comments` 配合 `SourceLocationLookup` 可以生成位置注释，其中也包含内联展开路径。`EmittedSvFile::symbols()` 提供构建源码映射所需的声明偏移。
-
-下游工具的使用方法见 [Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。完整输出选项见 [CLI 参考](/zh/docs/reference/cli)。
+1. **HWIR 数据模型与校验裁剪（`crates/syl_hw/src/`）：** `parametric.rs` 中的 `ParametricHwDesign` 持有 `ParametricHwModule` 及携带 `HwOrigin` 的 `ParametricHwItem`（含包装 `HwItem` 的 `Core` 以及保留未决参数的 `StaticIf`、`StaticFor`；扁平 `HwDesign`/`HwModule` 位于 `design.rs`）。`HwItem` 涵盖信号、寄存器、连续驱动、时序更新、实例与存储三元组，`expr.rs` 中的 `HwExpr` 包含 `Select` 及打印为 `'z` 的高阻态 `HighZ`。`validate.rs` 中的 `HwNormalizer::normalize` 调用 `HwValidator` 返回保留参数分支的已校验引用视图（仿真器则通过 `syl_sim/src/design.rs` 的 `SimDesign::from_hwir` 单独按参特化）。`selection.rs` 的 `select_top` 沿实例边遍历未决条件双分支与循环体；遇到 `extern cell` 时保留调用点实例、省略空模块定义以供下游链接外部 RTL（见[外部单元与 IP](/zh/docs/how-to/extern-and-ip) 与 [SystemVerilog 输出](/zh/docs/how-to/systemverilog-emission)）。
+2. **私有 SV IR 降级、双重自检与分文件包（`crates/syl_emit/src/`）：** `lib.rs` 的 `SystemVerilogBackend` 提供 `emit` 与 `debug_dump`；`lower.rs` 中的 `SvEmitter` 将 HWIR 转为 `sv_ir.rs` 私有的 `SvDesign`/`SvModule`/`SvItem`/`SvExpr` 并由 `sv_ir/printer.rs` 打印。`check.rs` 执行双重校验：`SvBackendValidator` 拦截不受支持的表达式调用，`SvSourceValidator` 校验括号及 `module`/`endmodule`、`generate`/`endgenerate`、`begin`/`end` 成对闭合（`.github/workflows/hardware.yml` 另通过 `scripts/hardware_gate.py` 调用 Verilator 与 Yosys 实测验证）。`files.rs` 中的 `emit_files*` 返回 `EmittedSvBundle`（`files()`、`filelist()` 以及供源码映射读取声明偏移的 `EmittedSvFile::symbols()`）。下游工具衔接与参数详情见 [Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys) 及 [CLI 参考](/zh/docs/reference/cli)。

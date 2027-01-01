@@ -1,23 +1,46 @@
 ---
 title: 能力违规
-description: 在 Syl 单元中排查端口和接口视图的读写权限问题，使用本地信号共享计算结果，并用寄存器采样双向引脚。
+description: 深入理解 Syl 在端口、本地扇出信号、双向引脚、寄存器与接口视图上的静态读取、驱动及时序能力代数。
 ---
 
 # 能力违规
 
-读到 `mirror := y` 时，先想想哪一端需要驱动权限，哪一端需要读取权限。判断的依据是这条赋值所在的单元。单元要能驱动左侧的 `mirror`，也要能读取右侧的 `y`。即使它已经在别处驱动了输出端口 `y`，这里的读取操作仍可能报错。
+硬件电路中的每条物理连接都有明确的方向分工：一端向线网输出电平（**驱动**），另一端采样该线网决议后的逻辑电平（**读取**）。传统 HDL 在端口方向与存储类型边界上往往不够严密：标准 Verilog 允许跨模块发生隐式端口方向强制转换（子模块误驱动自身 `input` 时可能仅给出警告并退化为双向线），还用同一个 `reg` 关键字混指组合变量与物理触发器；经典 VHDL-1993 虽禁止回读 `out` 端口以隔离引脚缓冲器，却缺乏优雅的多方向接口视图；而 SystemVerilog `modport` 在不同仿真与综合前端的方向检查力度也参差不齐。
 
-对于普通标量端口，`in` 允许单元读取调用方提供的值，`out` 允许单元驱动输出供调用方使用，`inout` 则允许单元既读又驱动。遇到寄存器时，还得考虑更新时机。即使寄存器就声明在当前单元中，也需要明确何时更新其中保存的值。
+Syl 在编译期通过统一的**静态能力代数（Static Capability Algebra）**核验每一处标识符访问。以单元体内的赋值 `mirror := y` 为例：
 
-## 如何检查示例
+1. 左侧目标 `mirror` 必须在当前作用域具备**驱动**能力，且赋值形式（连续驱动 `:=` 还是边沿更新 `next`）必须匹配目标是线网还是寄存器；
+2. 右侧表达式中的 `y` 必须在当前作用域具备**读取**能力。
 
-每段代码都单独放在一个空目录中，保存为 `example.syl`，然后在该目录运行 `sylc check example.syl`。这些示例分别展示了 `Split` 和 `Pin` 两个单元的不同版本。在预览版 `58b6424` 中，示例 1、2、4 各报告一条错误，退出码为 `1`。示例 3 和 5 通过检查，退出码为 `0`，没有诊断信息。
+关键原则在于：**拥有 `out` 端口的驱动权，并不授予在单元内部回读该 `out` 端口的权限**。将对外输出引脚与内部扇出线网严格分离，可确保模块边界清晰且无隐藏内部反馈。
 
-行号和列号从 1 开始。运行 `sylc --diagnostics-format json check example.syl`，可以从标准错误流中取得 JSON 格式的诊断信息及源码位置。留意编译器标出了这个名字的哪一次使用。同一个名字可能出现在好几处，每一处用到的权限也可能不同。
+## 硬件对象能力矩阵
 
-## 驱动输入端口
+下表汇总了单元定义内部各类硬件对象在读取、连续驱动与时钟边沿更新上的权限边界：
 
-`Split` 要把输入取反，再把结果送到两个输出。如果想观察输入为高电平时的结果，直接在单元内部写 `x := 1`，就相当于要求单元驱动自己的输入。
+| 硬件对象类别 | 读取（`... := x`） | 连续驱动（`x := ...`） | 边沿更新（`next x := ...`） | 驱动权归属与物理时序语义 |
+| --- | --- | --- | --- | --- |
+| `in` 端口 | 允许 | `E_MIDDLE_NOT_DRIVABLE` | `E_MIDDLE_NOT_DRIVABLE` | 驱动权完全归属外部调用方 |
+| `out` 端口 / `->` 返回值 | `E_MIDDLE_NOT_READABLE` | 允许 | 禁止 | 由当前单元驱动并单向交付调用方 |
+| `inout` 端口 | 允许 | 允许（配合三态） | 禁止 | 内外部共享的双向总线或引脚 |
+| 本地 `signal` | 允许 | 允许 | 禁止 | 内部组合连线与扇出节点 |
+| 时钟寄存器 `reg` | 允许（读 `Q` 端） | `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` | 允许（驱 `D` 端） | 受时钟边沿与复位控制的状态存储 |
+
+## 如何运行本页示例
+
+下面 5 个示例依次演进双路反相扇出单元 `Split` 与开漏双向引脚控制器 `Pin`，所有诊断均对应 `sylc` 修订版 `58b6424`。请在空目录中每次将单个代码块保存为 `example.syl` 并运行 `sylc check example.syl`，切换示例前替换整个文件。加 `--diagnostics-format json` 可在标准错误流查看行列号从 `1` 起算的源码跨度，请留意编译器具体标出了同一名字的哪一次使用。
+
+| 示例编号 | 目标单元 | 静态检查退出码 | 核心诊断码或设计里程碑 |
+| --- | --- | --- | --- |
+| `1` | `Split` | `1` | 向 `x: in Bit` 赋值触发 `E_MIDDLE_NOT_DRIVABLE` |
+| `2` | `Split` | `1` | 回读 `y: out Bit` 触发 `E_MIDDLE_NOT_READABLE` |
+| `3` | `Split` | `0` | 引入本地 `signal inverted: Bit` 实现零延迟组合扇出 |
+| `4` | `Pin` | `1` | 连续赋值 `sample := pad` 驱动寄存器触发 `E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` |
+| `5` | `Pin` | `0` | 改用 `next sample := pad` 在有效时钟边沿同步采样双向引脚 |
+
+## 越权驱动输入端口（`E_MIDDLE_NOT_DRIVABLE`）
+
+`Split` 需要将输入 `x` 取反后同时送到 `y` 和 `mirror`。若为了测试高电平输入而在单元内部直接写 `x := 1`：
 
 ```syl
 cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
@@ -27,13 +50,11 @@ cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
 }
 ```
 
-`E_MIDDLE_NOT_DRIVABLE` 只标出第 2 行第 5 列的 `x`。`x: in Bit` 表示这个值由调用方提供。后面两处 `not x` 都只读取 `x`，因此符合端口的权限要求。
+检查返回退出码 `1`，`E_MIDDLE_NOT_DRIVABLE` 精确标出第 2 行第 5 列的 `x`。第 3、4 行的 `not x` 只请求读取 `x`，符合 `in Bit` 权限；第 2 行则试图从单元内部驱动归调用方所有的输入。删去 `x := 1` 即可通过检查；若只想测试高电平，应由调用方驱动 `x` 或在仿真激励中喂入 `1`，切勿为了迁就测试而篡改端口方向。
 
-删除 `x := 1` 后，剩下的代码就能通过检查，单元也可以响应两种输入值。如果只想测高电平这一种情况，可以从调用方驱动 `x`，或在仿真时为它提供输入值 `1`。直接修改端口方向会改变连接双方的分工。
+## 越权回读输出端口（`E_MIDDLE_NOT_READABLE`）
 
-## 回读输出端口
-
-下一个版本把取反结果送到 `y`，然后试图把它复制到 `mirror`。分开看两次使用 `y` 的地方。
+为避免重复写两次 `not x`，下一个版本先把取反值赋给 `y`，再试图将 `y` 复制给 `mirror`：
 
 ```syl
 cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
@@ -42,13 +63,11 @@ cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
 }
 ```
 
-第 2 行把 `y` 作为驱动目标，符合端口方向。第 3 行第 15 列的 `y` 出现在 `mirror := y` 的右侧，单元试图回读自己的输出，因此编译器在这里报告 `E_MIDDLE_NOT_READABLE`。
+第 2 行驱动 `y` 合法，但第 3 行第 15 列的 `mirror := y` 试图回读输出端口 `y`，触发 `E_MIDDLE_NOT_READABLE`（`-> y: Bit` 声明的标量返回值在单元内部同样遵循此限制）。连续赋值描述的是并发存在的电路拓扑，把驱动语句写在前面或对调两行顺序都不会改变端口权限。
 
-把驱动语句写在前面并不会改变端口权限。这两条赋值描述的连接同时存在于电路中，调换顺序后依然需要回读输出。在单元内部，像 `-> y: Bit` 这样声明的普通标量结果也有相同限制。调用方可以使用返回的结果，产生结果的单元如果还要在内部复用它，就需要一个可读的本地值。
+## 使用本地信号实现组合扇出
 
-## 用本地信号实现扇出
-
-在 `Split` 内部给取反后的值起个名字，让两个输出的驱动表达式都能读取它。
+要在内部复用中间计算结果，应声明本地 `signal` 并向两个输出扇出：
 
 ```syl
 cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
@@ -58,15 +77,11 @@ cell Split(x: in Bit, y: out Bit, mirror: out Bit) {
 }
 ```
 
-这个版本可以通过检查。声明里的 `:= not x` 已经为 `inverted` 提供了驱动源。下方两条赋值读取同一个信号，分别驱动两个输出端口。一个信号送到多处使用，称为扇出。这里没有增加寄存器，也不会多出一个时钟周期的延迟。
+检查以退出码 `0` 通过。初始化器 `:= not x` 唯一驱动 `inverted`，下方两条赋值读取该信号驱动各自输出。这种组合扇出不引入寄存器，也无额外时钟延迟。将 `[{"drive":{"x":0},"expect":{"y":1,"mirror":1}},{"drive":{"x":1},"expect":{"y":0,"mirror":0}}]` 保存为 `steps.json`，运行 `sylc sim example.syl --top Split --stimulus steps.json` 即可在零时钟周期内验证全部输出。注意本地信号虽同时具备读写权限，仍受单驱动约束：若在声明后再插入一行 `inverted := x`，展开器会立即报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`（见[多驱动冲突](/zh/docs/explanation/driver-overlap)）。
 
-可以用原生仿真器测完两种输入值。在这个版本的 `example.syl` 所在目录中，把 `[{"drive":{"x":0},"expect":{"y":1,"mirror":1}},{"drive":{"x":1},"expect":{"y":0,"mirror":0}}]` 保存为 `steps.json`。运行 `sylc sim example.syl --top Split --stimulus steps.json`。每一步都会等组合逻辑稳定后再核对两个输出。这个单元没有时序状态，命令执行成功时显示时钟周期数为零。
+## 误用连续赋值驱动寄存器（`E_MIDDLE_CONTINUOUS_DRIVE_TO_REG`）
 
-还可以试着在声明之后插入 `inverted := x`。这条语句又给同一位增加了一个驱动源。`E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 会指出冲突，诊断中列出的关联位置可以帮助找到两个驱动源。本地信号允许读取和驱动，设计仍需满足驱动唯一性的要求。
-
-## 连续驱动寄存器
-
-`Pin` 控制一条双向信号线，并通过 `sense` 输出采样结果。声明 `pad: inout Bit` 允许单元驱动引脚，也允许它读取各方驱动共同决定的引脚值。可以先看 `pad` 的值怎样进入寄存器，再看寄存器怎样把值送到输出。
+`Pin` 控制双向引脚 `pad: inout Bit` 并通过 `sense` 输出采样结果：
 
 ```syl
 cell Pin(
@@ -83,13 +98,11 @@ cell Pin(
 }
 ```
 
-`E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` 标出第 10 行第 5 列的 `sample`，对应语句为 `sample := pad`。读取 `pad` 本身是允许的。问题出在 `sample` 的更新方式上。这里的普通赋值请求连续驱动，而 `reg sample: Bit reset(rst, 0)` 声明的是带复位值的寄存器。
+`E_MIDDLE_CONTINUOUS_DRIVE_TO_REG` 标出第 10 行第 5 列 `sample := pad` 左侧的 `sample`。`pad: inout Bit` 允许一边三态驱动一边读取引脚实际电平；第 11 行 `sense := sample` 读取寄存器当前输出端持续驱动 `sense` 也完全合法；唯独第 10 行用普通 `:=` 对带复位的时序寄存器请求无时钟连续驱动，违背了 `reg` 的更新时序契约（若真要零延迟直通观察引脚，应删去寄存器直接写 `sense := pad`）。
 
-保留 `sense := sample`。这条语句让寄存器当前保存的值持续驱动输出。只需修改更新寄存器的那一行。如果设计需要直接观察引脚的实时电平，可以用 `sense := pad` 建立直通连接，但这样就改变了输出时序。
+## 在时钟有效边沿同步采样双向引脚
 
-## 在时钟边沿采样引脚
-
-把更新语句改为 `next sample := pad`。复位无效时，寄存器会在 `clk` 的有效边沿采样引脚。
+将第 10 行改为 `next sample := pad`，即可在复位无效时于 `clk` 有效边沿采样引脚：
 
 ```syl
 cell Pin(
@@ -106,31 +119,32 @@ cell Pin(
 }
 ```
 
-这个版本可以通过检查。`pull_low` 为高时，`zero<Bit>()` 把线路拉低。其余时间，`z<Bit>()` 让驱动端释放线路。两个分支都应保留显式类型。在这段表达式中，如果把 `zero<Bit>()` 换成 `0`，编译器会在另一个分支的 `z<Bit>()` 上报告 `E_MIDDLE_TYPE_MISMATCH`，提示期望 `nat`，实际得到 `Bit`。遇到默认分支的类型错误时，也要回头看第一个分支。
+检查以退出码 `0` 通过。注意选择器两分支都保留了显式类型 `zero<Bit>()` 与 `z<Bit>()`：若把首分支换成无类型字面量 `0`，检查器会先推断出 `nat`，进而在默认分支 `z<Bit>()` 上报告 `E_MIDDLE_TYPE_MISMATCH`（期望 `nat`，实际为 `Bit`）。
 
-要看清 `pad` 和 `sense` 的差别，可以在四态仿真中观察四个时钟边沿。第一个边沿让复位生效，`sample` 置为 `0`。随后撤销复位，让 `pull_low` 保持低电平，再从外部把引脚驱动为高电平。此时引脚已读到 `1`，而 `sense` 仍为 `0`。到了第二个边沿，寄存器才采到 `1`。
+在四态仿真中追踪连续四个时钟边沿，可清晰对比实时引脚 `pad` 与寄存器输出 `sense` 的时序及三态决议行为：
 
-接着让外部驱动端释放线路，并将 `pull_low` 置高。引脚随即变为低电平，`sense` 到第三个边沿才变低。在第四个边沿之前，让两端都释放线路。仿真模型中没有上拉，线路呈高阻态，显示为 `z`，寄存器在第四个边沿也会采到 `z`。释放线路本身不会产生高电平。
+| 时钟边沿 | 复位（`rst`） | `pull_low` | 外部引脚驱动 | 边沿前 `pad` | 边沿后 `sense` | 物理电路与四态决议行为 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `1` | 有效 | `0` | 释放（`z`） | `z` | `0` | 复位将寄存器 `sample` 清零为 `0` |
+| `2` | 撤销 | `0` | 驱动 `1` | `1` | `1` | `Pin` 释放引脚（`z`）；外部 `1` 使总线决议为 `1`，在边沿 `2` 采入 |
+| `3` | 撤销 | `1` | 释放（`z`） | `0` | `0` | `Pin` 立即将 `pad` 拉为 `0`；`sense` 延迟到边沿 `3` 更新 |
+| `4` | 撤销 | `0` | 释放（`z`） | `z` | `z` | 两端同时释放；模型无上拉，`pad` 呈高阻 `z` 且 `sample` 采入 `z` |
 
-单元可以一边驱动引脚，一边读取引脚。若两个驱动端同时要求相反的电平，就会发生争用。例如，外部仍在输出高电平，而 `Pin` 试图拉低线路时，仿真器会给出未知值 `x`。这些符号描述的是数字模型中的状态。实际的开漏接线可以参考 `examples/std/i2c.syl` 中的 `I2cPads`，它依靠电路板上的上拉电阻提供高电平。
+释放开漏驱动（`z<Bit>()`）本身不会产生高电平，实际板级开漏总线（如 `examples/std/i2c.syl` 中的 `I2cPads`）依赖外部上拉电阻提供空闲高电平；而若外部强驱高电平的同时 `Pin` 拉低线路，四态仿真会将争用决议为未知态 `x`。
 
-## 从视图两端核对权限
+## 接口视图跨边界翻转与编译器实现
 
-接口视图为每个字段分别规定权限。假设生产端返回一个 `Link.src` 视图，其中声明了 `out data` 和 `in ready`。生产端可以驱动 `data` 并读取 `ready`。调用方把 `place` 的结果绑定到 `link` 后，就可以读取 `link.data` 并驱动 `link.ready`。如果调用方试图驱动 `link.data`，就会得到 `E_MIDDLE_NOT_DRIVABLE`。如果它读取 `link.ready`，则会得到 `E_MIDDLE_NOT_READABLE`。
+接口视图按字段规定方向，并在跨 `place` 调用边界时**自动翻转单向字段权限**。例如生产端返回含 `out data` 与 `in ready` 的 `Link.src` 视图：生产端内部可驱动 `data`、读取 `ready`；调用方绑定返回结果 `link` 后则反转过来——可读取 `link.data`、驱动 `link.ready`（反向误操作会分别触发 `E_MIDDLE_NOT_DRIVABLE` 与 `E_MIDDLE_NOT_READABLE`），双向 `inout` 字段在两端均保持可读写。实战范例可参阅 `examples/std/stream.syl` 中的 `stream_connect`。
 
-这里方向互换的是返回视图中的输入和输出字段。双向字段在两端都允许读取和驱动。可以沿着 `examples/std/stream.syl` 中的 `stream_connect` 追踪一个真实例子。数据和有效信号流向接收端，就绪信号沿反方向传回发送端。
+编译器源码中，权限检查分布在三个模块：
 
-## 进一步排查
+- `crates/syl_sema/src/capability/checker.rs`：核验当前作用域内的端口与信号读写能力；
+- `crates/syl_sema/src/capability/view.rs`：映射接口视图定义端与消费端的字段方向极性；
+- `crates/syl_sema/src/tir/check/body.rs`：拦截对寄存器的直接连续赋值。
 
-- 遇到端口错误，沿着标出的名字找到声明。`crates/syl_sema/src/capability/checker.rs` 负责检查当前作用域内的读取和驱动权限。
-- 遇到视图字段错误，先分清当前代码是在定义端点，还是在使用返回的端点。`crates/syl_sema/src/capability/view.rs` 根据字段方向确定两端的权限。
-- 遇到寄存器错误，找到声明和每一处更新语句。`crates/syl_sema/src/tir/check/body.rs` 会检查是否有连续赋值直接驱动寄存器。
+可通过 `sylc capabilities --json` 的 `diagnostics.explainable_codes` 查询支持内置解释的诊断码，并运行 `sylc explain E_MIDDLE_NOT_DRIVABLE` 查看修复示例。延伸阅读：
 
-## 相关文档
-
-- [聚合完整性](/zh/docs/explanation/aggregate-completeness) 介绍视图中缺少字段时的诊断。
-- [驱动重叠](/zh/docs/explanation/driver-overlap) 介绍如何追踪互相冲突的驱动源。
-- [接口与视图](/zh/docs/reference/interfaces-and-views) 介绍端点声明。
-- [时序逻辑](/zh/docs/reference/sequential-logic) 介绍 `reg`、`reset` 和 `next`。
-- [位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches) 介绍分支类型检查。
-- [诊断索引](/zh/docs/explanation/diagnostic-index) 按类别汇总编译器诊断。在 `sylc capabilities --json` 的输出中查找 `diagnostics.explainable_codes` 可以了解当前编译器为哪些诊断码提供内置解释。运行 `sylc explain E_MIDDLE_NOT_DRIVABLE` 即可查看修复示例。
+- [聚合完整性](/zh/docs/explanation/aggregate-completeness)：排查结构体与接口视图缺失字段；
+- [多驱动冲突](/zh/docs/explanation/driver-overlap)：追踪互相竞争的硬件驱动源；
+- [接口与视图](/zh/docs/reference/interfaces-and-views)与[时序逻辑](/zh/docs/reference/sequential-logic)：查阅端点声明以及 `reg`、`reset`、`next` 语法；
+- [位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)与[诊断索引](/zh/docs/explanation/diagnostic-index)：查阅分支类型对齐规则与完整诊断目录。

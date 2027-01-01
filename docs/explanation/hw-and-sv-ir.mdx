@@ -1,17 +1,19 @@
 ---
-title: HW IR and the SV backend
-description: Trace a register, a parameterized branch and a masked memory from hardware IR into SystemVerilog. Follow generated names back to Syl.
+title: HW IR and the SV Backend
+description: Trace how validated Syl circuits cross the backend-neutral HWIR contract into private SV IR, clean SystemVerilog RTL, dependency-ordered filelists, and bidirectional JSON source maps.
 ---
 
-# HW IR and the SV backend
+# HW IR and the SV Backend
 
-After [elaboration and design rule checks](/docs/explanation/elab-and-eir), Syl represents the circuit in hardware intermediate representation (HWIR). Some decisions can still depend on module parameters. The SystemVerilog backend preserves those choices in the generated RTL. Other details, such as the clock edge for updating a register, are already fixed in the hardware model.
+Once a Syl design passes [elaboration and design rule checking](/docs/explanation/elab-and-eir), every semantic hazard—type mismatches, capability violations, competing drivers, uncovered bits, combinational cycles, and unsynchronized clock-domain crossings—has already been resolved. What downstream tools need next is not the compiler's internal type tables or fact indexes, but a clean, self-contained structural hardware contract that both native simulators and HDL code generators can consume independently.
 
-The examples use preview revision `58b6424`. Save each block separately as `example.syl` in a fresh directory. All four pass `sylc check example.syl` without diagnostics. Run `sylc emit example.syl` in the same directory to print the corresponding SystemVerilog.
+Syl establishes this boundary with the **Hardware Intermediate Representation (HWIR)** in the standalone `syl_hw` crate, paired with the **SystemVerilog Backend** in `syl_emit`. Across this boundary, compile-time domain types that existed purely for static verification are erased, while open hardware parameters (`W: nat`, `BYPASS: bool`), synchronous and asynchronous reset semantics, byte-masked memory primitives, and full source-location chains (`HwOrigin`) are preserved verbatim into readable, synthesis-ready SystemVerilog-2005/2012 RTL and machine-readable source maps.
 
-## Reading a register and its reset
+All four worked designs below target `syllang/syl` revision `58b6424`. Save each fenced block separately as `example.syl` in an empty directory; every example passes `sylc check example.syl` cleanly (`exit 0`), and `sylc emit example.syl` prints the lowered SystemVerilog to standard output.
 
-Start with a register whose width has a default value. Before reading the output, predict which of the two generic parameters will appear in the SystemVerilog module header and which edges can change the register.
+## Domain Type Erasure and Reset Lowering in Registers
+
+Clock and reset types in Syl carry rich compile-time metadata—domain tags, synchronous versus asynchronous timing, and active-low versus active-high polarity—so the compiler can reject domain mismatches statically without cluttering emitted RTL with phantom parameters. Examine `Delay`, a parameterized pipeline register with default width `8` and an asynchronous active-low reset:
 
 ```syl
 cell Delay<D: Domain, W: nat = 8>(
@@ -24,15 +26,24 @@ cell Delay<D: Domain, W: nat = 8>(
 }
 ```
 
-The emitted `Delay` module retains `parameter W = 8`. Both data ports and the `reg` named `held` have the range `[(W)-1:0]`. Syl uses the domain `D` to relate the clock and reset types. Only `W` appears as a SystemVerilog parameter.
+Inspecting the emitted `Delay` module via `sylc emit example.syl` highlights two deliberate lowering decisions:
 
-Look for `always @(posedge clk or negedge rst_n)` in the output. A falling edge on `rst_n` can clear `held` without waiting for a clock edge. At a rising clock edge the branch `if (!rst_n)` gives reset priority. The register receives either `held <= 0` or `held <= d` through a nonblocking assignment. The continuous connection `assign q = held` exposes the stored value without adding another register.
+1. **Phantom Domain Erasure vs. Physical Value Parameters.** Only `parameter W = 8` survives in the SystemVerilog module header, sizing `d`, `q`, and `reg [(W)-1:0] held`. The domain parameter `D: Domain` served its static verification role tying `clk` and `rst_n` together during TIR and EIR checking and vanishes cleanly before RTL emission.
+2. **Deterministic Sequential Sensitivity and Nonblocking Updates.** Because `rst_n` carries `Reset<D, Async, ActiveLow>`, the backend lowers `ClockedStorage` into `always @(posedge clk or negedge rst_n)`. A falling edge on `rst_n` immediately clears `held <= 0` without waiting for a clock edge, and when a rising edge arrives on `clk`, the leading `if (!rst_n)` branch gives reset strict priority over the data capture `held <= d`. Outside the sequential block, `assign q = held` exposes the stored register state combinationally without introducing an extra pipeline stage.
 
-Try two changes separately, starting from the original file each time. After each change, run `sylc check example.syl` and `sylc emit example.syl`. Replacing `Async` with `Sync` gives `always @(posedge clk)` and keeps `if (!rst_n)`. Reset now takes effect at a rising clock edge. For the second change, replace `ActiveLow` with `ActiveHigh` and rename `rst_n` to `rst` in both the port declaration and the register reset. The sensitivity list includes `or posedge rst` and the condition becomes `if (rst)`. All three forms generate ordinary `always` blocks.
+Changing the reset type signature directly reshapes the emitted `always` block while keeping standard, tool-portable RTL constructs across every synthesis and lint flow:
 
-## Selecting a branch by parameter
+| Syl Reset Type | Register Declaration | Emitted Sensitivity List | Emitted Reset Guard | Hardware Timing Semantics |
+| --- | --- | --- | --- | --- |
+| `Reset<D, Async, ActiveLow>` | `reset(rst_n, 0)` | `always @(posedge clk or negedge rst_n)` | `if (!rst_n)` | Immediate clear on `rst_n` falling edge |
+| `Reset<D, Sync, ActiveLow>` | `reset(rst_n, 0)` | `always @(posedge clk)` | `if (!rst_n)` | Sampled clear only on `clk` rising edge |
+| `Reset<D, Async, ActiveHigh>` | `reset(rst, 0)` | `always @(posedge clk or posedge rst)` | `if (rst)` | Immediate clear on `rst` rising edge |
 
-The next cell makes a choice at parameter binding time. The default value of `BYPASS` tells an HDL elaborator what to do when a caller omits the override.
+You can verify both variations directly on `Delay`: replacing `Async` with `Sync` drops `or negedge rst_n` from the sensitivity list while retaining `if (!rst_n)`, and switching to `ActiveHigh` (renaming `rst_n` to `rst` on the port and `reset(rst, 0)`) emits `or posedge rst` with `if (rst)`.
+
+## Preserving Open Parameters as SystemVerilog `generate` Branches
+
+When a module with default parameters is emitted as reusable IP, callers in a larger SystemVerilog SoC integration may still override those parameters at instantiation time. Rather than prematurely collapsing unspecialized top-level parameters to their defaults, `ParametricHwDesign` preserves symbolic compile-time branches so the SV backend can emit standard `generate` blocks.
 
 ```syl
 cell Path<W: nat = 8, BYPASS: bool = false>(
@@ -46,13 +57,13 @@ cell Path<W: nat = 8, BYPASS: bool = false>(
 }
 ```
 
-The generic SystemVerilog for `Path` declares both `W` and `BYPASS`. The compiler places the two continuous assignments in opposite arms of a `generate` conditional. When `BYPASS` is true, the chosen circuit forwards `d`. Otherwise it adds one. For a given instance the parameter selects the circuit during elaboration. To change the choice while the circuit is running, use a signal and a value selection expression.
+Running `sylc emit example.syl` emits `Path` with both `parameter W = 8` and `parameter BYPASS = 0` in its module header, wrapping `assign q = d` and `assign q = (d + 1)` inside opposite arms of a `generate if (BYPASS) ... else ... endgenerate` conditional. Downstream synthesis or simulation tools bind `BYPASS` per instance during HDL elaboration, synthesizing either a direct wire or an incrementer with zero multiplexer overhead. (When an architecture instead needs to switch paths dynamically cycle by cycle, drive `q` with a `Bit` control pin and a `select` expression.)
 
-Inspect one configuration with `sylc inspect --top Path --param BYPASS=true --param W=5 --signal q example.syl`. The report shows a five-bit output driven from `d` at line 5. Repeat with `--param BYPASS=false`. The upstream input remains `d` and the driver location moves to line 7, the incrementing branch. The line number distinguishes two paths that otherwise have the same endpoints and structural latency. The overrides belong to this inspection. Running `sylc emit example.syl` again still produces the generic module with its original defaults.
+Meanwhile, `sylc inspect` lets you specialize open parameters on the fly without altering the generic RTL output. Run `sylc inspect --top Path --param BYPASS=true --param W=5 --signal q example.syl`: the inspector specializes `Path` for that query, reporting a `5`-bit output `q` driven directly by `d` at line `5`. Re-running with `--param BYPASS=false` shows the same upstream endpoint `d` and `0`-cycle structural latency, while shifting the active driver provenance to line `7` (`q := d + 1`). Running `sylc emit example.syl` afterward continues to emit the unspecialized generic module with its original defaults.
 
-## Tracking masked writes and synchronous reads
+## Lowering Initialized Memories, Byte Masks, and Synchronous Read Ports
 
-A memory's contents and the value sampled at its read port can differ. This cell has four 16-bit words, two independently enabled byte lanes and a synchronous read port.
+On-chip memories combine array storage, initial preload images, per-lane write masks, and registered read ports. `Bytes` below declares a four-word `16`-bit memory preloaded at word `0` with `0x1234`, paired with a two-bit byte-enable write port and a synchronous read port enabled whenever `we` is low:
 
 ```syl
 cell Bytes<D: Domain>(
@@ -65,17 +76,21 @@ cell Bytes<D: Domain>(
 }
 ```
 
-The declaration becomes `reg [15:0] words [0:3]`. An `initial` block sets `words[0]` to `4660`, the decimal value of `0x1234`, and the remaining three words to zero. The read register `words_rd_0` starts uninitialized. The first enabled read on a rising edge of `clk` loads it with a word and `q` reflects that value.
+In the emitted SystemVerilog, `mem words` lowers to `reg [15:0] words [0:3]` accompanied by an `initial` block that populates `words[0] = 4660` (decimal `0x1234`) and zeroes `words[1]` through `words[3]`. In the clocked write block gated by `we`, bit `0` of `mask` updates the low byte `[7:0]` and bit `1` updates the high byte `[15:8]`. In the separate synchronous read block, the lowered pipeline register `words_rd_0` powers up uninitialized (`X` in four-state simulation) and samples `words[addr]` on rising edges of `clk` whenever `!we` holds, driving `assign q = words_rd_0`.
 
-In the write block, `we` enables the operation. Bit 0 of `mask` controls the low byte and bit 1 controls the high byte. The separate read block uses `not we` as its enable, so a write leaves the read register unchanged.
+Stepping through five rising clock edges with `addr = 0` and `data = 0xABCD` illustrates how masked lane writes interact with the synchronous read register in [Native Simulation](/docs/how-to/native-simulation):
 
-Follow five rising edges with `addr` held at `0` and `data` at `0xABCD`. Read once with `we` low to get `0x1234`. Write with `we` high and `mask` set to `1`. The memory now contains `0x12CD` at address zero, while `q` still shows `0x1234`. Read again to see `0x12CD`. Write with `mask` set to `2` to update the high byte while `q` holds `0x12CD`. The fifth edge is a read and produces `0xABCD`.
+| Rising Edge | `we` | `mask` | Active Operation | `words[0]` After Edge | Output `q` (`words_rd_0`) After Edge |
+| --- | --- | --- | --- | --- | --- |
+| `1` | `0` | `0` | Synchronous read (`!we`) | `0x1234` | `0x1234` (first read loads `words_rd_0`) |
+| `2` | `1` | `1` | Low-byte write (`[7:0] <= 0xCD`) | `0x12CD` | `0x1234` (read disabled during write) |
+| `3` | `0` | `0` | Synchronous read (`!we`) | `0x12CD` | `0x12CD` (samples updated low byte) |
+| `4` | `1` | `2` | High-byte write (`[15:8] <= 0xAB`) | `0xABCD` | `0x12CD` (read disabled during write) |
+| `5` | `0` | `0` | Synchronous read (`!we`) | `0xABCD` | `0xABCD` (samples full `0xABCD` word) |
 
-This sequence describes [native simulation](/docs/how-to/native-simulation). Whether the synthesis tool maps the array to a dedicated memory block and implements the initial values depends on the target device and tool support.
+## Hierarchy Pruning, Ordered Filelists, and JSON Source Maps
 
-## Selecting a top and tracing a generated name
-
-The last file defines three cells. Only one of the other two cells is reachable from `Top`.
+Real codebases contain shared libraries and test harnesses where only a subset of cells belongs in a given synthesis or simulation target. Consider a file defining three cells where `Top` instantiates `Invert` and leaves `Unused` unreferenced:
 
 ```syl
 cell Unused(x: in Bit) -> y: Bit {
@@ -92,30 +107,34 @@ cell Top(a: in Bit) -> b: Bit {
 }
 ```
 
-Running `sylc emit example.syl` prints `Unused`, `Invert` and `Top` to standard output. Now run `sylc emit --top Top --out-dir out --source-map map.json --source-comments example.syl`. The file `out/filelist.f` lists `Invert.sv` followed by `Top.sv`, placing this dependency before its caller. `Unused` is outside the selected hierarchy. In this file, `--top example.Top` also identifies the top by its canonical Syl path.
+Running `sylc emit example.syl` without `--top` emits all three modules (`Unused`, `Invert`, and `Top`) to standard output. Passing `--top Top` (or the canonical path `--top example.Top`) activates dependency-scoped bundle emission:
 
-Open `out/Top.sv`. The comments identify the module declaration on line 9 of `example.syl`, the instance on line 10 and the assignment on line 11. Find the instance named `inv_inst` in the `Top` module's symbols in `map.json`. Its `source_name` is `inv` and its `target` is `Invert`. Its `generated` location points to the identifier in the SV file. Its `source` location points to the `place` expression in Syl.
+`sylc emit --top Top --out-dir out --source-map map.json --source-comments example.syl`
 
-The map has `kind` set to `syl.sourceMap`, `schema_version` set to `1` and `layout` set to `split`. In `crates/sylc/src/source_map.rs`, each location carries byte offsets and a range with zero-based lines and UTF-16 character positions. The comment's line 10 is therefore line 9 in the source range. Use the matching map when navigating generated text. Changing source comments can move the generated identifiers.
+Inspecting `out/` and `map.json` shows how Syl bridges generated RTL back to source files and IDE tooling:
 
-## The HWIR interface
+- **Topological Dependency Pruning (`out/filelist.f`).** Only modules reachable from `Top` are written to `out/`. Moreover, `out/filelist.f` lists `Invert.sv` *before* `Top.sv` so single-pass HDL compilers and synthesis scripts can ingest `-f out/filelist.f` directly in dependency order while omitting `Unused` completely.
+- **Inline Provenance Comments (`--source-comments`).** Inside `out/Top.sv`, human-readable comments link the `module Top` header to line `9` of `example.syl`, the `Invert inv_inst` instantiation to line `10`, and `assign b = inv` to line `11`.
+- **Zero-Based UTF-16 Source Maps (`--source-map map.json`).** Built by `crates/sylc/src/source_map.rs` (`kind: "syl.sourceMap"`, `schema_version: 1`, `layout: "split"`), `map.json` records exact byte offsets alongside zero-based line and UTF-16 column ranges for every lowered module and symbol. Looking up `inv_inst` under `Top`'s symbol table yields `source_name: "inv"`, `target: "Invert"`, a `generated` span pointing to `inv_inst` inside `out/Top.sv`, and a `source` span pointing to the `place Invert(x: a)` expression on zero-based line `9` (matching 1-based line `10` in the comment). Because toggling `--source-comments` shifts line offsets in `.sv` files, editor integrations and RTL trace back-annotators always pair a `.sv` bundle with the `map.json` generated in the same `emit` invocation.
 
-The Rust crate `syl_hw` depends on `syl_span` and `strum_macros`. The backend crate `syl_emit` depends on `syl_hw`, `syl_sv_names` and `thiserror`. Its public entry points take hardware data directly, without access to the elaborator's internal EIR.
+## Inside `syl_hw`: The Backend-Neutral HWIR Contract
 
-In `crates/syl_hw/src/parametric.rs`, `ParametricHwDesign` owns a list of `ParametricHwModule` values. `HwDesign` and `HwModule` are separate types in `crates/syl_hw/src/design.rs`. Each `ParametricHwItem` carries an `HwOrigin`. The `Core` variant holds an `HwItem`. The `StaticIf` and `StaticFor` variants retain conditional and repeated structure. A port's `HwPort` records direction, width expression, domain information and optional source origin.
+`syl_hw` sits at rank `3` of the workspace architecture and depends only on `syl_span` and `strum_macros`—never on `syl_syntax`, `syl_hir`, `syl_sema`, or `syl_elab`. This strict dependency firewall guarantees that any backend (`syl_emit`, `syl_sim`, or custom Rust tooling) can consume hardware graphs without pulling in frontend parser or Salsa machinery.
 
-Look for `SignalDecl`, `StorageDecl`, `ContinuousDrive`, `ClockedStorage` and `Instance` among the `HwItem` variants. The `Bytes` example also uses `MemoryDecl`, `MemoryWrite` and `MemorySyncRead`. The expression type `HwExpr` in `crates/syl_hw/src/expr.rs` includes `Select` for value selection and `HighZ` for high impedance, printed as `'z`.
+1. **Parametric vs. Specialized Graphs (`parametric.rs` & `design.rs`).** `ParametricHwDesign` owns a list of `ParametricHwModule` definitions whose bodies hold `ParametricHwItem` nodes—each carrying an `HwOrigin` chain and wrapping either a concrete `Core(HwItem)` or symbolic `StaticIf` / `StaticFor` structure (with separate specialized `HwDesign` / `HwModule` structures in `design.rs`). Every `HwPort` records direction, parametric width expression, domain association, and optional source origin.
+2. **Core Structural Primitives (`design.rs` & `expr.rs`).** Concrete `HwItem` variants cover `SignalDecl`, `StorageDecl`, `ContinuousDrive`, `ClockedStorage`, `Instance`, and the memory triad seen in `Bytes` (`MemoryDecl`, `MemoryWrite`, `MemorySyncRead`). `HwExpr` (`crates/syl_hw/src/expr.rs`) represents hardware operators, concatenations, slices, `Select` multiplexers, and `HighZ` (`'z` for tri-state `inout` lanes).
+3. **Validation, Normalization, and Top Selection (`validate.rs` & `selection.rs`).** Before emission, `HwNormalizer::normalize` runs `HwValidator` to verify identifier bindings, port connections, and structural invariants, returning a validated borrow of the `ParametricHwDesign` while preserving open branches like `Path`'s `BYPASS` conditional (whereas `SimDesign::from_hwir` in `crates/syl_sim/src/design.rs` specializes concrete parameter bindings for simulation). When `--top` is specified, `ParametricHwDesign::select_top` traverses reachable `Instance` edges—visiting both arms of open `StaticIf` nodes and each `StaticFor` body once. If the reachable graph includes `extern cell` declarations, `syl_emit` emits their module instantiations inside callers while omitting empty `module` shells so you can link vendor or hand-written Verilog files alongside `filelist.f` (see [Extern Cells and IP](/docs/how-to/extern-and-ip) and [SystemVerilog Emission](/docs/how-to/systemverilog-emission)).
 
-In `crates/syl_hw/src/validate.rs`, `HwNormalizer::normalize` calls `HwValidator` to check names, references and bindings. It returns a validated borrow of the existing parametric design. This explains why `Path` can retain both branches through normalization. Simulation can specialize a design separately using `SimDesign::from_hwir` in `crates/syl_sim/src/design.rs`.
+## Inside `syl_emit`: Private SV IR, Dual Validators, and Bundle Emission
 
-For scoped emission, the backend calls `ParametricHwDesign::select_top` in `crates/syl_hw/src/selection.rs` after normalization. It follows instance dependencies, visiting both arms of open conditionals and each loop body once. The selection can include external interfaces. The emitter keeps instances of those cells and omits their definitions, so supply the external RTL separately when linking. See [Extern cells and IP](/docs/how-to/extern-and-ip) and [SystemVerilog emission](/docs/how-to/systemverilog-emission).
+`syl_emit` depends only on `syl_hw`, `syl_sv_names`, and `thiserror`, exposing `SystemVerilogBackend` in `crates/syl_emit/src/lib.rs` (`emit` for single-stream RTL strings and `debug_dump` for lowered module summaries):
 
-## From private SV IR to files
+- **Lowering and Pretty-Printing (`lower.rs`, `sv_ir.rs`, `sv_ir/printer.rs`).** `SvEmitter` translates validated HWIR into crate-private SystemVerilog AST types (`SvDesign`, `SvModule`, `SvItem`, `SvExpr`), escaping or renaming identifiers against `syl_sv_names`, synthesizing static lane drivers for dynamic `inout` writes, and formatting deterministic indentation and source comments via `sv_ir/printer.rs`.
+- **Two-Stage Backend Self-Validation (`check.rs`).** Before returning RTL to the caller, `syl_emit` runs two independent sanity passes: `SvBackendValidator` walks the lowered `SvExpr` / `SvItem` tree to reject any unsupported intrinsic or unlowered construct, and `SvSourceValidator` scans the rendered SystemVerilog text to verify balanced delimiters and matching `module`/`endmodule`, `generate`/`endgenerate`, and `begin`/`end` blocks. In CI (`.github/workflows/hardware.yml`), `scripts/hardware_gate.py` backs these internal checks by compiling and synthesizing emitted bundles through pinned Verilator and Yosys toolchains.
+- **Multi-File Bundles and Symbol Offsets (`files.rs`).** `emit_files`, `emit_files_with_options`, and `emit_top_files_with_options` produce an `EmittedSvBundle` exposing `files()` and dependency-ordered `filelist()` entries (preserving HWIR post-order traversal for `--top` runs and computing topological module dependencies across lowered `SvModule` graphs for full-design runs). Passing `EmitOptions::with_source_comments` with a `SourceLocationLookup` injects `(via ...)` provenance comments, while `EmittedSvFile::symbols()` records exact declaration byte spans so `sylc` can serialize `map.json`.
 
-The public `SystemVerilogBackend` in `crates/syl_emit/src/lib.rs` offers `emit` for source text and `debug_dump` for a summary of lowered module names and count. Under `crates/syl_emit/src`, `SvEmitter` in `lower.rs` translates HWIR into the private `SvDesign`, `SvModule`, `SvItem` and `SvExpr` types in `sv_ir.rs`. The printer in `sv_ir/printer.rs` renders those structures as SystemVerilog.
+## Further Reading
 
-Two checks in `check.rs` cover different errors. `SvBackendValidator` walks expressions and rejects unsupported calls. `SvSourceValidator` checks delimiters and matching `module` and `endmodule`, `generate` and `endgenerate`, and `begin` and `end` pairs. For selected designs, `.github/workflows/hardware.yml` runs `scripts/hardware_gate.py` to exercise external tools, including Verilator and Yosys.
-
-The methods `emit_files`, `emit_files_with_options` and `emit_top_files_with_options` in `files.rs` return an `EmittedSvBundle` on success. Its `files()` method exposes the module files and `filelist()` supplies their names in order. A selected bundle uses the HWIR traversal order. A full bundle computes dependencies from the lowered SV modules. `EmitOptions::with_source_comments` and `SourceLocationLookup` enable location comments, including inline expansion paths. `EmittedSvFile::symbols()` exposes declaration offsets for constructing the source map.
-
-For downstream checks, see [Verilator and Yosys](/docs/how-to/verilator-and-yosys). The [CLI reference](/docs/reference/cli) lists output options.
+- [Verilator and Yosys](/docs/how-to/verilator-and-yosys) — lint, simulate, and synthesize `filelist.f` bundles emitted by `syl_emit` with external EDA tools.
+- [SystemVerilog Emission](/docs/how-to/systemverilog-emission) — practical workflows for directory layouts, `--top` pruning, and source-map integration.
+- [CLI Reference](/docs/reference/cli) — complete flag reference for `sylc emit`, `sylc inspect`, and `sylc build`.

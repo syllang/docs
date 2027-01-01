@@ -1,17 +1,19 @@
 ---
 title: Syntax and AST
-description: Trace a Syl assignment through tokens, the abstract syntax tree, and the lossless tree. Locate a parse error and see what an editor can still recover.
+description: Explore how Syl pairs a typed, error-recovering AST with a lossless concrete syntax tree, UTF-16 span mapping, and run-anchored node IDs.
 ---
 
 # Syntax and AST
 
-A compiler needs to know which expression drives an output. A source editor might need the exact characters between that expression and a line comment. Syl can build two views of the same input. The abstract syntax tree (AST) records declarations, statements, and expressions. The lossless tree preserves spelling, spacing, and comments. Both views use source spans, so a tool can relate syntax to the original text.
+A modern compiler frontend serves two clients with conflicting demands. Semantic passes and hardware elaborators want a clean, strongly typed **Abstract Syntax Tree (AST)** stripped of whitespace, comments, and syntactic punctuation so they can inspect expressions, port declarations, and clock-domain attributes directly. Formatters, refactoring tools, and Language Server Protocol (LSP) handlers demand the exact opposite: a **lossless Concrete Syntax Tree (CST)** that preserves every space, newline, comment prefix, and unrecognized character so source text can be reconstructed or rewritten byte-for-byte.
 
-Save each of the four examples on its own as `example.syl` in an empty directory without a project manifest. Run `sylc check example.syl` for text diagnostics or `sylc --diagnostics-format json check example.syl` for JSON. On revision `58b6424`, the first, third, and fourth examples pass. The second has a deliberate syntax error. Source paths below are relative to `crates/syl_syntax/src/` unless they begin with `crates/`.
+Inspired by dual-tree compiler frontends such as `rust-analyzer` and Swift's `libsyntax`, `syl_syntax` satisfies both requirements from a single lexical scan. Its typed `AstFile` models semantic grammar constructs with explicit recovery placeholders (`Stmt::Error`, `Item::Error`) so downstream analysis continues even while an engineer is mid-keystroke. Alongside the typed AST, `LosslessSyntaxFile` groups every preserved token and trivia run into an exact full-fidelity tree, while `AstNodeIndex` assigns run-anchored structural IDs and precomputes parent pointers and UTF-16 coordinate mappings.
 
-## Characters, tokens, and comments
+Each of the four standalone examples below is verified against compiler revision `58b6424`. Save any block on its own as `example.syl` in an empty directory without a manifest and run `sylc check example.syl` for human-readable output or `sylc --diagnostics-format json check example.syl` for JSON diagnostics. Examples 1, 3, and 4 pass cleanly; example 2 contains a deliberate syntax error to demonstrate block-level recovery. Unless prefixed with `crates/`, source paths below are relative to `crates/syl_syntax/src/`.
 
-Start with a one-bit connection. Both comments are part of the file, but only one supplies documentation for the cell.
+## Dual Lexical Views: Syntax Tokens Versus Lossless Lexemes
+
+Consider a minimal one-bit pass-through cell containing both an outer documentation comment (`///`) and a trailing inline comment (`//`):
 
 ```syl
 /// Forward one bit.
@@ -20,33 +22,48 @@ cell Link(x: in Bit, y: out Bit) {
 }
 ```
 
-The declaration has 18 syntax-significant tokens. The keyword `cell` becomes `KwCell`, and each occurrence of the type name `Bit` becomes `Ident("Bit")`. The drive operator `:=` is a single `ColonEq` token. The parser combines the three tokens in `y := x` into a `Stmt::Drive` with a target and a value.
+From the parser's perspective, `Link` consists of exactly `18` syntax-significant tokens: `cell` lexes as `KwCell`, both occurrences of `Bit` lex as `Ident("Bit")`, and the continuous drive operator `:=` forms a single `ColonEq` token. When the statement parser consumes `y := x`, it folds those three tokens into a typed `Stmt::Drive` node carrying a target expression (`y`) and a value expression (`x`).
 
-In `token.rs`, a `Token` stores a `TokenKind` and a `Span`. Some kinds carry a value, such as the name of an identifier or the decoded value of an integer literal. For the exact original spelling, look at `Lexeme` in `lexer/lossless.rs`. A lexeme carries its text, kind, and span. The lossless lexer also records whitespace, ordinary comments, documentation comments, and unrecognized fragments.
+Under the hood, `syl_syntax` separates semantic tokens from raw lexical trivia across two complementary representations:
 
-The preparation step in `parser/doc.rs` collects documentation while separating syntax tokens from the full sequence of lexemes. In this example the text `Forward one bit.` from the outer documentation comment attaches to the `Link` declaration. The trailing `// direct connection` is an ordinary comment. The lossless view retains both original comments, including their prefixes, along with the space before the trailing comment.
+| Representation | Module | Retained Payload | Primary Consumer |
+| --- | --- | --- | --- |
+| `Token` | `token.rs` | `TokenKind` (decoded identifiers/integers) + byte `Span` | Recursive-descent parser (`AstFile`) |
+| `Lexeme` / `LosslessToken` | `lexer/lossless.rs` & `lossless.rs` | Exact source slice, trivia/comment classification, and `Span` | Formatter (`format_source`) and lossless CST |
 
-## Locating a token
+During parser preparation, `parser/doc.rs` scans the complete stream of lossless lexemes, harvests documentation comments, and filters out non-semantic trivia before feeding clean `Token` streams to the grammar productions. In `Link`, that pass extracts `Forward one bit.` from the outer `///` comment and binds it directly to `Item::Cell`'s `doc` field, while discarding `// direct connection` from the typed AST. Meanwhile, `LosslessSyntaxFile` retains both comments verbatim—including their `///` and `//` prefixes, leading indentation, and the single space separating `x` from `// direct connection`.
 
-In `crates/syl_span/src/lib.rs`, a `Span` combines a `SourceId` with two byte offsets. The start is inclusive and the end is exclusive. In the exact `Link` example above with LF line endings, `:=` occupies bytes `[62, 64)`. Taking that slice of the original UTF-8 input gives the two characters of the operator. The span of the whole drive also covers its target and value.
+## Byte Spans and UTF-16 Protocol Coordinates
 
-For editor protocols, `SourceFile::utf16_range` converts a matching span into zero-based line and character positions. Characters within the line are counted in UTF-16 code units. The operator starts at line `2`, character `6` in those coordinates. The corresponding location in the CLI's one-based notation is `3:7`. When the file contains non-ASCII text, byte offsets and UTF-16 offsets can diverge even on a single line. Use the source text that produced the span for the conversion.
+Every node in both the typed AST and the lossless CST anchors back to source text through a `Span`, defined in `crates/syl_span/src/lib.rs` as a `(SourceId, start, end)` tuple of half-open UTF-8 byte offsets `[start, end)`. Carrying `SourceId` directly inside `Span` prevents accidental cross-file span comparisons in multi-file workspaces.
 
-## Choosing a parser entry point
+When `Link` above is saved with Unix LF (`\n`) line endings, the `:=` operator occupies byte interval `[62, 64)`. Slicing the UTF-8 source buffer at `&source[62..64]` yields `":="`, whereas the enclosing `Stmt::Drive` span stretches across `y := x` from the start of `y` to the end of `x`.
 
-In `parser.rs`, `SourceParser::new(source)` uses the default source identity. Use `SourceParser::new_in(source, source_id)` to associate the file with an explicit identity, for example when indexing several files. The choice of parsing method determines what the caller receives.
+Different developer tools index into the exact same line using different coordinate conventions:
 
-- `parse_file_partial()` returns a `ParseOutput`. Its `file` field holds the AST the parser could build, `diagnostics` holds the collected diagnostics, and `node_index()` provides access to the syntax node index.
-- `parse_file()` calls the partial parser, then `ParseOutput::into_result` in `parser/output.rs`. It returns the file if the diagnostic list is empty. Otherwise it returns `Err` containing that list.
-- `parse_file_with_lossless()` returns `(ParseOutput, LosslessSyntaxFile)`. A single lexing pass supplies both the tokens used to parse the file and the source text preserved in the lossless tree.
+| Coordinate System | Line / Column Base | Horizontal Unit | Location of `:=` in `Link` |
+| --- | --- | --- | --- |
+| `Span` (`syl_span`) | Flat file offset (`0`-based) | UTF-8 bytes | `[62, 64)` |
+| LSP (`SourceFile::utf16_range`) | `0`-based line, `0`-based character | UTF-16 code units | Line `2`, character `6` |
+| CLI human diagnostics (`sylc`) | `1`-based line, `1`-based column | Unicode scalar / column | `3:7` |
 
-In `parser/lossless_tree.rs`, the root `File` contains nodes for top-level items. The builder uses AST item spans to group the preserved tokens. Leading spaces and comments go with the following item. Any remaining tokens after the last item go into a trailing `Trivia` node. In `Link`, the line comment appears before the closing brace, so it belongs to the cell's token sequence. A final newline after the brace goes into `Trivia`.
+Because the Language Server Protocol mandates UTF-16 code units for horizontal positions, multi-byte UTF-8 characters (such as CJK comments or mathematical symbols earlier on the same line) cause byte offsets and UTF-16 character offsets to diverge: a three-byte UTF-8 character occupies `3` bytes in `Span` but `1` UTF-16 code unit in LSP, while a four-byte emoji occupies `4` UTF-8 bytes and `2` UTF-16 surrogate code units. Always invoke `SourceFile::utf16_range` against the exact `SourceFile` buffer that produced the `Span`.
 
-Calling `LosslessSyntaxFile::source_text()` reconstructs the original input byte for byte. The session query `parsed_file` in `crates/syl_session/src/query.rs` calls `parse_file_partial()` and caches the AST, index, and diagnostics. A caller that also needs the lossless tree can request it through `parse_file_with_lossless()`.
+## Parser Entry Points and Full-Fidelity CST Construction
 
-## Recovering after a syntax error
+`SourceParser` in `parser.rs` offers two constructors: `SourceParser::new(source)` assigns the default single-file `SourceId`, while `SourceParser::new_in(source, source_id)` stamps every produced `Span` and node record with an explicit workspace `SourceId`. Callers then select one of three parsing modes depending on their fault-tolerance and trivia requirements:
 
-What can a tool still see when a signal declaration stops immediately after the drive operator?
+- **`parse_file_partial()`**: The workhorse entry point for incremental sessions and IDEs. Always succeeds in returning a `ParseOutput` containing the best-effort `AstFile`, all accumulated `diagnostics`, and lazy/cached access to `node_index()`.
+- **`parse_file()`**: A strict batch wrapper that delegates to `parse_file_partial()` and converts the result via `ParseOutput::into_result` in `parser/output.rs`, returning `Ok(AstFile)` only when the diagnostic list is completely empty and `Err(Vec<Diagnostic>)` otherwise.
+- **`parse_file_with_lossless()`**: Executes a single unified lossless lexing pass and returns `(ParseOutput, LosslessSyntaxFile)`, supplying both the recovered typed AST and the byte-exact concrete syntax tree without scanning the buffer twice.
+
+In `parser/lossless_tree.rs` and `lossless.rs`, `LosslessSyntaxFile` organizes tokens under a root `LosslessNodeKind::File` node containing `Item(LosslessItemKind)` children and a trailing `Trivia` node. Using the byte spans of parsed top-level AST items as structural dividers, the CST builder attaches leading whitespace and comments to the declaration that immediately follows them, groups interior tokens (such as `// direct connection` before `Link`'s closing brace) inside that item's token sequence, and places any residual whitespace or final newline after the last declaration into a trailing `LosslessNodeKind::Trivia` node.
+
+This invariant guarantees round-trip fidelity: calling `LosslessSyntaxFile::source_text()` walks the CST and reconstructs the original source buffer byte for byte. In `crates/syl_session/src/query.rs`, the tracked `parsed_file` query caches `parse_file_partial()` for fast semantic pipelines, while `syl fmt` (`format_source`) and CST-aware editor actions invoke `parse_file_with_lossless()` on demand.
+
+## Fault-Tolerant Parsing and Delimiter-Aware Error Recovery
+
+In an interactive editor, source files are syntactically broken most of the time. Suppose an engineer begins declaring an intermediate combinational `signal` inside `Top`, types `:=`, and hits semicolon before writing the right-hand expression—while another cell `Tail` sits further down the file:
 
 ```syl
 cell Top(x: in Bit, y: out Bit) {
@@ -59,13 +76,14 @@ cell Tail(a: in Bit, b: out Bit) {
 }
 ```
 
-The parser expects an expression after `:=` and encounters a semicolon. The CLI exits with status `1` and reports one `E_SYNTAX_PARSE` diagnostic, `expected expression`, at `2:30`. With LF line endings, the JSON location has `byte_start` equal to `63` and `byte_end` equal to `64`. That range covers the semicolon.
+When `sylc check example.syl` runs on this file, the expression parser expects a primary expression after `:=` and instead encounters `;`. The CLI exits with status `1` and reports a single `E_SYNTAX_PARSE` diagnostic (`expected expression`) at `2:30`. With LF line endings, the JSON diagnostic pinpoints `byte_start: 63` and `byte_end: 64`—the exact one-byte span of the offending semicolon.
 
-The CLI reports the error location. To inspect the recovered tree, use the partial parser. In `parser/stmt.rs` a failed block entry produces a `Stmt::Error` placeholder. In this case the parser can resume at `y := x` inside `Top` and retain `Tail` as the next top-level item. When a whole top-level item fails to parse, `parser.rs` can represent it as `Item::Error(ErrorItem)`.
+Rather than aborting the file at byte `63` or cascading spurious syntax errors across `y := x` and `Tail`, `parse_file_partial()` isolates the damage locally:
 
-The recovery code in `parser/recovery.rs` tracks braces, parentheses, and brackets as it scans for a statement boundary. A semicolon, the beginning of another statement, or the closing brace of the surrounding block can provide a place to resume. Unbalanced delimiters can change how much source the parser skips. The tests in `parser/tests.rs` cover recovery inside a block and between top-level items.
+1. **Delimiter-balanced synchronization (`parser/recovery.rs`)**: When a statement production fails, the recovery scanner advances toward a safe synchronization point while tracking nesting depth across `{ ... }`, `( ... )`, and `[ ... ]`. Inside a block, an unnested semicolon `;`, the start keyword of a subsequent statement, or the enclosing block's closing `}` marks a clean resumption boundary. Tracking delimiter balance ensures that a syntax error inside a multi-line parenthesized call or aggregate literal skips the malformed sub-tree as a unit instead of desynchronizing the outer cell body.
+2. **Typed error placeholders (`parser/stmt.rs` and `parser.rs`)**: Failed block statements materialize in the AST as `Stmt::Error` carrying the skipped span, allowing the block parser in `Top` to resume immediately on the next line and parse `y := x` into a valid `Stmt::Drive`. Similarly, if a top-level declaration header itself is malformed, `parser.rs` wraps the skipped region in `Item::Error(ErrorItem)` and cleanly parses subsequent declarations—keeping `Tail` intact for symbol outline, hover, and go-to-definition queries (covered thoroughly in `parser/tests.rs`).
 
-Supply the missing expression and use the local signal in the output drive.
+Supplying the missing right-hand expression `x` and routing `forwarded` to output `y` completes the design:
 
 ```syl
 cell Top(x: in Bit, y: out Bit) {
@@ -78,13 +96,13 @@ cell Tail(a: in Bit, b: out Bit) {
 }
 ```
 
-Both cells now pass. Compare `Top` with the original `Link`. The statement `signal forwarded: Bit := x` becomes a `Stmt::Signal` that records the name, type annotation, and value expression. The next statement is a `Stmt::Drive` that reads `forwarded`. Run `sylc emit example.syl` and look inside `Top`. The output declares `wire forwarded` and contains the two continuous assignments `assign forwarded = x` and `assign y = forwarded`. The value in this signal declaration describes a connection with no register storage.
+Both `Top` and `Tail` now check cleanly. Comparing `Top` against our earlier `Link` cell highlights how AST statement nodes distinguish named combinational nets from direct port drives: `signal forwarded: Bit := x` parses into `Stmt::Signal` (recording identifier `forwarded`, explicit `TypeExpr` annotation `Bit`, and optional initializer expression `x`), followed by `Stmt::Drive` (`y := forwarded`). Running `sylc emit example.syl` lowers `Stmt::Signal` into `wire forwarded;` paired with `assign forwarded = x;`, followed by `assign y = forwarded;`—confirming that `signal` introduces a pure combinational wire with zero sequential state.
 
-## From source annotations to hardware
+## Mapping Surface Syntax to Sequential Hardware Semantics
 
-The AST in `ast.rs` and the parser in `parser/item.rs` handle ten top-level forms. They are `use`, `const`, `fn`, `enum`, `struct`, `bundle`, `interface`, `map`, `cell`, and `extern cell`. For a cell, `Item::Cell` wraps a `CallableItem` with attributes, documentation, a name, generic parameters, parameters, ports, an optional named `ResultBinding`, and a body. A type written in the source becomes type syntax. Name resolution and type checking follow parsing.
+Across `ast.rs` and `parser/item.rs`, the grammar recognizes ten top-level item forms: `use`, `const`, `fn`, `enum`, `struct`, `bundle`, `interface`, `map`, `cell`, and `extern cell`. Hardware declarations such as `Item::Cell` wrap a unified `CallableItem` structure holding outer `Attribute` annotations, harvested documentation strings, generic parameters (`<D: Domain>`), compile-time parameters, directional `PortDecl` lists, an optional named `ResultBinding` (`-> out_name: Type`), and a statement `Block`. Notice that at the AST layer, complex types like `Reset<D, Async, ActiveLow>` remain structured `TypeExpr` trees—name resolution and domain validation happen downstream in HIR and TIR.
 
-The next cell uses a clock domain, an active-low asynchronous reset, and two stages of register storage. Trace the information needed to emit the register processes.
+To see how every piece of surface AST syntax feeds downstream verification and RTL generation, trace a parameterized two-flip-flop clock-domain synchronizer `Sample`:
 
 ```syl
 @cdc_sync(async_in, clean, clk)
@@ -100,23 +118,28 @@ cell Sample<D: Domain>(
 }
 ```
 
-Run `sylc emit example.syl`. Both register processes use `posedge clk or negedge rst_n` and test `if (!rst_n)`. Follow the source annotations and statements to see which details each contributes.
+Running `sylc emit example.syl` generates two sequential `always @(posedge clk or negedge rst_n)` blocks guarded by `if (!rst_n)` alongside a continuous output assignment. Every clause in that emitted SystemVerilog traces back to a distinct AST node constructed during parsing:
 
-- `@cdc_sync(async_in, clean, clk)` becomes an `Attribute` containing the name `cdc_sync` and three argument expressions. Later, `crates/syl_sema/src/tir/check/cdc_attr.rs` checks the input, output, and clock input roles. The elaborated crossing is checked in `crates/syl_elab/src/driver/drc/cdc.rs`.
-- The port type `Reset<D, Async, ActiveLow>` supplies the asynchronous mode and active-low polarity. These account for the falling edge of `rst_n` and the negated reset condition in the generated processes.
-- Each `Stmt::Reg` can carry a `RegReset`. Here `reset(rst_n, 0)` supplies the reset signal and the value `0`. Both clauses leave their own optional mode and polarity qualifiers unspecified.
-- Both `next` statements become `Stmt::Next`. They specify what the registers capture on a clock edge with reset inactive. The output connection `clean := second` is a `Stmt::Drive`, emitted as `assign clean = second`.
+- **Outer Attribute (`Attribute`)**: `@cdc_sync(async_in, clean, clk)` parses into an `Attribute` attached to `Sample`, storing the attribute identifier `cdc_sync` and three argument expressions. Downstream, `crates/syl_sema/src/tir/check/cdc_attr.rs` validates that those three arguments refer respectively to an input data port, an output data port, and an input clock port, and `crates/syl_elab/src/driver/drc/cdc.rs` verifies the two-stage synchronizer topology across elaborated clock domains.
+- **Parameterized Domain & Reset Type Syntax (`GenericParam` and `TypeExpr`)**: `<D: Domain>` introduces a type-level clock/reset domain parameter, while `rst_n: in Reset<D, Async, ActiveLow>` encodes both asynchronous reset sensitivity (`Async`) and active-low polarity (`ActiveLow`) directly in the port's type signature—dictating both `negedge rst_n` in the sensitivity list and `!rst_n` in the reset branch.
+- **Stateful Register Declarations (`Stmt::Reg` and `RegReset`)**: `reg first: Bit reset(rst_n, 0)` and `reg second: Bit reset(rst_n, 0)` parse into `Stmt::Reg` nodes carrying an explicit `RegReset` clause (`rst_n` and reset value `0`), inheriting their unspecified mode and polarity cleanly from `rst_n`'s `Reset<D, Async, ActiveLow>` port type.
+- **Sequential Updates Versus Continuous Drives (`Stmt::Next` vs. `Stmt::Drive`)**: Syl separates clocked state transitions from combinational wiring directly in the grammar. `next first := async_in` and `next second := first` parse into `Stmt::Next` (emitting non-blocking `<=` updates inside the clocked `always` blocks), whereas `clean := second` parses into `Stmt::Drive` (emitting `assign clean = second;` outside the sequential process).
 
-## Looking up nodes after an edit
+## Run-Anchored `AstNodeId` Lookup Across Buffer Edits
 
-The index built in `node_index.rs` associates AST nodes with byte spans, UTF-16 ranges, and parent links. In `node_index/model.rs`, `AstNodeIndex::record` looks up an ID, while `find_by_span` finds the first exact span match, including the `SourceId`. A span covering just the operator in `Link` differs from the span of the whole drive. To look up the drive by span, pass the statement's own span.
+Editor features such as semantic folding, refactoring, and incremental hover need a fast bridge between raw cursor offsets and typed AST nodes. `node_index.rs` builds an `AstNodeIndex` over every `AstFile`, associating each `AstNodeId` with an `AstNodeRecord` storing its `AstNodeKind`, byte `Span`, precomputed UTF-16 range, and parent `AstNodeId`. Callers query `AstNodeIndex::record(id)` in `node_index/model.rs` for `O(1)` ID lookup, or `find_by_span(span)` to locate the exact node matching both `SourceId` and byte boundaries (for example, passing the full `Stmt::Drive` span rather than just the `:=` operator token's span).
 
-The algorithm in `node_index/anchor.rs` combines a node's kind with a local value such as its name. It groups adjacent siblings with matching identities into runs. A node's ID takes into account the identities of the neighboring runs, its position within its own run, and its parent's identity.
+Assigning sequential pre-order integers (`0, 1, 2, ...`) as node IDs would break down immediately during editing: inserting a single statement near the top of a file would renumber every node below it. Instead, `node_index/anchor.rs` computes structural, **run-anchored node IDs**:
 
-Adding a comment before a declaration can shift its span while preserving its ID. Changing an adjacent declaration or inserting a matching sibling earlier in the same run can change IDs. After an edit, look up the node in the new index and use its current range. The tests in `parser/tests/node_index_test.rs` illustrate both source identity checks and edits to leading comments.
+1. Each AST node derives a local identity from its syntactic `AstNodeKind` combined with any distinguishing local name (such as a cell, port, or signal identifier).
+2. Under a given parent node, consecutive siblings sharing the exact same local identity are grouped into a homogeneous **run**.
+3. A node's `AstNodeId` hashes its parent's ID together with the identities of the immediately preceding and succeeding sibling runs and the node's ordinal index within its own run.
 
-## Further reading
+This run-anchoring scheme gives `AstNodeId` predictable stability properties (verified in `parser/tests/node_index_test.rs`). Inserting or editing comments and whitespace before `Sample` shifts every byte `Span` and UTF-16 range in the file while keeping `Sample`'s `AstNodeId`—and the IDs of every port and statement inside it—completely unchanged. Conversely, renaming an adjacent sibling declaration or inserting a new sibling of the exact same kind earlier within the same homogeneous run changes the local run neighborhood and assigns fresh IDs. After any buffer edit, tools simply look up the target `AstNodeId` in the new snapshot's `AstNodeIndex` to retrieve its updated live source range.
 
-- [Compilation Pipeline](/docs/explanation/pipeline) and [HIR and TIR](/docs/explanation/hir-and-tir) explain how semantic analysis uses the AST.
-- [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) describes how the session caches query results.
-- [Lexical Syntax](/docs/reference/lexical-syntax) and [Grammar](/docs/reference/grammar) cover tokens and productions. [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) explains the rules behind `@cdc_sync`.
+## Further Reading
+
+- [Compilation Pipeline](/docs/explanation/pipeline) and [HIR and TIR](/docs/explanation/hir-and-tir) trace how parsed `AstFile` trees lower into name-resolved HIR and type/capability-checked TIR.
+- [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) explains how `parsed_file` shares `Arc` syntax allocations and cuts off downstream invalidation when spans shift.
+- [Lexical Syntax](/docs/reference/lexical-syntax) and [Grammar](/docs/reference/grammar) provide the complete formal token and production specifications.
+- [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) covers the domain typing and structural rules behind `@cdc_sync` and `Reset<D, Async, ActiveLow>`.

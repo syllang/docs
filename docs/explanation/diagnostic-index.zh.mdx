@@ -1,19 +1,19 @@
 ---
 title: 诊断索引
-description: 按编译阶段查找 Syl 常见诊断码，定位源码、工程配置和仿真中的问题。
+description: 按词法语法、模块导入、语义与硬件设计规则、工程执行及后端生成阶段检索 Syl 诊断码，快速定位架构与源码问题。
 ---
 
 # 诊断索引
 
-看到 `sylc` 报错时，先用诊断码查找触发条件。下表收录了源码、工程配置、硬件规则和仿真方面的常见错误与警告。源码位置、关联提示、JSON 输出和退出码的读法见[诊断代码参考](/zh/docs/reference/diagnostics)，命令选项见[命令行参考](/zh/docs/reference/cli)。
+`sylc` 输出的每条诊断都带有稳定的阶段前缀代码（如 `E_SYNTAX_PARSE`、`E_IMPORT_RESOLVE`、`E_MIDDLE_TYPE_MISMATCH` 或 `E_EMIT_TOP`），直接标明拦截输入的编译器阶段与违反的结构不变量。排查报错时，应先用诊断码检索下方的分阶段触发条件，优先修复最靠前阶段的错误。源码位置、关联提示、JSON 输出与退出码规范见[诊断代码参考](/zh/docs/reference/diagnostics)，命令参数见[命令行参考](/zh/docs/reference/cli)。
 
-运行 `sylc capabilities --json`，在 `diagnostics.explainable_codes` 中查找你的诊断码。这个列表只收录当前编译器提供了内置解释的诊断码。例如，预览版 `58b6424` 能检测到 `E_MIDDLE_RECURSIVE_BUNDLE`，但没有为它提供解释。在该版本中运行 `sylc --diagnostics-format json explain E_MIDDLE_RECURSIVE_BUNDLE --json`，退出码为 `1`，标准输出为空，标准错误流中会出现 `E_EXPLAIN`。它只说明查不到解释。排查递归类型时，仍要看原始诊断消息和源码位置。
+运行 `sylc capabilities --json` 并查看 `diagnostics.explainable_codes`，可确认当前编译器为哪些诊断码内置了 `sylc explain` 教程。例如在预览版 `58b6424` 中，编译器能检测并报告 `E_MIDDLE_RECURSIVE_BUNDLE`，但尚未内置该条目的速查文本；此时执行 `sylc --diagnostics-format json explain E_MIDDLE_RECURSIVE_BUNDLE --json` 会返回退出码 `1`、在 `stderr` 输出 `E_EXPLAIN` 且 `stdout` 为空。`E_EXPLAIN` 仅说明无内置教程，排错时仍以原始 `sylc check` 的诊断消息与源码位置为准。
 
-## 用五个 Relay 示例定位问题
+## 用五个 `Relay` 示例穿越检查阶段
 
-下面五段 `Relay` 代码的目标相同，都要把两位输入的最低位送到一位输出。请把每段代码单独保存到空目录下的 `example.syl`，再从该目录运行 `sylc --diagnostics-format json check example.syl`。前四段各报一个错误，退出码均为 `1`。下文的位置依次表示行号和列号，两者都从一开始。
+以下五版 `Relay` 均旨在将 2 位输入 `x` 的最低位送到 1 位输出 `y`。请分别保存到独立空目录的 `example.syl` 并运行 `sylc --diagnostics-format json check example.syl`。前四段各触发一个阶段的代表性错误并返回退出码 `1`（行列号均从 1 开始），第五段以退出码 `0` 通过。
 
-解析器在 `3:1` 报告 `E_SYNTAX_PARSE`。它读到右花括号时仍在等待右括号 `RParen`。报错位置是解析无法继续的地方，实际应在上一行的 `x[0]` 后面补上 `)`。
+1. **语法解析（`E_SYNTAX_PARSE`）**：解析器在 `3:1` 遇到 `}` 时仍在等待闭合右括号 `RParen`；报错点是文法无法继续之处，需在上一行 `x[0]` 后补上 `)`。
 
 ```syl
 cell Relay(x: in UInt<2>, y: out Bit) {
@@ -21,7 +21,7 @@ cell Relay(x: in UInt<2>, y: out Bit) {
 }
 ```
 
-声明中输入端口名为 `x`，赋值语句却读取了 `data[0]`。编译器在 `data` 的起始位置 `2:10` 报告 `E_MIDDLE_UNRESOLVED_NAME`。将 `data` 改成 `x`，保留下标即可。
+2. **名称解析（`E_MIDDLE_UNRESOLVED_NAME`）**：端口名为 `x`，赋值右侧却读取未声明的 `data[0]`；编译器在 `2:10` 标出 `data`，将其改为 `x` 并保留下标即可。
 
 ```syl
 cell Relay(x: in UInt<2>, y: out Bit) {
@@ -29,7 +29,7 @@ cell Relay(x: in UInt<2>, y: out Bit) {
 }
 ```
 
-这里两个名称都能解析。整个输入 `x` 的类型是 `UInt<2>`，输出 `y` 则要求 `Bit`。编译器在 `2:10` 报告 `E_MIDDLE_TYPE_MISMATCH`。应按设计要求从输入中选取一位。相关规则见[位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)。
+3. **位宽与类型检查（`E_MIDDLE_TYPE_MISMATCH`）**：直接将 `UInt<2>` 类型的 `x` 赋给 `Bit` 类型的 `y`，在 `2:10` 触发类型不匹配；需索引选取单比特（详见[类型与宽度不匹配](/zh/docs/explanation/width-and-type-mismatches)）。
 
 ```syl
 cell Relay(x: in UInt<2>, y: out Bit) {
@@ -37,14 +37,14 @@ cell Relay(x: in UInt<2>, y: out Bit) {
 }
 ```
 
-删掉赋值语句后，类型不匹配的问题消失了，但输出 `y` 也失去了驱动。编译器在输出声明处 `1:27` 报告 `E_MIDDLE_UNDRIVEN_OUT`。输出端口与内部信号的检查规则见[缺失驱动源](/zh/docs/explanation/missing-drivers)。
+4. **展开期驱动覆盖率（`E_MIDDLE_UNDRIVEN_OUT`）**：删去赋值后类型冲突消失，但输出端口失去驱动，在 `1:27` 的端口声明处报错（详见[缺失驱动](/zh/docs/explanation/missing-drivers)）。
 
 ```syl
 cell Relay(x: in UInt<2>, y: out Bit) {
 }
 ```
 
-现在 `x[0]` 只提供一位，`y` 也只有一个驱动源。检查的退出码为 `0`，`diagnostics` 数组为空。选择 `x[1]` 同样符合位宽要求。要验证选中的确实是最低位，可以用高低两位不同的输入做测试。
+5. **静态通过与功能测试交接**：`x[0]` 提供了唯一且类型匹配的单比特驱动，检查返回 `0` 且 `diagnostics` 为空（误写 `x[1]` 同样能通过位宽检查，需靠高低位取不同值的仿真激励加以区分）。
 
 ```syl
 cell Relay(x: in UInt<2>, y: out Bit) {
@@ -52,113 +52,111 @@ cell Relay(x: in UInt<2>, y: out Bit) {
 }
 ```
 
-## 词法与语法
+## 词法与语法诊断
 
-先修正无法识别的符号和不配对的括号，再检查文件后面的报错。词法和语法分析的实现见 `crates/syl_syntax/src/lexer/scanner.rs`、`crates/syl_syntax/src/parser.rs` 以及 `parser/` 下的子模块。
-
-| 代码 | 触发条件 |
-| --- | --- |
-| `E_SYNTAX_UNEXPECTED_CHARACTER` | 无法识别的字符 |
-| `E_SYNTAX_UNTERMINATED_STRING` | 字符串缺少闭合引号 |
-| `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE` | 未知字符串转义 |
-| `E_SYNTAX_PARSE` | 遇到不符合语法的符号或结构 |
-| `E_SYNTAX_DOC_COMMENT` | 位置或格式错误的文档注释 |
-| `E_SYNTAX_INTEGER_LITERAL` | 非法整数字面量 |
-| `E_SYNTAX_FORMAT` | 格式串解析器内部使用的标记。`log` 里的错误格式说明符可在语义检查时报告为 `E_MIDDLE_FORMAT`。 |
-
-## 模块路径与导入
-
-如果 `use` 声明报错，先检查能否从配置的根目录找到文件，再确认包允许访问对应模块，并且模块声明了所需的符号。`crates/syl_session/src/resolver.rs` 负责路径解析与可见性检查，`crates/syl_session/src/query/lower.rs` 检查模块标识是否重复。
+优先修复文件头部的非法字符与未闭合括号，避免干扰后续语法分组。实现位于 `crates/syl_syntax/src/lexer/scanner.rs`、`crates/syl_syntax/src/parser.rs` 及 `parser/` 子模块。
 
 | 代码 | 触发条件 |
 | --- | --- |
-| `E_IMPORT_RESOLVE` | 缺少源模块 |
-| `E_IMPORT_VISIBILITY` | 违反包可见性规则 |
-| `E_INVALID_MODULE_PATH` | 非法模块路径段 |
-| `E_DUPLICATE_MODULE_FILE` | 不同文件解析到同一个规范模块路径。关联提示指向首个文件。 |
+| `E_SYNTAX_UNEXPECTED_CHARACTER` | 源码包含不属于 Syl 词法字符集的字符（如误用 `&` 代替 `and`） |
+| `E_SYNTAX_UNTERMINATED_STRING` | 字符串字面量缺少闭合双引号 |
+| `E_SYNTAX_UNSUPPORTED_STRING_ESCAPE` | 字符串中包含不支持的反斜杠转义序列 |
+| `E_SYNTAX_PARSE` | 记号流违反语法规则（括号未闭合、关键字错位或连续赋值误用 `=`） |
+| `E_SYNTAX_DOC_COMMENT` | 文档注释格式错误或附着在非法语法位置 |
+| `E_SYNTAX_INTEGER_LITERAL` | 非法整数字面量（进制前缀错误、越界数码或如 `0x_0F` 的非法前导下划线） |
+| `E_SYNTAX_FORMAT` | 格式串解析器内部标记；`log` 中的错误格式说明符在语义期作为 `E_MIDDLE_FORMAT` 报告 |
 
-## 语义与设计规则检查
+## 模块路径与导入诊断
 
-`crates/syl_sema/src/diagnostic/error.rs` 定义了语义错误与诊断码的对应关系。`crates/syl_elab/src/driver/drc/` 中的硬件规则检查也会使用这些代码。遇到连线错误时，沿着关联位置查找涉及的其他赋值语句或端口。相关案例见[驱动重叠](/zh/docs/explanation/driver-overlap)、[跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains)、[循环与名称消歧](/zh/docs/explanation/cycles-and-disambiguation)和[流水线](/zh/docs/explanation/pipeline)。
+`use` 报错时，依次核查源码根目录映射、包可见性及重复模块路径。实现见 `crates/syl_session/src/resolver.rs` 与 `crates/syl_session/src/query/lower.rs`。
 
 | 代码 | 触发条件 |
 | --- | --- |
-| `E_MIDDLE_UNKNOWN_IMPORT` | 已找到模块，但模块中没有要导入的符号 |
-| `E_MIDDLE_UNRESOLVED_NAME` | 未解析的标识符 |
-| `E_MIDDLE_UNKNOWN_TYPE` | 未定义的类型 |
-| `E_MIDDLE_TYPE_MISMATCH` | 类型或位宽不兼容 |
-| `E_MIDDLE_RETURN_TYPE_MISMATCH` | 函数返回值与签名冲突 |
-| `E_MIDDLE_MISSING_RETURN` | 某条函数执行路径可能在返回结果前结束 |
-| `E_MIDDLE_IMMUTABLE_ASSIGNMENT` | 修改不可变绑定 |
-| `E_MIDDLE_HARDWARE_STMT_IN_FN` | 在 `fn` 中使用硬件语句 |
-| `E_MIDDLE_CONST_CYCLE` | 常量循环依赖 |
-| `E_MIDDLE_CONST_STEP_LIMIT` | 常量求值超过求值器的 10,000 步上限 |
-| `E_MIDDLE_REQUIRES_NAT` | 此处需要类型为 `nat` 的表达式 |
-| `E_MIDDLE_RECURSIVE_STRUCT` | 结构体字段递归 |
-| `E_MIDDLE_RECURSIVE_BUNDLE` | `bundle` 字段直接或间接包含自身类型 |
-| `E_MIDDLE_DUPLICATE_ENUM_DISCRIMINANT` | 枚举编码重复 |
-| `E_MIDDLE_ENUM_DISCRIMINANT_OUT_OF_RANGE` | 枚举编码超出位宽 |
-| `E_MIDDLE_ENUM_DISCRIMINANT_NOT_ONEHOT` | `onehot` 要求编码为 2 的幂，`flags` 还允许编码为 0 |
-| `E_MIDDLE_MISSING_AGGREGATE_FIELD` | 缺少聚合字段 |
-| `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` | 引用不存在的聚合字段 |
-| `E_MIDDLE_UNKNOWN_METHOD` | 无匹配方法 |
-| `E_MIDDLE_AMBIGUOUS_METHOD` | 存在多个候选方法 |
-| `E_MIDDLE_INVALID_CDC_ATTR` | `@cdc_sync` 的参数无效。按顺序检查源输入端口、目标输出端口和时钟输入端口。 |
-| `E_MIDDLE_INVALID_RESET_QUALIFIER` | 复位限定符格式错误 |
-| `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` | 多个驱动源占用了同一目标中相互重叠的位 |
-| `E_MIDDLE_CDC_VIOLATION` | 不安全的跨时钟域传输 |
-| `E_MIDDLE_INPLACE_ON_CDC_SYNC` | 同步器边界需使用 `place` 保留 |
-| `E_MIDDLE_INPLACE_ON_EXTERN_CELL` | `extern` 单元没有可供 `inplace` 展开的实现 |
-| `E_MIDDLE_RESET_DOMAIN_MISMATCH` | 复位域与时钟域不同 |
-| `E_MIDDLE_RESET_CONFIG_CONFLICT` | 复位配置冲突 |
-| `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE` | `mem` 需要数组类型 |
-| `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY` | 将 `mem_write` 或 `mem_read_sync` 当作值使用 |
-| `E_MIDDLE_MEMORY_TARGET_NOT_MEM` | 存储器操作的目标没有声明为 `mem` |
-| `E_MIDDLE_DIRECT_DRIVE_TO_MEM` | 对存储器直接赋值或 `next` 赋值 |
-| `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` | 从硬件结构上无法确定多个存储器写端口互斥 |
-| `E_MIDDLE_ASSERT_STATEMENT_ONLY` | 将 `assert` 当作值使用 |
-| `E_MIDDLE_ERROR_STATEMENT_ONLY` | 将 `error` 当作值使用 |
+| `E_IMPORT_RESOLVE` | 从配置的源码根目录找不到导入路径对应的源模块文件 |
+| `E_IMPORT_VISIBILITY` | 目标模块存在，但违反跨包可见性封装规则 |
+| `E_INVALID_MODULE_PATH` | 模块路径包含非法标识符分段 |
+| `E_DUPLICATE_MODULE_FILE` | 多个物理文件映射到同一规范模块路径；关联提示指向首个文件 |
+
+## 语义与硬件设计规则（DRC）诊断
+
+`crates/syl_sema/src/diagnostic/error.rs` 与 `crates/syl_elab/src/driver/drc/` 共用 `E_MIDDLE_*` 诊断码。排查连线与跨域问题时请同步查阅关联位置；专题解析见[驱动重叠](/zh/docs/explanation/driver-overlap)、[跨时钟域（CDC）与复位域分析](/zh/docs/explanation/cdc-and-reset-domains)、[循环诊断与跨模块命名消歧](/zh/docs/explanation/cycles-and-disambiguation)与[流水线](/zh/docs/explanation/pipeline)。
+
+| 代码 | 触发条件 |
+| --- | --- |
+| `E_MIDDLE_UNKNOWN_IMPORT` | 模块已定位，但内部未声明所请求导入的符号 |
+| `E_MIDDLE_UNRESOLVED_NAME` | 当前作用域中无法解析该标识符 |
+| `E_MIDDLE_UNKNOWN_TYPE` | 引用了未定义的类型名（如将 `nat` 误写为 `Nat`） |
+| `E_MIDDLE_TYPE_MISMATCH` | 赋值、算子、分支或调用实参之间类型不兼容或位宽不一致 |
+| `E_MIDDLE_RETURN_TYPE_MISMATCH` | `fn` 返回表达式类型与函数签名声明冲突 |
+| `E_MIDDLE_MISSING_RETURN` | 非单元返回类型的 `fn` 存在未执行 `return` 即结束的控制流路径 |
+| `E_MIDDLE_IMMUTABLE_ASSIGNMENT` | 试图修改不可变的形参或局部绑定 |
+| `E_MIDDLE_HARDWARE_STMT_IN_FN` | 在编译期 `fn` 内使用了硬件语句（如 `signal`、`reg`、`place`） |
+| `E_MIDDLE_CONST_CYCLE` | 常量初始化表达式之间形成循环依赖 |
+| `E_MIDDLE_CONST_STEP_LIMIT` | 顶层常量求值超出求值器的 `10000` 步预算上限 |
+| `E_MIDDLE_REQUIRES_NAT` | 当前位置要求类型为编译期自然数 `nat` 的表达式 |
+| `E_MIDDLE_RECURSIVE_STRUCT` | 编译期 `struct` 字段直接或间接按值包含自身类型 |
+| `E_MIDDLE_RECURSIVE_BUNDLE` | 硬件 `bundle` 字段直接或间接按值包含自身类型 |
+| `E_MIDDLE_DUPLICATE_ENUM_DISCRIMINANT` | 同一枚举中存在重复的判别数值编码 |
+| `E_MIDDLE_ENUM_DISCRIMINANT_OUT_OF_RANGE` | 枚举判别编码超出底层声明位宽范围 |
+| `E_MIDDLE_ENUM_DISCRIMINANT_NOT_ONEHOT` | `onehot` 要求编码为 `2` 的幂，`flags` 接受 `2` 的幂及 `0` |
+| `E_MIDDLE_MISSING_AGGREGATE_FIELD` | `bundle` 构造漏写字段，或读取了当前接口 `view` 未投影的字段 |
+| `E_MIDDLE_UNKNOWN_AGGREGATE_FIELD` | 构造或点号访问引用了不存在的聚合字段 |
+| `E_MIDDLE_UNKNOWN_METHOD` | 接收者类型上不存在匹配的内置或固有方法 |
+| `E_MIDDLE_AMBIGUOUS_METHOD` | 多个候选方法同时匹配当前接收者与参数签名 |
+| `E_MIDDLE_INVALID_CDC_ATTR` | `@cdc_sync` 参数无效；按顺序核对源输入端口、目标输出端口与目标时钟端口 |
+| `E_MIDDLE_INVALID_RESET_QUALIFIER` | `Reset` 类型限定符格式错误或模式极性互相冲突 |
+| `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` | 多个驱动源重复驱动了同一目标中相互重叠的位或字段 |
+| `E_MIDDLE_CDC_VIOLATION` | 未经合格同步器跨时钟域，或 `@cdc_sync` 最短路径少于 `2` 级目标寄存器 |
+| `E_MIDDLE_INPLACE_ON_CDC_SYNC` | `@cdc_sync` 同步器必须使用 `place` 保留实例边界，禁止 `inplace` |
+| `E_MIDDLE_INPLACE_ON_EXTERN_CELL` | `extern cell` 无内部 Syl 实现体，无法执行 `inplace` 内联 |
+| `E_MIDDLE_RESET_DOMAIN_MISMATCH` | 寄存器绑定的复位域与驱动时钟域不一致 |
+| `E_MIDDLE_RESET_CONFIG_CONFLICT` | 寄存器显式复位模式/极性与复位端口声明类型冲突 |
+| `E_MIDDLE_MEMORY_REQUIRES_ARRAY_TYPE` | `mem` 存储体声明必须采用数组类型 |
+| `E_MIDDLE_MEMORY_OP_STATEMENT_ONLY` | 将 `mem_write` 或 `mem_read_sync` 当作值表达式使用 |
+| `E_MIDDLE_MEMORY_TARGET_NOT_MEM` | 存储器操作的目标并非由 `mem` 声明的存储体 |
+| `E_MIDDLE_DIRECT_DRIVE_TO_MEM` | 对 `mem` 直接使用 `:=` 或 `next` 赋值而非 `mem_write` |
+| `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` | 无法从硬件控制结构证明同一存储体的多个写端口严格互斥 |
+| `E_MIDDLE_ASSERT_STATEMENT_ONLY` | 将 `assert` 当作值表达式使用 |
+| `E_MIDDLE_ERROR_STATEMENT_ONLY` | 将 `error` 当作值表达式使用 |
 | `E_MIDDLE_ASSERT_REQUIRES_CONDITION` | `assert` 缺少表示条件的位置参数 |
-| `E_MIDDLE_ERROR_REQUIRES_MESSAGE` | `error` 需要且只接受一个表示消息的位置参数 |
-| `E_MIDDLE_ASSERT_CONDITION_MUST_BE_BIT` | `assert` 条件类型必须为 `Bit` |
-| `E_MIDDLE_ASSERT_REQUIRES_CLOCK` | 无法为 `assert` 确定唯一的时钟，也没有用 `clk:` 显式指定 |
-| `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` | 无法将表达式转换为硬件值，例如递归调用 `map` |
-| `E_MIDDLE_COMBINATIONAL_CYCLE` | 反馈回路缺少存储边界 |
-| `E_MIDDLE_FSM_MISSING_TRANSITION` | 状态机缺少状态分支 |
-| `E_MIDDLE_FSM_UNREACHABLE_STATE` | 从复位状态出发，没有通向该状态的结构路径 |
-| `E_MIDDLE_PIPELINE_LATENCY_MISMATCH` | 声明级数与追踪级数不一致 |
-| `E_MIDDLE_PIPELINE_FLOW_MISMATCH` | 流水线中的数据和有效信号采用了不同的控制逻辑 |
-| `E_MIDDLE_DYNAMIC_INOUT_CONNECTION` | 实例通过运行时下标连接 `inout` 端口 |
-| `E_MIDDLE_HIDDEN_INOUT_ENABLE` | 中间信号或实例隐藏了按下标驱动三态引脚所需的使能条件 |
-| `E_MIDDLE_INOUT_DECODE_LIMIT` | 动态索引的 `inout` 所需通道数超过诊断中列出的上限 |
+| `E_MIDDLE_ERROR_REQUIRES_MESSAGE` | `error` 未提供唯一的位置消息参数 |
+| `E_MIDDLE_ASSERT_CONDITION_MUST_BE_BIT` | `assert` 条件类型必须为单比特 `Bit` |
+| `E_MIDDLE_ASSERT_REQUIRES_CLOCK` | 无法为 `assert` 确定唯一采样时钟，且未用 `clk:` 显式指定 |
+| `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` | 表达式无法降级为有限硬件电路（如相互递归的 `map`） |
+| `E_MIDDLE_COMBINATIONAL_CYCLE` | 组合逻辑反馈回路缺少寄存器或同步存储读边界 |
+| `E_MIDDLE_FSM_MISSING_TRANSITION` | 有限状态机遗漏了状态转移分支 |
+| `E_MIDDLE_FSM_UNREACHABLE_STATE` | 从复位初始状态不存在通往该状态的结构转移路径 |
+| `E_MIDDLE_PIPELINE_LATENCY_MISMATCH` | 流水线声明级数与实际追踪到的寄存器级数不符 |
+| `E_MIDDLE_PIPELINE_FLOW_MISMATCH` | 流水线载荷与有效控制信号采用了不一致的级间控制逻辑 |
+| `E_MIDDLE_DYNAMIC_INOUT_CONNECTION` | 子实例通过运行期动态下标绑定 `inout` 双向端口 |
+| `E_MIDDLE_HIDDEN_INOUT_ENABLE` | 中间信号或子实例遮蔽了按下标驱动三态 `inout` 所需的使能条件 |
+| `E_MIDDLE_INOUT_DECODE_LIMIT` | 动态索引 `inout` 的通道数超出了展开器的解码上限 |
 
-## 命令、工程与执行错误
+## 命令、工程与仿真执行诊断
 
-即使 `check` 通过，选择顶层单元、打开文件或运行仿真时仍可能出错。以上面最后一个 `Relay` 为例，运行 `sylc --diagnostics-format json emit example.syl --top Missing` 会返回退出码 `1`，并报告 `E_EMIT_TOP`。这条诊断没有对应的源码位置。把顶层单元改为 `Relay` 即可。如果遇到 `E_TRACE_MISMATCH`，应检查参与比较的波形文件。波形比较可以直接读取已有记录，无需重新仿真。
+通过 `check` 的设计在生成代码、读取清单或执行仿真时仍可能出错。例如对第 5 版 `Relay` 运行 `sylc --diagnostics-format json emit example.syl --top Missing` 会返回退出码 `1` 并报告无源码位置的 `E_EMIT_TOP`（改为 `--top Relay` 即可）；遇到 `E_TRACE_MISMATCH` 则可直接检查现有录制波形文件，无需重跑仿真。
 
 | 代码 | 触发条件 |
 | --- | --- |
-| `E_CLI` | 命令行解析完成后发现选项组合无效或输出路径冲突 |
-| `E_IO` | 输入输出失败 |
-| `E_EMIT` | 后端生成失败 |
-| `E_EMIT_TOP` | 顶层单元选择失败 |
-| `E_MANIFEST_PARSE` | 清单语法错误 |
-| `E_MANIFEST_INVALID` | 清单校验失败 |
-| `E_OPAQUE_SUMMARY_PARSE` | 不透明摘要语法错误 |
-| `E_OPAQUE_SUMMARY_INVALID` | 不透明摘要校验失败 |
-| `E_PROJECT` | 其他工程错误 |
-| `E_DEPENDENCY_LOCK` | 依赖锁校验失败 |
-| `E_CSR_ALIGNMENT` | 寄存器地址未对齐 |
-| `E_TEST_EXPECT` | 测试计划输出不匹配 |
-| `E_SIM` | 仿真配置、后端选择或执行出错 |
-| `W_SIM_UNIQUE` | 运行时有多个 `select unique` 分支条件同时成立。默认发出警告，启用 `--strict-unique` 后则报告 `E_SIM`。 |
-| `E_TRACE_MISMATCH` | 波形比对的首个差异 |
-| `E_FORMAL_TOOL` | 缺少所需形式化工具 |
+| `E_CLI` | 命令行选项组合无效或输出路径冲突 |
+| `E_IO` | 文件或目录读写失败 |
+| `E_EMIT` | 除顶层选择外的后端硬件校验或代码生成失败 |
+| `E_EMIT_TOP` | 顶层单元不存在、不符合顶层条件或顶层选择存在歧义 |
+| `E_MANIFEST_PARSE` | `Syl.toml` 清单文件存在 TOML 语法错误 |
+| `E_MANIFEST_INVALID` | 清单文件违反 Syl 字段与路径校验规则 |
+| `E_OPAQUE_SUMMARY_PARSE` | 外部模块不透明摘要文件语法错误 |
+| `E_OPAQUE_SUMMARY_INVALID` | 不透明摘要违反端口或跨域分类校验 |
+| `E_PROJECT` | 工作区发现或多包工程组织错误 |
+| `E_DEPENDENCY_LOCK` | 依赖锁文件校验不匹配 |
+| `E_CSR_ALIGNMENT` | 控制状态寄存器（CSR）地址偏移未对齐 |
+| `E_TEST_EXPECT` | 测试计划或仿真激励的实际输出与预期值不符 |
+| `E_SIM` | 仿真器初始化、后端构建或运行期执行失败 |
+| `W_SIM_UNIQUE` | 运行期有多个 `select unique` 分支条件同时成立（默认警告，`--strict-unique` 下报 `E_SIM`） |
+| `E_TRACE_MISMATCH` | 波形比对发现首个信号差异 |
+| `E_FORMAL_TOOL` | 未找到或无法启动所需的形式化验证工具 |
 
-## Rust 后端错误与命令行诊断码
+## Rust 后端错误枚举与命令行代码映射
 
-Rust API 可以提供更细的后端错误分类。在 `crates/sylc/src/emit.rs` 中，`emit` 命令将 `syl_emit::CompileError::Top` 映射为 `E_EMIT_TOP`，将其余 `CompileError` 变体映射为 `E_EMIT`。前面各阶段的源码诊断和文件读写错误仍使用各自的代码。
+通过 Rust API 嵌入编译器时可获取更细的后端错误分类：`crates/sylc/src/emit.rs` 将 `syl_emit::CompileError::Top` 映射为 `E_EMIT_TOP`，其余后端变体归入 `E_EMIT`（前端诊断与 `E_IO` 保留原码）。`crates/syl_hw/src/validate/diagnostic.rs` 中的 `HwValidationDiagnostic` 涵盖 `DuplicateModule`、`DuplicateBinding`、`DuplicateInstanceBinding`、`UnknownInstanceTarget`、`UnknownInstanceParam`、`UnknownInstancePort`、`UnknownReference`、`InvalidIdentifier` 与 `InvalidWidth`；`crates/syl_emit/src/lib.rs` 中的 `VerilogError` 涵盖 `ModuleWithoutName`、`UnmatchedEndModule`、`UnmatchedDelimiter`、`UnclosedModule` 与 `UnsupportedFunctionCall`。
 
-`crates/syl_hw/src/validate/diagnostic.rs` 中的 `HwValidationDiagnostic` 包含 `DuplicateModule`、`DuplicateBinding`、`DuplicateInstanceBinding`、`UnknownInstanceTarget`、`UnknownInstanceParam`、`UnknownInstancePort`、`UnknownReference`、`InvalidIdentifier` 与 `InvalidWidth`。`crates/syl_emit/src/lib.rs` 中的 `VerilogError` 包含 `ModuleWithoutName`、`UnmatchedEndModule`、`UnmatchedDelimiter`、`UnclosedModule` 与 `UnsupportedFunctionCall`。
-
-处理命令行输出时，请读取诊断的 `code` 字段。例如，Rust 变体 `DuplicateModule` 对应的 `E_HW_DUPLICATE_MODULE` 是一致性测试专用的别名。各别名的含义及关联位置的读法见[诊断代码参考](/zh/docs/reference/diagnostics)。
+解析命令行输出时请始终读取 JSON 的 `code` 字段（如 `DuplicateModule` 对应的 `E_HW_DUPLICATE_MODULE` 仅供内部一致性测试集使用，完整对照表见[诊断代码参考](/zh/docs/reference/diagnostics)）。

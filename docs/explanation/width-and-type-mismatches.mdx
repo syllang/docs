@@ -1,17 +1,29 @@
 ---
 title: Width and Type Mismatches
-description: Trace widths, literals, conversions, and single-bit types across Syl cells, functions, and maps.
+description: Understand how Syl enforces explicit bit-width conversions, literal range bounds, compile-time width functions, and hardware arithmetic types.
 ---
 
 # Width and Type Mismatches
 
-An adder takes a sixteen-bit input and an eight-bit input. Should its output keep the low sixteen bits, or should it preserve a carry? Both designs are useful. The answer determines the width of the operands before the addition, the result type of the adder and the widths of the connections that follow. Start by deciding which values must survive each operation.
+Consider a hardware datapath that adds a 16-bit accumulator to an 8-bit delta. Should the adder wrap modulo $2^{16}$ and discard carry-out, or should it widen to 17 bits so downstream saturation or boundary-check logic can observe every possible sum? Both architectures appear constantly in real silicon—wrapping adders drive ring-buffer pointers and cryptographic mixers, whereas carry-preserving adders guard DMA address bounds and DSP accumulators. In traditional Verilog, however, context-determined expression sizing silently widens or truncates operands behind your back depending on whatever left-hand wire happens to receive the assignment, turning subtle off-by-one bit-width bugs into silent silent data loss.
 
-Each example is a separate file. In an empty directory, save only the current example as `example.syl` and run `sylc check example.syl`. Replace the whole file each time. With `sylc` from revision `58b6424`, the first four examples each report one error and exit with status 1. The fifth example combines a width calculation, an adder and a selector. It exits with status 0 and prints no diagnostics. The line and column numbers below start at one.
+Syl replaces implicit expression resizing with **explicit, local width invariants**. Every hardware word carries its exact bit width and signedness in its type (`UInt<8>`, `UInt<16>`, `SInt<32>`), compile-time configuration values inhabit distinct meta-types (`bool`, `nat`) separate from runtime wires (`Bit`, `UInt<1>`), and widening or narrowing a signal requires an explicit operation (`zext`, `sext`, `truncate`) at the exact point where precision changes. Before writing an arithmetic expression or connecting two ports, you decide which bits must survive each stage—and the type checker verifies that every connection, literal, function return, and operator honors that decision.
 
-## Widening a Port Value
+## Running the Examples
 
-Start with a direct connection. Read the type of the output first. It tells you what the right side of the assignment must supply.
+Each of the five code blocks in this guide is a standalone file designed to isolate one specific rule of the TIR type checker. Save one block at a time as `example.syl` inside an empty working directory—replacing the entire file before moving to the next section—and run `sylc check example.syl`. Using `sylc` at revision `58b6424`, the first four listings each report a single type or range diagnostic and exit with status `1` (line and column coordinates are one-based). The fifth listing integrates a compile-time width selector, a width-aligned `map` adder, and dual full/truncated outputs into a complete simulated circuit that exits with status `0`.
+
+| Operation / Boundary | Implicit Behavior in Legacy RTL | Syl Static Rule | Primary Diagnostic |
+| --- | --- | --- | --- |
+| Narrow-to-wide assignment (`8` to `16` bits) | Silent zero- or sign-padding | Explicit `zext<16>(x)` or `sext<16>(x)` required | `E_MIDDLE_TYPE_MISMATCH` |
+| Wide-to-narrow assignment (`16` to `8` bits) | Silent MSB truncation | Explicit `truncate<8>(x)` or slice required | `E_MIDDLE_TYPE_MISMATCH` |
+| Unannotated integer literal (`16` into `UInt<4>`) | Silent wrap to `0` (`4'b0000`) | Value must fit `[0, 2^W - 1]` target range | `E_MIDDLE_LITERAL_OUT_OF_RANGE` |
+| Compile-time width helper (`fn -> nat`) | Untyped parameter macros | Signature-checked `bool` / `nat` evaluation | `E_MIDDLE_RETURN_TYPE_MISMATCH` |
+| Single-bit wire vs 1-bit word (`Bit` vs `UInt<1>`) | Indistinguishable 1-bit net | Distinct types; convert via `as_uint(b)` / `u[0]` | `E_MIDDLE_TYPE_MISMATCH` |
+
+## Explicit Widening Across Port Connections
+
+When tracing a hardware assignment `lhs := rhs`, always start from the declared type of the destination (`lhs`), because it establishes the exact hardware contract that the driving expression must satisfy. In `Widen`, the output port `y` demands a 16-bit unsigned word (`UInt<16>`), while the incoming port `a` supplies an 8-bit unsigned word (`UInt<8>`).
 
 ```syl
 cell Widen(a: in UInt<8>, y: out UInt<16>) {
@@ -19,13 +31,13 @@ cell Widen(a: in UInt<8>, y: out UInt<16>) {
 }
 ```
 
-The checker reports `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:10`. The underline points to `a`. The destination `y` expects `UInt<16>`, while the input port already has type `UInt<8>`. Both words are unsigned, but their widths differ. In this assignment the checker requires you to specify how the eight additional bits get their values.
+Running `sylc check example.syl` produces `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:10`, underlining `a`. Even though both ports represent unsigned integers and no information would be lost by widening `8` bits into `16`, Syl rejects direct assignment between distinct widths. Requiring an explicit extension documents *how* the upper eight bits (`[15:8]`) are driven and prevents accidental connections when a parameterized bus changes width in one subsystem before its neighbors are updated.
 
-To preserve the unsigned input value, use `y := zext<16>(a)`. The number in angle brackets gives the total width of the result. The original bits occupy positions 7 through 0, and positions 15 through 8 are zero. For instance, `11111111` becomes `0000000011111111`, so the value stays 255. With this edit, `sylc check example.syl` succeeds.
+To preserve the unsigned numerical value of `a`, write `y := zext<16>(a)`. The type argument `<16>` states the total bit width of the resulting `UInt<16>` word: bits `7` down to `0` copy `a`, while bits `15` down to `8` are driven to `0`. For example, an input byte of `11111111` (`255`) zero-extends to `0000000011111111`, preserving the value `255` in 16-bit arithmetic. Replacing `a` with `zext<16>(a)` makes `sylc check example.syl` pass cleanly.
 
-## Fitting a Literal to Its Destination
+## Range-Checking Integer Literals Against Target Widths
 
-The previous input had a declared width. Here the right side is a bare integer literal. The checker can use the expected hardware type if the value fits.
+Whereas hardware ports and signals carry fixed declared widths, bare integer literals such as `0`, `15`, or `16` are polymorphic in width: the TIR checker infers their concrete hardware representation from the expected destination type, *provided* the target type can actually represent the integer value without overflow or truncation.
 
 ```syl
 cell Limit(y: out UInt<4>) {
@@ -33,13 +45,16 @@ cell Limit(y: out UInt<4>) {
 }
 ```
 
-The checker reports `E_MIDDLE_LITERAL_OUT_OF_RANGE` at `example.syl:2:10` and highlights `16`. A `UInt<4>` has sixteen possible binary patterns. They encode the values 0 through 15. The next integer, 16, needs the five-bit pattern `10000`.
+Checking `Limit` fails at `example.syl:2:10` with `E_MIDDLE_LITERAL_OUT_OF_RANGE`, highlighting the literal `16`. An unsigned 4-bit word (`UInt<4>`) spans $2^4 = 16$ distinct binary encodings, representing integers `0` (`0000`) through `15` (`1111`). Encoding the value `16` requires a fifth bit (`10000`), which would silently wrap to `0` in permissive RTL languages—a notorious pitfall when specifying power-of-two burst lengths, FIFO watermarks, or counter thresholds.
 
-Try two changes separately. Replacing `16` with `15` passes and drives the largest value the original output can hold. Keeping `16` and changing the output to `UInt<5>` also passes. The wider port can represent values up to 31. If a receiver expects the constant 16, the second change preserves that requirement. Check the receiver's declaration too, since a change in port width affects the connection.
+Two distinct architectural edits resolve the range violation depending on what constant the downstream logic actually expects:
 
-## Returning a Compile-Time Width
+1. **Clamp to the maximum representable value**: If the 4-bit port is fixed by a protocol specification and the design intended to drive its all-ones maximum, change `16` to `15`.
+2. **Widen the carrier port**: If downstream logic genuinely requires the numerical quantity `16` (for instance, a byte count of 16 bytes), widen the port declaration to `y: out UInt<5>` so it can represent values from `0` through `31`, and update the receiving port at the instantiation site to match.
 
-A compile-time function can choose a width for a design. Check the following definition on its own to see which return expression the compiler flags before any caller uses it.
+## Separating Compile-Time Configuration Types (`bool` vs `nat`)
+
+Parameterized hardware relies on compile-time functions (`fn`) to compute word widths, table sizes, and stage counts during elaboration before a single gate is emitted. Unlike untyped preprocessor macros, Syl `fn` declarations are statically typechecked at definition time—even before any `const` or `cell` calls them.
 
 ```syl
 fn width(wide: bool) -> nat {
@@ -47,30 +62,31 @@ fn width(wide: bool) -> nat {
 }
 ```
 
-The checker reports `E_MIDDLE_RETURN_TYPE_MISMATCH` at `example.syl:2:12`. The function `width` declares a result of type `nat`. Its return expression is `wide`, a parameter of type `bool`. Both values belong to the compile-time part of the design, but the flag by itself gives no width.
+Checking this standalone definition immediately reports `E_MIDDLE_RETURN_TYPE_MISMATCH` at `example.syl:2:12`, underlining `wide`. Both `bool` and `nat` live entirely in the compile-time universe—neither synthesizes into a physical wire—yet they serve fundamentally different roles: `bool` represents a logical truth value (`true` or `false`), whereas `nat` represents a non-negative natural number suitable for parameterizing types such as `UInt<W>`. Returning a boolean flag directly where a natural-number bit width is promised makes no mathematical sense, and `check_fn` catches the error inside `width` itself rather than deferring failure until instantiation.
 
-Use the flag to choose between two natural numbers. In the final example, `if wide { return 16 }` handles a true flag. The following `return 8` handles the remaining case. A caller can now use `width(true)` for a sixteen-bit word or `width(false)` for an eight-bit word. The function fixes the word width for that configuration. The width stays constant while the circuit runs.
+To map a boolean configuration switch onto concrete datapath widths, branch on `wide` and return `nat` literals on every path—for example, `if wide { return 16 }` followed by `return 8`. Callers can then evaluate `width(true)` to configure a 16-bit datapath or `width(false)` to configure an 8-bit datapath. Once evaluated into a `const`, that width remains fixed for the lifetime of the elaborated hardware circuit.
 
-## Choosing the Width of an Addition
+## Choosing Arithmetic Precision in Combinational Maps
 
-A `map` describes a combinational expression over hardware values. This definition declares the widths of two operands and the result. Check it on its own.
+A `map` defines a pure, reusable combinational transformation over hardware values. Just like compile-time functions, `map` declarations are typechecked directly against their declared parameter and result types without needing an enclosing `cell` caller. Look at what happens when `add` attempts to sum a 16-bit operand and an 8-bit operand directly:
 
 ```syl
 map add(a: UInt<16>, b: UInt<8>) -> UInt<16> =
     a + b
 ```
 
-The diagnostic is `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:9`. In this addition the left operand `a` establishes the expected type `UInt<16>` for the right operand. The checker points to `b` because it has type `UInt<8>`. No cell calls `add` in this file. The error is already visible in the body of the map.
+Running `sylc check example.syl` reports `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:9`, pointing straight at `b`. Binary addition in Syl requires homogenous operand widths: the left operand `a` (`UInt<16>`) establishes `UInt<16>` as the expected type of the right operand, and `b` (`UInt<8>`) fails that expectation.
 
-For a wrapping sixteen-bit sum, keep the declared result type and write `a + zext<16>(b)`. This passes the check. The result keeps the low sixteen bits. For example, 65535 plus 1 produces zero in sixteen bits.
+This diagnostic forces you to answer the fundamental architectural question posed at the start of this guide—wrapping arithmetic versus carry preservation—right where the addition is written:
 
-To preserve the carry, keep the input declarations, change the result type to `UInt<17>` and use `zext<17>(a) + zext<17>(b)`. This version also passes. The largest possible sum is 65535 plus 255, or 65790, which fits in seventeen bits. Extend the operands before adding. Once a narrower addition has discarded a carry, extending its result can only pad the bits that remain.
+- **16-bit wrapping sum**: Keep the return type `UInt<16>` and widen `b` prior to addition with `a + zext<16>(b)`. Arithmetic operates modulo $2^{16}$, retaining bits `[15:0]`; adding `65535` and `1` wraps cleanly around to `0`.
+- **17-bit carry-preserving sum**: Change the return signature to `UInt<17>` and widen *both* inputs before adding: `zext<17>(a) + zext<17>(b)`. Because the maximum possible sum is $65535 + 255 = 65790 < 2^{17} = 131072$, every possible result is represented exactly without overflow. Crucially, the operands must be widened **before** `+` executes; running `zext<17>(a + zext<16>(b))` would perform a 16-bit wrapping addition first, destroy the carry bit, and merely pad a dead `0` onto bit 16!
 
-Width rules depend on the operator. A shift has a data operand and a shift count. For example, `a << b` passes with an eight-bit unsigned data word `a`, a three-bit unsigned shift count `b` and an eight-bit unsigned result. The count can represent shifts from zero through seven. A four-bit count also passes this type check. Decide separately what shift counts your design should allow.
+Note that operator width rules reflect the mathematical role of each operand rather than demanding identical widths blindly everywhere. Shift operators (`a << b`, `a >> b`), for instance, distinguish the **data word** `a` (whose width dictates the output width) from the **shift amount** `b` (which accepts any unsigned word type `UInt<K>`). Shifting an 8-bit word `a: UInt<8>` by a 3-bit count `b: UInt<3>` produces `UInt<8>` and represents shifts of `0` through `7` bit positions; a 4-bit shift count `UInt<4>` also typechecks, leaving out-of-range shift clamping semantics to your architectural specification.
 
-## Following a Sum to Its Outputs
+## Tracing Precision End-to-End Through a Parameterized Datapath
 
-Save this complete example on its own as `example.syl` and run `sylc check example.syl`. Follow the value from `add` through `chosen` to the two outputs. Where could information be lost?
+Now let us combine compile-time width selection, explicit zero-extension, priority selection, and explicit truncation into a complete, simulatable design. Save the listing below as `example.syl` and run `sylc check example.syl`.
 
 ```syl
 fn width(wide: bool) -> nat {
@@ -96,22 +112,42 @@ cell SelectSum(
 }
 ```
 
-The check succeeds. The constant `W` gets the value 16 from `width(true)`. The expression `zext<W>(b)` widens the eight-bit input to match `a`. The addition produces a sixteen-bit result. With `enable` high, `select priority` chooses that result. With `enable` low, the literal in `default => 0` fits the expected type of `chosen`, which is `UInt<W>`.
+Static checking succeeds with zero diagnostics. Trace how every width invariant aligns across compile time and hardware elaboration:
 
-The output `y` receives all sixteen bits of `chosen`. The assignment `low := truncate<8>(chosen)` keeps just the low byte. To see the difference, save `[{"drive":{"enable":1,"a":255,"b":2},"expect":{"y":257,"low":1}}]` as `probe.json`. Run `sylc sim example.syl --top SelectSum --stimulus probe.json`. The simulator prints `y=0000000100000001` and `low=00000001`. Both outputs agree on the low byte. Only `y` retains the next bit.
+1. `const W: nat = width(true)` evaluates at compile time to `16`.
+2. Inside `add`, `zext<W>(b)` widens `UInt<8>` to `UInt<16>`, matching `a: UInt<16>` and producing a `UInt<16>` wrapping sum.
+3. Inside `SelectSum`, the single-bit wire `enable: in Bit` guards the first branch of `select priority`, while the polymorphic literal `0` in `default => 0` adapts to `chosen`'s declared type `UInt<16>`.
+4. Output `y` forwards all `16` bits of `chosen`, whereas `low := truncate<8>(chosen)` explicitly extracts bits `[7:0]` and discards bits `[15:8]`.
 
-Next, set `a` to 65535 and `b` to 1, leave `enable` high and change both expectations to zero. Rerun the simulation. This time the carry is lost in the sixteen-bit addition itself. To see the difference between the two configurations, restore the first inputs, change the constant initializer to `width(false)` and set both expected values to 1. The addition and both outputs now have eight bits. In this configuration the extension and truncation keep their operands at the same width.
+You can observe the exact points where precision survives or drops by running the native simulator `sylc sim example.syl --top SelectSum --stimulus probe.json` across three targeted experiments:
 
-Width alone cannot establish type compatibility. A `Bit` signal and a `UInt<1>` word both occupy one bit in the logical interface. Direct assignment fails in either direction. For a separate example, given a bit named `b`, `as_uint(b)` yields a one-bit unsigned word. For a one-bit word named `u`, `u[0]` yields a bit.
+| Configuration (`W`) | `enable` | `a` | `b` | `y` Output | `low` Output | Where Precision Changes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `16` (`width(true)`) | `1` | `255` | `2` | `257` | `1` | Carry into bit `8` survives in `y` (`0000000100000001`), dropped by `truncate<8>` in `low` (`00000001`) |
+| `16` (`width(true)`) | `1` | `65535` | `1` | `0` | `0` | Carry into bit `16` wraps inside 16-bit `add` before reaching `chosen` |
+| `8` (`width(false)`) | `1` | `255` | `2` | `1` | `1` | `zext<8>` and `truncate<8>` become 8-bit identities; sum wraps modulo `256` inside `add` |
 
-## Locating the Mismatch
+To run the first row directly, save `[{"drive":{"enable":1,"a":255,"b":2},"expect":{"y":257,"low":1}}]` to `probe.json` and invoke `sylc sim example.syl --top SelectSum --stimulus probe.json`. Notice also that equal bit counts alone never make two distinct semantic domains interchangeable: `Bit` (a single logical wire/condition used by `enable`) and `UInt<1>` (a 1-bit numeric word supporting modular arithmetic) both occupy a single physical wire, yet direct assignment between them is rejected with `E_MIDDLE_TYPE_MISMATCH`. Convert explicitly using `as_uint(b)` to turn a `Bit` into `UInt<1>`, and bit-index `u[0]` to extract a `Bit` from `UInt<1>`.
 
-Restore the original final example before each of the following edits. Change `add(a, b)` to `add(a, a)`. The map still has a valid definition. The second argument at line 16, column 26 now triggers `E_MIDDLE_TYPE_MISMATCH` because that parameter expects `UInt<8>`. Next, try `default => b`. The error moves to line 17, column 20. Each arm of a `select` or `match` must be compatible with the expected result. Use `default => zext<W>(b)` if the intended fallback is the extended input.
+## Pinpointing Mismatches and Exploring Compiler Internals
 
-In the compiler source, `crates/syl_sema/src/tir/checker.rs` visits function and map declarations. The routines `check_fn` and `check_map` in `crates/syl_sema/src/tir/check/mod.rs` check signatures and bodies, which explains the errors in the two unused definitions. The checks for operands, literals, branches and arguments are in `crates/syl_sema/src/tir/check/hardware.rs`. The rules for extension and truncation are in `crates/syl_sema/src/tir/bit_ops.rs`.
+When debugging a type mismatch inside a larger expression, pay close attention to the exact column span reported by `sylc`, because it identifies which sub-expression violated the surrounding context's expected type. Starting from a clean copy of `SelectSum` above, compare two single-token mutations:
 
-For a practical use of an extra bit, see `ValidateTransfer` in `examples/dma/plan.syl`. The circuit widens addresses and lengths to 33 bits before computing the exclusive end addresses of transfers. This lets it distinguish an end exactly at the 32-bit address boundary from one beyond it. For a smaller diagnostic example, run `sylc explain E_MIDDLE_TYPE_MISMATCH`. The available explanations are listed in `diagnostics.explainable_codes` by `sylc capabilities --json`.
+- Change `add(a, b)` on line 16 to `add(a, a)`. The `map add` declaration itself remains completely valid, so the checker points directly to the second call argument `a` at line 16, column 26: `add`'s second parameter demands `UInt<8>`, whereas `a` supplies `UInt<16>`.
+- Restore `add(a, b)` and change `default => 0` on line 17 to `default => b`. Now `E_MIDDLE_TYPE_MISMATCH` shifts to line 17, column 20, because every arm of a `select` or `match` expression must unify against the target type `UInt<W>`. Writing `default => zext<W>(b)` restores width alignment across all branches.
 
-## Next Steps
+Inside the `sylc` codebase, `crates/syl_sema/src/tir/checker.rs` orchestrates declaration-level traversal across functions, maps, and cells:
 
-For array and bit selections, see [Bounds and Indexing](/docs/explanation/bounds-and-indexing). [Bool vs Bit](/docs/how-to/bool-vs-bit), [Basic Types](/docs/reference/basic-types) and [Numeric Word Types](/docs/reference/numeric-word-types) cover types and conversions. For compiler details, read [HIR and TIR](/docs/explanation/hir-and-tir) and the [Diagnostic Index](/docs/explanation/diagnostic-index).
+- `check_fn` and `check_map` in `crates/syl_sema/src/tir/check/mod.rs` validate signatures and bodies independently of call sites, which is why unreferenced `fn` and `map` definitions report errors immediately.
+- `crates/syl_sema/src/tir/check/hardware.rs` enforces operand homogeneity, literal range bounds, `select`/`match` branch unification, and call-argument types.
+- `crates/syl_sema/src/tir/bit_ops.rs` implements the directional width constraints for `zext`, `sext` (target width $\ge$ source width), and `truncate` (target width $\le$ source width).
+
+For a real-world production example of carry-preserving widening in the repository, examine `ValidateTransfer` in `examples/dma/plan.syl`: before computing the exclusive end address of a 32-bit DMA transfer, the circuit zero-extends both base address and transfer length to `33` bits (`UInt<33>`), allowing it to distinguish a transfer ending cleanly at the $2^{32}$ boundary from an address-space wraparound fault. You can also run `sylc explain E_MIDDLE_TYPE_MISMATCH` (listed under `diagnostics.explainable_codes` in `sylc capabilities --json`) for a quick terminal refresher.
+
+## Related Documentation
+
+- [Bounds and Indexing](/docs/explanation/bounds-and-indexing) explains static and dynamic range checks on array indexing and bit-slice operations.
+- [Bool vs Bit](/docs/how-to/bool-vs-bit) clarifies when to use compile-time `bool` parameters versus runtime `Bit` signals and `UInt<1>` words.
+- [Basic Types](/docs/reference/basic-types) and [Numeric Word Types](/docs/reference/numeric-word-types) document all built-in scalar, word, and conversion primitives.
+- [HIR and TIR](/docs/explanation/hir-and-tir) details how Syl lowers untyped syntax trees into width-checked typed intermediate representations.
+- [Diagnostic Index](/docs/explanation/diagnostic-index) provides a stage-by-stage lookup table for all type, range, and DRC diagnostic codes.

@@ -1,23 +1,31 @@
 ---
 title: 循环诊断与跨模块命名消歧
-description: 追踪常量依赖，检查递归类型的位布局，并对照 Syl 单元名和生成的 SystemVerilog 模块名。
+description: 解析 Syl 如何静态捕获常量循环与递归物理位布局、约束编译期求值预算，并在生成 SystemVerilog 时确定性地消解模块重名。
 ---
 
 # 循环诊断与跨模块命名消歧
 
-计算位宽时可以引用后面声明的常量，编译期函数甚至可以调用自身。如果两个常量都要先知道对方的值，或者一个字段包含其所属类型的完整副本，又会怎样？编译器需要算出位宽，也需要为字段找到有限的表示。
+硬件综合包含两项刚性有限性约束：所有连线与聚合字段必须在生成逻辑门之前收敛为**有限的静态位宽**，且扁平 SystemVerilog 命名空间中的每个模块必须拥有**全局唯一、避开保留关键字的合法标识符**并同步更新实例引用。与此同时，Syl 允许顶层声明向前引用后方常量、支持编译期函数（`fn`）自递归，也允许不同文件定义同名单元（如 `Stage`）或与 SystemVerilog 关键字同名的单元（如 `module`）。
 
-以下示例使用 Syl 预览修订版 `58b6424`。最后一个示例中，两个合法的单元在生成 SystemVerilog 时需要同一个标识符。编译器会保留两个单元，并改写实例引用，使其指向正确的子模块。沿着这条引用检查，就能区分生成时的名称变化和源码中的名称解析错误。
+为了兼顾表达力与可终止展开，编译器在依赖图上划出了清晰边界：当两个常量互以对方为求值前提，或按值平铺的 `bundle` 直接或间接嵌入自身类型时，编译器会精准标出闭环依赖边；当递归函数在步数预算内正常收敛，或两个合法单元争抢同一 SystemVerilog 标识符时，展开器会算出确定位宽，并基于规范模块路径（canonical path）哈希完成确定性消歧。
 
-## 分别运行示例
+## 独立运行五组实验
 
-为每段代码各建一个空目录，保存为 `example.syl`，在对应目录运行 `sylc check example.syl`。第一、第三个示例返回退出码 `1`，其余返回 `0`。对通过检查的示例，运行 `sylc emit example.syl` 查看生成的端口和实例。
+以下五段代码基于 `sylc` 版本 `58b6424`。请分别在独立空目录中保存为 `example.syl` 并运行 `sylc check example.syl`。第 1、3 段因循环依赖返回退出码 `1`；第 2、4、5 段以退出码 `0` 通过，可继续执行 `sylc emit example.syl` 查看生成的端口位宽与实例名。
 
-诊断写入 `stderr`。运行 `sylc --diagnostics-format json check example.syl` 可查看各条诊断对应的源码范围。要了解第一个错误，可运行 `sylc explain E_MIDDLE_CONST_CYCLE`。`sylc capabilities --json` 输出中的 `diagnostics.explainable_codes` 列出了当前安装版本的 `explain` 支持的诊断码。
+诊断写入 `stderr`，附加 `--diagnostics-format json` 可查看精确源码区间；首条错误也可运行 `sylc explain E_MIDDLE_CONST_CYCLE` 查询（支持列表见 `sylc capabilities --json` 的 `diagnostics.explainable_codes`）。
 
-## 常量依赖与可终止递归
+| 依赖闭环或冲突类型 | 硬件结构后果 | 诊断码或消歧结果 | 编译器子系统 |
+| --- | --- | --- | --- |
+| 常量互相依赖（`A -> B -> A`） | 无法收敛出自然数位宽 | 每条依赖边报告 `E_MIDDLE_CONST_CYCLE` | 常量依赖图检查 |
+| 可终止 `fn` 递归（`bits(7)`） | 求值为 `8`（`[7:0]` 端口） | 生成纯连线直通电路（`0` 条错误） | Const MIR 求值器（`eval.rs`） |
+| 值语义字段自包含（`Node -> Node`） | 打包位宽趋于无穷大 | `E_MIDDLE_RECURSIVE_BUNDLE` / `_STRUCT` | 位布局循环检查（`cycles.rs`） |
+| 组合逻辑自反馈（`hold := not hold`） | 无寄存器的零延迟振荡环 | `E_MIDDLE_COMBINATIONAL_CYCLE` | 展开期网表 DRC |
+| SV 关键字或跨文件同名单元 | 规范模块路径彼此独立 | 确定性改写为 `syl_` / `__` / `__h<hex>` | `EirModule::disambiguate` |
 
-第一个示例用 `A` 指定两个端口的位宽。追踪 `A` 的初始化表达式会找到 `B`，再看 `B` 的初始化表达式，又回到了 `A`。
+## 常量依赖闭环与可终止递归
+
+Syl 顶层声明与书写顺序无关，编译器按需遍历**值依赖图**。当 `A` 与 `B` 的初始化表达式互相引用时，依赖图闭合为环：
 
 ```syl
 const A: nat = B
@@ -25,9 +33,9 @@ const B: nat = A
 cell Lane(x: in UInt<A>, y: out UInt<A>) { y := x }
 ```
 
-检查器两次报告 `E_MIDDLE_CONST_CYCLE`。第一处 `1:16` 指向 `A` 初始化表达式中的 `B`，第二处 `2:16` 指向 `B` 初始化表达式中的 `A`。改动任一处依赖都可能打破循环。单纯交换两行声明会保留这两条依赖。类型名要用小写 `nat`。写成 `Nat` 会引入 `E_MIDDLE_UNKNOWN_TYPE`，使用这些常量时还可能出现其他错误。
+检查器连续报告两次 `E_MIDDLE_CONST_CYCLE`：`1:16` 指向 `A` 中的 `B`，`2:16` 指向 `B` 中的 `A`。改动任意一条边即可破环，而单纯对调两行顺序不会改变环路拓扑（注意自然数类型须小写为 `nat`，误写 `Nat` 会先触发 `E_MIDDLE_UNKNOWN_TYPE`）。
 
-保留对后面声明的 `B` 的引用，改用下面的方式计算 `B`。
+保留 `A` 对后方 `B` 的向前引用，改用自递归函数 `bits` 计算 `B`：
 
 ```syl
 fn bits(n: nat) -> nat {
@@ -42,11 +50,11 @@ const B: nat = bits(7)
 cell Lane(x: in UInt<A>, y: out UInt<A>) { y := x }
 ```
 
-每次调用 `bits`，只要参数为正，下一次调用的参数就减一。到 `n == 0` 时返回 `1`，随后逐层返回，每层加一，共加七次，得到 `bits(7)` 的结果 `8`。这样两个常量都有了确定的值，`Lane` 的两个端口位宽均为 `[7:0]`。生成的数据通路只有一条从 `x` 到 `y` 的赋值，没有递归实例。
+与静态常量节点不同，`bits(n - 1)` 每次调用都将正整数参数递减 1，经七步触达 `n == 0` 返回 `1` 并回溯累加得到 `bits(7) == 8`。最终 `A` 与 `B` 均确定为 `8`，生成的 `Lane` 模块拥有两个 `[7:0]` 端口和一条 `x` 到 `y` 的直连赋值，网表中不存在任何递归硬件实例。
 
-## 为节点确定有限的位布局
+## 为复合节点确立有限位布局
 
-`bundle` 按值存放各字段。计算下例的布局时，先给 `value` 分配八位，再加上 `link` 的位宽。计算后者又要从头做一遍同样的事。
+软件结构体借助固定字宽的堆指针构造链表，而硬件 `bundle` **按值紧凑平铺**到物理连线上，总位宽等于各字段位宽之和。若 `Node` 在 8 位 `value` 之外又按值嵌入一个完整的 `Node`，位宽计算便永无止境：
 
 ```syl
 bundle Node {
@@ -55,9 +63,9 @@ bundle Node {
 }
 ```
 
-即使没有单元使用 `Node`，检查器也会在 `3:5` 的 `link: Node` 处报告 `E_MIDDLE_RECURSIVE_BUNDLE`。尝试修改示例时要留意字段名。`next` 是保留字，用它作字段名会在布局检查前触发 `E_SYNTAX_PARSE`。
+即便没有单元使用 `Node`，检查器也会在 `3:5` 的 `link: Node` 处立即报告 `E_MIDDLE_RECURSIVE_BUNDLE`（实验改名时请避开时序保留字 `next`，否则解析阶段会先报 `E_SYNTAX_PARSE`）。
 
-改用固定位宽的索引就能确定节点大小。下例使用四位索引。
+硬件链式结构（如描述符环或空闲链表）应改用**定宽表项索引**寻址独立存储体。将 `link` 换成 4 位索引 `UInt<4>` 即可收敛为 12 位布局：
 
 ```syl
 bundle Node {
@@ -67,11 +75,11 @@ bundle Node {
 cell Read(n: in Node, y: out UInt<8>) { y := n.value }
 ```
 
-生成的 `Read` 模块有一个十二位输入 `n`。字段 `n.value` 占据 `[11:4]` 位，驱动八位输出 `y`，低四位存放 `link`。例如，输入 `0xA53` 和 `0xA5F` 时都输出 `0xA5`。修改索引不影响这个读取单元。要沿链接访问其他节点，还需提供存储、查找逻辑，并约定如何标记链尾。若从十六个索引值中保留一个作为结束标记，就剩十五个可用索引。
+在 `sylc emit example.syl` 生成的 `Read` 模块中，`n` 为 12 位输入 `[11:0]`，`n.value` 占据 `[11:4]` 并驱动 8 位输出 `y`，低四位 `[3:0]` 存放 `link`（输入 `0xA53` 或 `0xA5F` 均输出 `0xA5`）。完整链表设计只需配套 16 项存储阵列与查找逻辑；若保留一个索引编码作链尾标记，其余 `15` 个索引均可寻址有效节点。
 
-## 追踪改名后的实例
+## 追踪 SystemVerilog 生成期的命名消歧
 
-最后一个示例刻意占用了一个候选名称。编译器通常会用这个名称把 SystemVerilog 关键字改写为合法标识符。
+下面的示例构造了一次精心设计的后端标识符冲突：子单元名为 SystemVerilog 关键字 `module`（默认转义候选名为 `syl_module`），而父单元本身已占用了 `syl_module`：
 
 ```syl
 cell module(x: in Bit, y: out Bit) {
@@ -82,38 +90,27 @@ cell syl_module(x: in Bit, y: out Bit) {
 }
 ```
 
-查看两处 `module` 声明和父模块中的实例。Syl 子单元 `module` 在 SystemVerilog 中需要改名，但首选的 `syl_module` 已被父单元占用。父模块保留原名，子模块改用以 `syl_module__h` 开头、后接八位十六进制数的名称。实例名 `module_0_inst` 前的模块名与子模块声明一致。
+运行 `sylc emit example.syl` 对照输出可见：原本合法且唯一的父模块保留 `syl_module` 原名；子模块由于首选转义名已被占用，自动退避为 `syl_module__h` 后接 8 位小写十六进制哈希值；父模块内实例标签 `module_0_inst` 前的目标模块名也同步改写为该哈希名称。
 
-两个文件也可以声明同名的单元。若 `a.syl` 和 `b.syl` 各定义一个 `Stage`，一起生成这两个文件的硬件时，无论输入顺序如何，都能看到 `a__Stage` 和 `b__Stage`。规范路径区分了这两个定义。移动文件可能改变规范路径。更新引用层次结构的约束前，请重新核对生成的名称。
+跨文件同名单元同样由规范路径确定性消歧：`a.syl` 与 `b.syl` 各自定义 `Stage` 并一同生成代码时，无论命令行输入顺序如何，均稳定产出 `a__Stage` 与 `b__Stage`。若移动源文件改变了规范模块路径，更新物理约束脚本前请重新核对生成的模块名。
 
-## 其他循环与求值步数限制
+## 其他循环形态与求值步数预算
 
-修复方法取决于依赖在哪里形成闭环。在单元中声明 `signal hold: Bit`，再用 `hold := not hold` 驱动它，会把组合运算结果直接反馈到自身，触发 `E_MIDDLE_COMBINATIONAL_CYCLE`。若意图是对上一周期的值取反，可以引入寄存器，指定初始状态和下一状态。
+- **组合逻辑反馈环（`E_MIDDLE_COMBINATIONAL_CYCLE`）**：对 `signal hold: Bit` 编写 `hold := not hold` 会形成无存储边界的零延迟环路；跨周期取反应改用带初值复位的 `reg` 与 `next`。
+- **枚举判别值与递归 `map`**：枚举编码互指（`Idle = Busy`、`Busy = Idle`）会因无法归约为自然数而报告 `E_MIDDLE_REQUIRES_NAT`；两个 `map` 在硬件降级时相互展开则会触发 `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`。
+- **间接泛型递归（`E_MIDDLE_RECURSIVE_STRUCT`）**：`crates/syl_sema/src/tir/check/cycles.rs` 在泛型替换后继续追踪数组与结构体字段，记录活动展开栈并将嵌套深度上限锁在 `64` 层。
+- **求值步数上限（`E_MIDDLE_CONST_STEP_LIMIT`）**：`crates/syl_sema/src/ir/const_mir/mod.rs` 与 `eval.rs` 为每个顶层常量表达式分配 `10000` 个求值步骤预算；单次循环消耗多步，因此循环计数到 `20000` 计算端口位宽会触发步数上限并中止生成。
 
-若枚举中的两个判别值写成 `Idle = Busy` 和 `Busy = Idle`，检查器计算 `Idle` 的数值时会报告 `E_MIDDLE_REQUIRES_NAT`。若两个 `map` 定义在硬件展开时相互调用，可能产生 `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`。排查时可从使用该映射的单元开始追踪调用关系。
+## 文件导入环与编译器内部机制
 
-递归存储也可能隐藏在数组元素或泛型实参中。例如，`struct` 的字段通过泛型包装类型再次包含自身时，会触发 `E_MIDDLE_RECURSIVE_STRUCT`。检查器沿着替换泛型实参后的字段类型继续追踪，记录正在展开的定义及其实参。`crates/syl_sema/src/tir/check/cycles.rs` 将展开深度限制为 64 层。
+两个文件互相 `use` 对方定义的独立函数完全合法——只要函数求值不互相索取结果，文件级导入环即可通过检查；唯有常量初始化在值层面闭环时才会报告 `E_MIDDLE_CONST_CYCLE`。若 `use` 报 `E_MIDDLE_UNKNOWN_IMPORT` 并伴随引用处的 `E_MIDDLE_UNRESOLVED_NAME`，请先修正导入拼写与包可见性。若不同物理文件 URI 映射到同一规范模块路径，会话层会按字典序在后续文件开头报告 `E_DUPLICATE_MODULE_FILE` 并关联指向首个文件（不同模块路径下的同名文件则互不冲突）。
 
-能够终止的函数也可能耗尽求值预算。常量求值器对一个顶层表达式分配 10,000 个求值步骤。一次循环迭代可能消耗多个步骤。若用循环计数到 `20000` 来计算端口位宽，会触发 `E_MIDDLE_CONST_STEP_LIMIT`，无法生成硬件。步数限制和扣减逻辑见 `crates/syl_sema/src/ir/const_mir/mod.rs` 与 `crates/syl_sema/src/ir/const_mir/eval.rs`。
+在编译器内部：
 
-## 导入与模块路径
-
-假设两个文件各自导入对方定义的一个独立函数。即使导入关系成环，只要两个函数体各自返回字面量，文件仍可通过检查。若改成两个常量在初始化时互相取值，两个文件都可能报告 `E_MIDDLE_CONST_CYCLE`。排查时要追踪每个初始化表达式所需的值。
-
-如果 `use` 声明处出现 `E_MIDDLE_UNKNOWN_IMPORT`，引用处又出现 `E_MIDDLE_UNRESOLVED_NAME`，请检查成员拼写以及导入方所在包能否访问该成员。先修复导入，再重新检查引用。
-
-若不同文件的 URI 映射到同一个规范模块路径，即使文件内容为空，也可能触发 `E_DUPLICATE_MODULE_FILE`。会话层按字典序排列 URI，在第一个文件之后的每个文件开头报告错误，并用关联位置指向首个文件。检查各源码根目录如何将文件映射到模块。同名文件只要对应不同的模块路径，就不会因文件名相同而触发这个错误。
-
-## 编译器如何处理这些情况
-
-对每个分析单元，`crates/syl_session/src/query/lower.rs` 依次查看高级中间表示（HIR）、带类型的中间表示（TIR）和硬件展开阶段，取首个有诊断的阶段所报告的结果。语法解析单独报告诊断。修复一个未解析的名称后，下一次检查可能暴露类型错误。跨包合并报告时，`crates/syl_session/src/snapshot/model.rs` 会去除重复诊断。
-
-增量查询引擎也有自己的依赖图。`crates/syl_session/src/query/cycle_probe.rs` 中的测试探针让一个未配置恢复处理的 Salsa 查询故意调用自身。预期结果是内部 panic，没有对应的 Syl 诊断码。`crates/syl_session/src/cutover_tests/cycle_tests.rs` 将这一情形和源码层的递归分别测试。
-
-生成模块名时，`crates/syl_elab/src/eir/disambiguate.rs` 中的 `EirModule::disambiguate` 会先保留外部名称和无需改写的唯一内部标识符。内部单元重名时，编译器用 `__` 拼接规范路径的各个分段，将 ASCII 字母、数字和下划线以外的字符替换为 `_`。若标识符仍不合要求，再加上 `syl_` 前缀。
-
-若候选名已被占用或由多条路径共享，编译器先对冲突路径排序，再用 NUL 分隔每条路径的各个分段，计算 64 位 FNV-1a 哈希。取低 32 位，写成八位小写十六进制数，接在 `__h` 之后。若仍有冲突，就继续追加 `_1`、`_2` 等后缀。编译器按规范路径改写实例引用，包括静态分支和循环中嵌套的实例。
+- **阶段门控与 Salsa 隔离**：`crates/syl_session/src/query/lower.rs` 按 HIR、TIR、Elaboration 顺序返回首个出错阶段的诊断（`crates/syl_session/src/snapshot/model.rs` 负责跨包去重）。源码层循环均转化为 `E_MIDDLE_*` 诊断，而 `crates/syl_session/src/query/cycle_probe.rs`（见 `cutover_tests/cycle_tests.rs`）专门验证未配置恢复的内部 Salsa 查询自调用会直接触发内部 panic。
+- **`EirModule::disambiguate`（`crates/syl_elab/src/eir/disambiguate.rs`）**：先保留外部模块名与唯一合法的内部名；重名内部单元用 `__` 拼接规范路径段，非 ASCII 字母数字下划线字符替换为 `_`，不合法标识符前置 `syl_`；若候选名仍冲突，对排序后的规范路径按 `NUL` 分隔分段计算 64 位 FNV-1a 哈希，取低 32 位拼入 `__h<8位十六进制>`（极端碰撞再追加 `_1`、`_2`），最后按规范路径重写全部实例目标（含静态分支与循环内的嵌套实例）。
 
 ## 延伸阅读
 
-[Const MIR 与 Map IR](/zh/docs/explanation/const-mir-and-map-ir) 介绍求值过程，[Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture) 介绍查询依赖。要追踪模块名称，可参阅[硬件展开与 EIR](/zh/docs/explanation/elab-and-eir)和 [SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)。[诊断索引](/zh/docs/explanation/diagnostic-index) 按类别列出相关错误。
+- [Const MIR 与 Map IR](/zh/docs/explanation/const-mir-and-map-ir) 与 [Salsa 增量架构](/zh/docs/explanation/salsa-incremental-architecture) 解析编译期求值预算与增量查询图。
+- [硬件展开与 EIR](/zh/docs/explanation/elab-and-eir)、[SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission) 与 [诊断索引](/zh/docs/explanation/diagnostic-index) 追踪网表命名与完整错误码列表。

@@ -1,17 +1,21 @@
 ---
 title: Elaboration and EIR
-description: Trace a Syl cell from typed expressions through hierarchy, driver checks and memory ports to hardware IR.
+description: Follow how Syl elaborates typed cells into hierarchy and inline expansions, enforces single-driver and memory-port design rules on EIR, and lowers verified designs to HWIR.
 ---
 
 # Elaboration and EIR
 
-A cell can call the same child twice and produce just one module instance. To see why, follow the calls through elaboration, the stage that turns the typed design into hardware structure. Syl records this structure in its elaborated intermediate representation (EIR). It checks how the pieces connect before lowering the design to hardware IR (HWIR).
+Passing syntax and type checking proves that every expression in a hardware description has well-formed widths, capabilities, and domains, yet a well-typed file can still describe physically impossible silicon. Two statements might short-circuit the same wire from competing sources, two unconditional memory operations might demand dual write ports from a single-port RAM array, or an inline expansion might flatten away a synchronizer boundary required by clock-domain crossing constraints.
 
-The examples use preview revision `58b6424`. Save each code block separately as `example.syl` in a fresh directory and run `sylc check example.syl` there. The second and fourth examples intentionally fail. Lines and columns in the diagnostics start at 1.
+Syl catches these structural defects during **hardware elaboration**, the middle-end compilation phase owned by `syl_elab`. Elaboration consumes typed IR (`TirAnalysis`) alongside [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) to construct the **Elaborated Intermediate Representation (EIR)**—a crate-private structural graph where constants are folded, combinational maps are spliced in, cell hierarchy decisions (`place` versus `inplace`) are committed, and every driver, read, and memory port carries an explicit static guard and source provenance trail. Only after EIR passes comprehensive Design Rule Checking (DRC)—covering driver uniqueness, full bit-coverage, combinational cycle detection, memory port exclusivity, and conservative CDC verification—does the compiler lower the design into backend-neutral [HW IR](/docs/explanation/hw-and-sv-ir).
 
-## Following an instance and an inline expansion
+Every example below targets `syllang/syl` revision `58b6424`. Save each fenced code block independently as `example.syl` in an empty directory and run `sylc check example.syl`. Examples 1, 3, and 5 pass all static and DRC checks (`exit 0`), whereas examples 2 and 4 intentionally trigger structural DRC errors (`exit 1`) with 1-based line and column spans.
 
-Both calls in `AddTwo` add one to an eight-bit input. The first uses `place` to preserve a module boundary. The second uses `inplace` to expand the body of `AddOne` inside its caller. This example passes the check.
+## Structural Hierarchy vs. Tracked Inline Expansion (`place` and `inplace`)
+
+In RTL design, decomposing logic into small, testable `cell` definitions often creates a tension between modularity in source code and hierarchy boundaries in the emitted netlist. Preserving a child module boundary aids floorplanning, timing constraints, and incremental compilation, whereas flattening tiny helper cells avoids wrapper clutter. Rather than leaving hierarchy preservation to unpredictable synthesis heuristics, Syl makes the choice explicit at each instantiation site with `place` and `inplace`.
+
+In `AddTwo` below, the exact same `AddOne` cell is invoked twice in series—first as a preserved child instance and second as an inline structural expansion:
 
 ```syl
 cell AddOne(d: in UInt<8>) -> q: UInt<8> {
@@ -25,15 +29,22 @@ cell AddTwo(d: in UInt<8>) -> q: UInt<8> {
 }
 ```
 
-Run `sylc inspect --top AddTwo --signal second example.syl`. The hierarchy lists `AddTwo.first` as a module and `AddTwo.second` as inline. The signal report shows an eight-bit wire at `AddTwo.second`, a continuous driver from `AddTwo.first` and a consumer at `AddTwo.q`. The structural latency is zero cycles because the path crosses no register. Both additions still contribute combinational logic. For input `40` the output is `42`.
+Inspecting the elaborated graph with `sylc inspect --top AddTwo --signal second example.syl` reveals how EIR represents both calls simultaneously. In the hierarchy report, `AddTwo.first` appears as a child module instance, whereas `AddTwo.second` is recorded as an inline cell expansion. Tracing `AddTwo.second` shows an `8`-bit continuous wire driven upstream by `AddTwo.first` and consumed downstream by `AddTwo.q`, with `0` cycles of sequential latency across the purely combinational chain (driving `40` onto `d` settles `q` at `42`).
 
-Now run `sylc emit --top AddTwo --out-dir out --source-map map.json --source-comments example.syl`. Open `out/AddTwo.sv`. The module contains one `AddOne` instance named `first_inst`. The second call has become `assign second = (first + 1)`. Its source comment points to the assignment on line 2 of `example.syl` and includes `(via AddOne:second)`. The two locations answer different questions. Line 7 identifies the call in the parent, and line 2 identifies the operation it contributed.
+To see how source provenance survives flattening, emit SystemVerilog with source annotations and a machine-readable map: `sylc emit --top AddTwo --out-dir out --source-map map.json --source-comments example.syl`. Inside `out/AddTwo.sv`, only a single `AddOne` module instance exists (`first_inst`). The second call has dissolved directly into `assign second = (first + 1)`, preceded by a provenance comment pointing to line `2` of `example.syl` annotated with `(via AddOne:second)`. Both locations remain linked in EIR: line `7` in `AddTwo` identifies *which call site* requested the expansion, while line `2` in `AddOne` pinpoints *which statement* generated the adder.
 
-The elaborator makes this choice in `crates/syl_elab/src/eir/build/connections/mod.rs`. It records `place` as `EirItem::Instance` and groups the expanded items from `inplace` in `EirItem::CellExpansion`. Origins carry the expansion path through later stages. An `extern` cell has no Syl body to expand. A cell that declares a crossing with `@cdc_sync` also requires a visible instance boundary. Use `place` in both cases.
+Inside `crates/syl_elab/src/eir/build/connections/mod.rs`, the elaborator lowers these two keywords into distinct structural nodes:
 
-## One driver with two possible values
+| Instantiation Form | EIR Representation | Provenance & Hierarchy Boundary | Incremental Rebuild Scope | Mandatory Use Cases |
+| --- | --- | --- | --- | --- |
+| `place Child(...)` | `EirItem::Instance` | Preserves child `module` boundary and port interface | Editing `Child` body reuses parent `EirModule` | `extern cell` IP blocks (no Syl body to inline) and `@cdc_sync` synchronizers |
+| `inplace Child(...)` | `EirItem::CellExpansion` | Inlines child items into parent with `(via Child:alias)` origin chain | Editing `Child` body invalidates and rebuilds parent `EirModule` | Lightweight structural glue where flat RTL inside the caller is desired |
 
-In a cell body, two unconditional assignments to the same output describe two sources driving the same hardware. Their order in the file gives neither source priority.
+Notice why `extern` cells and `@cdc_sync` cells require `place`: an external Verilog IP macro has no Syl implementation body to splice into the caller, and a clock-domain synchronizer relies on a preserved module instance boundary so downstream synthesis and timing scripts (`set_false_path`, `set_max_delay`, `ASYNC_REG`) can anchor constraints reliably.
+
+## Resolving Competing Drivers vs. Runtime Multiplexing
+
+Unlike software variables—where a later statement overwrites an earlier assignment sequentially—every continuous drive statement `target := expr` inside a `cell` body describes a permanently wired hardware driver operating concurrently with every other statement in the module. Writing two unconditional drives to the same output wire specifies two electrical drivers fighting over one net:
 
 ```syl
 cell Pick(a: in Bit, b: in Bit) -> y: Bit {
@@ -42,9 +53,9 @@ cell Pick(a: in Bit, b: in Bit) -> y: Bit {
 }
 ```
 
-The second assignment fails with `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at line 3, column 5. The related locations point to the previous driver on line 2 and the conflicting driver on line 3. Removing both assignments leaves `y` undriven and produces `E_MIDDLE_UNDRIVEN_OUT` at its declaration.
+Running `sylc check example.syl` rejects this circuit during EIR DRC with `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` at line `3`, column `5`, attaching related source spans for both the initial driver on line `2` (`y := a`) and the conflicting driver on line `3` (`y := b`). Statement ordering never implies last-write-wins priority in Syl. Conversely, deleting both assignments leaves output `y` floating without any driver, triggering `E_MIDDLE_UNDRIVEN_OUT` on the port declaration (covered in depth in [Missing Drivers](/docs/explanation/missing-drivers) and [Driver Overlap](/docs/explanation/driver-overlap)).
 
-To choose the source at runtime, add a control input and put the choice on the right-hand side of one assignment.
+When a hardware net must forward one of several live signals depending on runtime conditions, the circuit has **one structural driver** whose right-hand side is a **multiplexer expression**:
 
 ```syl
 cell Pick(a: in Bit, b: in Bit, take_a: in Bit) -> y: Bit {
@@ -55,13 +66,13 @@ cell Pick(a: in Bit, b: in Bit, take_a: in Bit) -> y: Bit {
 }
 ```
 
-This version passes. The elaborator builds one `Drive` item for `y`. Its value is a multiplexer that forwards `a` when `take_a` is high and `b` otherwise. The driver count is independent of how many values the expression can select.
+This revised `Pick` cell passes `sylc check example.syl` cleanly. In EIR, `y` owns exactly one `Drive` record, and that single drive evaluates a `select priority` multiplexer forwarding `a` when `take_a` is high and `b` when `take_a` is low. No matter how many arms a `select` or `match` expression contains, it contributes a single non-overlapping driver to `y`.
 
-You can also see what happens when two conditions inside one expression are true. Start with the first `Pick` signature and replace both assignments with `y := select unique { a => 1, b => 1, default => 0, }`. This different circuit passes `sylc check example.syl`. Save `[{"drive":{"a":1,"b":1}}]` as `steps.json` and run `sylc sim --top Pick --stimulus steps.json example.syl`. The overlap produces `W_SIM_UNIQUE` at cycle 0. Adding `--strict-unique` makes simulation fail with `E_SIM`. The evaluator in `crates/syl_sim/src/runtime/expr.rs` detects the overlap, and `crates/sylc/src/sim.rs` reports it. See [Driver overlap](/docs/explanation/driver-overlap) for conflicts between assignments.
+What if a designer replaces `select priority` with `select unique`—promising synthesis tools that at most one guard can ever be high simultaneously—and two guards overlap at runtime? Keep the two-input signature `cell Pick(a: in Bit, b: in Bit) -> y: Bit` and drive `y := select unique { a => 1, b => 1, default => 0, }`. Static checking passes because `y` still has one complete structural driver, and guard mutual exclusion depends on dynamic input stimulus. Saving `[{"drive":{"a":1,"b":1}}]` as `steps.json` and running `sylc sim --top Pick --stimulus steps.json example.syl` exposes the dynamic contract violation immediately: the expression evaluator in `crates/syl_sim/src/runtime/expr.rs` detects two active guards at cycle `0`, and `crates/sylc/src/sim.rs` emits `W_SIM_UNIQUE` (or escalates it to a hard `E_SIM` failure when invoked with `--strict-unique`).
 
-## Sharing a memory write port
+## Arbitrating Single-Port Memory Writes
 
-The next cell has a four-word memory. One operation writes input data and the other clears the addressed word. Count the write operations present in the hardware before considering which enables might be high on a given cycle.
+The same distinction between **static hardware structure** and **dynamic runtime enables** governs embedded SRAM and register-file primitives. Each `mem_write` statement in an elaborated cell synthesizes a dedicated physical write port on the target memory array. Consider `Scratch`, a four-entry `8`-bit scratchpad that needs both normal data writes (`we`) and single-word zeroing (`clear`):
 
 ```syl
 cell Scratch<D: Domain>(
@@ -75,9 +86,9 @@ cell Scratch<D: Domain>(
 }
 ```
 
-The checker reports `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` at line 7, column 5 and points back to line 6. Each `mem_write` contributes a write port to the same memory. Replacing the second enable with `not we` still gives the same error. Even complementary runtime enables leave both ports in the structure.
+Checking this design produces `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` at line `7`, column `5`, pointing back to the first `mem_write` on line `6`. Importantly, even changing the second enable from `clear` to `not we`—making the two write enables mutually exclusive on every clock cycle—still fails with `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`. Why? Because two `mem_write` statements under the same static guard still instantiate two physical write ports on `words`. Only `mem_write` calls placed in mutually exclusive *compile-time* branches (such as opposite arms of a static `if PARAM`) elaborate to a single port.
 
-The checker compares the static conditions under which the ports exist. For example, opposite arms of the same compile-time `if` are mutually exclusive. Here both calls occur directly in the cell body. To share a port, combine the requests into one enable and select the data before the write.
+To share one physical write port across multiple runtime operations, merge the enable conditions (`we or clear`) and arbitrate the payload in combinational logic ahead of the port:
 
 ```syl
 cell Scratch<D: Domain>(
@@ -94,28 +105,47 @@ cell Scratch<D: Domain>(
 }
 ```
 
-This version passes. Either request enables the write. If both arrive, `clear` wins and only the word at `addr` becomes zero. Because the synchronous read is disabled during writes, `q` holds its previous value. Both the array and the read register start uninitialized.
+This single-write-port design passes `sylc check example.syl` and lowers cleanly to RTL. Inside `crates/syl_elab/src/eir/build/statements/memory.rs`, `mem words` lowers to a `MemoryDecl` recording word width, depth, and optional initialization image; `mem_write` lowers to a single `MemoryWrite` item (which also supports byte/bit masks via `mem_write_masked`); and `mem_read_sync` expands into three coordinated EIR items: a fresh `Storage` register (`words_rd_0`), a `MemorySyncRead` updating that register on enabled rising clock edges, and a continuous `Drive` (`assign q = words_rd_0`) wiring the read pipeline register to `q`.
 
-Follow four rising edges at address `1`. First write `42` with `we` high and `clear` low. Lower both enables to read `42`. Raise both to clear the word while `q` still holds `42`. Lower both again and `q` becomes `0`. This distinguishes the contents of a word from the last value sampled at the read port.
+Tracing four rising edges of `clk` with `addr` held at `1` highlights the cycle-level decoupling between the SRAM array contents and the synchronous read output register `q` (where both `words` and `words_rd_0` power up uninitialized, denoted `X` in four-state simulation):
 
-The implementation in `crates/syl_elab/src/eir/build/statements/memory.rs` records width, depth and initialization in `MemoryDecl`. A `MemoryWrite` can carry a mask. Lowering `mem_read_sync` creates a `Storage` item for a fresh register, a `MemorySyncRead` targeting that register and a `Drive` connecting it to the destination. In this example, `sylc emit example.syl` shows the register as `words_rd_0` and the final connection as `assign q = words_rd_0`.
+| Rising Edge | `we` | `clear` | Read Enable `not (we or clear)` | `words[1]` After Edge | Output `q` (`words_rd_0`) After Edge |
+| --- | --- | --- | --- | --- | --- |
+| `1` | `1` | `0` | `0` | `42` (written from `data = 42`) | `X` (read disabled; holds power-up state) |
+| `2` | `0` | `0` | `1` | `42` (unchanged) | `42` (synchronous read samples `words[1]`) |
+| `3` | `1` | `1` | `0` | `0` (`clear` wins priority) | `42` (read disabled; holds prior sample) |
+| `4` | `0` | `0` | `1` | `0` (unchanged) | `0` (synchronous read samples cleared word) |
 
-## Building EIR
+## Inside `syl_elab`: EIR Construction and Name Disambiguation
 
-EIR is private to the `syl_elab` crate. In `crates/syl_elab/src/eir/module.rs`, an `EirModule` holds its canonical path, parameters, ports, crossing summaries and a list of `EirItem` values. `Signal` and `Storage` describe declarations. `Drive` describes continuous assignments and `ClockedStorage` describes clocked updates, including reset and next-state expressions. Conditions and loops that depend on open parameters can survive as `SymbolicStaticIf` and `SymbolicStaticFor`.
+EIR is deliberately private to `syl_elab`, ensuring downstream backends never couple to half-checked elaboration state. In `crates/syl_elab/src/eir/module.rs`, each `EirModule` encapsulates its canonical module path, generic parameters, flattened interface and scalar ports, CDC crossing summaries, and an ordered list of `EirItem` nodes:
 
-Two paths lead to this representation. The whole-design path starts from typed IR (TIR). In `crates/syl_elab/src/pipeline/compiler.rs`, `HardwareCompiler::compile_tir` returns a `ParametricHwDesign` or an error. Use `output_for_tir` to inspect completed stages and diagnostics even if a later stage fails. The runner in `crates/syl_elab/src/pipeline/runner.rs` builds [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) from the typed design. The EIR builder uses them to evaluate constants and expand combinational maps as needed.
+- **Declarations and State:** `Signal` (combinational nets), `Storage` (registers), and `MemoryDecl` (addressable arrays).
+- **Updates and Hierarchy:** `Drive` (continuous assignments), `ClockedStorage` (edge-triggered register transitions carrying reset and next-state expressions), `MemoryWrite`, `MemorySyncRead`, `Instance` (`place`), and `CellExpansion` (`inplace`).
+- **Parametric Structure:** Conditions and loops that still depend on open module parameters (such as a top-level `W: nat` or `BYPASS: bool` preserved for SystemVerilog `generate` emission) remain structured as `SymbolicStaticIf` and `SymbolicStaticFor`.
 
-The incremental path in `crates/syl_session/src/query/elab.rs` uses the `owner_module_eir` query. It passes typed analysis, both earlier stages and a canonical path to `HardwareCompiler::module_eir_stage`. A module that expands a child depends on the child's body. A placed child can be elaborated separately. The local stage in `crates/syl_elab/src/pipeline/module_stage.rs` validates expressions and assignment targets before the module is cached.
+Two execution pipelines build `EirModule` graphs depending on whether the caller is running batch compilation or interactive incremental analysis:
 
-For design-wide checks, `output_from_modules` assembles copies of the modules. In `crates/syl_elab/src/eir/disambiguate.rs`, `EirModule::disambiguate` keeps external names and qualifies duplicate defined names by joining canonical path segments with `__`. If names still collide, it uses the low 32 bits of a 64-bit FNV-1a hash as a suffix and adds a number if needed. It rewrites instance targets recursively, leaving the cached modules intact. See [Cycles and disambiguation](/docs/explanation/cycles-and-disambiguation).
+1. **Whole-Design Pipeline (`compiler.rs` & `runner.rs`).** `HardwareCompiler::compile_tir` runs the complete middle-end over a `TirAnalysis` and returns a validated `ParametricHwDesign` (while `HardwareCompiler::output_for_tir` returns an `ElaborationOutput` retaining every completed intermediate stage and diagnostic even when DRC aborts lowering). Under the hood, `crates/syl_elab/src/pipeline/runner.rs` builds Const MIR and Map IR stages first so the EIR builder can fold constants and inline `map` trees on demand.
+2. **Owner-Scoped Incremental Pipeline (`syl_session` & `module_stage.rs`).** In `crates/syl_session/src/query/elab.rs`, the Salsa tracked query `owner_module_eir` invokes `HardwareCompiler::module_eir_stage` for a single canonical module path. Local expression and assignment-target validation runs inside `crates/syl_elab/src/pipeline/module_stage.rs` before Salsa caches the resulting `EirModule`.
 
-## From structural facts to checked hardware
+When `output_from_modules` assembles cached per-module EIR graphs into a whole design, distinct packages or namespaces may define cells that share the same bare identifier. Before design-wide checks or emission, `EirModule::disambiguate` in `crates/syl_elab/src/eir/disambiguate.rs` clones the assembled modules (leaving Salsa's cached copies untouched), preserves `extern` module names verbatim, and qualifies colliding Syl module names by joining canonical path segments with `__`—appending the low `32` bits of a `64`-bit FNV-1a path hash (plus a numeric tie-breaker if ever required) and rewriting `Instance` targets recursively. See [Cycles and Disambiguation](/docs/explanation/cycles-and-disambiguation) for worked multi-package collision examples.
 
-Both paths pair the raw modules with `EirObject`, `EirDrive` and `EirRead` facts in `EirDesign`, defined in `crates/syl_elab/src/eir/design.rs`. A second pass in `crates/syl_elab/src/driver/facts/collect.rs` indexes ports and created objects, resolves drive targets and reads, and records whether a drive is continuous or updates the next state of storage. Each drive retains its static guard and source origin. That information lets the checker compare targets across branches and report both assignments in the failing `Pick`.
+## Fact Collection, DRC Passes, and Stage Inspection
 
-Under `crates/syl_elab/src/driver/drc`, `checker.rs` coordinates design rule checks (DRC). It compares overlapping drive targets and invokes coverage checks in `coverage.rs`. The guard comparison in `guard.rs` recognizes opposite branches of a shared conditional. `memory.rs` applies it to write ports. `comb.rs` checks combinational cycles. `cdc.rs` conservatively tracks launch and sampling clocks through module interfaces to detect clock-domain crossings.
+Raw `EirModule` trees are paired with indexed dataflow tables in `EirDesign` (`crates/syl_elab/src/eir/design.rs`). The fact collector in `crates/syl_elab/src/driver/facts/collect.rs` walks every module to catalog `EirObject` entries (ports, signals, registers, memories), resolves bit-level `EirDrive` targets and `EirRead` consumers, classifies drives into continuous wire assignments versus clocked next-state updates, and attaches each statement's static guard expression and provenance chain.
 
-A DRC error stops HWIR lowering. After a successful check, full-stage runs also collect hardware metadata. Public wrappers in `crates/syl_elab/src/pipeline/output.rs` let Rust callers inspect each step. `EirBuildStage::contains_instance` and `contains_cell_expansion` distinguish the two calls in `AddTwo`. `EirFactsStage::drive_count` counts EIR drive records. On `ElaborationOutput`, `drc()` returns the completed check stage when available and `hwir()` returns the lowered design when available.
+With `EirDesign` indexed, `crates/syl_elab/src/driver/drc/checker.rs` orchestrates five specialized verification passes:
 
-For a coverage error, follow [Missing drivers](/docs/explanation/missing-drivers). For decisions about static branches and runtime choices, see [Elaboration and hardware](/docs/how-to/elaboration-vs-hardware). [HW IR and the SV backend](/docs/explanation/hw-and-sv-ir) follows the design into SystemVerilog.
+- **Driver Uniqueness & Bit Coverage (`checker.rs`, `coverage.rs`, `guard.rs`):** Compares bit ranges across every driver targeting the same `EirObject`. The static guard analyzer in `guard.rs` proves whether two drives inhabit opposite arms of a shared compile-time conditional; overlapping drives whose guards can hold simultaneously raise `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` (or `E_MIDDLE_DUPLICATE_NEXT_DRIVER`), while uncovered output or signal bits raise `E_MIDDLE_UNDRIVEN_OUT` / `E_MIDDLE_UNDRIVEN_SIGNAL`.
+- **Memory Write-Port Exclusivity (`memory.rs`):** Applies the same static guard disjointness proof across `MemoryWrite` items on each `MemoryDecl`, raising `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` whenever two write ports coexist statically.
+- **Combinational Acyclicity (`comb.rs`):** Traverses continuous `EirDrive` -> `EirRead` dependencies (broken cleanly by clocked registers and synchronous RAM read registers) to reject zero-delay combinational feedback loops.
+- **Conservative Clock-Domain Crossing (`cdc.rs`):** Propagates launch and capture clock domains across wires, ports, and `Instance` boundaries, verifying that every cross-domain path passes through a properly `place`-instantiated `@cdc_sync` boundary.
+
+Any DRC error halts compilation immediately before HWIR lowering. Rust tools inspecting compilation progress via `crates/syl_elab/src/pipeline/output.rs` can query `EirBuildStage::contains_instance` and `contains_cell_expansion` (which distinguish `first` from `second` in `AddTwo`), inspect `EirFactsStage::drive_count`, and call `ElaborationOutput::drc()` and `ElaborationOutput::hwir()` to access the completed verification report and lowered hardware graph.
+
+## Further Reading
+
+- [Missing Drivers](/docs/explanation/missing-drivers) and [Driver Overlap](/docs/explanation/driver-overlap) — bit-level coverage rules across slices, bundles, and conditional branches.
+- [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware) — choosing between static compile-time conditionals and runtime `select` multiplexers.
+- [HW IR and the SV Backend](/docs/explanation/hw-and-sv-ir) — trace how verified EIR lowers into `ParametricHwDesign`, private SV IR, emitted `.sv` bundles, and JSON source maps.

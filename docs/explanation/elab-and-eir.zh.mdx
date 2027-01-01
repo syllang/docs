@@ -1,17 +1,19 @@
 ---
 title: 展开与 EIR
-description: 从子单元的两次调用出发，跟踪 Syl 如何建立硬件层次、检查驱动和存储器端口，并生成硬件 IR。
+description: 追踪 Syl 如何将类型化单元展开为模块实例与内联结构，在 EIR 上执行单驱动、存储器写口与跨时钟域设计规则检查，并降级为硬件 IR。
 ---
 
 # 展开与 EIR
 
-同一个子单元在源码里调用了两次，为什么生成的模块里只看得到一个实例？答案在展开阶段。编译器根据已经完成类型分析的设计构建硬件结构，用展开中间表示（EIR）记录这些结构及其连接。设计通过规则检查后，编译器再将它转换为硬件中间表示（HWIR）。
+通过语法解析与前端类型检查，仅能证明各表达式具备合法的位宽、端口读写能力与时钟域标记；但一份类型无误的代码仍可能描述出物理上无法实现的电路——例如两条连续赋值短接同一根连线、两条写语句向单写口 SRAM 索取双写端口，或是内联展开抹平了跨时钟域同步器赖以挂载时序约束的实例边界。
 
-本页使用预览版 `58b6424`。每个代码块都是独立的示例。请分别在空目录中将一个代码块保存为 `example.syl`，然后在该目录中运行 `sylc check example.syl`。第二和第四个示例故意保留了错误。诊断中的行号和列号从 1 开始。
+Syl 在由 `syl_elab` 承载的**硬件展开（Elaboration）**阶段集中拦截这类结构缺陷。展开器读取 `TirAnalysis` 及[常量 MIR 与 Map IR](/zh/docs/explanation/const-mir-and-map-ir)，构建 crate 私有的**展开中间表示（EIR）**：折叠常量、代入组合映射、落实 `place` 与 `inplace` 层次选择，并为每条驱动、读取与存储器端口记录静态守卫条件与源码溯源链。只有通过全套设计规则检查（DRC）——涵盖驱动互斥、全位段覆盖、组合环路检测、存储写口互斥与保守跨时钟域（CDC）校验——设计才会降级为[硬件 IR（HWIR）](/zh/docs/explanation/hw-and-sv-ir)。
 
-## 跟踪模块实例和内联展开
+本页示例基于 `syllang/syl` 修订版 `58b6424`。请将各代码块分别存为独立空目录中的 `example.syl` 并运行 `sylc check example.syl`。第 1、3、5 例通过检查（退出码 `0`），第 2、4 例触发 DRC 错误（退出码 `1`），行列号均从 1 开始计数。
 
-`AddTwo` 两次调用 `AddOne`，每次都将一个 8 位数加一。第一次通过 `place` 保留子模块边界，第二次通过 `inplace` 把 `AddOne` 的逻辑展开到调用方内部。这个示例可以通过检查。
+## 模块实例边界与带溯源内联展开（`place` 与 `inplace`）
+
+硬件设计既需要保留关键子模块边界以支撑物理布局规划、SDC 约束挂载与增量编译，又希望将琐碎的胶合单元打平以精简网表。Syl 不依赖不可控的综合器启发式打平，而是在调用点通过 `place` 与 `inplace` 显式声明层次去留：
 
 ```syl
 cell AddOne(d: in UInt<8>) -> q: UInt<8> {
@@ -25,15 +27,22 @@ cell AddTwo(d: in UInt<8>) -> q: UInt<8> {
 }
 ```
 
-运行 `sylc inspect --top AddTwo --signal second example.syl`。层次列表将 `AddTwo.first` 标为模块实例，将 `AddTwo.second` 标为内联展开。信号报告显示，`AddTwo.second` 是一条 8 位连线，上游由 `AddTwo.first` 连续驱动，下游连接 `AddTwo.q`。这条路径没有经过寄存器，因此结构延迟为 0 个周期。两次加法仍然需要组合逻辑。输入为 `40` 时，输出为 `42`。
+执行 `sylc inspect --top AddTwo --signal second example.syl`：层次视图将 `AddTwo.first` 标为模块实例，将 `AddTwo.second` 标为内联展开；信号报告显示 `AddTwo.second` 是 `8` 位连线，上游由 `AddTwo.first` 连续驱动、下游送往 `AddTwo.q`，因无寄存器阻隔，结构延迟为 `0` 拍（输入 `40` 时输出当拍稳定为 `42`）。
 
-再运行 `sylc emit --top AddTwo --out-dir out --source-map map.json --source-comments example.syl`，打开 `out/AddTwo.sv`。其中只有一个 `AddOne` 实例，名为 `first_inst`。第二次调用对应的逻辑是 `assign second = (first + 1)`。这条赋值前的源码注释指向 `example.syl` 第 2 行，并标有 `(via AddOne:second)`。要找调用位置，可以看父单元的第 7 行。要找产生加法的表达式，则应查看子单元的第 2 行。
+再运行 `sylc emit --top AddTwo --out-dir out --source-map map.json --source-comments example.syl` 查看 `out/AddTwo.sv`：模块内仅有一个 `AddOne` 实例 `first_inst`；第二次调用已内联为 `assign second = (first + 1)`，上方注释指向 `example.syl` 第 `2` 行并标注 `(via AddOne:second)`。父单元第 `7` 行定位内联调用点，子单元第 `2` 行则精准定位产生加法器的语句。
 
-编译器在 `crates/syl_elab/src/eir/build/connections/mod.rs` 中处理这两种调用。`place` 生成 `EirItem::Instance`。`inplace` 展开的各项逻辑归入 `EirItem::CellExpansion`，来源信息中保留了展开路径。`extern` 单元没有可供展开的 Syl 实现。通过 `@cdc_sync` 声明跨时钟域路径的单元也需要保留实例边界。这两种情况下都应使用 `place`。
+在 `crates/syl_elab/src/eir/build/connections/mod.rs` 中，两种调用分别映射为不同的 EIR 结构：
 
-## 一个驱动可以选择多个值
+| 实例化形式 | EIR 节点 | 层次边界与溯源 | 增量重算范围 | 强制适用场景 |
+| --- | --- | --- | --- | --- |
+| `place Child(...)` | `EirItem::Instance` | 保留独立子 `module` 实例边界 | 仅改 `Child` 实现体时复用父 `EirModule` | `extern cell` 外部硬核 IP 及 `@cdc_sync` 同步器 |
+| `inplace Child(...)` | `EirItem::CellExpansion` | 原地内联子项，保留 `(via Child:alias)` 溯源链 | 改 `Child` 实现体会触发父 `EirModule` 重建 | 需在父模块内打平的轻量胶合逻辑 |
 
-在单元体中，无条件地给同一个输出赋值两次，意味着有两个来源同时驱动这个输出。书写顺序不会赋予任何一方优先权。
+`extern` 单元无 Syl 语句体可供展开，而 `@cdc_sync` 同步器必须在网表中保留实例边界以锚定综合与 STA 时序约束，因此二者均须使用 `place`。
+
+## 多驱动冲突与运行时多路选择器
+
+在 `cell` 内部，每条连续赋值 `target := expr` 都代表一组持续并发驱动导线的物理源。对同一输出端口书写两条无条件赋值，等同于将两个驱动源直接短接，书写顺序绝不赋予任何一方覆盖优先权：
 
 ```syl
 cell Pick(a: in Bit, b: in Bit) -> y: Bit {
@@ -42,9 +51,9 @@ cell Pick(a: in Bit, b: in Bit) -> y: Bit {
 }
 ```
 
-检查器在第 3 行第 5 列报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。诊断中的关联位置分别指向第 2 行的原有驱动和第 3 行与之冲突的驱动。如果删掉两条赋值，`y` 又会缺少驱动，检查器会在输出声明处报告 `E_MIDDLE_UNDRIVEN_OUT`。
+检查器在第 `3` 行第 `5` 列报告 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，关联位置同时标出第 `2` 行与第 `3` 行的两条冲突驱动（若删去全部赋值，则会在端口声明处报告 `E_MIDDLE_UNDRIVEN_OUT`；详见[驱动重叠](/zh/docs/explanation/driver-overlap)与[缺失驱动](/zh/docs/explanation/missing-drivers)）。
 
-如果硬件要在运行时选择数据来源，可以增加一个控制输入，将选择逻辑放在同一条赋值的右侧。
+要在运行时动态切换信号来源，应使用**唯一一条驱动语句配合多路选择表达式**：
 
 ```syl
 cell Pick(a: in Bit, b: in Bit, take_a: in Bit) -> y: Bit {
@@ -55,13 +64,11 @@ cell Pick(a: in Bit, b: in Bit, take_a: in Bit) -> y: Bit {
 }
 ```
 
-这个版本可以通过检查。展开后，`y` 对应一个 `Drive` 项。它的右侧是一个多路选择器，`take_a` 为高时选择 `a`，否则选择 `b`。一个表达式有多少个候选值，与它为目标贡献几个驱动是两个问题。
+此时 `y` 在 EIR 中仅拥有一个 `Drive` 项，其右值多路选择器在 `take_a` 为高时选通 `a`，否则选通 `b`。若保持两输入签名 `cell Pick(a: in Bit, b: in Bit) -> y: Bit` 并改写为承诺分支互斥的 `y := select unique { a => 1, b => 1, default => 0, }`，静态检查同样放行；将 `[{"drive":{"a":1,"b":1}}]` 存为 `steps.json` 并运行 `sylc sim --top Pick --stimulus steps.json example.syl` 时，`crates/syl_sim/src/runtime/expr.rs` 会在第 `0` 拍捕获重叠条件，由 `crates/sylc/src/sim.rs` 发出 `W_SIM_UNIQUE` 告警（加 `--strict-unique` 则以 `E_SIM` 报错退出）。
 
-还可以观察同一表达式中两个条件同时为真时的行为。保留第一个 `Pick` 的端口声明，把两条赋值替换为 `y := select unique { a => 1, b => 1, default => 0, }`。这个电路的功能有所不同，运行 `sylc check example.syl` 可以通过。将 `[{"drive":{"a":1,"b":1}}]` 保存为 `steps.json`，再运行 `sylc sim --top Pick --stimulus steps.json example.syl`。两个条件在第 0 个周期同时成立，仿真器发出 `W_SIM_UNIQUE` 警告。加上 `--strict-unique` 后，仿真以 `E_SIM` 报错退出。`crates/syl_sim/src/runtime/expr.rs` 中的求值器检测条件重叠，`crates/sylc/src/sim.rs` 负责报告。不同赋值之间的冲突见 [驱动重叠](/zh/docs/explanation/driver-overlap)。
+## 单写口存储器仲裁与同步读拍序
 
-## 共用一个存储器写端口
-
-下面的单元有一个深度为 4 的存储器。一个操作写入输入数据，另一个操作将指定地址的字清零。先看展开后的硬件中有几个写操作，再考虑每一拍的使能信号。
+单元体中的每条 `mem_write` 都会在目标存储器上例化出一个物理写端口。在下面的 `4 × 8-bit` 存储单元 `Scratch` 中，同时书写常规写入与单字清零两条 `mem_write` 会索取双写口：
 
 ```syl
 cell Scratch<D: Domain>(
@@ -75,9 +82,9 @@ cell Scratch<D: Domain>(
 }
 ```
 
-检查器在第 7 行第 5 列报告 `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT`，并关联到第 6 行。两条 `mem_write` 分别为同一个存储器声明了写端口。即使把第二条语句的使能改成 `not we`，仍会得到相同的错误。两个使能信号在运行时互补，硬件结构中仍有两个端口。
+检查器在第 `7` 行第 `5` 列报告 `E_MIDDLE_DUPLICATE_MEM_WRITE_PORT` 并回指第 `6` 行。即便将第二个使能改为运行时完全互补的 `not we`，由于两条语句处于同一静态守卫下，硬件结构仍存在两个写口，报错不变（唯有位于同一编译期静态 `if` 正反互斥分支内的写操作才共享单写口）。
 
-检查器比较的是决定端口是否存在的静态条件。例如，同一个编译期 `if` 的两个分支互斥。这里的两条写语句都直接出现在单元体中。要让它们共用一个端口，可以合并写使能，并在写入前选好数据。
+共用单个物理写端口的标准做法是合并写使能 `we or clear`，并在写入前用组合选择器仲裁待写数据：
 
 ```syl
 cell Scratch<D: Domain>(
@@ -94,28 +101,25 @@ cell Scratch<D: Domain>(
 }
 ```
 
-修改后检查通过。任一请求有效都会触发写入。两者同时有效时，`clear` 优先，仅将 `addr` 指向的那个字清零。写入时同步读使能为低，`q` 保持上一次读出的值。存储器数组和读寄存器初始时都没有初始化。
+在 `crates/syl_elab/src/eir/build/statements/memory.rs` 中，`MemoryDecl` 记录位宽、深度与初值，`MemoryWrite` 记录写口与可选掩码，而 `mem_read_sync` 则降级为读寄存器 `Storage`（`words_rd_0`）、`MemorySyncRead` 与输出连接 `Drive`（`sylc emit example.syl` 中对应 `assign q = words_rd_0`）。固定地址 `addr = 1` 观察连续四个上升沿，可清晰区分阵列内部内容与读寄存器的采样值（初始均为未初始化态 `X`）：
 
-将地址固定为 `1`，观察连续四个上升沿。第一拍拉高 `we`、拉低 `clear`，写入 `42`。第二拍将两个使能都拉低，读出 `42`。第三拍同时拉高两个使能，该地址的内容被清零，此时 `q` 仍为 `42`。第四拍将两个使能都拉低，`q` 才变为 `0`。这说明存储器中当前保存的值与读端口上次采样的值可以不同。
+| 上升沿序号 | `we` | `clear` | 读使能 `not (we or clear)` | 边沿后 `words[1]` | 边沿后输出 `q`（`words_rd_0`） |
+| --- | --- | --- | --- | --- | --- |
+| `1` | `1` | `0` | `0` | `42`（写入 `data`） | `X`（读关闭，保持上电初态） |
+| `2` | `0` | `0` | `1` | `42`（未改写） | `42`（同步读采样 `words[1]`） |
+| `3` | `1` | `1` | `0` | `0`（`clear` 优先清零） | `42`（写周期读关闭，保持旧值） |
+| `4` | `0` | `0` | `1` | `0`（保持不变） | `0`（采样到清零后的新值） |
 
-在 `crates/syl_elab/src/eir/build/statements/memory.rs` 中，`MemoryDecl` 记录字宽、深度和初始化信息。`MemoryWrite` 可以携带写掩码。处理 `mem_read_sync` 时，编译器生成三个项。`Storage` 声明新的读寄存器，`MemorySyncRead` 将同步读结果写入该寄存器，`Drive` 把它连接到指定目标。对本例运行 `sylc emit example.syl`，可以看到寄存器 `words_rd_0` 和输出连接 `assign q = words_rd_0`。
+## EIR 构建、重名消歧与 DRC 规则引擎
 
-## 构建 EIR
+EIR 严格封装在 `syl_elab` 内部。`crates/syl_elab/src/eir/module.rs` 中的 `EirModule` 维护规范路径、参数、端口、CDC 摘要及 `EirItem` 列表（`Signal`、`Storage`、`Drive`、`ClockedStorage`、存储原语、实例/内联项以及保留未决泛型参数的 `SymbolicStaticIf` 与 `SymbolicStaticFor`）。
 
-EIR 的数据结构仅供 `syl_elab` 这个 crate 内部使用。在 `crates/syl_elab/src/eir/module.rs` 中，`EirModule` 保存规范路径、参数、端口、跨时钟域摘要和一组 `EirItem`。`Signal` 和 `Storage` 描述信号和存储声明。`Drive` 描述连续赋值，`ClockedStorage` 描述时钟控制的更新，包括复位和下一状态表达式。仍依赖未绑定参数的条件和循环可以保留为 `SymbolicStaticIf` 和 `SymbolicStaticFor`。
+两条路径通往 `EirDesign`（`eir/design.rs`）：全量路径由 `HardwareCompiler::compile_tir`（或保留失败前各阶段产物的 `output_for_tir`，底层见 `pipeline/runner.rs`）从 TIR 一步构建；增量路径由 `crates/syl_session/src/query/elab.rs` 的 `owner_module_eir` 调用 `module_eir_stage`（经 `module_stage.rs` 完成局部校验后缓存）。跨模块组装时，`output_from_modules` 复制模块并调用 `eir/disambiguate.rs` 中的 `EirModule::disambiguate`：原样保留 `extern` 名，对撞名的自定义模块用 `__` 连接规范路径各段，仍冲突时追加 `64` 位 FNV-1a 哈希的低 `32` 位后缀（及序号）并递归改写实例目标（详见[环路与消歧](/zh/docs/explanation/cycles-and-disambiguation)）。
 
-编译器有两条构建路径。整份设计的编译从带类型的中间表示（TIR）开始。在 `crates/syl_elab/src/pipeline/compiler.rs` 中，`HardwareCompiler::compile_tir` 返回 `ParametricHwDesign` 或错误。要在某个阶段失败后查看此前各阶段的结果和诊断，可以使用 `output_for_tir`。`crates/syl_elab/src/pipeline/runner.rs` 从带类型的设计构建 [Const MIR 与 Map IR](/zh/docs/explanation/const-mir-and-map-ir)。构建 EIR 时，编译器按需使用这两种表示计算常量、展开组合映射。
+随后，`driver/facts/collect.rs` 建立 `EirObject`、`EirDrive` 与 `EirRead` 全局索引，区分连续驱动与下一状态更新并挂载静态守卫与源码来源；`crates/syl_elab/src/driver/drc/` 依次执行五项核心检查：
 
-增量编译路径使用 `crates/syl_session/src/query/elab.rs` 里的 `owner_module_eir` 查询。该查询将类型分析结果、前两个阶段的产物和规范路径传给 `HardwareCompiler::module_eir_stage`。内联展开子单元的模块依赖子单元的实现。通过 `place` 实例化的子单元可以单独展开。`crates/syl_elab/src/pipeline/module_stage.rs` 中的模块级处理会在缓存结果前校验表达式和赋值目标。
+- **驱动唯一性与全位覆盖（`checker.rs`、`coverage.rs`、`guard.rs`）：** 识别互斥静态分支，拦截驱动重叠与输出/信号漏驱。
+- **存储器写口互斥（`memory.rs`）：** 校验同一存储阵列上不存在静态并存的多个写端口。
+- **组合无环与跨时钟域追踪（`comb.rs`、`cdc.rs`）：** 检测零延迟组合环路，并保守追踪跨接口发射与采样时钟以拦截非法跨时钟域路径。
 
-要检查整份设计，`output_from_modules` 先汇总各模块的副本。`crates/syl_elab/src/eir/disambiguate.rs` 中的 `EirModule::disambiguate` 保留外部模块名，对重名的自定义模块则用 `__` 连接规范路径的各段。若仍有冲突，就取 64 位 FNV-1a 哈希的低 32 位生成后缀，必要时再加序号。该过程会递归改写实例引用的目标名，同时保留原先缓存的模块。详见 [环路与消歧](/zh/docs/explanation/cycles-and-disambiguation)。
-
-## 从结构信息到硬件检查
-
-两条路径都会将原始模块与 `EirObject`、`EirDrive`、`EirRead` 记录组合成 `EirDesign`，其定义位于 `crates/syl_elab/src/eir/design.rs`。随后，`crates/syl_elab/src/driver/facts/collect.rs` 为端口和创建的对象建立索引，解析驱动目标与读取来源，并区分连续驱动和存储单元的下一状态更新。每条驱动记录都保留了静态条件和源码来源。检查器据此比较不同分支中的目标，也能在 `Pick` 的报错中指明两处赋值。
-
-在 `crates/syl_elab/src/driver/drc` 目录下，`checker.rs` 负责组织设计规则检查（DRC）。它会比较相互重叠的驱动目标，并调用 `coverage.rs` 中的逻辑检查驱动是否完整。`guard.rs` 识别同一个条件的相反分支，`memory.rs` 将这一判断用于写端口检查。`comb.rs` 检查组合环路。`cdc.rs` 保守地跟踪穿过模块接口的数据由哪个时钟发出、由哪个时钟采样，以检测跨时钟域传输。
-
-DRC 报错时，编译器停止生成 HWIR。检查通过后，运行完整流程的接口还会收集硬件元数据。Rust 调用方可以通过 `crates/syl_elab/src/pipeline/output.rs` 中的公开接口查看阶段结果。`EirBuildStage::contains_instance` 和 `contains_cell_expansion` 可区分 `AddTwo` 中的两次调用。`EirFactsStage::drive_count` 统计 EIR 驱动记录。在 `ElaborationOutput` 上，`drc()` 和 `hwir()` 分别用于获取已完成的检查阶段和已生成的硬件设计。尚未完成的阶段没有对应结果。
-
-排查驱动覆盖问题可参考 [缺失驱动](/zh/docs/explanation/missing-drivers)。选择静态分支或运行时选择器时，可参考 [展开期与硬件逻辑](/zh/docs/how-to/elaboration-vs-hardware)。接下来的 [硬件 IR 与 SV 后端](/zh/docs/explanation/hw-and-sv-ir) 将继续追踪设计如何转换为 SystemVerilog。
+任何 DRC 报错都会阻断 HWIR 降级。Rust 调用方可通过 `pipeline/output.rs` 中的 `EirBuildStage::contains_instance`、`contains_cell_expansion`、`EirFactsStage::drive_count` 以及 `ElaborationOutput` 的 `drc()` 与 `hwir()` 审视各阶段产物。进一步阅读请参阅[展开期与硬件逻辑](/zh/docs/how-to/elaboration-vs-hardware)及下一篇[硬件 IR 与 SV 后端](/zh/docs/explanation/hw-and-sv-ir)。

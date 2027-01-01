@@ -1,93 +1,77 @@
 ---
 title: Repository Map
-description: Maintainer map of all 17 Syl workspace crates, dependency contracts, bundled standard library modules, CLI commands, and validation gates.
+description: Architectural guide to all 17 Syl workspace crates, ranked dependency firewalls, bundled standard library discovery, CLI entry points, and automated verification gates.
 ---
 
 # Repository Map
 
-Use this map to locate source files, check crate boundaries and choose validation commands for public preview revision `58b6424` of `syllang/syl`. The Cargo workspace uses the Rust 2024 edition, declares Rust 1.88 as its minimum version and is licensed under Apache-2.0. Public APIs and internal module layouts may change in later revisions.
+Modern hardware compilers fail to scale when frontend parsing, incremental editor queries, structural elaboration, RTL code generation, and native simulation tangle into a monolithic dependency ball. If a SystemVerilog emitter or native simulator reaches directly into syntax trees or Salsa query internals, every grammar tweak breaks backend tests, and external Rust tools cannot consume elaborated hardware graphs without pulling in the entire compiler and LSP server.
 
-For conceptual compiler stages, read [Compilation Pipeline](/docs/explanation/pipeline) alongside [Testing and Contributing](/docs/explanation/testing-and-contributing).
+The `syllang/syl` workspace solves this by organizing its `17` Rust crates into a strictly ranked, acyclic `10`-layer DAG (`rank 0` through `rank 9`), enforced automatically in CI by manifest and API-surface contract tests. This map documents the workspace layout, crate responsibilities, dependency firewalls, standard library resolution order, and validation gates at revision `58b6424` (Rust 2024 edition, MSRV `1.88`, Apache-2.0 license). Read it alongside [Compilation Pipeline](/docs/explanation/pipeline) and [Testing and Contributing](/docs/explanation/testing-and-contributing) when navigating or extending the codebase.
 
-## Top-Level Repository Layout
+## Top-Level Directory Layout and Standard Library Discovery
 
-The repository separates the 17 Rust workspace crates from standard library sources, example hardware designs, multi-language verification bindings, RISC-V Linux SoC harnesses, conformance checks, editor tooling, schemas, and automation scripts.
+At the repository root, compiler crates are separated cleanly from bundled standard library sources, hardware reference designs, multi-language verification SDKs, the 64-bit RISC-V Linux SoC lab, conformance suites, and JSON schemas:
 
-| Path | Role in the Repository |
+| Repository Path | Architectural Role |
 | --- | --- |
-| `Cargo.toml`, `crates/`, and `cpu-lab/native-sim` | Workspace manifest and all 17 Rust crates |
-| `examples/std/` | 25 bundled standard library modules defining 124 top-level declarations |
-| `examples/` | Language samples, verification plans, formal suites, models, CSR, DSP, DMA, and SoC designs |
-| `bindings/` | Python, Rust, and Scala `syltest` verification SDKs sharing the JSON Lines verification protocol |
-| `cpu-lab/` | 64-bit RISC-V SoC (`SystemCore`), differential Linux verification harnesses, and `native-sim` (`syl-linux-board`) |
-| `conformance/` | Compiler conformance suite documented in `conformance/README.md` |
-| `scripts/` and `.github/workflows/hardware.yml` | Quality gate, example runner, and pinned external EDA hardware gate scripts |
-| `editors/vscode` | VS Code extension connecting to `syl_lsp` for diagnostics, signal, and RTL navigation |
-| `api/` | Machine-readable contracts including `api/inspect-v1.schema.json`, `api/trace-v1.schema.json`, `api/cli-result-v1.schema.json`, `api/native-test-v1.schema.json`, and `api/test-case-v1.schema.json` |
+| `Cargo.toml`, `crates/`, and `cpu-lab/native-sim` | Workspace manifest and all `17` Rust crates (`15` public library/CLI crates plus `2` private harnesses) |
+| `examples/std/` | `25` bundled standard library `.syl` modules exporting `124` top-level declarations |
+| `examples/` | Language samples, verification plans, formal suites, reference models, CSR, DSP, DMA, RV32, and SoC designs |
+| `bindings/` | Python, Rust, and Scala `syltest` verification SDKs built over the shared JSON Lines protocol |
+| `cpu-lab/` | 64-bit RISC-V `SystemCore` SoC, differential Linux boot harnesses, and `native-sim` (`syl-linux-board`) |
+| `conformance/` | Language and compiler conformance suite documented in `conformance/README.md` |
+| `scripts/` and `.github/workflows/hardware.yml` | Quality gate, example runners, public API checker, and pinned external EDA hardware gate |
+| `editors/vscode` | VS Code client connecting to `syl_lsp` for live diagnostics, hover, signal inspection, and RTL navigation |
+| `api/` | Versioned JSON schemas (`inspect-v1`, `trace-v1`, `cli-result-v1`, `native-test-v1`, `test-case-v1`) |
 
-The standard library contains 25 `.syl` files and 124 top-level declarations at this revision, counting cells, external cells, maps, functions, constants, interfaces, bundles and enums. Start with `std.stream`, `std.skid`, `std.stage` and `std.pipeline` for transfers and pipelines. The `std.contract` family includes separate monitors for arbitration, FIFO ordering, pipelines and AXI4-Lite. Other modules cover buses (`std.bus`, `std.axi`), serial peripherals (`std.uart`, `std.spi`, `std.i2c`), selection helpers (`std.selection`), fixed-point arithmetic (`std.fixed`), storage and clock domains (`std.fifo`, `std.mem`, `std.cdc`).
+The bundled standard library in `examples/std/` comprises `25` `.syl` files and `124` top-level items (cells, external cells, maps, functions, constants, interfaces, bundles, and enums):
 
-Edit the sources under `examples/std/`. The `crates/syl_session/std` link points there, and `crates/syl_session/build.rs` collects the source snapshot at build time. Explicit `--std-root` or manifest `std_roots` take precedence. With no explicit roots, `syl_session` tries `SYL_STD_ROOT`, then searches ancestors of workspace roots and the executable for `share/syl/std` or `examples/std`. The fallback unpacks the embedded snapshot in a session-owned temporary directory. Unchanged embedded assets can appear in source maps under `syl-std:///<sha256>/<path>` URIs. Use `--no-std` to disable implicit discovery while keeping explicit roots. See the [Standard Library Reference](/docs/reference/standard-library).
+- **Streaming & Pipelines:** `std.stream`, `std.skid`, `std.stage`, and `std.pipeline` provide ready/valid backpressure primitives and elastic pipeline stages.
+- **Protocol & Structural Contracts:** The `std.contract` suite provides synthesizable/formal monitors for arbitration, FIFO ordering, pipeline handshakes, and AXI4-Lite channels.
+- **Interconnects, Peripherals, Arithmetic & Storage:** `std.bus` and `std.axi` model memory-mapped fabrics; `std.uart`, `std.spi`, and `std.i2c` implement serial peripherals; `std.selection` and `std.fixed` cover arbitration multiplexers and fixed-point math; and `std.fifo`, `std.mem`, and `std.cdc` provide storage and clock-domain synchronizers.
 
-Beyond `examples/std/`, the `examples/` tree includes `examples/mvp`, `examples/minimal_features.syl`, `examples/onboarding`, `examples/verification`, `examples/formal`, `examples/models`, `examples/csr`, `examples/dsp`, `examples/dma`, `examples/soc/serial_logger.syl`, `examples/boards/icebreaker`, `examples/rv32`, `examples/benchmarks`, and the automation script `examples/agent/diagnose.py`.
+When editing standard library cells, always modify `examples/std/` directly (`crates/syl_session/std` symlinks there, and `crates/syl_session/build.rs` snapshots those sources into the compiled binary at build time). At runtime, `syl_session` resolves standard library roots in deterministic priority order:
 
-## All 17 Workspace Crates by Layer
+1. Explicit `--std-root` CLI flags or `std_roots` entries in `syl.toml`.
+2. When no explicit root is given (and `--no-std` is not set), the `SYL_STD_ROOT` environment variable, followed by ancestor searches from workspace roots and the `sylc` executable path for `share/syl/std` or `examples/std`.
+3. If no on-disk directory is found, unpacking the build-time embedded snapshot into a session-owned temporary directory (represented in source maps under immutable `syl-std:///<sha256>/<path>` URIs). See the [Standard Library Reference](/docs/reference/standard-library).
 
-The architecture tests assign each member a rank from 0 to 9. Direct normal workspace dependencies must point to lower ranks. Development dependencies have separate allowlists and may point to higher ranks. The dependency lists below refer to other workspace members unless an external package is named explicitly.
+Outside `examples/std/`, the `examples/` tree hosts runnable reference projects across `examples/mvp`, `examples/minimal_features.syl`, `examples/onboarding`, `examples/verification`, `examples/formal`, `examples/models`, `examples/csr`, `examples/dsp`, `examples/dma`, `examples/soc/serial_logger.syl`, `examples/boards/icebreaker`, `examples/rv32`, `examples/benchmarks`, and the offline triage helper `examples/agent/diagnose.py`.
 
-### Foundation Layer (Rank 0)
+## All 17 Workspace Crates by Architectural Rank
 
-`crates/syl_span` (`syl_span`) defines `SourceId`, `Span`, source maps, and cross-crate `Diagnostic` records. It depends solely on the Rust standard library and is shared by almost every crate in the workspace.
+Every crate in the workspace is assigned a strict integer rank from `0` to `9`. Normal production workspace dependencies must point strictly downward to lower ranks, guaranteeing zero dependency cycles and clean separation between frontend analysis, middle-end elaboration, backend emission/simulation, and incremental session orchestration.
 
-`crates/syl_sv_names` defines `is_reserved` and `is_simple_identifier` using only the Rust standard library. Callers choose whether to escape, rename or reject a spelling. For example, `syl_syntax` uses the predicates when validating synthesis attribute keys.
+| Rank | Crate (`Package Name`) | Core Responsibility | Direct Normal Workspace Dependencies |
+| --- | --- | --- | --- |
+| `0` | `crates/syl_span` (`syl_span`) | `SourceId`, byte `Span`, source maps, and cross-crate `Diagnostic` records (stdlib-only) | *(none)* |
+| `0` | `crates/syl_sv_names` (`syl_sv_names`) | SystemVerilog keyword table (`is_reserved`) and identifier predicates (`is_simple_identifier`, stdlib-only) | *(none)* |
+| `1` | `crates/syl_syntax` (`syl_syntax`) | Lexer, error-recovering parser, lossless CST, and typed AST nodes | `syl_span`, `syl_sv_names` |
+| `2` | `crates/syl_hir` (`syl_hir`) | Arena-indexed HIR (`DefId`, `ExprId`, `LocalId`), session `PackageId`, and `syl_hir::math` `nat` intrinsics | `syl_span`, `syl_syntax` |
+| `2` | `crates/syl_csr` (`syl_csr`) | `schema_version = 1` TOML register-map validator and `SimpleBus` Syl / C / Rust / Markdown generator | `syl_span`, `syl_syntax` |
+| `3` | `crates/syl_sema` (`syl_sema`) | Name resolution, type/capability checking, TIR (`TirAnalysis`), Const MIR, Map IR, `OpaqueItemSummary` | `syl_hir`, `syl_span`, `syl_syntax` |
+| `3` | `crates/syl_hw` (`syl_hw`) | Backend-neutral HWIR contract (`ParametricHwDesign`, `HwItem`, `HwExpr`, `HwOrigin`, `HwNormalizer`) | `syl_span` |
+| `4` | `crates/syl_elab` (`syl_elab`) | `HardwareCompiler`, private EIR, `place`/`inplace` expansion, driver/memory/cycle/CDC DRC, HWIR lowering | `syl_hir`, `syl_hw`, `syl_sema`, `syl_span`, `syl_sv_names` |
+| `4` | `crates/syl_fuzz` (`syl_fuzz`) | Private (`publish = false`) `parser_fuzz` binary exercising lexer, parser, and semantic invariants | `syl_sema`, `syl_span`, `syl_syntax` |
+| `5` | `crates/syl_emit` (`syl_emit`) | `SystemVerilogBackend`, private SV IR, `inout` lane lowering, AST/source validators, `.sv` bundles & symbol maps | `syl_hw`, `syl_sv_names` |
+| `5` | `crates/syl_sim` (`syl_sim`) | `SimDesign` specialization, `comb_eval_order`, 4-state `cpu-ref`, `cpu-simd`, Cranelift `cpu-jit`, CUDA, Linux C AOT | `syl_elab`, `syl_hw`, `syl_span` |
+| `6` | `crates/syl_session` (`syl_session`) | `Vfs`/`FsVfs`, `syl.toml` & `syl.lock`, private Salsa `0.28.2` `SylDatabase`, `AnalysisHost`, `AnalysisSnapshot`, `HardwareIndex` | `syl_elab`, `syl_hw`, `syl_sema`, `syl_span`, `syl_syntax` |
+| `7` | `crates/syl_query` (`syl_query`) | Protocol-neutral IDE queries over `AnalysisSnapshot` (hover, goto-def, completion, symbols, split diagnostics) | `syl_hir`, `syl_sema`, `syl_session`, `syl_span`, `syl_syntax` |
+| `8` | `crates/syl_lsp` (`syl_lsp`) | `tokio` + `tower-lsp` server (`SylLspServerRunner::stdio`, `SylLanguageServer::service`), UTF-16 mapping, async DRC | `syl_query`, `syl_session`, `syl_span` |
+| `9` | `crates/syl` (`syl`) | Top-level Rust embedding facade re-exporting syntax, session, query, diagnostic, and SV emission APIs | `syl_emit`, `syl_query`, `syl_session`, `syl_span`, `syl_syntax` |
+| `9` | `crates/sylc` (`sylc`) | CLI binary (`22` subcommands in `dispatch.rs`) and `syl.sourceMap` JSON writer (`source_map.rs`) | `syl_csr`, `syl_emit`, `syl_session`, `syl_sim`, `syl_span`, `syl_sv_names`, `syl_syntax` |
+| `9` | `cpu-lab/native-sim` (`syl-linux-board`) | Private (`publish = false`) in-process 64-bit RISC-V `SystemCore` Linux board runner and differential verifier | `syl_session`, `syl_sim`, `syl_span` |
 
-### Syntax Layer (Rank 1)
+Several architectural details across these layers deserve special attention when reading or modifying compiler code:
 
-`crates/syl_syntax` (`syl_syntax`) owns lexing, error-recovering parsing, the lossless syntax tree, and the typed syntax AST. Its direct workspace dependencies are `syl_span` and `syl_sv_names`.
+- **Arena Identity vs. Cross-Session Comparison (`syl_hir`, `syl_session`).** `DefId`, `ExprId`, and `LocalId` index into a specific HIR arena, and `PackageId` is scoped to a single session; always remap IDs through canonical paths before comparing facts across separate `AnalysisHost` instances. Inside `syl_session`, `SylDatabase` encapsulates Salsa `0.28.2` behind immutable `AnalysisSnapshot` handles (detailed in [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture)).
+- **Frontend-Free Backends (`syl_hw`, `syl_emit`, `syl_sim`).** Notice that `syl_hw` depends *only* on `syl_span`, and `syl_emit` depends *only* on `syl_hw` and `syl_sv_names`. Neither crate has visibility into `syl_syntax`, `syl_hir`, `syl_sema`, or `syl_elab`'s private EIR. Meanwhile, `syl_sim`routes across four-state interpretation, SIMD, Cranelift JIT, CUDA, and Linux C AOT (`crates/syl_sim/src/backend.rs`; see [Native Simulation and GPU Acceleration](/docs/explanation/simulation-and-gpu)).
+- **Top-Level Consumers (`syl`, `sylc`, `syl_lsp`, `syl-linux-board`).** Both `sylc` and `syl_lsp` obtain semantic and hardware artifacts strictly through `syl_session` (and `syl_query` for IDE features) rather than depending directly on `syl_hir`, `syl_sema`, `syl_elab`, or `syl_hw` in production code (white-box integration tests in `syl_sema`, `syl_elab`, `syl_sim`, and `sylc` declare explicit `dev-dependencies` where cross-stage end-to-end assertions are needed). In `crates/sylc/src/dispatch.rs`, `sylc` dispatches all `22` commands advertised by `sylc capabilities --json`: frontend tools (`check`, `fix`, `fmt`), RTL & hierarchy inspection (`instance`, `emit`, `inspect`, `trace`, `build`, `synth`, `report`), verification (`sim`, `test`, `prove`, `cover`, `replay`), IP & register integration (`import-sv`, `deps`, `csr`), project scaffolding (`init`, `new`), and offline introspection (`capabilities`, `explain`). See [Rust Embedding](/docs/how-to/rust-embedding) and the [CLI Reference](/docs/reference/cli).
 
-### HIR and CSR Layer (Rank 2)
+## Direct Workspace Dependency Graph
 
-`crates/syl_hir` defines HIR data structures and resolution records. `DefId`, `ExprId` and `LocalId` refer to an HIR arena, and `PackageId` is session-local. Remap IDs before comparing independently built analyses. `syl_hir::math` also provides shared natural-number intrinsics for constant folding and elaboration. The crate depends directly on `syl_span` and `syl_syntax`.
-
-`crates/syl_csr` (`syl_csr`) validates versioned TOML register maps (`schema_version = 1`) and generates `SimpleBus` Syl peripherals, C headers, Rust constants, and Markdown register documentation. Its direct workspace dependencies are `syl_span` and `syl_syntax`, paired with `serde` and `toml`.
-
-### Semantics and HWIR Layer (Rank 3)
-
-`crates/syl_sema` (`syl_sema`) owns name resolution, type and capability checking, constant evaluation, TIR (`TirAnalysis`), Const MIR, Map IR, semantic side tables, and `OpaqueItemSummary` definitions. Its direct normal workspace dependencies are `syl_hir`, `syl_span`, and `syl_syntax`. Integration tests inside `syl_sema` also declare dev-dependencies on `syl_elab`, `syl_emit`, and `syl_hw`.
-
-`crates/syl_hw` (`syl_hw`) owns the backend-neutral elaborated hardware graph contract (`ParametricHwDesign`, modules, ports, instances, connections, memory primitives, `HwOrigin`, and `HwNormalizer`). Its sole direct workspace dependency is `syl_span`.
-
-### Elaboration and Fuzzing Layer (Rank 4)
-
-`crates/syl_elab` (`syl_elab`) owns the hardware elaboration pipeline (`HardwareCompiler`), cell expansion tracking, driver and CDC validation, memory port checks, and HWIR construction. Its direct normal workspace dependencies are `syl_hir`, `syl_hw`, `syl_sema`, `syl_span`, and `syl_sv_names`, with a dev-dependency on `syl_syntax`.
-
-`crates/syl_fuzz` (`syl_fuzz`) is a private workspace member (`publish = false`) hosting the `parser_fuzz` binary at `crates/syl_fuzz/src/bin/parser_fuzz.rs` for parser and semantic smoke checks. Its direct workspace dependencies are `syl_sema`, `syl_span`, and `syl_syntax`.
-
-### Backend Layer (Rank 5)
-
-`crates/syl_emit` implements `SystemVerilogBackend`, the private SystemVerilog AST (SV IR), static lane drivers for dynamic `inout` writes, and structural checks on the tree and emitted text. Mapped emission returns `EmittedSvSource` with `SvModuleMap` and `SvSymbol` records. Bundle emission returns `EmittedSvBundle` with ordered files and filelist text. The CLI writes `filelist.f` by default. Direct workspace dependencies are `syl_hw` and `syl_sv_names`.
-
-`crates/syl_sim` specializes a selected top into `SimDesign` and schedules combinational assignments in `comb_eval_order`. The reference simulator supports four-state execution. Cranelift CPU JIT, CPU SIMD and CUDA acceleration each support a subset of two-state designs. Backend routing is in `crates/syl_sim/src/backend.rs`. Normal dependencies are `syl_elab`, `syl_hw` and `syl_span`. Tests also depend on `syl_emit`, `syl_sema` and `syl_syntax`. See [Simulation and GPU acceleration](/docs/explanation/simulation-and-gpu).
-
-### Session and Query Layer (Ranks 6 and 7)
-
-`crates/syl_session` (rank 6) owns workspace loading, `Vfs` and `FsVfs`, manifest and lock verification, passive IP tracking, standard library discovery, opaque summary loading and `hardware::HardwareIndex`. `AnalysisHost` and the public `AnalysisDatabase` manage changes and publish immutable `AnalysisSnapshot` values. The Salsa database implementation (`SylDatabase`) is private. The workspace pins `salsa` and `salsa-macro-rules` to `0.28.2`. Direct workspace dependencies are `syl_elab`, `syl_hw`, `syl_sema`, `syl_span` and `syl_syntax`. See [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture).
-
-`crates/syl_query` (rank 7) provides protocol-neutral queries on `AnalysisSnapshot` for hover, definition, completion, document symbols and grouped diagnostics. Hardware checks are available through a separate background diagnostics query. Its direct dependencies are `syl_hir`, `syl_sema`, `syl_session`, `syl_span` and `syl_syntax`.
-
-### LSP, Facade, and CLI Layer (Ranks 8 and 9)
-
-`crates/syl_lsp` (rank 8) adapts the query and session APIs to LSP using `tokio` and `tower-lsp`. It handles UTF-16 positions and schedules cancellable background DRC separately from interactive requests. Use `SylLspServerRunner::stdio()` for the stdio transport or `SylLanguageServer::service(no_std)` for an in-process service. Its direct workspace dependencies are `syl_query`, `syl_session` and `syl_span`.
-
-`crates/syl` (`syl`, rank 9) is the top-level Rust library facade re-exporting parsing, session, query, diagnostic and SystemVerilog emission entry points for embedders. Its direct workspace dependencies are `syl_emit`, `syl_query`, `syl_session`, `syl_span`, and `syl_syntax`. See [Rust Embedding](/docs/how-to/rust-embedding).
-
-`crates/sylc` (`sylc`, rank 9) builds the command-line compiler binary (`crates/sylc/src/main.rs`) and RTL source-map writer (`crates/sylc/src/source_map.rs`). Its direct normal workspace dependencies are `syl_csr`, `syl_emit`, `syl_session`, `syl_sim`, `syl_span`, `syl_sv_names`, and `syl_syntax`, while white-box integration tests declare dev-dependencies on `syl_elab`, `syl_hw`, `syl_query`, and `syl_sema`. The dispatcher in `crates/sylc/src/dispatch.rs` handles the 22 commands advertised by `sylc capabilities --json`, covering checking, candidate repair, and formatting (`check`, `fix`, `fmt`), instance binding, RTL output, and inspection (`instance`, `emit`, `inspect`, `trace`, `build`, `synth`, `report`), simulation and verification (`sim`, `test`, `prove`, `cover`, `replay`), external IP and register maps (`import-sv`, `deps`, `csr`), scaffolding (`init`, `new`), and self-description (`capabilities`, `explain`). See the [CLI Reference](/docs/reference/cli).
-
-`cpu-lab/native-sim` (`syl-linux-board`) is a private workspace member (`publish = false`) hosting the native 64-bit RISC-V Linux SoC board runner and differential verifier for `SystemCore`. Its direct normal workspace dependencies are `syl_session`, `syl_sim`, and `syl_span`.
-
-## Workspace Dependency Graph
-
-The graph below shows the normal dependency graph for all 17 workspace crates, including only direct normal workspace edges, excluding dev-dependencies and build-dependencies, with arrows pointing from consumer to dependency.
+The Mermaid graph below depicts every direct normal workspace dependency across all `17` crates (`dev-dependencies` and `build-dependencies` excluded), with directed edges pointing from consumer crate to dependency:
 
 ```mermaid
 flowchart TB
@@ -110,44 +94,39 @@ flowchart TB
   syl_fuzz --> syl_syntax & syl_sema & syl_span
 ```
 
-## Layer Boundaries and Architecture Contracts
+## Automated Architecture Contracts and Boundary Firewalls
 
-The main contract tests live in `crates/sylc/tests/architecture_contracts_test.rs`. The helper in `crates/sylc/tests/architecture_contracts_test/metadata_test.rs` reads `cargo metadata --format-version 1 --offline --no-deps --locked`. It uses package names, including for renamed, optional and target-specific dependencies. The tests cover five main questions.
+Layer boundaries are enforced as executable tests in `crates/sylc/tests/architecture_contracts_test.rs` (backed by `crates/sylc/tests/architecture_contracts_test/metadata_test.rs`, which parses `cargo metadata --format-version 1 --offline --no-deps --locked` across normal, optional, renamed, and target-specific dependencies) alongside `crates/sylc/tests/architecture_ir_boundaries_test.rs`:
 
-1. **Exact manifest edges.** `architecture_manifests_match_dependency_contract` checks every workspace member's normal and dev workspace dependencies against an explicit allowlist and rejects any workspace build-dependency.
-2. **Dependency direction.** `architecture_workspace_dependencies_stay_one_way_and_acyclic` checks rank order and cycles for the normal and build edges. It excludes dev-dependencies. For example, `syl_sema` can depend on `syl_elab` in tests even though `syl_elab` uses `syl_sema` in production.
-3. **README coverage.** `architecture_readmes_cover_contract_sections` looks for eight heading strings and crate-specific terms in each of the 15 public crate READMEs. The headings cover responsibilities, inputs, outputs, allowed and forbidden dependencies, allowed and forbidden responsibilities, and public surface policy. Only the private `syl_fuzz` harness is exempt at this revision.
-4. **Elaboration API isolation.** `architecture_elab_public_surface_stays_out_of_frontend_semantic_api` checks `crates/syl_elab/src/lib.rs`, `crates/syl_elab/src/pipeline/mod.rs`, and `crates/syl_elab/src/pipeline/compiler.rs` to ensure `syl_elab` exposes `HardwareCompiler` while keeping frontend stage types (`MiddleCompiler`, `HirStage`, `TirStage`, `HoverInfo`, `DefinitionInfo`) out of its API.
-5. **Session and query boundaries.** `architecture_session_and_query_use_sema_accessors_not_elab_stage_api` examines `crates/syl_session/src/snapshot/model.rs`, `crates/syl_session/src/query.rs`, `crates/syl_session/src/query/elab.rs` and `crates/syl_query/src/snapshot/api.rs`. It looks for the semantic analysis accessors and checks that the query layer uses `hir_analysis_for_uri_with_token` and `tir_analysis_for_uri_with_token`. It rejects direct references to `syl_elab` in the inspected query API file.
+1. **Exact Manifest Allowlists (`architecture_manifests_match_dependency_contract`).** Compares every workspace member's normal and dev dependencies against an explicit allowlist, forbids any workspace `build-dependencies`, and verifies via `architecture_rejects_an_unregistered_private_workspace_member` and `architecture_dependencies_use_package_names_on_every_target` that no crate slips outside the contract table.
+2. **Strict Downward Acyclicity (`architecture_workspace_dependencies_stay_one_way_and_acyclic`).** Proves that every normal dependency points strictly to a lower rank without cycles, while allowing controlled `dev-dependencies` (so `syl_sema` integration tests can elaborate test snippets through `syl_elab` and `syl_emit`).
+3. **Public Crate Contract READMEs (`architecture_readmes_cover_contract_sections`).** Verifies that all `15` publishable crates document eight mandatory contract headings (responsibilities, inputs, outputs, allowed/forbidden dependencies, allowed/forbidden responsibilities, and public surface policy) plus crate-specific domain terms; only the two `publish = false` harnesses (`syl_fuzz` and `syl-linux-board`) skip public README requirements.
+4. **Elaborator Frontend Isolation (`architecture_elab_public_surface_stays_out_of_frontend_semantic_api`).** Inspects `crates/syl_elab/src/lib.rs`, `pipeline/mod.rs`, and `pipeline/compiler.rs` to ensure `syl_elab` exports `HardwareCompiler` without leaking frontend stage wrappers or IDE types (`MiddleCompiler`, `HirStage`, `TirStage`, `HoverInfo`, `DefinitionInfo`).
+5. **Query-to-Elaborator Firewall (`architecture_session_and_query_use_sema_accessors_not_elab_stage_api`).** Audits `syl_session` snapshot/query modules and `crates/syl_query/src/snapshot/api.rs` to guarantee interactive editor queries read semantic facts via `hir_analysis_for_uri_with_token` and `tir_analysis_for_uri_with_token` without coupling directly to `syl_elab` stage APIs—keeping keystroke latency independent of background hardware DRC.
 
-Two additional tests exercise the metadata checks. `architecture_rejects_an_unregistered_private_workspace_member` catches an omitted member even when publishing is disabled. `architecture_dependencies_use_package_names_on_every_target` covers package identity across dependency declarations.
+## Contributor Routing Table: Where to Make Changes
 
-When changing a manifest, distinguish direct dependencies from transitive ones. `syl_hw` has no frontend dependency, and `syl_emit` uses `syl_hw` and `syl_sv_names` directly. The CLI receives semantic analysis and HWIR through `syl_session` and never needs a direct production dependency on `syl_hir`, `syl_sema`, `syl_elab` or `syl_hw`. The LSP layer similarly reaches compiler facts through `syl_session` and `syl_query`. For a new cross-crate API, check the consumer and provider READMEs together.
-
-## Where to Make Changes
-
-| Engineering Task | Target Directory or Crate |
+| Engineering Task | Primary Crate or Directory |
 | --- | --- |
-| Grammar, lexer, CST, or error recovery | `crates/syl_syntax` |
-| Arena-local HIR IDs or HIR data structures | `crates/syl_hir` |
-| Type checking, capabilities, const eval, or opaque summaries | `crates/syl_sema` |
-| Cell expansion, driver rules, CDC checks, or HWIR schema | `crates/syl_elab` and `crates/syl_hw` |
-| SystemVerilog lowering, bundles, or source maps | `crates/syl_emit` and `crates/sylc/src/source_map.rs` |
-| Native simulation, JIT, SIMD, or CUDA kernels | `crates/syl_sim` |
-| Manifests, `syl.lock`, Salsa caching, or `HardwareIndex` | `crates/syl_session` |
-| Editor hover, definition, completion, or LSP handlers | `crates/syl_query`, `crates/syl_lsp`, and `editors/vscode` |
-| Register-map schemas or `SimpleBus` generation | `crates/syl_csr` |
-| CLI subcommands, exit codes, or JSON diagnostics | `crates/sylc` |
-| Standard library cells or conformance expectations | `examples/std/` and `conformance/` |
+| Lexical tokens, grammar rules, lossless CST, or parser error recovery | `crates/syl_syntax` |
+| Arena-scoped HIR nodes, resolution IDs, or `nat` math intrinsics | `crates/syl_hir` |
+| Type/capability checking, Const MIR, Map IR, or `OpaqueItemSummary` | `crates/syl_sema` |
+| `place`/`inplace` expansion, driver/memory/CDC DRC, or HWIR schema | `crates/syl_elab` and `crates/syl_hw` |
+| SystemVerilog lowering, `filelist.f` bundles, or JSON source maps | `crates/syl_emit` and `crates/sylc/src/source_map.rs` |
+| Four-state reference tracing, SIMD, Cranelift JIT, CUDA, or Linux C AOT | `crates/syl_sim` and `cpu-lab/native-sim` |
+| `syl.toml` / `syl.lock`, stdlib discovery, Salsa queries, or `HardwareIndex` | `crates/syl_session` |
+| Hover, goto-definition, completion, UTF-16 positions, or VS Code client | `crates/syl_query`, `crates/syl_lsp`, and `editors/vscode` |
+| TOML register-map validation or `SimpleBus` peripheral generation | `crates/syl_csr` |
+| CLI subcommands, exit statuses, or JSON diagnostics formatting | `crates/sylc` |
+| Bundled standard library modules or compiler conformance expectations | `examples/std/` and `conformance/` |
 
-## Validating Changes and Getting Support
+## Local Build and Verification Gates
 
-Build the compiler and server with `cargo build --locked -p sylc -p syl_lsp`. Run `cargo test --locked -p sylc --test architecture_contracts_test` for the contracts above. The additional suite `cargo test --locked -p sylc --test architecture_ir_boundaries_test` checks ownership of intermediate representations. For public API changes, run `python3 scripts/check_public_api.py --check` as well.
+Before opening a pull request, run the targeted build and contract suites that match the layers you touched:
 
-`scripts/quality_gate.sh` combines formatting, Clippy, workspace tests, fuzz and example smoke checks, documentation and API checks, and Git diff checks. It uses the Rust toolchain, Python 3, Bash, Git and ripgrep. The example checks in `scripts/check_examples.sh` require Verilator, Make and a C++ compiler. They include `examples/soc/serial_logger.syl`.
+- **Core Binaries & Architecture Firewalls:** Build the compiler and language server with `cargo build --locked -p sylc -p syl_lsp`. Verify manifest and IR boundaries with `cargo test --locked -p sylc --test architecture_contracts_test` and `cargo test --locked -p sylc --test architecture_ir_boundaries_test`. Whenever public Rust items change, verify API stability with `python3 scripts/check_public_api.py --check`.
+- **Full Workspace Quality Gate (`scripts/quality_gate.sh`):** Orchestrates `rustfmt`, `clippy`, workspace unit/integration tests, `parser_fuzz` smoke runs, example checks (`scripts/check_examples.sh`, which exercises designs including `examples/soc/serial_logger.syl` through Verilator, `make`, and C++), documentation checks, and clean-working-tree diff checks (requiring Rust, Python 3, Bash, Git, and `ripgrep`).
+- **External EDA Hardware Gate (`scripts/hardware_gate.py`):** Runs end-to-end lint, simulation, equivalence, synthesis, and formal verification against pinned external tools defined in `.github/workflows/hardware.yml`. Inspect groups with `python3 scripts/hardware_gate.py --help` and probe local tool installations first via `--preflight` (for example, `python3 scripts/hardware_gate.py --group formal --preflight`).
+- **Offline CLI Introspection:** Query the built compiler directly with `target/debug/sylc capabilities --json`, `target/debug/sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`, or `sylc deps check --offline` inside any Syl project workspace.
 
-The external hardware gate defaults to all groups and requires the tools for every selected group. `python3 scripts/hardware_gate.py --help` lists the choices. Use `python3 scripts/hardware_gate.py --group formal --preflight` to probe the formal tools before running that group. See `.github/workflows/hardware.yml` for pinned versions.
-
-To inspect the built CLI offline, run `target/debug/sylc capabilities --json` or `target/debug/sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` from the checkout with the default target directory. In a Syl project, use `sylc deps check --offline` to verify dependencies with the compiler on `PATH`.
-
-For tool installation, compatibility rules, and issue reporting, consult [Verilator and Yosys](/docs/how-to/verilator-and-yosys), [Project Status](/docs/reference/project-status), [Versioning and Compatibility](/docs/reference/versioning-and-compatibility), and [Support](/docs/reference/support).
+For external EDA setup, stability guarantees, and issue reporting, see [Verilator and Yosys](/docs/how-to/verilator-and-yosys), [Project Status](/docs/reference/project-status), [Versioning and Compatibility](/docs/reference/versioning-and-compatibility), and [Support](/docs/reference/support).

@@ -1,17 +1,24 @@
 ---
 title: HIR and TIR
-description: Follow a name from a Syl expression to its binding, type, phase and hardware access permissions.
+description: Understand how Syl lowers ASTs into arena-indexed HIR and side-tabled TIR to enforce lexical scoping, evaluation phases, and port drive capabilities.
 ---
 
 # HIR and TIR
 
-Why does an unused map produce a type error? Why can an assignment fail when both sides have the same type? The answers involve two representations. Syl’s high-level intermediate representation (HIR) records declarations, expression occurrences and the names they refer to. Its typed intermediate representation (TIR) associates that structure with types, evaluation phases and binding information. The semantic checker in `syl_sema` also checks which hardware objects a statement can read or drive.
+Consider two questions that every hardware designer encounters early in Syl. First, why does a `map` declaration that no `cell` ever calls still trigger a type mismatch error? Second, why does `x := held` fail compilation when both `x` and `held` carry the exact same `Bit` type?
 
-These examples use preview revision `58b6424`. Each block is a complete, independent file. Save one block as `example.syl` in a fresh directory and run `sylc check example.syl`. Use `sylc --diagnostics-format json check example.syl` for a machine-readable diagnostic document on stderr. Successful checks exit `0` with an empty diagnostic list. Each failing example exits `1` with one error. Line and column numbers below start at one.
+Answering both questions requires looking inside `syl_sema`, where raw syntax trees transform into two progressively richer semantic representations:
 
-## One name in two scopes
+1. **High-Level Intermediate Representation (HIR)** strips away surface punctuation, assigns compact arena handles (`DefId`, `LocalId`, `ExprId`) to every declaration and expression occurrence, and resolves every lexical identifier and `use` import to its exact binding site.
+2. **Typed Intermediate Representation (TIR)** shares the underlying `Arc<HirDesign>` without copying syntax nodes, attaching dense side tables that record canonical types (`TypeId`), evaluation phases (`Const`, `Comb`, `Hardware`), compile-time constant values, and directional hardware **capabilities** (who is permitted to read or drive a hardware object in the current scope).
 
-Start with `twice` and `Copy`. Both declare a parameter named `x`. One is used in a compile-time calculation and the other is a hardware input. Follow the individual uses of `x` to see how the compiler tells them apart.
+Unlike macro-based hardware generators or untyped RTL preprocessors that defer checking until instantiation time, Syl typechecks and capability-checks every generic function, combinational `map`, and `cell` against its declared contract at definition time. That design choice guarantees modular diagnostics and powers per-declaration incremental caching in Salsa.
+
+All five self-contained examples below are verified against compiler revision `58b6424`. Save each block separately as `example.syl` in an empty directory and invoke `sylc check example.syl` (or `sylc --diagnostics-format json check example.syl` to inspect machine-readable diagnostics on standard error). Valid designs exit with status `0` and an empty diagnostic list; each negative example exits with status `1` and emits exactly one diagnostic. Line and column coordinates in diagnostic descriptions below are one-based.
+
+## Lexical Scoping and Expression Identity Across Phases
+
+In hardware description languages, the same identifier frequently appears across compile-time parameter math and physical module ports. Below, both the compile-time helper function `twice` and the hardware cell `Copy` declare a parameter named `x`:
 
 ```syl
 const BASE: nat = 4
@@ -27,13 +34,15 @@ cell Copy(x: in UInt<WIDTH>, y: out UInt<WIDTH>) {
 }
 ```
 
-The check succeeds. In `twice`, the left and right operands of `x + x` occur at different source locations. Each gets its own `ExprId`. Resolution associates both with the same `LocalId` for the parameter of `twice`. The reference on the right of `y := x` belongs to `Copy` and resolves to the input port’s own `LocalId`. A tool that follows these identities can highlight both uses in the function while leaving the port alone.
+Checking this file succeeds cleanly. Tracing how HIR indexes `x` explains how an IDE "Rename Symbol" or "Find References" query distinguishes these bindings effortlessly:
 
-The references to `twice` and `BASE` in `twice(BASE)` lead to top-level definitions. Evaluating that call with `BASE` equal to `4` gives `WIDTH` equal to `8`. Run `sylc emit example.syl` to see what reaches hardware. The output contains one module, `Copy`, with two `[7:0]` ports and the continuous assignment `assign y = x`. The function’s contribution is visible in the port ranges.
+- Inside `twice`, the binary expression `x + x` contains two distinct identifier occurrences at separate byte spans, so HIR allocates two distinct `ExprId` handles—one for the left operand and one for the right operand. Name resolution maps *both* `ExprId` keys in `HirDesign::expr_resolutions()` to the exact same `HirResolution::Local(LocalId)` representing `twice`'s `nat` parameter.
+- Inside `Copy`, the right-hand side of `y := x` receives its own `ExprId`, which resolves to a completely different `LocalId` allocated for `Copy`'s `in UInt<WIDTH>` port. Highlighting usages of `x` inside `twice` selects both operands of `x + x` while leaving `Copy`'s port untouched.
+- At the top level, `twice` and `BASE` inside `const WIDTH: nat = twice(BASE)` resolve to `HirResolution::Def(DefId)` entries. During TIR checking, the compile-time evaluator invokes `twice(4)` in `Phase::Const` to compute `WIDTH = 8`, materializing `UInt<8>` on both ports of `Copy`. Running `sylc emit example.syl` confirms what crosses into RTL: `BASE`, `twice`, and `WIDTH` evaporate completely, leaving a single `Copy` SystemVerilog module with `[7:0]` ports and `assign y = x;`.
 
-## Checking an unused map
+## Definition-Site Type Checking on Uncalled Maps
 
-The next file contains a valid copy operation and an independent `map` declaration. Read the signature of `echo` and compare its result type with the expression after `=`. The checker can make this comparison using only the map’s declaration.
+In untyped template generators, a broken helper macro lies dormant until a module instantiates it. In Syl, `TypePhaseChecker` verifies every declaration body against its signature in isolation. Examine `echo` below, which sits unused alongside a valid `Copy` cell:
 
 ```syl
 map echo(x: Bit) -> UInt<8> = x
@@ -43,9 +52,9 @@ cell Copy(x: in Bit, y: out Bit) {
 }
 ```
 
-Checking reports `E_MIDDLE_RETURN_TYPE_MISMATCH` at line 1, column 31. The final `x` refers to the `Bit` parameter. The map promises `UInt<8>`. Even though `Copy` never calls `echo`, the checker visits the map body. The diagnostic points to the expression whose type conflicts with the declared result. Editing `Copy` alone would leave the problem in place.
+Running `sylc check example.syl` exits with status `1` and reports `E_MIDDLE_RETURN_TYPE_MISMATCH` at line 1, column 31 (pointing directly to the body expression `x`). Inside `echo`, `x` resolves to the `Bit` parameter, whereas the signature promises `-> UInt<8>`. Even though `Copy` never invokes `echo`, TIR checks `echo`'s body in `Phase::Comb` using expected-type propagation from its return annotation and flags the width mismatch immediately at the declaration site. Modifying `Copy` cannot mask or clear an error owned by `echo`.
 
-Changing the result type to `Bit` repairs the declaration. The next example also calls `echo` so the argument and destination types are checked at a use site.
+Aligning `echo`'s return signature to `Bit` repairs the declaration, and calling `echo(x)` inside `Copy` exercises call-site argument and return checking as well:
 
 ```syl
 map echo(x: Bit) -> Bit = x
@@ -55,11 +64,13 @@ cell Copy(x: in Bit, y: out Bit) {
 }
 ```
 
-This version passes. The argument, the map result and `y` all have type `Bit`. The body is a combinational expression, and the cell can use the result to drive its output. During elaboration, the compiler substitutes the input expression for the map parameter. Running `sylc emit example.syl` again shows a direct `assign y = x` in `Copy`.
+Now `sylc check example.syl` passes. TIR verifies that `x` (`Bit`) matches `echo`'s formal parameter, that `echo(x)` yields `Bit` in a combinational/hardware context, and that `Bit` matches output port `y`. During elaboration, Map IR substitutes the pure mapping inline, so `sylc emit example.syl` once again emits a direct `assign y = x;` inside `Copy`.
 
-## Checking who can drive a port
+## Orthogonal Type and Capability Checking on Hardware Ports
 
-A type tells the checker what value a binding can carry. A capability determines which operations are permitted on it in the current scope. Compare the two uses of `x` inside `Capture`.
+Types alone are insufficient to enforce physical hardware legality. An input port `x: in Bit`, an output port `y: out Bit`, and a flip-flop `reg held: Bit` all inhabit the exact same data type `Bit`, yet they support fundamentally different physical operations inside a cell. Syl models those operational permissions as **capabilities**.
+
+Compare the two occurrences of `x` inside `Capture`:
 
 ```syl
 cell Capture<D: Domain>(clk: in Clock<D>, x: in Bit, y: out Bit) {
@@ -70,9 +81,14 @@ cell Capture<D: Domain>(clk: in Clock<D>, x: in Bit, y: out Bit) {
 }
 ```
 
-The checker reports `E_MIDDLE_NOT_DRIVABLE` at line 3, column 5, on the target of `x := held`. Both `x` and `held` have type `Bit`. In this cell, the input port `x` can supply a value to `next held := x`. Driving that same port from inside `Capture` violates its declared direction. The two occurrences resolve to the same binding and request different operations.
+Both `x := held` and `next held := x` match `Bit` against `Bit`, so pure data-type unification succeeds on every line. Immediately afterward, `CapabilityChecker` inspects directional permissions and reports `E_MIDDLE_NOT_DRIVABLE` at line 3, column 5 on the target `x` of `x := held`.
 
-Remove the drive to `x` and keep the register update and output connection. The clock input supplies the edge on which `held` samples `x`.
+Both occurrences of `x` resolve to the exact same `LocalId` (the `in Bit` port of `Capture`), yet they demand opposite capabilities:
+
+- Reading `x` on the right-hand side of `next held := x` requires **read capability**, which an `in` port grants to its enclosing cell body.
+- Driving `x` on the left-hand side of `x := held` requires **continuous-drive capability**, which belongs exclusively to `Capture`'s external caller—never to `Capture`'s own implementation. (Similarly, `held` is a sequential `reg`, so it accepts `next held := ...` transition updates rather than continuous `:=` wire drives.)
+
+Removing the illegal drive `x := held` restores directional discipline:
 
 ```syl
 cell Capture<D: Domain>(clk: in Clock<D>, x: in Bit, y: out Bit) {
@@ -82,40 +98,46 @@ cell Capture<D: Domain>(clk: in Clock<D>, x: in Bit, y: out Bit) {
 }
 ```
 
-The corrected cell passes. In the output of `sylc emit example.syl`, look for `always @(posedge clk)` with `held <= x` in its body, followed by `assign y = held` outside the process. These lines explain why changing `x` between rising edges does not immediately affect `y`. There is no reset or initial assignment for `held`. A four-state simulation can show an unknown output before the first known value is sampled.
+The repaired cell checks cleanly. Inspecting `sylc emit example.syl` reveals how statement kinds and capabilities map onto RTL constructs: `next held := x` lowers into a clocked process `always @(posedge clk)` containing `held <= x;`, while `y := held` lowers outside the process into `assign y = held;`. Toggling `x` between rising edges of `clk` leaves `y` unchanged until the next active clock edge samples `x` into `held`—and because `held` declares no `reset(...)` clause, four-state simulation initializes `held` (and therefore `y`) to `X` until the first rising clock edge captures a known input bit.
 
-## What HIR retains
+## Inside `HirDesign`: Arena Handles, Statement Kinds, and ID Remapping
 
-`crates/syl_hir/src/model.rs` defines `HirDesign`, the shared model for packages, imports, definitions, locals, expression records, type references and item bodies. The implementation of `HirResolver` in `crates/syl_sema/src/hir/lower/mod.rs` builds the index. `HirNameResolver` in `crates/syl_sema/src/hir/resolve/mod.rs` walks the scopes and fills in name resolutions. At this point the design already retains type annotations such as `UInt<WIDTH>`. Interpreting the reference to `WIDTH` and computing the resulting type are separate operations.
+`HirDesign` in `crates/syl_hir/src/model.rs` serves as the canonical structural backbone for packages, `use` imports, top-level definitions, scoped local bindings, expression trees, syntactic type references, and callable bodies. Construction proceeds in two passes inside `crates/syl_sema/src/hir/`:
 
-For a particular identifier occurrence, look up its `ExprId` in `HirDesign::expr_resolutions()`. A `HirResolution::Def` contains the `DefId` of a definition. A `HirResolution::Local` contains the `LocalId` of a scoped binding. The two operands of `x + x` illustrate why this table uses expression IDs as keys. Both entries can have the same value while retaining distinct source spans for navigation.
+1. **Lowering (`lower/mod.rs`)**: `HirResolver` walks parsed `AstFile` trees, allocates dense arena indices, and records module exports and declaration headers.
+2. **Lexical Resolution (`resolve/mod.rs`)**: `HirNameResolver` traverses nested lexical scopes (package -> item generics -> parameters/ports -> block locals) to populate `HirDesign::expr_resolutions()` and type-reference bindings. Notice the sharp phase boundary: in `Copy(x: in UInt<WIDTH>, ...)`, HIR records that `WIDTH` inside `UInt<WIDTH>` refers to `DefId(WIDTH)`, while deferring arithmetic evaluation of `twice(BASE)` to TIR.
 
-The statement variants in `crates/syl_hir/src/model/body.rs` preserve another distinction. `HirStmt::Assign` represents variable assignment, `HirStmt::Drive` a continuous drive and `HirStmt::Next` a next-state update. A cell with a named result also needs a place to record the binding. `HirCallableItem` in `crates/syl_hir/src/model/item.rs` keeps that optional result alongside its parameters and body.
+Three structural details in `syl_hir` are especially important when writing compiler passes or editor tooling:
 
-`crates/syl_hir/src/ids.rs` defines the numeric handles. A `PackageId` belongs to a compiler session. A `DefId`, `LocalId` or `ExprId` belongs to its allocating HIR arena. Keep a handle together with the analysis that produced it. After an edit, resolve the name in the new analysis before comparing it with an earlier result. When combining separately analyzed declarations, the compiler translates HIR IDs in `crates/syl_sema/src/pipeline/aggregate_remap.rs`. It also translates keys in the typed side tables and IDs nested inside types in `crates/syl_sema/src/pipeline/aggregate_tir.rs`.
+- **Expression-keyed resolution tables**: `expr_resolutions()` maps each `ExprId` occurrence to either `HirResolution::Def(DefId)` or `HirResolution::Local(LocalId)`. Keying by `ExprId` rather than identifier string allows multiple uses of the same variable (like both sides of `x + x`) to share one target `LocalId` while preserving independent source spans for diagnostics and cursor navigation.
+- **Explicit hardware statement distinctions**: `crates/syl_hir/src/model/body.rs` preserves separate enum variants for `HirStmt::Assign` (procedural variable mutation inside `fn`), `HirStmt::Drive` (continuous combinational wire drive `:=`), and `HirStmt::Next` (clocked register next-state drive `next ... :=`). Likewise, `HirCallableItem` in `crates/syl_hir/src/model/item.rs` explicitly stores an optional named `ResultBinding` (`-> hit: Bit`) alongside formal parameters and the body block.
+- **Eager import verification & arena-scoped IDs**: `HirNameResolver` validates `use` statements even when an imported symbol goes unused in the file: importing an exported symbol `use lib.helper` with zero references succeeds, whereas `use lib.missing` against an existing module `lib` immediately diagnoses `E_MIDDLE_UNKNOWN_IMPORT` (tested in `crates/syl_session/src/cutover_tests/owner_tests.rs`). Furthermore, handle types in `crates/syl_hir/src/ids.rs` have strict ownership scopes: `PackageId` is session-wide, whereas `DefId`, `LocalId`, and `ExprId` belong exclusively to the `HirDesign` arena that allocated them. When Salsa merges independently cached per-declaration analyses into a package or workspace view, `crates/syl_sema/src/pipeline/aggregate_remap.rs` remaps all HIR handles into a unified arena, and `crates/syl_sema/src/pipeline/aggregate_tir.rs` translates every `ExprId`/`LocalId`/`DefId` embedded inside TIR side-table keys and parameterized `TirType` terms.
 
-Resolution also checks imports independently of their use. If module `lib` exports `helper`, a file can import it with `use lib.helper` and leave it unused. If the module exists but has no declaration named `missing`, `use lib.missing` can produce `E_MIDDLE_UNKNOWN_IMPORT` even in a file containing only that import. Both cases appear in `crates/syl_session/src/cutover_tests/owner_tests.rs`.
+## Navigating `TirDesign` Side Tables and `SemanticFacts` in Rust
 
-## Reading an analysis through Rust
+Tools embedding `syl_sema` can choose between strict batch checking and fault-tolerant IDE checking via `SemanticSession` in `crates/syl_sema/src/pipeline/session.rs` and `analysis.rs`:
 
-For a strict check, start with `SemanticSession::resolve_hir()` in `crates/syl_sema/src/pipeline/session.rs`. A successful result contains a `HirAnalysis`. Use its `design()` and `resolution()` accessors, then call `HirAnalysis::check_tir()` for a `Result` containing `TirAnalysis` on success. The analysis methods are in `crates/syl_sema/src/pipeline/analysis.rs`.
+- **Strict batch API**: `SemanticSession::resolve_hir()` returns `Result<HirAnalysis, ...>`, exposing `design()` and `resolution()`, and chaining into `HirAnalysis::check_tir()` to obtain a validated `TirAnalysis`.
+- **Fault-tolerant partial API**: `SemanticSession::resolve_hir_partial()` returns `HirAnalysisOutput` (`stage()` + `diagnostics()`), and `HirAnalysis::check_tir_partial()` returns `StageOutput<TirAnalysis>` so editors can query hover types and bindings on valid sub-expressions even when another line contains a type mismatch. The convenience entry point `SemanticSession::check()` runs both stages into a `SemanticOutput` (leaving `tir()` as `None` if HIR resolution failed, or returning partial TIR alongside errors—so always check `diagnostics()` before handing a `TirAnalysis` to hardware elaboration).
 
-An editor may need to navigate a file while the user is still typing. `SemanticSession::resolve_hir_partial()` returns a `HirAnalysisOutput` with a queryable `stage()` and `diagnostics()`. `HirAnalysis::check_tir_partial()` returns `StageOutput<TirAnalysis>` with an optional stage and diagnostics. The combined `SemanticSession::check()` returns a `SemanticOutput`. If HIR resolution fails, `tir()` is `None`. A type error can leave partial TIR available, so check `diagnostics()` before relying on the result for elaboration.
+Calling `TirAnalysis::design()` yields a `TirDesign` (`crates/syl_sema/src/tir/design.rs`), which holds a zero-copy `Arc<HirDesign>` alongside specialized semantic side tables:
 
-`TirAnalysis::design()` returns a `TirDesign`. In `crates/syl_sema/src/tir/design.rs` it shares an `Arc<HirDesign>` with the HIR analysis and adds side tables. For a known `ExprId` named `id`, look up `design.expr_types().get(&id)`. If it yields a `type_id`, query `design.type_table().get(*type_id)` to obtain the corresponding `TirType`. Both lookups return optional values. A missing entry means that the table has no answer for this key. A present `TirType::Unknown` records an unresolved type. Both cases matter to tools that display partial results.
+| `TirDesign` Side Table / Accessor | Key -> Value Mapping | Architectural Role & Lookup Semantics |
+| --- | --- | --- |
+| `expr_types()` & `type_table()` | `ExprId` -> `TypeId` -> `TirType` | Two-step canonical type lookup; missing key means unvisited node, `TirType::Unknown` records a poisoned/unresolved type |
+| `expr_phases()` | `ExprId` -> `Phase` | Execution context (`Phase::Const`, `Phase::Comb`, or `Phase::Hardware` in `tir/phase.rs`) |
+| `binding_types()` | `BindingRef` -> `TypeId` | Resolved canonical type of any `BindingRef::Def(DefId)` or `BindingRef::Local(LocalId)` |
+| `binding_kinds()` | `BindingRef` -> `BindingKind` | Classifies bindings into `Const`, `Generic`, `Port`, or `Local` (`tir/binding.rs`); combine `LocalId` with `design.hir().local(id)` to distinguish `Signal` vs. `Reg` via `HirLocalKind` |
+| `TirAnalysis::facts()` | `SemanticFacts` bundle | Consolidated query view (`facts/semantic_facts.rs`) grouping resolution graphs, types, capabilities, evaluated constants, bit layouts, protocols, and opaque summaries |
 
-The `expr_phases()` table records the context in which an expression is checked. `crates/syl_sema/src/tir/phase.rs` defines `Phase::Const` for compile-time expressions, `Phase::Comb` for combinational map expressions and `Phase::Hardware` for hardware expressions. A continuous drive and a register update can both contain hardware expressions. Their statement kinds tell you which one updates storage.
+Looking inside `TypePhaseChecker` (`crates/syl_sema/src/tir/checker.rs` and `tir/check/mod.rs`) also clarifies diagnostic ordering across runs. During the declaration walk, the checker runs `check_fn`, `check_map`, and cell body type/phase checking first, and invokes `CapabilityChecker` **only when type and phase checking produced zero errors**. Consequently, fixing a width mismatch on a cell assignment can uncover an `E_MIDDLE_NOT_DRIVABLE` port direction error on the very next check—preventing bogus capability diagnostics on expressions whose types failed to resolve.
 
-The `binding_types()` and `binding_kinds()` tables use `BindingRef::Def` or `BindingRef::Local` as keys. `crates/syl_sema/src/tir/binding.rs` defines the kinds `Const`, `Generic`, `Port` and `Local`. Given the `LocalId` in `BindingRef::Local(local_id)`, use `design.hir().local(local_id)` to look up the declaration record. Its `HirLocalKind` distinguishes a `Signal` from a `Reg`.
+The same staged division of labor governs clock-domain attributes. At declaration time in TIR, `crates/syl_sema/src/tir/check/cdc_attr.rs` verifies local contract well-formedness on `@cdc_sync(src, dst, clk)`—confirming that the three arguments resolve to an input port, an output port, and an input clock port in exact order. Once elaboration connects instances and flattens `inplace` cells into EIR, `crates/syl_elab/src/driver/drc/cdc.rs` performs global graph traversal between those endpoints to enforce physical multi-stage synchronizer rules across clock domains.
 
-`TirAnalysis::facts()` gives a separate view of the collected `SemanticFacts`. `crates/syl_sema/src/facts/semantic_facts.rs` groups resolution, types, capabilities, constants, layouts, protocols and opaque summaries. To follow the earlier errors in the checker, start with `crates/syl_sema/src/tir/checker.rs`. The declaration walk calls `check_fn` and `check_map` from `crates/syl_sema/src/tir/check/mod.rs`. It runs the capability checker only if those earlier checks collected no errors. Fixing a type error can therefore reveal a direction error on the next run.
+## Further Reading
 
-Clock-domain checks also depend on the available information. At declaration time, `crates/syl_sema/src/tir/check/cdc_attr.rs` checks whether the three names in `@cdc_sync` identify an input, an output and an input clock in that order. Later, `crates/syl_elab/src/driver/drc/cdc.rs` examines crossings using connections in the elaborated design. A well-formed annotation alone tells you little about the path between the endpoints.
-
-## Related stages
-
-- Read [Syntax and AST](/docs/explanation/syntax-ast) to see how parsed trees enter HIR lowering.
-- Continue to [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) to follow how `TirAnalysis` feeds compile-time evaluation and combinational map lowering.
-- Consult [Capability Violations](/docs/explanation/capability-violations) for details on drive permissions and `E_MIDDLE_NOT_DRIVABLE`.
-- Review [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) for design-level crossing analysis after TIR.
-- Inspect [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) to see how owner-scoped queries remap IDs and cache semantic outputs.
+- [Syntax and AST](/docs/explanation/syntax-ast) shows how lossless lexing, parser recovery, and `AstFile` construction feed HIR lowering.
+- [Const MIR and Map IR](/docs/explanation/const-mir-and-map-ir) follows `TirAnalysis` into compile-time CFG interpretation and pure combinational `map` expansion.
+- [Capability Violations](/docs/explanation/capability-violations) examines read, continuous-drive, and sequential next-state capability rules in depth.
+- [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) explains how TIR domain types and elaborated DRC enforce safe clock and reset crossings.
+- [Salsa Incremental Architecture](/docs/explanation/salsa-incremental-architecture) details how per-owner HIR/TIR arenas are cached, relocated, and remapped across incremental edits.

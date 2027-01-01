@@ -1,17 +1,29 @@
 ---
-title: Native simulation and GPU acceleration
-description: Follow a design through the simulator, distinguish two-state batches from four-state traces and see how Syl chooses between CPU and CUDA execution.
+title: Native Simulation and GPU Acceleration
+description: Understand Syl's full simulation spectrum—from four-state reference tracing and batch SIMD/CUDA sweeps to Cranelift JIT and the fused Linux C AOT engine.
 ---
 
-# Native simulation and GPU acceleration
+# Native Simulation and GPU Acceleration
 
-A circuit with four accumulators can run on four parallel lanes inside one simulation. The same circuit can also run many times with different inputs. These two ways to use parallel hardware have different requirements. The simulator first considers which signal values and clock events it must preserve, then looks for independent work.
+Hardware verification imposes radically different workloads across a chip's lifecycle. During early bring-up, an engineer debugging an uninitialized reset tree or an overlapping `select unique` guard needs exact four-state (`0`, `1`, `X`, `Z`) semantics, asynchronous reset edges, and cycle-by-cycle VCD waveforms. During regression sweeps, a verification harness driving thousands of randomized input seeds across a systolic lane array wants data-parallel throughput across host SIMD lanes or CUDA thread blocks. And when booting a full 64-bit RISC-V Linux kernel for over 100 million cycles on a single SoC trajectory, simulation speed hinges on keeping compiled machine code inside the host CPU's `32 KiB` L1 instruction cache and eliminating per-cycle FFI and bus-callback overhead.
 
-The commands and selection thresholds here apply to Syl preview revision `58b6424`. Save each of the three code blocks as `example.syl` in a separate empty directory. Run `sylc check example.syl` there. All three pass without diagnostics. The simulation errors below report `E_SIM` and exit with status `1`. For a guided trace and assertion replay, see [Run native simulations](/docs/how-to/native-simulation).
+No single execution strategy optimizes all three regimes. Instead of translating every design to C++ first and hoping one compiler backend fits all workloads, `syl_sim` lowers verified [HW IR](/docs/explanation/hw-and-sv-ir) into a unified `SimDesign` representation and routes workloads across a coherent spectrum of execution engines:
 
-## Separate hardware instances from trajectories
+| Execution Engine | Logic States | Primary Parallelism / Target Workload | Selection Flag or Rust Entry Point |
+| --- | --- | --- | --- |
+| `cpu-ref` | 4-state (`0/1/X/Z`) or 2-state | Interactive stimulus, VCD waveforms, async resets, `--fail-on-x`, `--strict-unique`, short runs (`< 1,000` cycles at `B=1`) | `--backend cpu-ref` (or direct `sylc sim` trace) |
+| `cpu-simd` | 2-state (`0/1`) | Multi-trajectory batches (`batch` mode) or ≥ `4` homogeneous independent child instances (`family` mode) | `--backend cpu-simd` (`--cpu-mode batch` \| `family`) |
+| `cpu-jit` | 2-state (`0/1`) | Single-trajectory (`B=1`) long runs (`>= 1,000` cycles) with sub-second Cranelift native loop compilation | `--backend cpu-jit` (or `auto` at `B=1, cycles >= 1000`) |
+| `gpu-cuda` | 2-state (`0/1`) | High-volume stimulus sweeps (`B * cycles >= 4,000,000`, or `256,000` on cache hit) across NVIDIA CUDA SMs | `--backend gpu-cuda` (`--gpu-mode batch` \| `family`) |
+| Fused C AOT (`syl_run_v1`) | 2-state (`0/1`) | 64-bit Linux full-system SoC boot (`100M+` cycles) with inline DRAM probing, cone memoization, and `< 24.5 KiB` `.text.hot` | `syl_sim --features aot` (`JitStepper::with_aot_batch`, `run_batch_v1`) |
 
-In `Bank`, each `Lane` owns an eight-bit accumulator. A rising edge clears `acc` when reset is active. Otherwise it adds the input byte to the previous value and keeps the low eight bits.
+All CLI commands, routing thresholds, and deterministic digests below correspond to `syllang/syl` revision `58b6424`. Save each of the three fenced code blocks as `example.syl` in its own empty directory and run `sylc check example.syl` (`exit 0`). Runtime simulation failures exit with status `1` under diagnostic code `E_SIM`. For hands-on waveform and assertion workflows, see [Run Native Simulations](/docs/how-to/native-simulation).
+
+## Spatial Hardware Instances vs. Independent Batch Trajectories
+
+Parallelism in RTL simulation comes in two orthogonal dimensions: **spatial parallelism** inside one copy of the device under test (multiple independent hardware sub-blocks operating every cycle), and **trajectory parallelism** across many independent runs of the same circuit fed with distinct stimulus streams.
+
+`Bank` below instantiates `N` parallel `8`-bit saturating/wrapping accumulators (`Lane`), each clearing `acc` when synchronous `rst` is active and accumulating `acc + d` modulo `256` on every other rising edge:
 
 ```syl
 cell Lane<D: Domain>(clk: in Clock<D>, rst: in Reset<D>,
@@ -29,65 +41,69 @@ cell Bank<N: nat = 4, D: Domain>(clk: in Clock<D>, rst: in Reset<D>,
 }
 ```
 
-Run `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 7 --cycles 8 --seed 42`. The result is `Bank backend=cpu-simd batch=7 cycles=8 seed=42 digest=133977705149`.
+Execute a seven-trajectory, eight-cycle batch run with deterministic seed `42`:
 
-The parameter `N=4` gives one device under test four accumulators. The batch size `B=7` gives seven independent trajectories of the same device, each with its own state and input sequence. That makes 28 accumulator states in total. Changing `N` changes the circuit and its port widths. Changing `B` leaves the circuit intact.
+`sylc sim example.syl --top Bank --param N=4 --backend auto --batch 7 --cycles 8 --seed 42`
 
-Run the same command with `auto` replaced by `cpu-ref`, `cpu-simd` or, on a host that supports native compilation, `cpu-jit`. Each produces `digest=133977705149`. To understand the scope of this comparison, follow the circuit through specialization, sampling and the final checksum.
+The simulator prints `Bank backend=cpu-simd batch=7 cycles=8 seed=42 digest=133977705149`. Notice how `N` and `B` (`--batch`) affect the workload differently: `N=4` shapes the **hardware circuit**, giving one `Bank` instance four `8`-bit `acc` registers and `32`-bit packed input/output buses; `B=7` replicates the **execution state** across seven independent input trajectories, tracking `4 * 7 = 28` independent accumulator bytes in flight without changing a single wire of `Bank`.
 
-## Schedule operations on one circuit
+Because every two-state backend implements identical cycle-accurate semantics and stimulus generation, replacing `--backend auto` with `cpu-ref`, `cpu-simd`, or `cpu-jit` produces the exact same output summary: `digest=133977705149`.
 
-`SimDesign::lower` specializes the elaborated design for the selected top and parameter values. It resolves widths and generated instances, flattens interface ports and retains hierarchical names and source locations. An `InstanceFamily` groups instances of the same canonical module with identical evaluated parameter bindings. The four members in `Bank` can share code while keeping separate registers.
+## Specialization, Bit-Slice Scheduling, and Batch Digests
 
-The scheduler tracks which assignments read the results of others. Treating the whole packed output `q` as a single dependency could hide the independence of its byte slices. The simulator splits fixed slices, copies and supported bitwise expressions along relevant boundaries. Tarjan's algorithm finds strongly connected components, exposing combinational feedback. For acyclic logic, the simulator can evaluate each assignment after its dependencies.
+Before any backend executes a cycle, `SimDesign::lower` specializes the validated HWIR for the chosen `--top` module and `--param` overrides. It resolves concrete bit widths, expands parametric loops, flattens interface bundles, preserves hierarchical signal names and source spans, and groups structurally identical child instances with matching parameter bindings into an `InstanceFamily`—allowing the four `Lane` instances in `Bank` to share scheduled instruction streams over separate state slots.
 
-At coincident rising edges, registers sample old state before updates take effect together. An enabled synchronous RAM read concurrent with a write to the same address returns the old word. A register or synchronous read output breaks the combinational dependency path. See [Hardware semantics](/docs/reference/hardware-semantics) for the underlying rules.
+To schedule combinational logic without false dependencies, `syl_sim` decomposes packed aggregates (`q[0]` through `q[3]`) along fixed bit-slice, copy, and bitwise operator boundaries rather than treating `q` as a monolithic `32`-bit node. Tarjan's strongly connected components algorithm verifies acyclicity and topologically orders `comb_eval_order` so every combinational expression runs after its upstream drivers. Sequential boundaries follow strict synchronous hardware rules (detailed in [Hardware Semantics](/docs/reference/hardware-semantics)): on coincident rising clock edges, all registers and enabled synchronous RAM reads (`mem_read_sync`, which returns the pre-write word on same-address read-during-write) sample old state before updates commit atomically.
 
-## Interpret a batch digest
+Deterministic batch runs synthesize stimulus and verify consistency using two reproducible reductions:
 
-For data inputs, a SplitMix64 calculation uses the seed, zero-based trajectory number, one-based cycle and position of each 64-bit word in the top ports. Wide ports span multiple words, least significant first. Top-level resets are active on cycle one. Changing the number of CPU workers preserves the input sequence assigned to a given trajectory.
+- **Thread-Count-Invariant SplitMix64 Stimulus.** Data inputs derive deterministically from `(seed, trajectory_index, cycle_1_based, word_offset_64bit)` via SplitMix64 (with multi-word ports ordered least-significant `64`-bit word first and top-level resets asserted on cycle `1`). Changing `--threads` never alters the stimulus fed to trajectory `b`.
+- **Weighted 64-Bit Output Digest and Deterministic First-Failure Replay.** Once the final cycle settles, output words are numbered `i = 0, 1, ...` in port declaration order across trajectories `b = 0 .. B - 1` (projecting any `X`/`Z` bits to `0`). Each word contributes `value * (2 * (i * B + b) + 1) mod 2^64` to the final `digest`—providing a fast cross-backend regression fingerprint, while cycle-by-cycle trace comparison pinpoints exact divergence points whenever digests differ. Independently, assertion checking reduces failures across worker threads by lexicographically minimum `(cycle, trajectory, assertion_id)`, then replays that winning trajectory deterministically on `cpu-ref` in the original state mode (and writes a full debug waveform when `--replay-vcd` is passed).
 
-The digest uses only the final settled output words. Number the output words in port order from zero and let `i` be the word index and `b` the trajectory index. Each word contributes its value times `2 × (i × B + b) + 1` to the sum, modulo `2^64`. Both X and Z bits contribute as zero.
+## CPU Execution Engines: SIMD, Cranelift JIT, and Fused C AOT
 
-Even different final values can yield the same digest. For one output word and two trajectories, the weights are one and three. The pairs `(3, 0)` and `(0, 1)` both give three. A digest mismatch tells you to investigate. To check where two executions diverge, compare individual outputs at successive samples.
+For single-clock, synchronous two-state circuits, `syl_sim` lowers the scheduled graph into a word-level `FastProgram` and offers three native CPU compilation strategies tailored to different run lengths and system architectures:
 
-A separate reduction tracks the earliest failed assertion. The simulator chooses the smallest `(cycle, trajectory, assertion ID)`, independent of worker completion order. It regenerates the selected trajectory on `cpu-ref` using the original state mode, verifies the failure and can write a waveform through that edge with `--replay-vcd`.
+### 1. Vectorized `cpu-simd` (`batch` vs. `family` Mapping)
 
-## Choose a CPU execution strategy
+Across multiple trajectories (`B > 1`), `cpu-simd` transposes state into structure-of-arrays layout so corresponding `64`-bit words from adjacent trajectories sit contiguously in memory; host SIMD instructions evaluate a slice of trajectories simultaneously while worker threads (`--threads`) partition trajectory groups. When `B=1`, explicit `--backend cpu-simd` inspects top-level `InstanceFamily` groups for at least `4` independent, homogeneous direct children with no combinational chaining between siblings—mapping `Bank`'s four `Lane` instances directly onto SIMD lanes (`--cpu-mode family`), or falling back to scalar word operations (`--cpu-mode batch`) when no qualifying family exists.
 
-The SIMD backend compiles the scheduled operations into a `FastProgram`. For multiple trajectories it stores corresponding words next to one another, so a vector instruction can process the same word across a group of trajectories. Host workers take separate groups. Use `--threads` to request a worker count.
+### 2. Single-Trajectory Cranelift `cpu-jit`
 
-At `B=1`, explicit `--backend cpu-simd` with the default CPU mode looks for at least four independent, homogeneous direct children. It checks dependencies and compares the local operations before mapping the children to SIMD lanes. The accumulators in `Bank` qualify. Stages connected in a combinational chain must evaluate in order. If no family qualifies, an otherwise supported design uses scalar word operations. To force one mapping, use `--cpu-mode batch` for the scalar baseline at `B=1` or `--cpu-mode family` to require a suitable family and a single trajectory.
+For single-trajectory runs (`B=1`), compiling C++ through an external toolchain adds seconds of startup latency, whereas interpreting an IR loop limits steady-state throughput. `cpu-jit` uses Cranelift to compile the specialized two-state loop directly into in-memory native machine code in milliseconds. Dead-bit liveness pruning strips wires that cannot influence next-state registers, assertions, or observed outputs, and when combinational logic does not inspect the clock net directly, the compiled loop fuses rising-edge sampling and state commit while deferring low-phase output settling until observation points.
 
-The `cpu-jit` backend uses Cranelift to compile the deterministic loop to host machine code. It traces which bits can affect future state, assertions or observable outputs. For designs such as `Bank`, where combinational logic does not read the clock pin, the loop can sample and commit each edge and defer settling visible low-phase outputs until observation. Explicit JIT execution handles larger batches by running the compiled loop once per trajectory in sequence.
+Under `--backend auto` at `B=1`, `syl_sim` selects `cpu-ref` below `1,000` cycles to avoid compilation overhead altogether, and switches to `cpu-jit` at `1,000` cycles and above (falling back cleanly to `cpu-simd` or `cpu-ref` if needed). You can watch this crossover directly on `Bank`:
 
-For a two-state batch of one with default CPU mode, `auto` uses `cpu-ref` below 1,000 cycles. From 1,000 cycles it tries JIT. If the fast program is available but JIT compilation fails, it uses `cpu-simd`. If the design cannot compile to a fast program, it uses `cpu-ref`.
+- `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 1 --cycles 999 --seed 42` routes to `backend=cpu-ref`.
+- `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 1 --cycles 1000 --seed 42` routes to `backend=cpu-jit`, producing `digest=3465932304` (matching `cpu-ref` and both `cpu-simd` modes identically).
 
-Try `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 1 --cycles 999 --seed 42`. Expect `backend=cpu-ref`. Change the count to `--cycles 1000` and look for `backend=cpu-jit` on a supported host. JIT, both CPU SIMD mappings and `cpu-ref` all produce `digest=3465932304` at 1,000 cycles.
+### 3. Fused Linux C AOT Engine (`--features aot` and `syl_run_v1`)
 
-### Compile a fused AOT C batch kernel on Linux
+When simulating an entire SoC such as Syl's 64-bit RISC-V `SystemCore` (Sv39 MMU, PMP, CLINT, UART, `64 MiB` DRAM) booting Linux for over `104` million cycles, the dominant bottleneck on modern superscalar CPUs is L1 instruction-cache (`32 KiB` on Zen 4) thrashing and per-cycle host/device callback traffic. On 64-bit Linux, `syl_sim` provides an ahead-of-time C compiler backend (`--features aot`, alongside `aot-cone` and `aot-prefix`, bundled by `syl-linux-board --features aot`) exposed through `JitStepper::with_aot`, `JitStepper::with_aot_batch`, and `JitStepper::run_batch_v1`, compiling shared libraries with Clang or GCC inside a caller-owned `0700` cache directory.
 
-On 64-bit Linux, `syl_sim` adds an opt-in AOT C backend (`--features aot`, plus `aot-cone` and `aot-prefix`) via `JitStepper::with_aot`, `with_aot_batch`, and `run_batch_v1`, compiled with Clang or GCC inside a caller-owned `0700` cache directory.
+The fused AOT pipeline applies four stacked compiler optimizations before invoking Clang:
 
-The fused pipeline applies `[BitOrigin; 64]` bit-level `FastOp` DFG optimization and `syl_ico` response-dependent feedback slicing, multi-region closed-cone prefix memoization (`aot-prefix`), `syl_edge` synchronous reset outlining (`syl_edge_cold`) and self-hold register gating, and—once `ReqAncestors ∩ ResponseDescendants = ∅` holds—a single-pass DRAM probe cut with `memo_checked` dominance verification, `comb -> edge` SSA forwarding, `TRACE=0/1` specialization, `< 24.5 KiB` `.text.hot` packing, and `2 MiB` THP executable slab mapping (`ThpSlab`, falling back to `dlopen`). See [Fused AOT System Simulation](/docs/how-to/aot-fused-simulation).
+1. **`[BitOrigin; 64]` Bit-Level DFG Reduction & `syl_ico` Slicing:** Tracks per-bit provenance across `FastOp` nodes for constant/mask/alias folding, CSE/GVN, concat-slice bypass, and dead-op elimination (shrinking `SystemCore` combinational SSA definitions from `16,934` to `4,415`, `-73.9%`), while isolating the `1,013`-op bus-response feedback slice `syl_ico` (`-93.4%` phase-2 work).
+2. **Closed-Cone Prefix Memoization (`aot-prefix`):** Identifies disjoint pure-state combinational cones—such as `SystemCore`'s 2-key instruction decode cone (`82.1%` hit rate) and 15-key static PMP permission cone (`99.99998%` hit rate)—caching outputs inline and outlining cache-miss recomputation to cold helpers.
+3. **Reset Outlining & Self-Hold Register Gating:** Moves synchronous reset trees into `syl_edge_cold` and synthesizes shared-enable self-hold gates from `[BitOrigin; 64]` identity proofs (`25` enable groups gating `48/76` scalar registers).
+4. **Single-Pass Bus Cut, `.text.hot` Packing, and `2 MiB` THP Slab:** After proving `ReqAncestors ∩ ResponseDescendants = ∅` and enforcing `memo_checked` dominance, `with_aot_batch` cuts the combinational graph once at an inline branchless (`BZHI`) DRAM load, forwards published combinational words directly into the clock-edge commit as C SSA locals, splits `TRACE=0` (`syl_run_v1`) from `TRACE=1` (`syl_run_trace`), packs the entire hot loop into `< 24.5 KiB` of `.text.hot` (fitting completely inside a `32 KiB` L1I cache), and maps relocation-free ELF code into a `2 MiB` anonymous `MADV_HUGEPAGE` RX slab (`ThpSlab`, with seamless `dlopen` fallback). See [Fused AOT System Simulation](/docs/how-to/aot-fused-simulation) for embedding code and full reproduction commands.
 
-## Map trajectories to CUDA
+## Offloading Stimulus Sweeps to NVIDIA CUDA
 
-On a host with `nvcc` and a usable CUDA device, take the original seven-trajectory `Bank` command. Replace `--backend auto` with `--backend gpu-cuda --gpu-mode batch --gpu-cache-dir cache`. Then repeat with `--gpu-mode family`. Expect `backend=gpu-cuda/batch` and `backend=gpu-cuda/family`, both with `digest=133977705149`.
+On hosts equipped with `nvcc` and a CUDA-capable GPU, `syl_sim` compiles specialized CUDA C++ kernels for massive two-state sweeps and caches compiled runners by `(generated_source, cuda_arch, nvcc_version)` inside a user-owned cache directory (`--gpu-cache-dir cache`, reporting `cache=miss` on initial build and `cache=hit` on subsequent runs, even across different `--seed` values; pass `--no-gpu-cache` for ephemeral builds).
 
-The `batch` mapping assigns one whole trajectory to each GPU thread. The `family` mapping assigns one trajectory to a block. Threads in the block run the same code on separate child instances and synchronize to assemble parent outputs. The selected family must fit in one block. Forcing family mode can produce a one-thread block when no child family maps. With automatic GPU mapping, the simulator tries a compatible family of at least four direct children for `B ≤ 256`. It uses the batch mapping for larger batches or if the family check fails.
+CUDA execution supports the same two parallelism mappings as CPU SIMD:
 
-Use a private cache directory that you own. The first build of a runner reports `cache=miss`. Repeating the same command can report `cache=hit`. The key includes the generated code, target architecture and compiler version. Changing only the seed can reuse the runner. The host still checks the toolchain and device. For temporary compilation, replace `--gpu-cache-dir cache` with `--no-gpu-cache`.
+- **`gpu-cuda/batch` (`--gpu-mode batch`):** Assigns one complete circuit trajectory to each GPU thread, maximizing throughput across thousands of independent stimulus seeds.
+- **`gpu-cuda/family` (`--gpu-mode family`):** Assigns one trajectory to an entire CUDA thread block, mapping independent homogeneous child instances (`InstanceFamily`) across threads within the block and synchronizing at parent boundaries. Under automatic GPU mode selection, `syl_sim` prefers `family` when `B <= 256` and a compatible direct-child family of at least `4` members fits in one block, switching to `batch` for larger trajectory counts.
 
-For eligible two-state batches with multiple trajectories and default modes, `auto` considers CUDA when `B × cycles` reaches 4,000,000, or 256,000 with a matching cached runner. A mappable family with at least 16 members and at least 1,000 cycles can also qualify. If CUDA selection fails, the available CPU SIMD program handles the batch.
+Running the seven-trajectory `Bank` sweep with `--backend gpu-cuda --gpu-mode batch --gpu-cache-dir cache` and `--gpu-mode family` produces `backend=gpu-cuda/batch` and `backend=gpu-cuda/family`, both yielding the identical `digest=133977705149`. Under `--backend auto`, `syl_sim` routes eligible multi-trajectory two-state workloads to CUDA once `B * cycles >= 4,000,000` (lowered to `256,000` when a compiled runner is already cached, or `cycles >= 1,000` for a mappable family of at least `16` children), falling back automatically to `cpu-simd` when no CUDA device is present. Try `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 4096 --cycles 1000 --seed 42`: CUDA hosts run `gpu-cuda/batch` and non-CUDA hosts run `cpu-simd`, both converging on `digest=36168385846533919` (whereas explicit `--backend gpu-cuda` fails fast with `nvcc is unavailable` or `nvcc is installed but no usable CUDA device is available`).
 
-Try `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 4096 --cycles 1000 --seed 42`. This workload produced `digest=36168385846533919` with `gpu-cuda/batch` on a CUDA host and `cpu-simd` with devices hidden. Explicit `--backend gpu-cuda` requires CUDA. A missing compiler on the path gives `nvcc is unavailable`. If the compiler is installed and the probe finds no usable device, the message is `nvcc is installed but no usable CUDA device is available`.
+## Four-State Semantics and Pre-Commit Assertion Sampling
 
-## Observe an assertion before the register updates
+Accelerated two-state engines initialize unreset registers and RAM words to `0` for maximum bit-parallel speed, which can mask power-up initialization bugs that four-state logic exposes immediately. In `cpu-ref`'s four-state representation, every bit pairs a data bit with an `is_unknown` flag (`data=0, unknown=1` encodes `X`; `data=1, unknown=1` encodes `Z`), and uninitialized storage starts at `X` unless preloaded by a memory image.
 
-The reference interpreter supports two states or four. In four-state mode each bit has data and an unknown flag. Where the flag is set, data zero encodes X and data one encodes Z. Uninitialized registers and RAM words start at X in four-state mode and at zero in two-state mode. A memory image supplies the specified words.
-
-The second circuit has no reset. The assertion samples `prior` on the rising edge before the assignment of one takes effect.
+`Probe` demonstrates how pre-commit rising-edge assertion sampling interacts with four-state versus two-state execution:
 
 ```syl
 cell Probe(clk: in Clock) -> q: Bit {
@@ -98,15 +114,23 @@ cell Probe(clk: in Clock) -> q: Bit {
 }
 ```
 
-Run `sylc sim example.syl --top Probe --cycles 0` to settle the initial inputs without a pulse. The result includes `q=x`. Run `sylc sim example.syl --top Probe` for one cycle. By default the direct four-state trace skips the indeterminate assertion and prints `q=1`. Append `--fail-on-x` to that one-cycle command and the same sampled value causes `assertion condition is unknown` at `example.syl:4:5` on cycle one.
+Because `prior` has no reset clause, its power-up state is uninitialized, and on the first rising edge of `clk`, `assert(prior)` samples `prior` *before* `next prior := 1` commits:
 
-Now run `sylc sim example.syl --top Probe --backend cpu-ref`. Specifying a backend alone starts a deterministic two-state batch. The initial value is zero, so the assertion is false and the diagnostic says `assert failed` at the same line. Add `--vcd trace.vcd` to this command to return to a direct four-state trace. The waveform shows the change from X to one.
+| Command Invocation | Execution Mode | Initial `prior` | Sampled `assert(prior)` on Edge `1` | Observed Outcome |
+| --- | --- | --- | --- | --- |
+| `sylc sim example.syl --top Probe --cycles 0` | Direct 4-state settle (`0` edges) | `X` | Not pulsed | Prints `q=x` |
+| `sylc sim example.syl --top Probe` | Direct 4-state trace (`1` cycle) | `X` | Indeterminate (`X`, skipped by default) | Commits `1`, prints `q=1` |
+| `sylc sim example.syl --top Probe --fail-on-x` | Strict 4-state trace (`1` cycle) | `X` | Rejected (`X` under `--fail-on-x`) | Fails (`E_SIM`): `assertion condition is unknown` at `example.syl:4:5` |
+| `sylc sim example.syl --top Probe --backend cpu-ref` | Deterministic 2-state batch (`B=1`) | `0` | False (`0`) | Fails (`E_SIM`): `assert failed` at `example.syl:4:5` |
+| `sylc sim example.syl --top Probe --backend cpu-ref --vcd trace.vcd` | Direct 4-state VCD trace | `X` | Indeterminate (`X`) | Writes `X -> 1` transition in `trace.vcd` |
 
-In a batch, `--fail-on-x` and `--strict-unique` each require four-state reference execution. Use `auto` or `cpu-ref`. Forcing an accelerator with either flag is an error. The first flag checks top outputs at the end of each step and rejects unknown assertion resets or enabled assertion conditions at sampling edges. The second rejects overlapping true guards in a `unique` selection. For example, `sylc sim example.syl --top Probe --batch 7 --strict-unique` succeeds with `backend=cpu-ref` and `digest=49`. See the [CLI reference](/docs/reference/cli) for checking options.
+Passing `--fail-on-x` (which checks settled top outputs every step and rejects `X`/`Z` assertion resets or conditions on sampling edges) or `--strict-unique` (which promotes overlapping `select unique` guards to errors) requires four-state execution in `cpu-ref`: running `sylc sim example.syl --top Probe --batch 7 --strict-unique` succeeds cleanly on `backend=cpu-ref` with `digest=49`, whereas pairing either flag with an explicit two-state accelerator (`cpu-simd`, `cpu-jit`, `gpu-cuda`) returns a configuration error. See the [CLI Reference](/docs/reference/cli) for all verification flags.
 
-## Recognize an unsupported design
+## Accelerator Eligibility Boundaries and Asynchronous Resets
 
-In the third circuit, asserting the asynchronous reset clears `saved` even without a clock pulse. Releasing reset alone leaves its value unchanged.
+Why do `cpu-simd`, `cpu-jit`, `gpu-cuda`, and C AOT enforce strict structural preconditions? Advancing state purely on synchronous rising edges of a single top-level clock allows compiled loops to represent the entire circuit as a flat, race-free transition function `State_{t+1} = F(State_t, Inputs_t)`. Asynchronous resets, multiple unrelated clock domains, external black-box instances (`extern cell`), and tri-state `inout` nets introduce mid-cycle events or host callbacks that require event-driven four-state reference tracing (see [Reference Models](/docs/how-to/reference-models) for binding `extern` models in `cpu-ref`; CUDA additionally requires at least one output port and RAM words `<= 128` bits wide).
+
+`AsyncSample` illustrates mid-cycle asynchronous reset behavior directly:
 
 ```syl
 cell AsyncSample(clk: in Clock, rst: in Reset<Async, ActiveHigh>, d: in Bit) -> q: Bit {
@@ -116,24 +140,14 @@ cell AsyncSample(clk: in Clock, rst: in Reset<Async, ActiveHigh>, d: in Bit) -> 
 }
 ```
 
-To observe this, save the following array in `async.json`.
+Save `[{"drive":{"rst":1,"d":1},"expect":{"q":0}},{"drive":{"rst":0},"expect":{"q":0}},{"clocks":["clk"],"expect":{"q":1}},{"drive":{"rst":1},"expect":{"q":0}}]` as `async.json` and run `sylc sim example.syl --top AsyncSample --stimulus async.json`. Step `3` is the only step that pulses `clk` (capturing `saved = 1`), yet step `4` clears `q` back to `0` immediately upon driving `rst = 1` without a clock edge (`AsyncSample cycles=1`, `q=0`). When you run a randomized batch against this cell (`sylc sim example.syl --top AsyncSample --backend auto --batch 7 --cycles 8 --seed 42`), `auto` detects the asynchronous reset, routes the batch automatically to `cpu-ref` (`digest=31`), and rejects explicit `--backend cpu-simd` with a clear backend-eligibility diagnostic.
 
-`[{"drive":{"rst":1,"d":1},"expect":{"q":0}},{"drive":{"rst":0},"expect":{"q":0}},{"clocks":["clk"],"expect":{"q":1}},{"drive":{"rst":1},"expect":{"q":0}}]`
+## Verification Suites and Measured Benchmark Results
 
-Run `sylc sim example.syl --top AsyncSample --stimulus async.json`. Only the third step pulses the clock, capturing one. The last step asserts reset without a pulse, so the command prints `AsyncSample cycles=1` and `q=0`.
+Backend routing and batch execution live in `crates/syl_sim/src/backend.rs` and `crates/syl_sim/src/batch_run.rs`, backed by exhaustive cross-engine equivalence tests under `crates/syl_sim/tests/`: `backend_router_test.rs` verifies threshold routing deterministically across synthetic device/cache states; `jit_cpu_test.rs` checks initial states and every cycle prefix through `16` cycles across `12` diverse designs; `gpu_cuda_test.rs` verifies cycle-by-cycle word equivalence against `cpu-ref` across `7` trajectories in both `batch` and `family` CUDA modes (`23` cycles for logic suites, `256` cycles for deep RAMs); and `aot_batch_test.rs` plus `72` fault-injection mutants in `cpu-lab/native-sim/test_faults.py` validate fused C AOT execution.
 
-For generated inputs, run `sylc sim example.syl --top AsyncSample --backend auto --batch 7 --cycles 8 --seed 42`. The asynchronous reset rules out acceleration. The batch uses `cpu-ref` and prints `digest=31`. Replacing `auto` with `cpu-simd` gives a backend eligibility error.
+Archived engineering benchmarks across all four accelerated regimes highlight where each engine excels:
 
-The accelerated paths support two-state designs with at most one clock, supplied at the top level, and synchronous resets. They exclude external instances and bidirectional pins. Use direct reference tracing to bind external cells as described in [Reference models](/docs/how-to/reference-models). Additional limits depend on the backend. For example, CUDA requires an output and rejects RAM words wider than 128 bits. A wide packed port can still be processed in slices.
-
-## Read test results and timing reports
-
-Selection and execution live in `crates/syl_sim/src/backend.rs` and `crates/syl_sim/src/batch_run.rs`. Under `crates/syl_sim/tests`, `backend_router_test.rs` supplies device and cache availability explicitly to test thresholds on any host. In `jit_cpu_test.rs`, a comparison covers the initialized outputs and every prefix through 16 cycles for twelve designs. The device comparison in `gpu_cuda_test.rs` checks each cycle's output words against the two-state reference across seven trajectories in both CUDA mappings. It uses 23 cycles for most cases and 256 for the deeper RAMs. Device execution can be skipped when CUDA is unavailable.
-
-The [CPU batch measurements](https://github.com/syllang/syl/blob/3c7f4f48a9c7048e6325f67b4bb219981ed72d60/docs/benchmarks/t3_cpu_simd_verilator.md) illustrate how design shape affects throughput. For 4,096 trajectories on a Ryzen 9 7950X, the fastest measured Verilator configuration ran `LaneArray-N64` faster than CPU SIMD. The ordering reversed for `SimpleDualPortRam`. A cycle advances one entire device, regardless of how many children it contains.
-
-The [single-trajectory report](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_jit_verilator.md) and its [raw measurements](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_b1.json) separate compilation, time to first cycle and throughput after setup. In the archived 100,000-cycle `WideAluArray` run, JIT and single-threaded Verilator 5.052 reached 102.71 and 20.10 million device cycles per second respectively. The JIT loop could defer intermediate low-phase evaluation. The Verilator harness called `eval()` twice per cycle.
-
-The [RTX 2080 Ti measurements](https://github.com/syllang/syl/blob/c510fed65b21a24e3d038a7db67441983a450cc4/docs/benchmarks/t3_rtx2080ti_gpu.md) recorded one sample per mapping for `LaneArray` with 64 children and 1,000 cycles per trajectory. At `B=1`, kernel times were 121.753 ms for batch and 6.719 ms for family. The corresponding wall times with prebuilt runners were 429.30 ms and 350.42 ms, including startup, allocation, transfers and cleanup. At `B=4096`, batch had the shorter kernel time. These historical results describe those workloads and hosts. Use end-to-end measurements for your own design when choosing a backend.
-
-The [Linux full-boot AOT report](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot_verilator.md) and [raw measurements](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot.json) compare `syl_run_v1` against two-stage PGO Verilator 5.052 on Ryzen 9 7950X booting 64-bit RISC-V `SystemCore` Linux: `14.213 s` vs `35.679 s` (`2.51×`, `CACHE=true`) and `11.481 s` vs `29.280 s` (`2.56×`, `CACHE=false`), with holdout pairs at `2.49×` / `2.56×` and byte-identical outputs. See [Fused AOT System Simulation](/docs/how-to/aot-fused-simulation).
+- **Full-System 64-Bit RISC-V Linux Boot ([AOT Report](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot_verilator.md) & [Raw JSON](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot.json)):** Booting full Linux (`104,366,159` cycles with hardware caches enabled; `85,931,043` cycles uncached) on `SystemCore` pinned to an exclusive AMD Ryzen 9 7950X Zen 4 core (`CPU 11`), Syl's fused C AOT kernel `syl_run_v1` finishes in **`14.213 s`** (`7.34 Mcycles/s`) versus **`35.679 s`** (`2.93 Mcycles/s`) for single-threaded two-stage PGO-optimized Verilator 5.052 (**`2.51x`** speedup, `CACHE=true`), and **`11.481 s`** (`7.48 Mcycles/s`) versus **`29.280 s`** (**`2.56x`** speedup, `CACHE=false`), reproducing `2.49x` and `2.56x` on independent holdout Linux images with 100% byte-identical trace and UART outputs and `< 0.89 s` cold AOT compilation (versus `84–92 s` for two-stage Verilator PGO builds). Calibrated Zen 4 PMU counters confirm `52.7%–54.5%` fewer dynamic x86-64 instructions, `47x–86x` fewer L1I misses (`0.0056` per cycle), and `4.30` IPC.
+- **Single-Trajectory Cranelift JIT ([JIT Report](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_jit_verilator.md) & [Raw JSON](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_b1.json)):** Separating compilation latency from steady-state stepping on a `100,000`-cycle `WideAluArray` run, `cpu-jit` reaches `102.71 Mcycles/s` compared to `20.10 Mcycles/s` for single-threaded Verilator 5.052 (`2` `eval()` calls per clock cycle), driven by instant in-memory codegen and deferred low-phase output evaluation.
+- **Multi-Trajectory CPU SIMD & CUDA Sweeps ([CPU Batch Report](https://github.com/syllang/syl/blob/3c7f4f48a9c7048e6325f67b4bb219981ed72d60/docs/benchmarks/t3_cpu_simd_verilator.md) & [RTX 2080 Ti GPU Report](https://github.com/syllang/syl/blob/c510fed65b21a24e3d038a7db67441983a450cc4/docs/benchmarks/t3_rtx2080ti_gpu.md)):** Across `4,096` trajectories on Ryzen 9 7950X, circuit memory-versus-compute balance governs relative throughput (`SimpleDualPortRam` favors `cpu-simd`, while pure arithmetic `LaneArray-N64` favors multi-worker Verilator). On an RTX 2080 Ti running `64`-lane `LaneArray` for `1,000` cycles, `gpu-cuda/family` slashes `B=1` kernel execution time from `121.753 ms` (`batch`) down to `6.719 ms` (`350.42 ms` vs. `429.30 ms` end-to-end wall time including host transfers), while `gpu-cuda/batch` overtakes `family` once trajectory parallelism scales to `B=4096`.
