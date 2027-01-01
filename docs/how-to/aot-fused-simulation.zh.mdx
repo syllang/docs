@@ -1,0 +1,222 @@
+---
+title: AOT 融合系统级仿真
+description: 编译并嵌入 syl_sim 的 64 位 Linux AOT C 后端与 syl_run_v1 融合多周期批内核，处理 MMIO 与异常交接，并复现 RV64 Linux 启动基准。
+---
+
+# AOT 融合系统级仿真
+
+在 `syllang/syl` 修订 `5847222`（`58472224f6274904f83d00842f63dd5b05c96366`）中，`syl_sim` 在 64 位 Linux 上可将单时钟两态同步设计编译为缓存的原生 C 共享库（`--features aot`），并将组合求值、内联 DRAM 探测与边沿更新融合进多周期批内核（`syl_run_v1`）。
+
+## 架构与四层静态优化
+
+`JitStepper::with_aot_batch` 在调用 Clang 或 GCC 前，依次对调度后的 `FastOp` 图执行四层静态优化：
+
+```mermaid
+flowchart TB
+  Design["SimDesign + FastProgram"] --> L1["Layer 1: BitOrigin64 FastOp DFG + syl_ico slice"]
+  L1 --> L2["Layer 2: Multi-region closed-cone memoization (aot-prefix)"]
+  L2 --> L3["Layer 3: syl_edge reset outlining + self-hold gating"]
+  L3 --> L4["Layer 4: ReqAncestors/ResponseDescendants cut + syl_run_v1"]
+  L4 --> Pack["TRACE=0/1 split + .text.hot (< 24.5 KiB)"]
+  Pack --> Load["2 MiB THP RX Slab (ThpSlab) or dlopen fallback"]
+```
+
+1. **`[BitOrigin; 64]` `FastOp` DFG 优化与 `syl_ico` 反馈切片。** 按位溯源支持前向常量/掩码/别名折叠、CSE/GVN、拼接-截取直通与死操作消除，在 64 位 RISC-V `SystemCore` 上将 `syl_full` 定义数由 `16,934` 降至 `4,415`（`-73.9%`）；同时自动切分应答相关切片 `syl_ico`（`1,013` 操作），消除相位二 `93.4%` 的重算并局部化 `143/161` 个 `full -> edge` 私有传递槽。
+2. **多区域闭合锥前缀记忆化（`aot-prefix`）。** 互不相交的纯状态闭合 SSA 锥保留根键缓存并将未命中路径外提至冷区（`syl_full_memo_*`），在 `SystemCore` 上自动识别 2 键指令译码锥（`{p[417..418]}`，`930` 定义，命中率 `82.1%`）与 15 键静态 PMP 锥（`{p[804..818]}`，`915` 定义，命中率 `99.99998%`）。
+3. **`syl_edge` 同步复位外提与自保持门控。** 同步复位逻辑外提至 `syl_edge_cold`，`[BitOrigin; 64]` 位恒等分析为 `48/76` 个标量寄存器生成 `25` 组共享使能自保持门控。
+4. **`syl_run_v1` 单遍切点、`.text.hot` 与 `2 MiB` THP 可执行区域。** 规划器静态证明 `ReqAncestors ∩ ResponseDescendants = ∅` 后，在内联 DRAM 探测处切分组合拓扑、消解应答键记忆化、强制检验 `memo_checked` 支配关系，并将 `114 / 111` 个组合字通过 C SSA 直接前递入边沿阶段。发射器生成 `TRACE=0`（热内核 `syl_run_v1`）与 `TRACE=1`（冷内核 `syl_run_trace`），配合无分支 8 字节掩码（`BZHI`）DRAM 读与 `valid && __builtin_expect(..., 0)` 退出提示，将 `syl_full_memo_0`、`syl_run_v1` 与 `syl_ram_get` 排布在 `< 24.5 KiB` 的 `.text.hot` 中。加载时 `try_map_thp_slab` 将无重定位、零基址 ELF64 对象（`< 2 MiB`，不含 `SHT_RELA`/`REL`/`RELR` 或 `DT_RELA`/`DT_INIT`/`DT_INIT_ARRAY`）装入 `2 MiB` 对齐匿名 `MADV_HUGEPAGE` RX 区域（`ThpSlab`），否则自动回退至 `dlopen`。
+
+## 缓存信任边界与 Cargo 特性
+
+AOT 编译受 `cfg(all(feature = "aot", target_os = "linux", target_pointer_width = "64"))` 控制：
+
+| Crate | 特性 | 作用 |
+| --- | --- | --- |
+| `syl_sim` | `aot` | 启用 Linux C 后端、`JitStepper::with_aot`、`with_aot_batch` 与 `run_batch_v1` |
+| `syl_sim` | `aot-cone` | 启用闭合锥头元数据与锥分析钩子 |
+| `syl_sim` | `aot-prefix` | 启用多区域闭合锥前缀记忆化与冷区未命中外提 |
+| `syl-linux-board` | `aot` | 汇总 `syl_sim/aot`、`aot-cone`、`aot-prefix`、`jit-edgecut`、`jit-const-zero`、`fast-part-select`、`fast-truncated-shr` |
+
+`with_aot` 与 `with_aot_batch` 均为 `unsafe fn`：缓存目录如同 Cargo `target/`，属于可执行信任边界。`syl_sim` 会规范化路径并强制要求调用方独占的 `0700` 目录（`m.uid() == geteuid()` 且 `m.mode() & 0o077 == 0`）：
+
+```bash
+mkdir -m 700 -p /tmp/syl-aot-cache
+```
+
+编译器优先选用 `/usr/bin/clang`（回退 `/usr/bin/gcc`），选项为 `-std=gnu11 -O3 -march=native -fPIC -shared -fno-plt -fno-semantic-interposition -fno-stack-protector -nostdlib -fvisibility=hidden -o model.so model.c`。缓存键为 `Sha256(build || 0x00 || source)`（编译器、选项、`--version`、目标指纹与 C 源码），以原子 `rename` 发布，每次 `dlopen` 前均重新校验 `model.c`、`build.txt` 与 `sha256`。
+
+## 嵌入 `AotBatchBindingV1` 与 `JitStepper::run_batch_v1`
+
+`validate_binding` 在生成代码前核验所有端口与协议契约：
+
+- **9 个绑定顶层输入**（互不别名、单槽 `<= 64` 位，拒绝额外未绑定输入）：`clk`（`1`，匹配设计时钟）、`rst`（`1`）、`boot`（`64`）、`ticks`（`64`）、`irq`（`12`）、`mem_ready`（`1`）、`mem_retry`（`1`）、`mem_rdata`（`64`）、`mem_error`（`1`）。
+- **5 个请求输出**：`mem_valid`（`1`）、`mem_store`（`1`）、`mem_addr`（`64`）、`mem_size`（`2`）、`mem_wdata`（`64`）。
+- **7 个观测输出**：`retire`（`1`）、`pc`（`64`）、`insn`（`32`）、`rd`（`5`）、`data`（`64`）、`mode`（`2`）、`trap`（`1`）。
+- **板级常量与切点**：`dram_len` 位于 `8..=isize::MAX`，`ticks_div > 0`，`timer_irq_mask <= 0xfff`，且满足 `Q ∩ R = ∅`（`ReqAncestors ∩ ResponseDescendants = ∅`）。
+- **`run_batch_v1` 前置条件**：未中毒的 `with_aot_batch` 步进器且处于干净 `Dirty` 状态（`failure.is_none()`），`1 <= budget <= 65536 - (cycle & 65535)`，`ram.len() as u64 == binding.dram_len`，且 `clk == 0`、`boot == dram_base`、`mem_ready == 1`、`mem_retry == 0`。
+
+```rust
+use std::{io, path::Path};
+use syl_sim::{
+    AotBatchBindingV1, AotBatchExitV1, AotBatchTotalsV1, JitStepper, RuntimeError, SimDesign,
+};
+
+fn run_fused_board(
+    design: &SimDesign,
+    cache_dir: &Path,
+    ram: &mut [u8],
+    limit: u64,
+    compare: u64,
+) -> Result<AotBatchTotalsV1, RuntimeError> {
+    let p = JitStepper::new(design)?;
+    let b = AotBatchBindingV1 {
+        clk: p.port("clk").unwrap(), rst: p.port("rst").unwrap(),
+        boot: p.port("boot").unwrap(), ticks: p.port("ticks").unwrap(),
+        irq: p.port("irq").unwrap(), mem_ready: p.port("mem_ready").unwrap(),
+        mem_retry: p.port("mem_retry").unwrap(), mem_rdata: p.port("mem_rdata").unwrap(),
+        mem_error: p.port("mem_error").unwrap(), mem_valid: p.port("mem_valid").unwrap(),
+        mem_store: p.port("mem_store").unwrap(), mem_addr: p.port("mem_addr").unwrap(),
+        mem_size: p.port("mem_size").unwrap(), mem_wdata: p.port("mem_wdata").unwrap(),
+        retire: p.port("retire").unwrap(), pc: p.port("pc").unwrap(),
+        insn: p.port("insn").unwrap(), rd: p.port("rd").unwrap(),
+        data: p.port("data").unwrap(), mode: p.port("mode").unwrap(),
+        trap: p.port("trap").unwrap(),
+        dram_base: 0x8000_0000, dram_len: ram.len() as u64,
+        reset_cycles: 4, ticks_div: 10, timer_irq_mask: 128,
+    };
+
+    // SAFETY: `cache_dir` is caller-owned mode 0700 and trusted.
+    let mut stepper = unsafe { JitStepper::with_aot_batch(design, cache_dir, b) }?;
+    let mut totals = AotBatchTotalsV1::default();
+    stepper.drive(b.boot, b.dram_base)?;
+    stepper.drive(b.mem_ready, 1)?;
+    stepper.drive(b.mem_retry, 0)?;
+    stepper.drive(b.mem_error, 0)?;
+    stepper.drive(b.mem_rdata, 0)?;
+
+    let mut cycle = 0u64;
+    while cycle < limit {
+        if cycle < b.reset_cycles {
+            stepper.drive(b.rst, 1)?;
+            stepper.settle();
+            stepper.commit()?;
+            cycle += 1;
+            continue;
+        }
+        let budget = (limit - cycle).min(65_536 - (cycle & 65_535));
+        let mut obs = |_pkt: &[u64], _save: bool| -> io::Result<()> { Ok(()) };
+        match stepper.run_batch_v1(ram, &mut totals, compare, budget, Some(&mut obs)) {
+            Ok(prog) => {
+                cycle += prog.done;
+                match prog.exit {
+                    AotBatchExitV1::Budget | AotBatchExitV1::Chunk => {}
+                    AotBatchExitV1::SlowBefore => {
+                        // MMIO, misalignment, or trap: DRAM untouched for this cycle.
+                        stepper.settle();
+                        stepper.commit()?;
+                        cycle += 1;
+                    }
+                    AotBatchExitV1::RequestChanged { before, after } => {
+                        return Err(RuntimeError::Invalid(format!("{before:?} -> {after:?}")));
+                    }
+                    AotBatchExitV1::AssertionFailed { cycle: c, id } => {
+                        return Err(RuntimeError::Invalid(format!("assert {id:?} at {c}")));
+                    }
+                }
+            }
+            Err(err) => {
+                // Observer Err/panic poisons stepper; reset stepper, RAM, and totals.
+                stepper.restart();
+                ram.fill(0);
+                totals = AotBatchTotalsV1::default();
+                return Err(err);
+            }
+        }
+    }
+    Ok(totals)
+}
+```
+
+| `AotBatchExitV1` 分支 | 含义与宿主处理 |
+| --- | --- |
+| `Budget` | 已跑完本轮 `budget` 拍；继续下一区段或结束 |
+| `Chunk` | 抵达 65,536 拍分块边界；按需输出摘要后继续 |
+| `SlowBefore` | 遇到 MMIO、非对齐/越界访存或 `trap == 1`；DRAM 未被改写，转入一次标量 `drive`/`settle`/`commit` |
+| `RequestChanged { before, after }` | 运行期守卫检测到应答后请求输出改变；中止并排查 |
+| `AssertionFailed { cycle, id }` | 硬件 `assert(...)` 在第 `cycle` 拍失败；读取 `stepper.failure()` |
+
+只要 `progress.done > 0`，`run_batch_v1` 会使 `stepper` 停在 `Dirty` 状态、`clk = 0`，并将 `last_ticks`、`last_irq`、`last_rdata` 与 `last_error` 写回状态平面。若 `observer` 返回 `Err` 或 panic，该拍 DRAM 写入可能已生效；`syl_sim` 会将步进器标记为中毒，直至调用方执行 `restart()` 并同步重置 `ram` 与 `AotBatchTotalsV1`。
+
+## 可运行的验证命令
+
+在 64 位 Linux 的 `syllang/syl` `5847222` 仓库根目录运行单元测试与板端测试：
+
+```bash
+cargo test --locked -p syl_sim --all-features --test aot_batch_test
+cargo test --locked --manifest-path cpu-lab/native-sim/Cargo.toml --features aot
+```
+
+构建发布版 `syl-linux-board` 并复现详测逐字节等价、独占核热测、AOT 分块校验与故障注入（`$IMAGES`、`$VER_TRUE`、`$VER_FALSE`、`$OUT` 与 `0700` `$AOT_DIR` 均置于仓库外）：
+
+```bash
+export RUSTFLAGS='-C target-cpu=native'
+cargo build --locked --release -p syl-linux-board --features aot
+python3 cpu-lab/native-sim/verify_inputs.py cpu-lab "$IMAGES"
+mkdir -m 700 -p "$AOT_DIR"
+SYL_BOARD_AOT_DIR="$AOT_DIR" SYL_BOARD_DEVICE=direct SYL_BOARD_OPT='' \
+  target/release/syl-linux-board cpu-lab true full "$IMAGES" "$OUT/detail-true" 150000000 detail
+SYL_BOARD_AOT_DIR="$AOT_DIR" SYL_BOARD_DEVICE=direct SYL_BOARD_OPT='' \
+  taskset -c 11 target/release/syl-linux-board cpu-lab true full "$IMAGES" "$OUT/hot-true" 150000000 hot
+python3 cpu-lab/native-sim/tests/test_aot.py target/release/syl-linux-board cpu-lab "$IMAGES" "$OUT/aot-test" --blocks 16
+python3 cpu-lab/native-sim/test_faults.py cpu-lab "$IMAGES" "$VER_TRUE" "$VER_FALSE" "$OUT/faults"
+```
+
+## 实测 64 位 RISC-V Linux 完整启动基准
+
+测量平台为 AMD Ryzen 9 7950X（Zen 4，`32 KiB` L1I + `32 KiB` L1D，`1 MiB` L2，Linux 7.2.6），被测进程独占 `CPU 11`（SMT 兄弟 `CPU 27` 空闲）。两端均在 `cores.privileged.system.SystemCore` 上完整启动 Linux（Sv39 MMU、PMP、`64 MiB` DRAM 基址 `0x80000000`、CLINT/UART/关机 `0x5555`、全零两态初值、开启全部断言）：Syl 采用 Rust 1.96.0 + Clang 22.1.8，对照单线程两阶段 PGO Verilator 5.052 + GCC 16.2.1。完整数据见 [Linux 完整启动 AOT 报告](https://github.com/syllang/syl/blob/58472224f6274904f83d00842f63dd5b05c96366/docs/benchmarks/linux_full_boot_aot_verilator.md) 与 [原始 JSON](https://github.com/syllang/syl/blob/58472224f6274904f83d00842f63dd5b05c96366/docs/benchmarks/linux_full_boot_aot.json)。
+
+### 主测工作负载（7 组交替 AB/BA 配对）
+
+| 配置 | 仿真拍数 | 退休指令 | 异常 | 64 位摘要 | Verilator PGO | Syl AOT | 吞吐 Mcycles/s (Ver / Syl) | 倍率 `[最小, 最大]` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `CACHE=true` | 104,366,159 | 18,658,585 | 5,412 | `17591242805629453572` | 35.679 s | **14.213 s** | 2.93 / **7.34** | **2.51×** (`2.5075×`) `[2.483×, 2.536×]` |
+| `CACHE=false` | 85,931,043 | 19,152,409 | 5,283 | `15696954772455535471` | 29.280 s | **11.481 s** | 2.93 / **7.48** | **2.56×** (`2.5587×`) `[2.541×, 2.570×]` |
+
+### 留出 Linux 工作负载（3 组交替 AB/BA 配对）
+
+直接复用锁定二进制与 AOT 缓存（`CACHE=true` 第 0 组含一次 `19.091 s` 宿主页抖动，第 1、2 组为 `13.935 s` 与 `13.969 s`）：
+
+| 配置 | 仿真拍数 | 退休指令 | 异常 | 64 位摘要 | Verilator PGO | Syl AOT | 吞吐 Mcycles/s (Ver / Syl) | 倍率 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `CACHE=true` | 101,966,327 | 18,187,523 | 5,321 | `14028576751579220435` | 34.755 s | **13.969 s** | 2.93 / **7.30** | **2.49×** (`2.4880×`) |
+| `CACHE=false` | 83,531,093 | 18,615,521 | 5,192 | `961591762286322233` | 28.516 s | **11.159 s** | 2.93 / **7.49** | **2.56×** (`2.5592×`) |
+
+### 分层优化消融轨迹
+
+| 阶段 | `CACHE=true` | vs Verilator | `CACHE=false` | vs Verilator | 校准 PMU（`true` / `false`） |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Verilator 5.052 (`-O3` + GCC PGO) | 35.679 s | 1.0000× | 29.280 s | 1.0000× | `6,514 / 6,629` insn/cyc · `IPC 3.59 / 3.69` · `L1I 0.266 / 0.502` |
+| Layer 0：W4 GCC 16 基线 | 45.517 s | 0.791× | 40.954 s | 0.712× | `7,220 / 8,141` insn/cyc · `IPC 3.14 / 3.24` · `L1I 3.648 / 5.555` |
+| Layer 2：DFG + `syl_ico` + Clang 22 | 22.918 s | 1.5558× | 20.697 s | 1.4325× | `4,586 / 4,727` insn/cyc · `IPC 3.97 / 3.74` · `L1I 0.165 / 0.378` |
+| Layer 3.1：闭合锥记忆化 + 自保持 | 19.437 s | 1.8504× | 18.271 s | 1.6134× | `3,952 / 4,140` insn/cyc · `IPC 4.05 / 3.72` · `L1I 0.116 / 0.214` |
+| **Layer 3.2：`syl_run_v1` + `.text.hot` + THP** | **14.213 s** | **2.5075×** | **11.481 s** | **2.5587×** | **`3,083 / 3,017` insn/cyc · `IPC 4.30 / 4.29` · `L1I 0.0056 / 0.0058`** |
+
+### 校准后 Zen 4 PMU 与代码体积
+
+通过 `perf_event_open` 零复用采集（`run_pct = 100.00%`，扣除 `limit=1` 启动校准）。冷 AOT 编译仅需 `886.5 ms` / `879.8 ms`（`.text.hot` 仅 `23.68 KiB` / `23.28 KiB`），对比 Verilator PGO 的 `92,010.4 ms` / `84,760.0 ms`（`.text` `281,771 B` / `280,691 B`）：
+
+| 指标（每仿真拍） | Ver (`true`) | Syl (`true`) | 比值 | Ver (`false`) | Syl (`false`) | 比值 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| x86-64 指令数 | 6,514.1 | **3,082.7** | 0.473× | 6,628.7 | **3,016.7** | 0.455× |
+| 宿主 CPU 周期 | 1,812.8 | **716.5** | 0.395× | 1,797.1 | **702.7** | 0.391× |
+| IPC | 3.594 | **4.302** | 1.197× | 3.689 | **4.293** | 1.164× |
+| 分支误预测 | 1.2246 | **0.2984** | 0.244× | 1.0213 | **0.2533** | 0.248× |
+| L1I 读缺失 | 0.2658 | **0.0056** | 0.021× | 0.5016 | **0.0058** | 0.012× |
+| L1D 读缺失 | 0.1384 | 0.5502 | 3.975× | 0.1177 | 5.4981 | 46.713× |
+
+Syl 将每拍动态指令缩减 `52.7%–54.5%`、L1I 缺失降低 `47×–86×`、分支误预测降低 `4.0×–4.1×`、宿主周期缩减 `60.5%–60.9%`。全部主测与留出运行均与 Verilator 在 `events.bin`、`traps.bin`、`chunks.txt`、`raw.bin`、`uart.bin` 上逐字节一致，并由 `72` 份故障注入摘要与 `169` 项 AOT 单元/集成测试共同验证。
+
+## 相关指南
+
+- 对比 CLI 轨迹与批量加速后端请参阅[运行原生仿真](/zh/docs/how-to/native-simulation)与[原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu)。
+- 从宿主语言运行四态交互仿真与形式验证请参阅[使用 Python、Rust 与 Scala 验证设计](/zh/docs/how-to/multilang-verification)。

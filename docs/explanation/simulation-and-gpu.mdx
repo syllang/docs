@@ -65,6 +65,12 @@ For a two-state batch of one with default CPU mode, `auto` uses `cpu-ref` below 
 
 Try `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 1 --cycles 999 --seed 42`. Expect `backend=cpu-ref`. Change the count to `--cycles 1000` and look for `backend=cpu-jit` on a supported host. JIT, both CPU SIMD mappings and `cpu-ref` all produce `digest=3465932304` at 1,000 cycles.
 
+### Compile a fused AOT C batch kernel on Linux
+
+On 64-bit Linux, `syl_sim` adds an opt-in AOT C backend (`--features aot`, plus `aot-cone` and `aot-prefix`) via `JitStepper::with_aot`, `with_aot_batch`, and `run_batch_v1`, compiled with Clang or GCC inside a caller-owned `0700` cache directory.
+
+The fused pipeline applies `[BitOrigin; 64]` bit-level `FastOp` DFG optimization and `syl_ico` response-dependent feedback slicing, multi-region closed-cone prefix memoization (`aot-prefix`), `syl_edge` synchronous reset outlining (`syl_edge_cold`) and self-hold register gating, and—once `ReqAncestors ∩ ResponseDescendants = ∅` holds—a single-pass DRAM probe cut with `memo_checked` dominance verification, `comb -> edge` SSA forwarding, `TRACE=0/1` specialization, `< 24.5 KiB` `.text.hot` packing, and `2 MiB` THP executable slab mapping (`ThpSlab`, falling back to `dlopen`). See [Fused AOT System Simulation](/docs/how-to/aot-fused-simulation).
+
 ## Map trajectories to CUDA
 
 On a host with `nvcc` and a usable CUDA device, take the original seven-trajectory `Bank` command. Replace `--backend auto` with `--backend gpu-cuda --gpu-mode batch --gpu-cache-dir cache`. Then repeat with `--gpu-mode family`. Expect `backend=gpu-cuda/batch` and `backend=gpu-cuda/family`, both with `digest=133977705149`.
@@ -129,3 +135,5 @@ The [CPU batch measurements](https://github.com/syllang/syl/blob/3c7f4f48a9c7048
 The [single-trajectory report](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_jit_verilator.md) and its [raw measurements](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_b1.json) separate compilation, time to first cycle and throughput after setup. In the archived 100,000-cycle `WideAluArray` run, JIT and single-threaded Verilator 5.052 reached 102.71 and 20.10 million device cycles per second respectively. The JIT loop could defer intermediate low-phase evaluation. The Verilator harness called `eval()` twice per cycle.
 
 The [RTX 2080 Ti measurements](https://github.com/syllang/syl/blob/c510fed65b21a24e3d038a7db67441983a450cc4/docs/benchmarks/t3_rtx2080ti_gpu.md) recorded one sample per mapping for `LaneArray` with 64 children and 1,000 cycles per trajectory. At `B=1`, kernel times were 121.753 ms for batch and 6.719 ms for family. The corresponding wall times with prebuilt runners were 429.30 ms and 350.42 ms, including startup, allocation, transfers and cleanup. At `B=4096`, batch had the shorter kernel time. These historical results describe those workloads and hosts. Use end-to-end measurements for your own design when choosing a backend.
+
+The [Linux full-boot AOT report](https://github.com/syllang/syl/blob/58472224f6274904f83d00842f63dd5b05c96366/docs/benchmarks/linux_full_boot_aot_verilator.md) and [raw measurements](https://github.com/syllang/syl/blob/58472224f6274904f83d00842f63dd5b05c96366/docs/benchmarks/linux_full_boot_aot.json) compare `syl_run_v1` against two-stage PGO Verilator 5.052 on Ryzen 9 7950X booting 64-bit RISC-V `SystemCore` Linux: `14.213 s` vs `35.679 s` (`2.51×`, `CACHE=true`) and `11.481 s` vs `29.280 s` (`2.56×`, `CACHE=false`), with holdout pairs at `2.49×` / `2.56×` and byte-identical outputs. See [Fused AOT System Simulation](/docs/how-to/aot-fused-simulation).

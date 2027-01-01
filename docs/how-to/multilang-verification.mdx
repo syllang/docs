@@ -1,0 +1,237 @@
+---
+title: Verify Designs from Python, Rust, and Scala
+description: Control live four-state Syl simulations, inspect submodule registers and memories, record portable JSON Lines sessions, and run solver-backed formal checks using syltest in Python, Rust, and Scala 3.
+---
+
+# Verify Designs from Python, Rust, and Scala
+
+Hardware testbenches often need adaptive stimulus, software reference queues, direct inspection of internal submodule registers, and solver-backed protocol proofs against the exact same design selection. At `syllang/syl` revision `5847222` (`58472224f6274904f83d00842f63dd5b05c96366`), the `syltest` SDKs under `bindings/python`, `bindings/rust`, and `bindings/scala` control `sylc` over a single versioned JSON Lines protocol without duplicating elaboration, four-state scheduling, or SMT encoding in host code.
+
+## Shared JSON Lines verification architecture
+
+Every `syltest` client launches the local `sylc` binary as a child process with dedicated stdin, stdout, and stderr pipes. Interactive simulation runs `sylc sim <source> --top <Top> --interactive`, while formal proof, bounded model checking, cover search, and native counterexample replay delegate to `sylc prove`, `sylc cover`, and `sylc replay`.
+
+```mermaid
+flowchart TB
+  SDK["Host Test Suite (Python / Rust / Scala 3 syltest)"] -->|"JSON Lines v1 requests"| Sim["sylc sim --interactive (4-state engine)"]
+  SDK -->|"Property + solver flags"| Formal["sylc prove / cover / replay (SBY + Z3 / Yices)"]
+  Sim -->|"ready + source_sha256 + memory_sha256 + step/peek replies"| SDK
+  Sim -->|"Optional portable recording"| Log["syltest.session v1 (.jsonl)"]
+  Log -->|"Cross-SDK replaySession"| SDK
+  Formal -->|"Structured JSON verdict + witness"| SDK
+```
+
+At startup, `sylc sim --interactive` writes a greeting line containing `"schema_version": 1`, `"event": "ready"`, the resolved `top` root, physical `ports` (with `name`, `width`, `direction`, `clock`, and `reset` polarity), `source_sha256`, `memory_sha256`, `strict_unique`, and `fail_on_x`. The client then sends one UTF-8 JSON object terminated by LF, flushes, and reads one complete reply line before sending the next request:
+
+| Operation | Purpose | Key bounds and rules |
+| --- | --- | --- |
+| `signals` | Discover internal paths by `prefix`, `offset`, and `limit` | Default `128`, limit `1..=256`, works before the first step |
+| `describe` | Resolve exact `paths` with `width`, `kind`, and source span | Accepts full paths, unique top-relative paths, or physical ports |
+| `step` | Apply `drive`, settle, pulse `clocks`, `repeat`, `read`, `expect` | `repeat` in `1..=100,000`; omit `clocks` for clock-free settle |
+| `peek` | Read settled signals without advancing `step` or `cycle` | Returns `values` only; carries no new logs or warnings |
+| `memory` | Read `1..=256` consecutive four-state words at a 32-bit address | Available immediately after `ready`; never settles or clocks |
+| `close` | End the session cleanly and verify process exit | Expects `{"ok": true}` and exit code `0` (`1` on terminal failure) |
+
+Each request line is bounded to `1 MiB` before LF, with at most `4,096` entries per list or map and `8,388,608` total bound bits across `drive`, `read`, and `expect`. See `docs/verification-protocol.md`, `api/sim-interactive-request-v1.schema.json`, and `api/sim-interactive-response-v1.schema.json` in `syllang/syl` for the full wire contract.
+
+## Interactive four-state simulation walkthrough
+
+The sample design `examples/formal/checked_skid.syl` (`CheckedSkid`) wraps an eight-bit `std.skid.SkidBuffer` in a child instance named `buffered` with no extra debug ports. Build `sylc` once from the repository root and run the Python walkthrough directly against `bindings/python/src` (no external Python packages are required):
+
+```bash
+cargo build --locked -p sylc
+export SYLC="$PWD/target/debug/sylc"
+export PYTHONPATH="$PWD/bindings/python/src"
+python3 -B - <<'PY'
+from syltest import Design
+
+design = Design("examples/formal/checked_skid.syl", "CheckedSkid")
+with design.sim() as dut:
+    dut.poke(up_valid=0, up_payload=0, down_ready=0)
+    dut.reset()
+    for word in (17, 34):
+        dut.up_ready.expect(1)
+        dut.step(drive={"up_valid": 1, "up_payload": word})
+    dut.buffered.head.expect(17)
+    dut.buffered.full.expect(1)
+    dut.step(drive={"up_valid": 0, "down_ready": 1})
+    dut.down_payload.expect(34)
+PY
+```
+
+The session starts with uninitialized four-state storage (`x`) and no implicit reset. Calling `dut.reset()` asserts `rst` according to its declared polarity, pulses `clk`, and releases reset without an extra pulse. Writing `17` and `34` while `down_ready` is held low fills both internal skid slots; `dut.buffered.head.expect(17)` and `dut.buffered.full.expect(1)` verify child registers directly through the simulator hierarchy. Asserting `down_ready=1` drains `17` and advances `34` to `down_payload`.
+
+### Side-by-side Python, Rust, and Scala API mapping
+
+All three bindings expose the same underlying simulation model with language-idiomatic syntax:
+
+| Operation | Python (`syltest`) | Rust (`syltest`) | Scala 3 (`syltest`) |
+| --- | --- | --- | --- |
+| Select design | `Design("examples/formal/checked_skid.syl", "CheckedSkid")` | `Design::new("examples/formal/checked_skid.syl", "CheckedSkid")` | `Design("examples/formal/checked_skid.syl", "CheckedSkid", cwd = repo)` |
+| Open session | `with design.sim() as dut:` | `let mut dut = design.sim()?;` | `design.sim() { dut => ... }` |
+| Drive top input | `dut.poke(up_valid=1, up_payload=17)` or `dut.up.payload.poke(17)` | `dut.poke("up_payload", 17)?` or `Step::new().drive("up.payload", 17)` | `dut.poke("up_valid", true)` or `(dut / "up" / "payload").poke(17)` |
+| Advance clock | `dut.step(drive={"up_valid": 1, "up_payload": 17})` | `dut.apply(Step::new().drive("up_valid", true).clock("clk"))?` | `dut.step(drive = Map("up_valid" -> 1, "up_payload" -> 17))` |
+| Reset (sync / async) | `dut.reset()` / `dut.reset(cycles=0)` | `dut.reset()?` / `dut.reset_cycles(0)?` | `dut.reset()` / `dut.reset(cycles = 0)` |
+| Peek internal signal | `dut.buffered.head.peek()` | `dut.peek("buffered.head")?` | `(dut / "buffered" / "head").peek()` |
+| Expect internal signal | `dut.buffered.head.expect(17)` | `dut.expect("buffered.head", 17)?` | `(dut / "buffered" / "head").expect(17)` |
+| Read memory words | `dut.read_memory("storage", 0, 4)` | `dut.read_memory("storage", 0, 4)?` | `dut.readMemory("storage", 0, 4)` |
+| Wait with timeout | `dut.wait_until("down_payload", 34, timeout=8)` | `dut.wait_until(8, \|d\| d.peek("up_ready")?.as_bool())?` | `dut.waitUntil(8)(_.peek("up_ready").toBoolean)` |
+| Four-state `x` / `z` | `val.bits`, `val.is_known`, `dut.expect("q", "0x1z")` | `val.bits()`, `val.as_u64()?`, `dut.expect("q", "0x1z")?` | `val.bits`, `val.toBigIntOption`, `dut.expect("q", "0x1z")` |
+
+Apply four rules consistently across all three SDKs:
+
+- **Internal paths are read-only.** Drive only top-level physical inputs and inouts (or their exact dotted source aliases such as `up.payload`, which resolve once against `describe` and reject duplicate drives in the same transaction). Drive clocks exclusively through `clocks` / `step`.
+- **Four-state values preserve exact width.** Known integer and boolean inputs zero-extend to the target port width; strings containing `x` or `z` (case-insensitive on input, normalized to lowercase MSB-first `.bits` on output) must match the full signal width. Converting an unknown sample to an integer raises `UnknownValue` in Python, returns `Err` from `as_u64()` / `as_bool()` in Rust, and yields `None` from `toBigIntOption` in Scala.
+- **Asynchronous reset uses `cycles=0`.** Calling `reset(cycles=0)` with an empty clock list performs two clock-free settles (assert at declared polarity, then release) without pulsing any clock—even on multi-clock designs. Synchronous resets require `cycles >= 1`.
+- **Memory reads never advance time.** `memory` and `read_memory` inspect up to `256` consecutive four-state words immediately after `ready`, even before reset or with `fail_on_x=True`, without settling combinational logic or changing `steps` or `cycle`.
+
+### Rust and Scala integration examples and portable recordings
+
+In a Rust integration test (`bindings/rust`), batch drives, clock pulses, reads, and expectations into one `Step`:
+
+```rust
+use syltest::{Design, Result, Step};
+
+fn second_write_keeps_the_head() -> Result<()> {
+    let design = Design::new("examples/formal/checked_skid.syl", "CheckedSkid");
+    let mut dut = design.sim()?;
+    dut.reset()?;
+
+    dut.apply(
+        Step::new()
+            .drive("up.valid", true)
+            .drive("down.ready", false)
+            .drive("up.payload", 17)
+            .clock("clk"),
+    )?;
+
+    dut.wait_until(8, |d| d.peek("up_ready")?.as_bool())?;
+    dut.poke("up_payload", 34)?;
+    assert!(!dut.peek("buffered.full")?.as_bool()?);
+    let sample = dut.apply(
+        Step::new()
+            .clock("clk")
+            .read("buffered.head")
+            .read("buffered.tail")
+            .expect("buffered.full", true)
+            .expect("down_payload", 17),
+    )?;
+    assert_eq!(sample.get("buffered.head")?.as_u64()?, 17);
+    assert_eq!(sample.get("buffered.tail")?.as_u64()?, 34);
+    dut.close()
+}
+```
+
+In Scala 3 (`bindings/scala`, pinned to Scala 3.3.4 and sbt 2.0.8), navigate hierarchy with `/` and pass `cwd` when running from a separate sbt project:
+
+```scala
+import java.nio.file.Path
+import syltest.*
+
+object BufferTest:
+  def main(args: Array[String]): Unit =
+    val repo = Path.of(sys.env("SYL_ROOT"))
+    val design = Design("examples/formal/checked_skid.syl", "CheckedSkid", cwd = repo)
+    design.sim() { dut =>
+      dut.reset(drive = Map("up_valid" -> 0, "up_payload" -> 0, "down_ready" -> 0))
+      for byte <- Seq(17, 34) do
+        dut.waitUntil(8)(_.peek("up_ready").toBoolean)
+        dut.step(drive = Map("up_valid" -> 1, "up_payload" -> byte))
+
+      val head = dut / "buffered" / "head"
+      assert(head.peek().toInt == 17)
+      head.expect(17)
+      (dut / "buffered" / "tail").expect(34)
+
+      val result = dut.step(
+        drive = Map("up_valid" -> 0, "down_ready" -> 1),
+        read = Seq("down_payload", "buffered.full"),
+        expect = Map("down_valid" -> 1),
+      )
+      assert(result("down_payload").toInt == 34)
+      assert(!result("buffered.full").toBoolean)
+    }
+```
+
+Any of the three SDKs can stream a session to a new JSON Lines recording (`design.sim(record="buffer.jsonl")` in Python, `design.simulator().record("skid.jsonl").open()?` in Rust, `design.sim(record = Some(path))` in Scala). Another SDK can then verify the exact same file with `replay_session` / `Simulator::replay` / `replaySession`: the verifier checks the full greeting (`source_sha256`, `memory_sha256`, parameters, and strictness flags), every reply, the terminal failure record if any, clean stdout EOF, and process exit status (`0` on normal close, `1` on terminal failure).
+
+## Solver-backed formal properties and native counterexample replay
+
+With SymbiYosys (`sby`), Yosys (`yosys` and `yosys-smtbmc`), and a solver (`z3` or `yices-smt2`) on `PATH`, the same `Design` object builds edge-sampled host properties and submits them to `sylc prove` or `sylc cover`. Using `SYLC` and `PYTHONPATH` from the walkthrough above, prove that `CheckedSkid` holds `down_payload` constant across any stalled cycle under the upstream Stream contract:
+
+```bash
+python3 -B - <<'PY'
+from syltest import Design, check, port
+
+design = Design("examples/formal/checked_skid.syl", "CheckedSkid")
+stalled = port("down_valid") & ~port("down_ready")
+data = port("down_payload")
+keep = check("keep_head", data == data.past(), enable=stalled.past())
+design.prove(keep, depth=8, assume_stream="up", solver="z3").expect("proved")
+PY
+```
+
+For explicit integer literals, bounded model checking, cover search, and native counterexample replay, combine `bits(value, width=...)`, `assume`, `cover`, `bmc`, and `failed.replay()` (shown here on `std.pipeline.DelayStage`):
+
+```python
+from syltest import Design, assume, bits, check, cover, port
+
+stage = Design("examples/std/pipeline.syl", top="DelayStage", params={"T_WIDTH": 8})
+payload = port("payload")
+delayed = port("delayed")
+stall = port("stall")
+captures = check("capture", delayed == payload.past(), enable=~stall.past())
+options = {"depth": 8, "solver": "z3"}
+
+stage.prove(captures, **options).expect("proved")
+stage.bmc(captures, **options).expect("bounded")
+stage.cover(
+    assume("flow", ~stall),
+    cover("reach17", delayed == bits(17, width=8)),
+    **options,
+).expect("covered")
+
+failed = stage.bmc(check("wrong", delayed == payload), **options).expect("failed")
+failed.replay().expect("reproduced")
+```
+
+Follow the formal expression and verdict rules closely:
+
+- **Physical ports and explicit widths.** Use physical top port names (`port("down_payload")`, never dotted aliases) and explicit bit-vector literals (`bits(17, width=8)` in Python, `uint(17, 8)?` or `bits("00010001")` in Rust). Combine expressions with `==`, `!=`, `&`, `|`, `~`, and `.implies(...)`, parenthesizing comparisons; host boolean operators (`and`, `or`, `not`) do not build symbolic terms. One level of `past()` is supported, and a property using `past()` begins checking on the second active rising edge after reset. Assumptions and their enables may constrain only top-level inputs, and clocks, resets, and internal hierarchy stay out of host expressions.
+- **Exact verdict checking.** Always check `.status` or call `.expect(...)` / `.require(...)`. Formal jobs preserve nine distinct verdicts: `proved` (k-induction proof under the stated assumptions), `bounded` (no violation up to `depth`, including reset edges), `covered` (witness reached the goal), `failed` (assertion violated), `unreached`, `unknown`, `timeout`, `missing_tool`, and `error`. The SDK cross-checks the returned report's design, properties, assumptions, solver, and depth against the request, raising a protocol error on any mismatch even if the solver printed `proved`.
+- **Verify `native_replay` before replaying counterexamples.** An SMT solver may pick concrete values for uninitialized storage that starts at `x` in four-state simulation. Check `native_replay.status` (or call `failed.replay()` / `report.counterexample()?`): only a `reproduced` failure supplies a replayable `counterexample.json`. When `native_replay.status` is `unavailable`, inspect `report.out_dir` (`design.sv`, `harness.sv`, `formal.sby`, `result.json`) and solver logs directly.
+
+## Run multi-language suites and cross-SDK interop replay
+
+The unified runner `scripts/test_bindings.py` builds the checkout's `sylc` once (or reuses `--sylc` / `SYLC`) and runs any combination of SDK suites. Passing `--formal` or setting `SYL_REQUIRE_FORMAL=1` enables live solver tests and fails on missing tools, skipped tests, or empty suites:
+
+```bash
+python3 -B scripts/test_bindings.py --python
+python3 -B scripts/test_bindings.py --rust
+python3 -B scripts/test_bindings.py --scala
+python3 -B scripts/test_bindings.py --formal
+python3 -IB tests/bindings/interop_test.py --sylc "$PWD/target/debug/sylc"
+```
+
+`tests/bindings/interop_test.py` records passing and deliberate-failure sessions in each of the three SDKs and replays every recording in the other two languages to confirm full wire-level interoperability.
+
+### Tool prerequisites
+
+| Scope | Required tools | Notes |
+| --- | --- | --- |
+| Python simulation | Python `3.10+`, matching `sylc` | Zero third-party Python dependencies when `SYLC` is prebuilt |
+| Rust simulation | Rust `1.88+`, Cargo, matching `sylc` | Add `syltest = { path = "/path/to/syl/bindings/rust" }` under `[dev-dependencies]` |
+| Scala 3 simulation | JDK `17`, sbt `2.x` (`2.0.8`), Scala `3.3.4`, POSIX shell | Runner invokes `sbt -batch testFull` so `sylc`-only edits bypass sbt 2 test caching |
+| Formal checks (`--formal`) | `sby` (SymbiYosys), `yosys`, `yosys-smtbmc`, `z3` or `yices-smt2` | Default solver is `yices`; pass `solver="z3"` when only Z3 is installed |
+
+### Debugging and failure boundaries
+
+- **Preflight vs terminal errors.** A rejected preflight check (such as an unknown signal path, duplicate drive, or invalid width) raises a non-terminal error (`terminal=False`) and leaves simulator state untouched so the session can continue. A `Mismatch` or hardware `AssertionFailed` is terminal: the recording closes with exit status `1`, and further steps require a fresh session.
+- **DUT logs and `select unique` warnings.** Read `dut.logs` / `dut.logs_truncated` (capped at `128` entries and `64 KiB` per request) and `dut.warnings` / `dut.warnings_truncated` (`W_SIM_UNIQUE`, capped at `64` warnings and `64 KiB`) right after a step; a subsequent `peek` returns neither. Enable `strict_unique=True` to stop on the first overlapping `select unique` guard, or `fail_on_x=True` to reject unknown top outputs and indeterminate assertion conditions.
+- **Working directory resolution.** `Design::cwd` controls where `sylc` resolves relative source, manifest, instance, memory image, formal `out_dir`, witness, and VCD paths. In Rust and Scala, session `record` and `replay` paths resolve against the test process working directory instead; pass absolute paths whenever the test project lives outside the hardware repository, create parent directories before recording, and use a new filename for each recording.
+- **Per-request deadlines.** Every exchange shares a wall-clock timeout (default `30` seconds, configurable via `sim(timeout=...)` / `timeout(duration)` / `timeoutMs`). A timeout terminates the child process without retrying any clock pulse and leaves an active recording incomplete.
+
+## Related guides
+
+- Compare CLI-driven four-state traces and batch accelerators in [Run native simulations](/docs/how-to/native-simulation) and [Fused AOT System Simulation](/docs/how-to/aot-fused-simulation).
+- Embed the Rust compiler frontend (`AnalysisHost` and `AnalysisSnapshot`) directly in [Rust Embedding](/docs/how-to/rust-embedding), or review standalone formal commands in [Formal Verification](/docs/how-to/formal-verification).

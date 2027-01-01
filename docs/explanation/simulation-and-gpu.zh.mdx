@@ -65,6 +65,12 @@ SIMD 后端将排好顺序的操作编译成 `FastProgram`。运行多条轨迹�
 
 运行 `sylc sim example.syl --top Bank --param N=4 --backend auto --batch 1 --cycles 999 --seed 42`，结果中应包含 `backend=cpu-ref`。把周期数改为 `--cycles 1000`，支持 JIT 的主机上应能看到 `backend=cpu-jit`。在 1,000 周期的配置下，JIT、两种 CPU SIMD 映射和 `cpu-ref` 的结果都包含 `digest=3465932304`。
 
+### 在 Linux 上编译融合 AOT C 批内核
+
+在 64 位 Linux 上，`syl_sim` 通过 `--features aot`（及 `aot-cone`、`aot-prefix`）提供 `JitStepper::with_aot`、`with_aot_batch` 与 `run_batch_v1`，在调用方独占的 `0700` 缓存目录中调用 Clang 或 GCC 编译原生 C 共享库。
+
+该流水线依次执行 `[BitOrigin; 64]` 位级 `FastOp` DFG 优化与 `syl_ico` 应答反馈切片、多区域闭合锥前缀记忆化（`aot-prefix`）、`syl_edge` 同步复位外提（`syl_edge_cold`）与自保持门控，并在验证 `ReqAncestors ∩ ResponseDescendants = ∅` 后，完成单遍 DRAM 探测切分、`memo_checked` 支配校验、`comb -> edge` SSA 前递、`TRACE=0/1` 特化、`< 24.5 KiB` `.text.hot` 排布与 `2 MiB` THP 可执行映射（`ThpSlab`，必要时回退 `dlopen`）。详见[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)。
+
 ## 将轨迹映射到 CUDA
 
 在能运行 `nvcc` 且有可用 CUDA 设备的主机上，取最初运行七条轨迹的 `Bank` 命令，把 `--backend auto` 换成 `--backend gpu-cuda --gpu-mode batch --gpu-cache-dir cache`。随后改用 `--gpu-mode family` 再运行一次。两次输出应分别包含 `backend=gpu-cuda/batch` 和 `backend=gpu-cuda/family`，摘要都是 `digest=133977705149`。
@@ -129,3 +135,5 @@ cell AsyncSample(clk: in Clock, rst: in Reset<Async, ActiveHigh>, d: in Bit) -> 
 [单轨迹报告](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_jit_verilator.md)和[原始数据](https://github.com/syllang/syl/blob/98f752e3c73f6dafa4da529bf0d9cda4e3520b14/docs/benchmarks/single_trace_b1.json)分别记录了编译耗时、首个周期的总耗时和完成准备后的吞吐量。在报告收录的 100,000 周期 `WideAluArray` 测量中，JIT 和单线程 Verilator 5.052 的吞吐量分别为 102.71 和 20.10 Mcycles/s，单位是每秒百万个完整设计周期。JIT 循环可以推迟中间周期的低电平阶段求值，Verilator 测试程序则在每个周期调用两次 `eval()`。
 
 [RTX 2080 Ti 测量报告](https://github.com/syllang/syl/blob/c510fed65b21a24e3d038a7db67441983a450cc4/docs/benchmarks/t3_rtx2080ti_gpu.md)对含 64 个子实例的 `LaneArray` 每条轨迹运行 1,000 个周期，每种映射在每个测点各采样一次。`B=1` 时，`batch` 和 `family` 的核函数耗时分别为 121.753 毫秒和 6.719 毫秒。使用预先编译好的程序时，计入进程启动、内存分配、数据传输和清理的总耗时分别为 429.30 毫秒和 350.42 毫秒。到了 `B=4096`，`batch` 的核函数耗时更短。这些历史数据对应当时的主机和工作负载。给自己的设计选后端时，可以按实际使用方式测量端到端耗时。
+
+[Linux 完整启动 AOT 报告](https://github.com/syllang/syl/blob/58472224f6274904f83d00842f63dd5b05c96366/docs/benchmarks/linux_full_boot_aot_verilator.md)与[原始数据](https://github.com/syllang/syl/blob/58472224f6274904f83d00842f63dd5b05c96366/docs/benchmarks/linux_full_boot_aot.json)在 Ryzen 9 7950X 上用 `SystemCore` 对比了 `syl_run_v1` 与两阶段 PGO Verilator 5.052：`14.213 s` 对 `35.679 s`（`2.51×`，`CACHE=true`）、`11.481 s` 对 `29.280 s`（`2.56×`，`CACHE=false`），留出集复现 `2.49×` / `2.56×` 且输出逐字节一致。详见[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)。
