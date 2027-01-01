@@ -5,17 +5,42 @@ description: Port a clocked VHDL process to Syl, preserve signed values, and ver
 
 # From VHDL
 
-A VHDL process can assign a variable and two signals on the same rising edge. Which values will appear on the outputs after the edge? The first example follows a sample through that process, including a cycle where the enable goes low. The remaining examples cover signed conversion, a combinational multiplexer and a bank of record registers.
+Engineers coming to Syl from VHDL-2008 immediately recognize a kindred design philosophy. Unlike classic Verilog's permissive implicit conversions, VHDL taught generations of hardware designers the value of explicit `numeric_std` distinction between raw bit vectors (`std_logic_vector`), unsigned integers (`unsigned`), and two's-complement numbers (`signed`), along with structured `record` aggregates and parameterized `for ... generate` arrays.
 
-These examples use preview revision `58b6424`. Save each block as `example.syl` in its own empty directory and run `sylc check example.syl` from there. No manifest, library flags or imports are needed. Keep the two versions of `Widen` separate because they declare the same cell name. Blocks 1, 3, 4 and 5 succeed silently with status `0`. Block 2 deliberately fails with status `1`.
+Syl keeps that strong type discipline while eliminating VHDL's structural verbosity and process-level sharp edges. Instead of splitting every module across a separate `entity`, `architecture`, and matching `component` prototype, a Syl `cell` declares its generics, typed clock/reset domains, ports, and hardware body in one place. Even more importantly, Syl replaces sequential `process` execution—where immediate variable assignments (`:=`) and delta-cycle scheduled signal assignments (`<=`) interleave inside nested `if` trees—with explicit combinational nets (`signal`) and single-driver synchronous state (`reg` paired with `next`).
 
-## Preserve the behavior of a clocked process
+In this guide, you will translate four representative VHDL patterns into Syl at public preview revision `58b6424` of `syllang/syl`: a clocked `process(clk)` mixing variables and two-stage pipeline signals, a signed two's-complement width extension (`resize(signed(raw), 9)`), a VHDL-2008 combinational `process(all)` decoder, and a `for ... generate` bank of `record` delay pipelines. Save each of the five fenced code blocks as `example.syl` inside its own empty directory and run `sylc check example.syl`—no manifest, library mapping flags, or `use` headers are required. Keep the two `Widen` blocks in separate directories since they define the same cell name: blocks 1, 3, 4, and 5 succeed silently with exit status `0`, while block 2 intentionally demonstrates a rejected implicit conversion (`status 1`).
 
-The reference entity declares `generic (W : positive := 8)`. Its control ports `clk`, `rst` and `en` use `std_logic`. Input `d` and outputs `sample` and `previous` use `unsigned(W-1 downto 0)` from IEEE `numeric_std`. A Syl `cell` combines the entity's ports with the implementation from one architecture.
+## Mental-Model Map: VHDL-2008 to Syl
 
-Keep the original sampling edge and reset priority. The reference `process(clk)` checks `rising_edge(clk)` first, then tests `rst = '1'`. A rising edge with reset high clears both registers, even when `en` is also high. The enabled branch contains the variable assignment `bumped := d + 1` followed by the signal assignments `current <= bumped` and `prior <= current`.
+Use this translation table to map familiar IEEE 1076 constructs onto Syl's hardware model:
 
-The assignment to the variable takes effect immediately inside the process. The assignment to the signal `current` schedules an update, so `prior <= current` still reads the value from before the edge. That distinction tells you which parts of the process need storage in Syl.
+| VHDL-2008 Construct | Syl Equivalent | Architectural Translation Notes |
+| :--- | :--- | :--- |
+| `entity E` + `architecture rtl of E` | `cell E<...>(...) { ... }` | Single unified hardware unit; child instantiation uses `place E<...>(...)` with named ports and no separate `component` block |
+| `generic (W : positive := 8)` | `<W: nat = 8, D: Domain>` | Elaboration integers use lowercase `nat`; `D: Domain` binds `Clock<D>` and `Reset<D, ...>` statically |
+| `std_logic` clock, reset, and control | `Clock<D>`, `Reset<D, Sync, ActiveHigh>`, `Bit` | Dedicated clock/reset types prevent wiring clocks into logic gates; 2-state/4-state single-driver wires use `Bit` |
+| `unsigned(W-1 downto 0)` / `signed(W-1 downto 0)` | `UInt<W>` / `SInt<W>` | Exact bit widths and signedness without `ieee.numeric_std.all` boilerplate |
+| `variable v` (`:=`) vs `signal s` (`<=`) in `process(clk)` | `signal v := ...` vs `reg s ...` + `next s := ...` | Write-before-read process variables become combinational `signal` wires; values held across clock edges become `reg` storage |
+| `process(all)` combinational `if / elsif / else` | `select priority { ... default => ... }` | Ordered combinational multiplexer tree with mandatory `default` coverage |
+| `type T is record ... end record` + `array (0 to N-1) of T` | `bundle T { ... }` + `[N] T` | First-class aggregate ports, signals, and registers supporting `zero<T>()` reset initialization |
+
+## Decomposing a Clocked `process(clk)`: Variables (`:=`) vs. Signals (`<=`)
+
+One of the most common translation puzzles in VHDL involves a single clocked `process(clk)` that mixes variable assignments (`:=`) with multiple signal assignments (`<=`) on the same rising edge.
+
+Consider a reference VHDL entity `SamplePair` declaring `generic (W : positive := 8)`, `std_logic` inputs `clk`, `rst`, and `en`, an `unsigned(W-1 downto 0)` input `d`, and two `unsigned(W-1 downto 0)` outputs `sample` and `previous`. Inside `process(clk)`, `if rising_edge(clk) then` checks synchronous reset first (`if rst = '1' then`), clearing both state signals to zero even when `en = '1'`. In the enabled `elsif en = '1' then` branch, the process executes three statements in order:
+
+1. Variable assignment: `bumped := d + 1;`
+2. Signal assignment: `current <= bumped;`
+3. Signal assignment: `prior <= current;`
+
+In VHDL simulation semantics, those two operators behave completely differently within the same delta cycle. Because `bumped` is a `variable` assigned with `:=`, its new value `d + 1` takes effect immediately on the very next line (`current <= bumped`). Because `current` is a `signal` assigned with `<=`, however, its update is scheduled for after the process suspends—meaning `prior <= current` reads the *pre-edge* value of `current`, not `bumped`! And when `rst = '0'` and `en = '0'`, neither signal is scheduled, so both flip-flops hold their values across arbitrarily many disabled clock cycles.
+
+That exact distinction gives you a systematic rule for porting any clocked VHDL process to Syl:
+
+- **Audit every `variable`**: If a variable is always assigned (`:=`) before it is read on every path through the process, it holds no cross-cycle state—translate it as a combinational `signal`. (Only a VHDL variable that is read *before* being written on a later clock edge synthesizes to a flip-flop and needs its own `reg`.)
+- **Translate every edge-triggered `signal` target**: Declare a `reg` with explicit `reset(rst, 0)` and express its clock-enable hold explicitly via `select priority { en => ..., default => reg_name }`:
 
 ```syl
 cell SamplePair<W: nat = 8, D: Domain>(
@@ -33,27 +58,36 @@ cell SamplePair<W: nat = 8, D: Domain>(
 }
 ```
 
-The declaration `signal bumped: UInt<W> := d + 1` describes combinational logic. It can change while `en` is low, but the two registers capture new values only on an enabled edge outside reset. On that edge `current` takes the incremented input, and `prior` takes the old `current`. With reset inactive and enable low, the default arms hold both outputs. Consequently `previous` means the previous enabled sample. Several disabled edges can pass without advancing the pair.
+Trace how `SamplePair` preserves the exact pipeline timing of the VHDL process:
 
-For each process variable in your own design, check whether every path assigns it before reading it. If a later clock edge needs a value left by an earlier one, account for that storage explicitly. Here `bumped` is assigned before use on every enabled path, so an extra register for it would delay the result.
+- `signal bumped: UInt<W> := d + 1` computes the combinational increment continuously. While `en` is `0`, `bumped` tracks `d + 1` combinationally, yet neither register samples it because both `select priority` trees take their `default` hold arms (`default => current` and `default => prior`). Putting `bumped` into a `reg` instead of a `signal` would mistakenly insert an extra cycle of pipeline latency!
+- On an active rising edge with `rst = 0` and `en = 1`, `next current` captures `bumped` while `next prior` simultaneously captures the pre-edge `current`. Every `next` driver in Syl evaluates concurrently against pre-edge register values—matching VHDL's scheduled `<=` semantics without order-of-statements sensitivity. Thus `previous` always outputs the *previous enabled sample*, unaffected by any intervening cycles where `en = 0`.
+- Notice Syl's capitalization rule for elaboration types: the width parameter is lowercase `W: nat = 8` (paired with `D: Domain` linking `Clock<D>` and `Reset<D, Sync, ActiveHigh>`). Writing uppercase `Nat` triggers `E_MIDDLE_UNKNOWN_TYPE` at `1:20`. Similarly, when porting a VHDL `integer range 0 to 255` hardware signal, calculate its bit width and signedness explicitly (`UInt<8>` or `SInt<W>`), reserving `nat` strictly for compile-time elaboration parameters and loop bounds.
 
-A VHDL `generic map` chooses the width. Here the first Syl parameter `W: nat = 8` sets the width and the second, `D: Domain`, links `Clock<D>` to `Reset<D, Sync, ActiveHigh>`. Use a positive width. Spelling the type `Nat` in this example produces `E_MIDDLE_UNKNOWN_TYPE` at `1:20`. For a VHDL `integer` signal, work out its range and choose a hardware width and signedness. Reserve `nat` for elaboration values.
+### Verifying Six Clock Edges Across GHDL, Icarus Verilog, and `sylc sim`
 
-### Check six rising edges
+Let's prove cycle-accurate equivalence across disabled edges, 8-bit arithmetic wraparound, and synchronous reset priority. Inside the `SamplePair` directory, create `trace.json` containing an array of six cycle objects formatted like `{"drive":{"rst":1,"en":1,"d":6},"clocks":["clk"],"expect":{"sample":0,"previous":0}}`:
 
-In the `SamplePair` directory, create `trace.json` as a JSON array. The first object is `{"drive":{"rst":1,"en":1,"d":6},"clocks":["clk"],"expect":{"sample":0,"previous":0}}`. Use the same keys for all six objects. Each step applies the inputs, pulses `clk` and checks the settled outputs.
+1. **Cycle 1 — Synchronous reset dominates enable** `(rst=1, en=1, d=6)` -> expect `(sample=0, previous=0)`. Even with `en=1` and `d=6`, active-high synchronous reset forces both registers to `0`.
+2. **Cycle 2 — First enabled capture** `(rst=0, en=1, d=7)` -> expect `(sample=8, previous=0)`. `current` captures `7 + 1 = 8`, while `prior` captures pre-edge `current` (`0`).
+3. **Cycle 3 — Disabled edge freezes pipeline** `(rst=0, en=0, d=42)` -> expect `(sample=8, previous=0)`. Although `d` jumps to `42` (making `bumped = 43`), `en=0` holds both `current` and `prior` unchanged.
+4. **Cycle 4 — 8-bit rollover plus pipeline shift** `(rst=0, en=1, d=255)` -> expect `(sample=0, previous=8)`. This single vector catches two classic bugs at once: `255 + 1` wraps modulo 256 to `0` into `current`, while the pre-edge `8` shifts into `prior` (catching any translation that accidentally wired the post-increment `0` into both stages!).
+5. **Cycle 5 — Next enabled shift** `(rst=0, en=1, d=2)` -> expect `(sample=3, previous=0)`. `2 + 1 = 3` enters `current` and `0` shifts into `prior`.
+6. **Cycle 6 — Mid-stream synchronous reset** `(rst=1, en=1, d=1)` -> expect `(sample=0, previous=0)`. Both stages clear back to `0` on the rising edge.
 
-For the first three steps, drive `(rst, en, d)` with `(1, 1, 6)`, `(0, 1, 7)` and `(0, 0, 42)`. The corresponding `(sample, previous)` pairs are `(0, 0)`, `(8, 0)` and `(8, 0)`. The change to `42` on the disabled edge must leave both registers unchanged.
+Execute the stimulus trace with unknown-value checking active:
 
-For steps four through six, use `(0, 1, 255)`, `(0, 1, 2)` and `(1, 1, 1)`. Expect `(0, 8)`, `(3, 0)` and `(0, 0)`. Step four is especially useful. The eight-bit increment wraps to zero, while the previous enabled value `8` moves into `prior`. An implementation that fed the new incremented value into both registers would fail here.
+`sylc sim example.syl --top SamplePair --stimulus trace.json --fail-on-x`
 
-Run `sylc sim example.syl --top SamplePair --stimulus trace.json --fail-on-x`. The final lines are `SamplePair cycles=6`, `sample=00000000` and `previous=00000000`. The `expect` objects check the intermediate values. The `--fail-on-x` option also catches unknowns on the top outputs after a step. A one-bit Syl control uses `Bit`. When migrating a resolved `std_logic` signal, review its drivers separately and account for any behavior that depends on resolution or unknown values.
+The run verifies every intermediate `expect` pair and concludes with `SamplePair cycles=6`, `sample=00000000`, and `previous=00000000`. Note that Syl's 1-bit `Bit` models single-driver digital control and data wires; when migrating legacy VHDL buses that rely on `std_logic` multi-driver resolution functions (`'Z'`, `'W'`, `'H'`, `'L'`), refactor internal tri-states into explicit multiplexers before porting.
 
-Emit the translated design with `sylc emit --top SamplePair --out dut.sv example.syl`. For a cross-language comparison, apply the same inputs before each edge and sample after the signal updates settle. The VHDL-2008 reference in GHDL `5.0.1`, the emitted RTL in Icarus Verilog `13.0` and Syl simulation agreed on all six pairs.
+Emit SystemVerilog via `sylc emit --top SamplePair --out dut.sv example.syl` to run a three-way cross-check: driving the exact six vectors into the VHDL-2008 reference under GHDL `5.0.1`, the emitted SystemVerilog under Icarus Verilog `13.0`, and `sylc sim` produces identical `(sample, previous)` pairs on every single edge.
 
-## Interpret the bits before widening
+## Separating Bit Reinterpretation from Sign Extension (`numeric_std`)
 
-Suppose a port carries eight bits from a VHDL `std_logic_vector`. The original design computes `resize(signed(raw), 9)` using `numeric_std`. The following direct connection leaves the conversion unspecified.
+VHDL engineers know well that converting an 8-bit `std_logic_vector` named `raw` into a 9-bit signed value requires two distinct operations in `ieee.numeric_std`: `resize(signed(raw), 9)`. First `signed(raw)` reinterprets the 8-bit pattern as two's-complement without changing its width; then `resize(..., 9)` sign-extends bit 7 into bit 8 to preserve numerical value.
+
+Syl enforces that exact two-step separation even when the incoming port is typed as `UInt<8>`. Wiring `raw: in UInt<8>` directly to `y: out SInt<9>` leaves both the signedness reinterpretation and the bit-7 extension ambiguous:
 
 ```syl
 cell Widen(raw: in UInt<8>, y: out SInt<9>) {
@@ -61,9 +95,9 @@ cell Widen(raw: in UInt<8>, y: out SInt<9>) {
 }
 ```
 
-Checking reports `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:10` on `raw`. The output expects `SInt<9>` and the input is `UInt<8>`. Decide how to interpret bit 7 before extending the value. An input pattern of `10000000` could represent the unsigned value `128` or the signed value `-128`.
+Running `sylc check example.syl` fails with status `1` and reports `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:10` on `raw` (`UInt<8>` vs. expected `SInt<9>`). Think about the hardware ambiguity for bit pattern `10000000`: treated as unsigned `128` and zero-extended to 9 bits (`010000000`), it represents `+128`; reinterpreted as 8-bit signed `-128` and sign-extended to 9 bits (`110000000`), it represents `-128`!
 
-To reproduce the VHDL expression, `as_sint` keeps all eight bits and interprets them as a signed number. Then `sext<9>` copies bit 7 into bit 8.
+To match VHDL's `resize(signed(raw), 9)`, compose `as_sint` (which reinterprets all 8 bits in place from `UInt<8>` to `SInt<8>` with zero logic gates) inside `sext<9>` (which replicates sign bit 7 into bit 8):
 
 ```syl
 cell Widen(raw: in UInt<8>, y: out SInt<9>) {
@@ -71,11 +105,13 @@ cell Widen(raw: in UInt<8>, y: out SInt<9>) {
 }
 ```
 
-For raw inputs `0, 1, 127, 128, 255`, the nine-bit outputs read as unsigned patterns are `0, 1, 127, 384, 511`. In two's complement, `110000000` represents `-128` and `111111111` represents `-1`. When comparing a VHDL signed result with a waveform or a raw port value, agree on the display format first. See [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) and [Numeric Word Types](/docs/reference/numeric-word-types).
+When you sweep `raw` across `0, 1, 127, 128, 255`, the resulting 9-bit hardware bit patterns—displayed as raw unsigned port integers—are `0, 1, 127, 384, 511`. Read in 9-bit two's complement, `384` (`110000000`) is `-128` and `511` (`111111111`) is `-1`, matching `resize(signed(raw), 9)` bit-for-bit. Whenever comparing signed waveforms or JSON traces across GHDL and `sylc sim`, establish upfront whether your test harness formats bit vectors as signed decimal or raw unsigned bit values. For the full matrix of `zext`, `sext`, `as_uint`, and `as_sint` conversions, see [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) and [Numeric Word Types](/docs/reference/numeric-word-types).
 
-## Translate a combinational process
+## Translating VHDL-2008 `process(all)` Combinational Multiplexers
 
-Consider a VHDL-2008 `process(all)` with `if sel = 0 then y <= a; elsif sel = 1 then y <= b; else y <= (others => '0'); end if;`. Each path assigns `y`. In Syl, `select priority` evaluates the guards in order and takes the first true arm. The hardware comparisons `sel eq 0` and `sel eq 1` produce one-bit conditions.
+In VHDL-2008, combinational decoders commonly use `process(all)` with an `if / elsif / else` chain such as `if sel = 0 then y <= a; elsif sel = 1 then y <= b; else y <= (others => '0'); end if;`. Because every path through the process assigns `y`, synthesis produces a priority multiplexer rather than a latch.
+
+In Syl, combinational priority logic maps directly to `select priority`, using the hardware equality operator `eq` (which compares two `UInt<2>` values and yields a 1-bit `Bit` guard):
 
 ```syl
 cell Decode(sel: in UInt<2>, a: in UInt<8>, b: in UInt<8>, y: out UInt<8>) {
@@ -87,13 +123,18 @@ cell Decode(sel: in UInt<2>, a: in UInt<8>, b: in UInt<8>, y: out UInt<8>) {
 }
 ```
 
-With `a=45` and `b=27`, driving `sel` through `0, 1, 2, 3` gives `45, 27, 0, 0`. Check both unused codes. Here the default drives zero. In `SamplePair` the default returns a register's old value to implement a hold. Keeping those cases distinct helps when splitting a large VHDL process into combinational expressions and register updates.
+Driving `a = 45` and `b = 27` while sweeping `sel` across all four 2-bit codes `0, 1, 2, 3` produces `45, 27, 0, 0`—always exercise every unmapped selector code (`2` and `3`) to verify your fallback behavior.
 
-## Map records, arrays and generate loops
+Notice how comparing `Decode` against `SamplePair` clarifies how to split large monolithic VHDL processes:
 
-The VHDL record containing a data byte and a final-beat flag becomes the `Beat` bundle. An array constrained to indices `0 to N-1` becomes `[N] Beat`. If your original array uses a descending range, trace the connection at each end before deciding which element should become lane zero.
+- In a **combinational assignment** like `Decode`, `default => 0` drives a constant fallback value (just like `others => '0'`) so the wire always resolves cleanly.
+- In a **clocked register `next` update** like `SamplePair`, `default => current` feeds the register's own output back to its D input, implementing a synchronous clock-enable hold. Keeping combinational decoding and register-hold feedback distinct makes decomposed RTL vastly easier to read and verify.
 
-The VHDL loop `for i in 0 to N-1 generate` and the Syl range `0..N` both cover `N` indices. Each `place` uses named connections to bind one `BeatDelay` to the matching input and output elements.
+## Translating `record` Types, Constrained Arrays, and `for ... generate`
+
+VHDL excels at grouping related datapath signals—such as a payload byte and an end-of-frame marker—into a `record` type, forming constrained arrays of those records (`array (0 to N-1) of beat_t`), and replicating per-lane pipelines with `for i in 0 to N-1 generate`.
+
+Syl maps these three structural abstractions cleanly onto `bundle`, `[N] Beat`, and elaboration `for i in 0..N` loops with `place`:
 
 ```syl
 bundle Beat {
@@ -122,12 +163,16 @@ cell BeatBank<N: nat = 2, D: Domain>(
 }
 ```
 
-The parameter `N` counts parallel lanes. Within each lane, `first` and `second` form two serial stages. On a reset edge, `zero<Beat>()` clears both fields of both registers. On every other rising edge, `first` captures a new record while `second` captures the preceding record. Keeping the fields together gives `data` and `last` the same delay.
+Examine the engineering advantages preserved in this translation:
 
-With `N=2` the two records occupy 18 bits in total. For a raw port test, apply reset with `din=0`, then release reset and drive `513, 2049, 37` on three successive edges. Including reset, the four `dout` values are `0, 0, 513, 2049`. The last input is still in `first` at the end of the trace. See [Composite Types](/docs/reference/composite-types) and [Structural Design](/docs/how-to/structural-design).
+- **Aggregate registers and `zero<Beat>()`**: Both `first` and `second` are whole-record registers of type `Beat`. Instead of writing field-by-field reset aggregates like `(data => (others => '0'), last => '0')`, the built-in `zero<Beat>()` clears every field in `Beat` recursively on synchronous reset. Keeping `data` and `last` inside one `Beat` register guarantees both fields stay skew-aligned across the two-stage pipeline (`din -> first -> second -> dout`).
+- **Array indexing direction (`0 to N-1` vs `N-1 downto 0`)**: VHDL ascending array ranges (`0 to N-1`) align one-to-one with Syl's `[N] Beat` and half-open range `0..N` (`0` through `N - 1`). If your original VHDL entity declared a descending array (`array (N-1 downto 0) of beat_t`), trace upstream and downstream wiring carefully before deciding which physical lane maps to `din[0]`.
+- **Named port instantiation via `place`**: Each iteration of `for i in 0..N` instantiates a distinct `BeatDelay<D>` cell and binds `din: din[i]` and `dout: dout[i]` with no auxiliary `component` header.
 
-## Work with existing designs
+At default `N = 2`, each `Beat` spans 9 bits (`8 + 1`), so the two-lane port `[2] Beat` packs into 18 bits total. You can drive the flattened 18-bit raw port integer directly in simulation: pulse synchronous reset on cycle 1 with `din = 0`, then release reset and drive `513, 2049, 37` across three consecutive clock edges. Including the reset cycle, the four sampled `dout` integers are `0, 0, 513, 2049`—confirming exact two-cycle pipeline latency while `37` remains buffered inside `first` awaiting the next clock edge. For deeper detail on aggregate memory layout and structural hierarchy, see [Composite Types](/docs/reference/composite-types) and [Structural Design](/docs/how-to/structural-design).
 
-Port VHDL entities by hand and keep the original simulation as a reference. For Verilog or SystemVerilog modules in the same project, [Extern Cells and IP Integration](/docs/how-to/extern-and-ip) covers `sylc import-sv`. That command accepts `.v` and `.sv` source files.
+## Coexisting with Legacy VHDL and Mixed-Language Projects
 
-See `examples/mvp/lane_array.syl` for replication, `examples/std/bundle.syl` for aggregate helpers and `crates/sylc/tests/hardware_features_test.rs` for explicit conversions. [Native Simulation](/docs/how-to/native-simulation), [SystemVerilog Emission](/docs/how-to/systemverilog-emission) and [Bool vs Bit](/docs/how-to/bool-vs-bit) cover the tools and types used here.
+When migrating an established VHDL codebase, translate entities incrementally by hand while keeping your GHDL or commercial VHDL testbench as the golden cycle-accurate reference against `sylc emit` SystemVerilog output. If your mixed-language project also integrates Verilog or SystemVerilog IP cores alongside VHDL, use `sylc import-sv` (accepting both `.v` and `.sv` modules, documented in [Extern Cells and IP Integration](/docs/how-to/extern-and-ip)) to generate typed `extern cell` bindings and adapters automatically.
+
+Inside the `syllang/syl` repository, explore `examples/mvp/lane_array.syl` for multi-lane structural replication, `examples/std/bundle.syl` for bundle manipulation utilities, and `crates/sylc/tests/hardware_features_test.rs` for explicit numeric and bit-level conversions. Pair [Native Simulation](/docs/how-to/native-simulation), [SystemVerilog Emission](/docs/how-to/systemverilog-emission), and [Bool vs Bit](/docs/how-to/bool-vs-bit) to round out your verification and synthesis workflow.

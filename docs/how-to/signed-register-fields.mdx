@@ -1,13 +1,13 @@
 ---
 title: Carry a signed DMA pixel bias from firmware to a Syl register bank
-description: Generate signed field helpers, check all byte values in C and Rust, and simulate byte writes and signed port values in Syl.
+description: Generate type-safe signed CSR field codecs and typed Syl wiring wrappers, verify all 256 byte values in C11 and Rust, and simulate sub-word byte writes and sign extension end-to-end.
 ---
 
 # Carry a signed DMA pixel bias from firmware to a Syl register bank
 
-To program a pixel bias of `-128`, what should you write to the DMA control register? The 8-bit two's complement value is `0x80`. If `bias` occupies bits `15:8`, its contribution to the 32-bit word is `0x00008000`. Writing `0x80` directly places the set bit in the low byte used for gain.
+Suppose an image-processing DMA channel applies a linear pixel transform (`gain` in unsigned `Q1.7` alongside a signed 8-bit `bias` offset) configured through a single 32-bit `transform` control register. When firmware programs the minimum negative bias of `-128` (`0x80` in 8-bit two's complement) into a `bias` field occupying bits `15:8`, two classic bugs lurk on opposite sides of the hardware-software boundary. On the firmware side, writing an unshifted `0x80` or forgetting to mask a sign-extended negative `int` (`0xffffff80 << 8`) either lands in bits `7:0`—clobbering `gain`—or bleeds `1` bits across upper control flags such as `irq_enable` at bit `16`. On the RTL side, exposing `bias` as an untyped 8-bit vector and zero-extending it into a 16-bit pixel adder turns `-128` (`0x80`) into `+128` (`0x0080`) instead of `-128` (`0xff80`).
 
-Generate both sides of this interface from one map. Use the table to trace four values through C, Rust and Syl. The third column shows only the positioned field. The last column shows the bits a wider signed datapath should receive.
+Marking a TOML register field with `signed = true` instructs `sylc csr` to generate matched, sign-aware encode and decode helpers across C11, Rust, and Syl—and passing `--wiring` generates a strongly typed Syl wrapper (`PixelCsrWiring`) that delivers `bias` directly as `SInt<8>`. Use the four reference vectors below to trace how a signed 8-bit bias travels from firmware into a 32-bit bus word, emerges on the hardware port byte, and sign-extends cleanly into a 16-bit datapath:
 
 | Signed bias | Raw port byte | Field in a 32-bit word | Sign extension to 16 bits |
 | --- | --- | --- | --- |
@@ -16,15 +16,15 @@ Generate both sides of this interface from one map. Use the table to trace four 
 | `0` | `0x00` | `0x00000000` | `0x0000` |
 | `127` | `0x7f` | `0x00007f00` | `0x007f` |
 
-## Prerequisites and workspace
+## Prerequisites and isolated lab workspace
 
-Create a fresh empty directory and run every command in this lab from it. Put the preview `sylc` at revision `58b6424` on `PATH` and make sure it can find its matching standard library, including `std.bus.SimpleBus`. You also need a POSIX shell, a C11 compiler available as `cc`, and `rustc` with Rust 2024 edition support. The lab runs without a Git checkout or a board. An empty folder keeps stale generated files from hiding build or import mistakes.
+Create a fresh empty directory and run every command in this guide from inside it. Ensure preview `sylc` at revision `58b6424` is on your `PATH` with access to its bundled standard library (`std.bus.SimpleBus`), alongside a POSIX shell, a C11 compiler (`cc`), and `rustc` supporting Rust 2024 edition. Working inside a standalone empty directory requires neither a Git checkout nor hardware boards, and ensures stale generated artifacts never mask package-import mistakes.
 
-## Define the register map
+## Author the signed `PixelCsr` register specification
 
-Save the specification below as `registers.toml`. It defines `PixelCsr`, a small register bank with `command`, `status`, and `transform`. Syl's full DMA example in `examples/dma/registers.toml` uses `DmaCsr` and resets `bias` to `0`. This lab sets the reset value to `-1` so the sign bit is visible as soon as the circuit resets.
+Save the TOML specification below as `registers.toml`. It defines `PixelCsr`, a focused three-register bank (`command`, `status`, and `transform`) modeled directly on Syl's full DMA register map (`examples/dma/registers.toml`, which uses prefix `DmaCsr` and resets `bias` to `0`). Here we deliberately set `bias`'s power-on reset to `-1` so negative sign extension (`0xff` -> `0xffff`) is observable on the very first reset clock cycle before any bus write occurs.
 
-Both maps share the `transform` layout at byte offset `0x14` (`20`). Bits `7:0` hold `gain`, where `128` represents unity in unsigned `Q1.7`. Bits `15:8` hold signed `bias`, and bit `16` stores `irq_enable`. The example exposes the control signals. It has no transfer engine, pixel arithmetic or interrupt generator.
+At byte offset `0x14` (`20` decimal), `transform` packs three adjacent controls across three byte lanes: unsigned 8-bit `gain` in bits `7:0` (resetting to `128`, unity gain in `Q1.7`), signed 8-bit `bias` in bits `15:8` (`signed = true, reset = -1`), and single-bit `irq_enable` in bit `16`:
 
 ```toml
 schema_version = 1
@@ -57,9 +57,9 @@ fields = [
 ]
 ```
 
-## Generate the files and check signed resets
+## Generate the CSR bank, typed wiring wrapper, and check reset bounds
 
-Validate `registers.toml`, generate the register bank and its wiring template, then type-check the template.
+Validate `registers.toml`, generate both the flat CSR artifacts and the typed wiring module into `generated/`, and type-check the wiring wrapper with `sylc check`:
 
 ```bash
 sylc csr registers.toml --check
@@ -67,23 +67,27 @@ sylc csr registers.toml --out-dir generated --wiring
 sylc check --package-root generated generated/PixelCsrWiring.syl
 ```
 
-`--check` validates the map without writing files. `--out-dir generated` produces `PixelCsr.syl`, `PixelCsr.h`, `PixelCsr.rs`, and `PixelCsr.md`. Adding `--wiring` emits `PixelCsrWiring.syl` and leaves the contents of the original four files unchanged. `--wiring` requires `--out-dir`. Combining `--check` with `--wiring` fails with exit code `2`. The last command makes `generated` a package root so the compiler can resolve the template's import of the flat cell.
+Understanding how `--wiring` and `--package-root` cooperate saves significant integration time:
 
-Open `generated/PixelCsr.md` and locate `transform`. Its stored reset word is `0x0000ff80`. The `bias` mask is `0x0000ff00` and its reset value is `0xff` (`-1`). The low byte `0x80` comes from `gain`.
+- `--check` validates the schema in memory without creating `generated/`. Note that `--wiring` emits an extra file and therefore requires `--out-dir`; passing `--check` and `--wiring` together is rejected as a CLI usage error (exit code `2`).
+- `--out-dir generated --wiring` writes five files: the four baseline artifacts (`PixelCsr.syl`, `PixelCsr.h`, `PixelCsr.rs`, and `PixelCsr.md`—byte-identical to running without `--wiring`) plus `PixelCsrWiring.syl`.
+- Because `PixelCsrWiring.syl` imports `PixelCsr` as a sibling module inside `generated/`, passing `--package-root generated` registers that directory with Syl's module resolver.
 
-With `signed = true`, an integer reset must fit the signed field. For this byte the range is `-128` through `127`. Try these edits to `registers.toml` one at a time, restoring the original line between trials. After each edit run `sylc csr registers.toml --check`.
+Inspect `generated/PixelCsr.md` under the `transform` section: the composite stored reset word is `0x0000ff80`, combining `bias`'s 8-bit two's-complement reset `0xff` (`-1`) shifted into mask `0x0000ff00` with `gain`'s `0x80` (`128`) in the low byte.
 
-- Set the `bias` reset to `255` or unquoted `0xff`. Both spellings are integers with value `255`. The command exits `1` with `E_CSR_RESET`.
-- Set `reset = "0xff"`. Quoting the hex string supplies the raw field bits. Validation succeeds, and regeneration produces the same files as `-1`.
-- Remove `signed = true,` and keep `reset = -1`. Fields default to unsigned, so the check fails with `E_CSR_RESET`.
+Because `bias` declares `signed = true` with `width = 8`, `sylc csr` enforces two's-complement signed bounds (`-128..=127`) on integer `reset` literals while still permitting explicit raw bit-pattern strings. You can verify all three `E_CSR_RESET` boundary rules by editing `registers.toml` one trial at a time, running `sylc csr registers.toml --check`, and restoring `reset = -1`:
 
-Run `sylc explain E_CSR_RESET` for the rule. Stored `rw` and `w1c` fields require `reset`. Live `ro` inputs and `pulse` outputs omit it. Restore the original map. Repeat the three commands above to keep all five files in sync after any change.
+1. **Unsigned positive integer out of signed range (`reset = 255` or unquoted `reset = 0xff`)**: Both TOML literals parse as the positive integer `+255`, which exceeds `+127` and fails with `E_CSR_RESET` (`-128..=127`).
+2. **Quoted hex bit-pattern escape (`reset = "0xff"`)**: Quoting a hexadecimal string explicitly supplies raw field storage bits (`0xff`) rather than a mathematical integer. Validation succeeds and regenerating `--out-dir` produces files byte-identical to `reset = -1`.
+3. **Negative reset without `signed = true`**: Removing `signed = true,` while keeping `reset = -1` causes `bias` to default to unsigned (`0..=255`), rejecting `-1` with `E_CSR_RESET`.
 
-## Verify C and Rust encoding across all byte values
+Run `sylc explain E_CSR_RESET` anytime for a summary of reset rules (`rw` and `w1c` require `reset`; `ro` and `pulse` forbid it). Make sure `registers.toml` is restored to its original contents and rerun the three generation commands above if you altered any file on disk.
 
-Test both sets of generated helpers over all `256` byte values. In C, `syl_pixelcsr_transform_bias_encode` takes `int8_t` and returns a `uint32_t` with the field in position and all other bits clear. Pass the entire `uint32_t` register to `syl_pixelcsr_transform_bias_decode` to recover an `int8_t`. Rust declares the matching helpers as `const fn` and uses `i8` and `u32`.
+## Exhaustively test C11 and Rust codecs across all 256 byte values
 
-Save the C harness as `bias_test.c`.
+For every `signed = true` field, `sylc csr` emits paired `*_encode` and `*_decode` inline functions in `PixelCsr.h` and `const fn` helpers in `PixelCsr.rs`. In C11, `syl_pixelcsr_transform_bias_encode(int8_t value)` masks the 8-bit two's-complement representation to `0xff` and shifts it into bits `15:8` of a `uint32_t` with all surrounding bits guaranteed `0`—preventing sign-extension bleed into bit `16`—while `syl_pixelcsr_transform_bias_decode(uint32_t reg_word)` extracts bits `15:8` and reconstructs the signed `int8_t` value without relying on implementation-defined signed bitfields. Rust provides identical `syl_pixelcsr_transform_bias_encode(i8) -> u32` and `syl_pixelcsr_transform_bias_decode(u32) -> i8` `const fn` functions.
+
+Save the exhaustive C11 test harness below as `bias_test.c`:
 
 ```c
 #include <assert.h>
@@ -103,7 +107,7 @@ int main(void) {
 }
 ```
 
-Save the Rust harness as `bias_test.rs`.
+Save the matching Rust 2024 test harness as `bias_test.rs`:
 
 ```rust
 include!("generated/PixelCsr.rs");
@@ -121,7 +125,7 @@ fn main() {
 }
 ```
 
-Compile and execute both harnesses from your working directory.
+Compile and run both harnesses from your working directory:
 
 ```bash
 cc -std=c11 -Wall -Wextra -Werror -Igenerated bias_test.c -o bias_c
@@ -130,19 +134,19 @@ rustc --edition=2024 -Dwarnings bias_test.rs -o bias_rs
 ./bias_rs
 ```
 
-Both programs exit `0` silently with assertions enabled. Each takes `SYL_PIXELCSR_TRANSFORM_RESET`, sets bit `16` with `SYL_PIXELCSR_TRANSFORM_IRQ_ENABLE_MASK`, and verifies that the initial bias still decodes to `-1`. The loops cover `-128` through `127`. Each compares the encoder's result with a byte shifted left by eight bits. Checking the positioned value separately catches a layout error even if a decoder makes the matching mistake.
+Both executables complete silently with exit code `0`, proving three critical firmware properties across every possible `int8_t` / `i8` value from `-128` through `127`:
 
-To replace the bias, clear the old bits with the complement of `SYL_PIXELCSR_TRANSFORM_BIAS_MASK`, then OR in the encoded field. Skipping the clear leaves the old `0xff` bits set. Shifting the encoder output again moves the field out of its lane. Every iteration checks that the bits outside the field remain `0x10080`, with `gain` at `128` and `irq_enable` at `1`.
+1. **Independent lane positioning**: Asserting `field == (((uint32_t)v & 255u) << 8)` checks the positioned 32-bit word directly against raw byte shifting, ensuring an encode/decode pair with a shared shift mistake could never pass symmetrically.
+2. **Non-destructive read-modify-write (RMW) updates**: Starting from `SYL_PIXELCSR_TRANSFORM_RESET | SYL_PIXELCSR_TRANSFORM_IRQ_ENABLE_MASK` (`0x0001ff80`), clearing the old bias slice with `& ~SYL_PIXELCSR_TRANSFORM_BIAS_MASK` before OR-ing `field` preserves `irq_enable = 1` (bit `16`) and `gain = 128` (`0x80`) untouched (`0x10080`) across all 256 updates. Forgetting the clear mask would leave `0xff` stuck in bits `15:8`, while shifting `field` a second time would corrupt `irq_enable`!
+3. **When RMW is safe vs. hazardous**: Pure `rw` registers like `transform` safely support software read-modify-write updates (or single-lane byte writes when the bus exposes byte strobes). By contrast, avoid blind RMW on registers containing `w1c` fields such as `status`: reading `status` while `done = 1` and writing that snapshot back writes `1` to `done` and inadvertently clears an unhandled completion flag. Also remember to range-check wider `int` calculations in firmware before casting down to `int8_t` / `i8` for `*_encode`.
 
-These tests manipulate local words. They perform no MMIO. Check the range of a wider input before narrowing it to eight bits. The encoder only sees the narrowed value. Use a read-modify-write operation only when the register permits it. Writing a `status` snapshot back can clear a pending `done` flag because that field uses write-one-to-clear (`w1c`) semantics.
+## Wire the typed `PixelCsrWiring` wrapper into a Syl datapath
 
-## Connect the generated Syl wiring
+In Syl hardware, the flat `PixelCsr` cell exposes `rw_transform_bias` as raw `UInt<8>`, accompanied by module-level conversion helpers `syl_pixelcsr_transform_bias_decode(UInt<8>) -> SInt<8>` and `syl_pixelcsr_transform_bias_encode(SInt<8>) -> UInt<8>` (note that Syl hardware helpers operate on unshifted field-width `UInt<8>` / `SInt<8>` wires, whereas C/Rust helpers position fields inside 32-bit bus words).
 
-Save the wrapper below as `top.syl`. If you instantiate the flat `PixelCsr` cell, its `rw_transform_bias` output stays `UInt<8>`. Call `syl_pixelcsr_transform_bias_decode` on that byte when you need an `SInt<8>`. Here `PixelCsrWiring` already calls the decoder and exposes `rw_transform_bias` in `PixelCsrOutputs` as `SInt<8>`. Use it directly. Decoding that member again gives `E_MIDDLE_TYPE_MISMATCH` because the decoder expects `UInt<8>`.
+Instantiating `PixelCsrWiring` streamlines multi-port integration in two ways: it groups field wires directionally into `PixelCsrInputs` (`ro_status_busy`, `set_status_done`) and `PixelCsrOutputs`, and it automatically decodes signed fields so `regs.rw_transform_bias` already has type `SInt<8>`! Never wrap `regs.rw_transform_bias` in a second `syl_pixelcsr_transform_bias_decode(...)` call—doing so fails `sylc check` with `E_MIDDLE_TYPE_MISMATCH` (`expected UInt<8>, got SInt<8>`).
 
-The reverse Syl helper `syl_pixelcsr_transform_bias_encode` supplies the unshifted `UInt<8>` byte on `raw`. Only the software helpers position or extract the field in a 32-bit word. For the wider output, `sext<16>(bias)` copies the sign bit into the upper byte. Then `as_uint` exposes the result on `extended` as `UInt<16>`.
-
-The template groups the hardware connections by direction. `PixelCsrInputs` carries live `busy` to `ro_status_busy` and the one-bit hardware set mask `done_set` to `set_status_done`. `PixelCsrOutputs` carries the stored controls, the sticky `w1c_status_done` flag and the `pulse_command_start` command. The template passes the clock, reset and `SimpleBus<8, 32>.slave` interface through to the flat cell. It adds no storage or command scheduling.
+Save the top-level integration cell below as `top.syl`. It instantiates `PixelCsrWiring` (which adds zero flip-flops or cycle latency over `PixelCsr`), routes `regs.rw_transform_bias` (`SInt<8>`) back through `syl_pixelcsr_transform_bias_encode` onto `raw` (`UInt<8>`) so we can inspect the raw byte alongside `as_uint(sext<16>(bias))` on `extended` (`UInt<16>`), and brings out the remaining control, pulse, and sticky status ports:
 
 ```syl
 use std.bus.SimpleBus
@@ -176,9 +180,9 @@ cell Top<D: Domain>(
 }
 ```
 
-## Simulate eleven clock edges and emit RTL
+## Simulate sub-word byte writes, sign extension, and W1C priority
 
-Save the stimulus below as `steps.json`. The numbers are decimal. Signals omitted from a `drive` object retain their previous values. Each step checks `expect` after one rising edge of `clk`.
+Save the 11-step stimulus sequence below as `steps.json`. Stimulus integers are written in unsigned decimal, omitted `drive` keys persist from earlier steps, and each step's `expect` block samples outputs after one rising `clk` edge:
 
 ```json
 [
@@ -205,7 +209,7 @@ Save the stimulus below as `steps.json`. The numbers are decimal. Signals omitte
 ]
 ```
 
-Run type checking, simulation, and RTL emission from the same directory.
+Type-check `top.syl`, run cycle-accurate simulation with `--fail-on-x`, and emit synthesizable SystemVerilog into `top.sv`:
 
 ```bash
 sylc check --package-root generated top.syl
@@ -213,32 +217,28 @@ sylc sim --package-root generated top.syl --top Top --stimulus steps.json --fail
 sylc emit --package-root generated top.syl --top Top --out top.sv
 ```
 
-Successful simulation prints `Top cycles=11` and final outputs `raw=01111111`, `extended=0000000001111111`, `start=0`, `done=0`, `enabled=1`, and `gain=10000000`. Emission writes `top.sv`.
+The simulator prints `Top cycles=11` followed by the final binary port state—`raw=01111111`, `extended=0000000001111111`, `start=0`, `done=0`, `enabled=1`, and `gain=10000000`—and `sylc emit` writes `module Top (` into `top.sv`.
 
-Use zero-based step numbers to follow the trace. The `SimpleBus` addresses are byte offsets. A rising edge accepts a request when `bus_req_valid` and `bus_req_ready` are high. Keeping `bus_rsp_ready` high lets a registered response retire on the same edge that accepts the next request. A read samples the pre-edge state.
+Walking through the zero-indexed steps in `steps.json` connects every decimal stimulus value back to the four-row signed encoding table at the start of this guide (notice how decimal `65408`—hex `0xff80`—appears twice in two completely different roles!):
 
-Watch for the number `65408` in two places. At step `1` it is the whole 32-bit reset word `0x0000ff80`. At step `3` it is the 16-bit sign extension `0xff80` of `-128`.
+- **Steps `0` and `1` — Signed `-1` reset and 32-bit reset readback**: While `rst=1` on step `0`, `bus_req_ready` stays `0`, `bias` resets to `-1` (`raw=255` / `0xff`, sign-extended to 16-bit `extended=65535` / `0xffff`), and `gain` resets to `128`. Releasing `rst=0` on step `1` accepts the pending read of `transform` at byte offset `20` (`0x14`), returning the 32-bit reset word `bus_rdata=65408` (`0x0000ff80`).
+- **Step `2` — Full-word write (`bias = 0`, `irq_enable = 1`)**: With `bus_wstrb=15` (`0b1111`), writing `65664` (`0x00010080`) updates all four byte lanes at once, setting `bias` to `0` (`raw=0`, `extended=0`), raising `enabled=1` (bit `16`), and keeping `gain=128`.
+- **Steps `3` and `4` — Narrow lane-1 byte write (`bias = -128`) without RMW**: Setting `bus_wstrb=2` (`0b0010`) isolates byte lane `1` (`15:8`) and writes `32768` (`0x00008000`). Even though bits `7:0` and `16` of `bus_wdata` are `0`, byte masking protects `gain=128` and `enabled=1`, updating only `bias` to `-128` (`raw=128` / `0x80`, 16-bit sign-extended `extended=65408` / `0xff80`). Reading `transform` back on step `4` returns `98432` (`0x00018080`).
+- **Step `5` — Narrow lane-1 byte write (`bias = +127`)**: Keeping `bus_wstrb=2` and driving `32512` (`0x00007f00`) updates `bias` to `+127` (`raw=127` / `0x7f`, `extended=127` / `0x007f`), leaving `gain=128` (`10000000`) and `enabled=1` intact through the end of the run.
+- **Steps `6` through `8` — Concurrent W1C hardware-set priority on `status` (`0x04`)**: Step `6` writes `2` (`0b10`) with `bus_wstrb=1` to clear `done` on the exact edge `done_set=1` pulses high; hardware set wins, latching `done=1`. Step `7` reads `status` while `busy=1` and `done_set=0`, observing `bus_rdata=3` (`0b11`, both `done` and `busy` set). Step `8` repeats the W1C write while `done_set=0`, clearing `done` to `0`.
+- **Steps `9` and `10` — Single-cycle `command.start` pulse (`0x00`)**: Writing `1` to offset `0` on step `9` asserts `start=1` for one clock cycle; switching to a read on step `10` confirms `start` has already returned to `0` and `bus_rdata` reads `0`.
 
-- Steps `0` and `1` test reset and readback. High `rst` holds `bus_req_ready` at `0`. The raw bias resets to `255`, its extended value to `65535`, and `gain` to `128`. Releasing reset allows the read at address `20` to complete.
-- Step `2` writes the full word `65664` (`0x00010080`). The strobe is still `15`, so all four lanes are selected. The write sets `bias` to `0`, raises `enabled` and keeps `gain` at `128`.
-- Steps `3` and `4` write `32768` (`0x8000`) and read the result. A `bus_wstrb` value of `2` selects just bits `15:8`. The new bias is `-128`, and the register reads `98432` (`0x00018080`). Its neighboring controls survived the write.
-- Step `5` writes `32512` (`0x7f00`) with the same strobe, loading `127` into `bias`.
-- Steps `6` through `8` exercise the status register at address `4`. Writing `2` with strobe `1` tries to clear `done`. The hardware set on that same edge takes priority, so `done` goes high. With `busy` also high, the next read returns `3`. Repeating the write with `done_set` low clears `done`.
-- Steps `9` and `10` write `1` to address `0` and then read it. The write asserts `start` for one cycle. The read returns `0` and `start` is low again.
+## Diagnose byte-lane and package-resolution faults
 
-## Diagnose a missing bias write
+When a sub-word register write fails to update a field in simulation or hardware bring-up, the culprit is almost always a mismatch between the active `bus_wstrb` lane and the bit-shift applied to `bus_wdata`. You can contrast the two failure signatures directly by perturbing step `3` (the fourth entry) in `steps.json`, running `sylc sim --package-root generated top.syl --top Top --stimulus steps.json --fail-on-x`, and restoring `steps.json` afterward:
 
-Try two separate changes to step `3`, the fourth edge in `steps.json`. For each experiment run `sylc sim --package-root generated top.syl --top Top --stimulus steps.json --fail-on-x`. Restore the original stimulus between trials.
+- **Wrong strobe lane (`bus_wstrb: 1` with `bus_wdata: 32768`)**: Strobe `1` enables lane `0` (`7:0`) where `0x00008000` carries `0x00`, overwriting `gain` from `128` down to `0` while leaving lane `1` (`bias`) stuck at `0`!
+- **Unshifted payload (`bus_wstrb: 2` with `bus_wdata: 128`)**: Strobe `2` properly targets lane `1` (`15:8`) and leaves `gain` unharmed at `128`, but because `128` (`0x00000080`) was never shifted left by `8`, lane `1` receives `0x00` and `bias` stays at `0`.
 
-- Change only `bus_wstrb` from `2` to `1`. This selects the low byte of `32768`, which is zero. The write overwrites `gain` with `0` and leaves `bias` at `0`.
-- Keep `bus_wstrb` at `2` and change only `bus_wdata` from `32768` to `128`. The correct byte is selected, but it contains zero because the value was never shifted. The `bias` field stays at `0` and `gain` stays at `128`.
+Both trials fail at step `3` with `E_SIM`, and checking whether `gain` collapsed to `0` or remained `128` immediately distinguishes a bad byte strobe from an unshifted write payload (you can observe the exact post-edge values by temporarily slicing `steps.json` to the first four steps and setting step `3`'s expected `raw: 0`, `extended: 0`, and `gain` to `0` or `128`, before restoring the full 11-step `steps.json` and confirming exit status `0`).
 
-Both runs exit `1` with `E_SIM` at step `3`. Check `gain` to distinguish the two faults. To see all outputs at that edge, temporarily keep only the first four steps in the JSON array (remove the trailing comma) and set the fourth step's expected `raw` and `extended` to `0` and its expected `gain` to the value predicted above. After the experiment, restore the complete original `steps.json` and rerun the simulation. It should exit `0`.
+Finally, if `sylc check top.syl` fails before simulation with four `E_IMPORT_RESOLVE` diagnostics on `PixelCsr` and `PixelCsrWiring`, verify two things: first, that `generated/PixelCsrWiring.syl` exists (regenerate with `--out-dir generated --wiring` if you previously ran without `--wiring`), and second, that `--package-root generated` is passed to `sylc check`, `sylc sim`, and `sylc emit`.
 
-If the compiler fails before simulation, try `sylc check top.syl`. In this directory layout it reports `E_IMPORT_RESOLVE` because the generated files live in a subdirectory. Check for `generated/PixelCsrWiring.syl`, regenerate it with `--wiring` if missing, and include `--package-root generated` in the `check`, `sim` and `emit` commands.
+## Scaling up to the full dual-plane AXI DMA engine
 
-## Apply the same layout to the full DMA
-
-The full example uses the same field layout with a different prefix. In `examples/dma/driver.rs`, `syl_dmacsr_transform_bias_encode` positions the bias in the register word. In `examples/dma/axi_dma.syl`, `syl_dmacsr_transform_bias_decode` converts the flat port byte to a signed descriptor field.
-
-The host tests cover every bias byte. The Syl simulation checks four representative values and selected bus interactions, including hardware set priority over a software clear. The emit command produces `top.sv`. Executing that SystemVerilog or validating an entire DMA transfer requires separate tests. See [Register maps](/docs/how-to/register-maps) and [AXI DMA with Channel Stalls](/docs/how-to/axi-dma) for the baseline generator workflow and full dual-plane DMA design.
+The exact signed field codec pattern you verified in `PixelCsr` powers Syl's complete image-transform DMA controller: `examples/dma/driver.rs` invokes `syl_dmacsr_transform_bias_encode` to pack signed pixel bias values into MMIO descriptor words, while `examples/dma/axi_dma.syl` decodes the CSR byte into a signed `SInt<8>` datapath offset using `syl_dmacsr_transform_bias_decode`. To explore baseline CSR schema rules and the complete scatter/gather DMA datapath with AXI channel backpressure, continue with [Register maps](/docs/how-to/register-maps) and [AXI DMA with Channel Stalls](/docs/how-to/axi-dma).

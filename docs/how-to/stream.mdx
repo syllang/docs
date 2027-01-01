@@ -1,21 +1,23 @@
 ---
 title: Stream and Handshake
-description: Practical guide to the Stream<T> API, handshake semantics, tap helpers, composition, and backpressure verification in Syl.
+description: Build stall-safe producers, consumers, passive taps, and skid-buffered pipelines with std.stream.Stream<T> in Syl.
 ---
 
 # Stream and Handshake
 
-`std.stream.Stream<T>` is the standard ready/valid interface across Syl designs. Bundled modules in `std.skid`, `std.fifo`, `std.arbiter`, `std.stage`, and `std.assert` all connect through `Stream<T>`. In `syllang/syl` commit `58b6424`, `sylc` embeds `std.*` automatically, so you can import `std.stream.Stream` and run `sylc check` directly. For a full map of bundled modules, see the [Standard Library Guide](/docs/how-to/standard-library) and the [Standard Library Reference](/docs/reference/standard-library).
+Elastic hardware modules coordinate data movement without centralized cycle counters by pairing a forward `valid` qualifier and `payload` bus with a reverse `ready` backpressure wire. In Syl, `std.stream.Stream<T>` standardizes this ready/valid contract across the standard library: buffering primitives in `std.skid` and `std.fifo`, multiplexers in `std.arbiter`, pipeline stages in `std.stage`, and protocol monitors in `std.assert` and `std.contract` all compose directly over `Stream<T>`.
 
-## The `Stream<T>` API and views
+In this guide, you will build a stall-safe producer and consumer pair, attach a non-intrusive handshake counter through a read-only `.tap` view, frame multi-field packet payloads across a fall-through stage and synchronous FIFO, and verify a two-slot `SkidBuffer` under multi-cycle backpressure with Verilator. At `syllang/syl` commit `58b6424`, `sylc` embeds the `std.*` package tree automatically, so every example compiles directly with `sylc check` and `sylc emit`. For a complete module inventory, see the [Standard Library Guide](/docs/how-to/standard-library) and the [Standard Library Reference](/docs/reference/standard-library).
 
-`Stream<T>` carries three signals for any payload type `T` (`payload: T`, `valid: Bit`, and `ready: Bit`) and exposes three named views.
+## Directional Views and Helpers in `std.stream`
+
+`Stream<T>` encapsulates three signals for any bit-synthesizable or bundle payload type `T` (`payload: T`, `valid: Bit`, and `ready: Bit`) and projects them through three directional views so the compiler enforces single-driver ownership on every wire.
 
 | View | `payload` | `valid` | `ready` | Intended role |
 | --- | --- | --- | --- | --- |
-| `Stream<T>.source` | `out` | `out` | `in` | Producer driving data downstream |
-| `Stream<T>.sink` | `in` | `in` | `out` | Consumer accepting data from upstream |
-| `Stream<T>.tap` | `in` | `in` | `in` | Read-only observer monitoring transfers |
+| `Stream<T>.source` | `out` | `out` | `in` | Producer driving transactions downstream |
+| `Stream<T>.sink` | `in` | `in` | `out` | Consumer accepting transactions and asserting backpressure |
+| `Stream<T>.tap` | `in` | `in` | `in` | Passive observer monitoring transfers without perturbing the link |
 
 ```mermaid
 flowchart LR
@@ -29,26 +31,25 @@ flowchart LR
     C -.->|"ready"| T
 ```
 
-Alongside `Stream<T>`, `std.stream` exports three helpers.
+Alongside `Stream<T>`, `std.stream` and `std.assert` export four structural and combinational helpers:
 
-- `stream_fire<T>(stream: Stream<T>.tap) -> Bit` computes `stream.valid and stream.ready` on a `tap` view.
-- `stream_connect<T>(up: in Stream<T>.sink) -> down: Stream<T>.source` links an upstream sink port directly to a downstream source port with zero latency.
-- `FallThroughBuffer<T, D: Domain>(clk, rst, up: in Stream<T>.sink) -> down: Stream<T>.source` adds a single-entry fall-through buffer that forwards directly when empty and stores one word under stall.
+- `stream_fire<T>(stream: Stream<T>.tap) -> Bit` evaluates `stream.valid and stream.ready` on a read-only `tap` view, returning `1` strictly on cycles where a beat transfers.
+- `stream_connect<T>(up: in Stream<T>.sink) -> down: Stream<T>.source` bridges an upstream producer to a downstream consumer with zero latency and combinational forward and reverse paths.
+- `FallThroughBuffer<T, D: Domain>(clk, rst, up: in Stream<T>.sink) -> down: Stream<T>.source` forwards transactions combinationally with zero latency when empty and latches one beat when downstream `ready` drops.
+- `std.assert.observe_stream<T>(stream: in Stream<T>.tap) -> observed: Bit` wraps handshake detection in a structural cell for hierarchical tap routing.
 
-In addition, `std.assert.observe_stream<T>(stream: in Stream<T>.tap) -> observed: Bit` provides a cell wrapper that outputs `stream.valid and stream.ready` from a `tap` port.
+## Pre-Edge Handshake Semantics and Protocol Invariants
 
-## Pre-edge handshake semantics and protocol rules
+Every `Stream<T>` channel obeys synchronous pre-edge sampling: a beat commits on a rising clock edge when both `valid` and `ready` settle to `1` immediately before that edge. Both endpoints evaluate their next-state register logic from those pre-edge levels. Four hardware invariants keep composed stream networks deterministic and loop-free:
 
-A transfer commits on a rising clock edge when both `valid` and `ready` are `1` immediately before that edge. Both endpoints evaluate their next-state logic from those pre-edge values. Four protocol rules keep any composed stream network deterministic.
+1. **Hold stability across stalls.** Once a producer asserts `valid = 1` and observes `ready = 0` at a rising edge, the beat remains pending. The producer must keep `valid` at `1` and hold `payload` bit-identical across subsequent cycles until a rising edge samples `ready = 1` (or synchronous reset intervenes).
+2. **Decouple `valid` from `ready`.** Drive `down.valid` from registered state or upstream availability—never combinationally from `down.ready`. Because consumers often compute `up.ready` combinationally from `up.valid` or downstream readiness, any `ready -> valid` combinational dependency creates an unclocked loop when endpoints connect.
+3. **Deassert `valid` on reset.** Synchronous reset clears registered `valid` flags to `0` so downstream sinks never sample uninitialized datapath flops during reset release.
+4. **Respect view capability boundaries.** Within a `source` endpoint, `down.valid` and `down.payload` are write-only `out` fields while `down.ready` is an `in` field: mirror output validity in a local register (`active`), compute `signal fire: Bit := active and down.ready`, and drive `down.valid := active`. Within a `sink` endpoint, compute `signal accept: Bit := up.valid and can_take` from local readiness `can_take` and drive `up.ready := can_take`.
 
-- **Stability under stall.** Whenever `valid` is `1` and `ready` is `0` at a rising clock edge, the producer must keep `valid` at `1` and hold `payload` unchanged on the following cycle.
-- **Independent `valid`.** A producer must never derive `down.valid` combinationally from `down.ready`. Driving `valid` from a register or upstream state breaks combinational ready/valid loops.
-- **Clean reset state.** Synchronous reset should clear `valid` to `0` so downstream sinks do not sample stale reset payloads.
-- **View capability discipline.** Inside a `source` cell, `down.valid` and `down.payload` are write-only `out` fields, and `down.ready` is an `in` field. Compute the local handshake from a local register or signal (`signal fire: Bit := active and down.ready`) and drive `down.valid := active`. Inside a `sink` cell, compute `signal accept: Bit := up.valid and can_take` and drive `up.ready := can_take`.
+## Building a Stall-Safe Producer and Consumer
 
-## Connecting a producer and consumer
-
-The example below implements a stall-safe `CounterSource` starting at `1`, a backpressuring `CaptureSink`, and a top-level cell connecting them through `std.stream.stream_connect`. Save it as `stream_link_demo.syl`.
+The design below pairs a sequential `CounterSource` starting at `1` with a backpressuring `CaptureSink` and connects them through `std.stream.stream_connect`. Save this source as `stream_link_demo.syl`.
 
 ```syl
 use std.stream.Stream
@@ -123,18 +124,18 @@ cell StreamLinkDemo<D: Domain>(
 }
 ```
 
-Check and emit the design with `sylc`.
+Verify view directions and emit synthesizable SystemVerilog with `sylc`:
 
 ```bash
 sylc check stream_link_demo.syl
 sylc emit stream_link_demo.syl --out StreamLinkDemo.sv
 ```
 
-Notice how `CounterSource` handles backpressure. When `active` is `1` and `down.ready` is `0`, `fire` and `start` are both `0`. Both `next active` and `next value` fall through to their `default` branches, holding `down.valid` and `down.payload` steady even if `enable` drops during the stall.
+Trace how `CounterSource` handles backpressure when `CaptureSink` lowers `allow`. While `active` is `1` and `down.ready` is `0`, both `fire` and `start` evaluate to `0`, causing `next active` and `next value` to fall through to `default`. Even if `enable` drops mid-stall, `active` stays `1` and `value` holds steady until `down.ready` asserts and `fire` retires the beat, at which point `fire => enable` cleanly lowers `active` to `0`.
 
-## Observing handshakes with a read-only view
+## Passive Telemetry with a Read-Only `.tap` View
 
-All fields of a `Stream<T>.tap` input are readable. Inspect them individually in this counter. Passing the entire view as a positional map argument can trigger `E_MIDDLE_NOT_READABLE` on the pinned compiler. Save this example as `stream_tap_counter.syl`.
+Performance counters and trace triggers often monitor live links without touching `ready` or `valid`. Declaring an input as `in Stream<T>.tap` makes `valid`, `ready`, and `payload` readable simultaneously while blocking any write to the channel. Read `mon.valid`, `mon.ready`, and `mon.payload` directly as fields rather than passing the aggregate view variable as a positional `map` argument (which can trigger `E_MIDDLE_NOT_READABLE` on the pinned compiler). Save this monitor as `stream_tap_counter.syl`.
 
 ```syl
 use std.stream.Stream
@@ -167,16 +168,20 @@ cell StreamTapCounter<D: Domain>(
 }
 ```
 
-Run `sylc` to verify and emit the monitor.
+Check and emit the standalone monitor cell:
 
 ```bash
 sylc check stream_tap_counter.syl
 sylc emit stream_tap_counter.syl --out StreamTapCounter.sv
 ```
 
-## Multi-field bundle payloads and buffering
+Qualifying `hit_marker` with `fire` ensures idle payload values (`mon.valid = 0`) never set `matched`, and a single marker beat held across multiple stalled cycles increments `total` exactly once on the accepting edge.
 
-`Stream<T>` accepts user-defined `bundle` types, allowing control tags, data words, and framing bits to transfer atomically on a single handshake. This example stages a `Packet` stream through `FallThroughBuffer` into an 8-entry `StreamSyncFifo` and forwards the output through an explicit `ForwardPacketStream` cell. Save it as `stream_packet_buffer.syl`.
+## Framing Bundle Payloads Across Buffers and FIFOs
+
+Packet engines typically stream routing tags, data beats, and end-of-frame flags together. Because `Stream<T>` accepts user-defined `bundle` types, packing metadata and payload bits into one `Packet` bundle guarantees atomic handshaking across queues without parallel sideband FIFOs.
+
+`PacketIngressBuffer` stages a `Packet` stream through `FallThroughBuffer` into an 8-entry `StreamSyncFifo<Packet, 8, 3, 4, D>` and forwards the returned `source` handle onto the explicit `out Stream<Packet>.source` port via `ForwardPacketStream`. Save it as `stream_packet_buffer.syl`.
 
 ```syl
 use std.stream.Stream
@@ -221,27 +226,31 @@ cell PacketIngressBuffer<D: Domain>(
 }
 ```
 
-Check and emit the buffered packet ingress.
+Check and emit the buffered packet ingress:
 
 ```bash
 sylc check stream_packet_buffer.syl
 sylc emit stream_packet_buffer.syl --out PacketIngressBuffer.sv
 ```
 
-## Avoiding duplicate and reverse drives
+Notice how `let` bindings chain stream stages naturally: `FallThroughBuffer` consumes `up` (`sink`) and returns `staged` (`source`), feeding straight into `StreamSyncFifo`. `ForwardPacketStream` then bridges the FIFO's returned `source` handle onto the outer `down` output port while routing `down.ready` upstream.
 
-Syl's driver-ownership and view-capability checks catch structural stream wiring errors during `sylc check`. The table below summarizes the four most common wiring mistakes and how to avoid them.
+## Diagnosing Structural Wiring and Capability Errors
+
+Syl's driver-ownership and view-capability checks catch malformed stream topologies during `sylc check`:
 
 | Structural mistake | Root cause | Correct pattern |
 | --- | --- | --- |
-| Duplicate `source` drive | Two producers or direct assignments drive the same channel's `valid` and `payload` | Arbitrate multiple sources through `StreamPriorityArbiter` or `StreamRoundRobinArbiter` |
-| Duplicate `sink` drive | Two consumers attach to the same stream channel and both drive `ready`  | Use a single consumer and expose the transfer decision on a separate output |
-| Reverse drive | A `source` view connects to another `source` view, or a `sink` connects to a `sink` | Always pair a `source` endpoint with a `sink` endpoint through `let` bindings and explicit `place` ports |
-| Reading an `out` view field | Reading `down.valid` inside a `source` cell or `up.ready` inside a `sink` cell | Mirror the driven state in a local `reg` or `signal`, or observe the channel through `Stream<T>.tap` |
+| Duplicate `source` drive | Two producers or manual assignments drive `valid` and `payload` on one channel | Merge competing producers through `StreamPriorityArbiter` or `StreamRoundRobinArbiter` |
+| Duplicate `sink` drive | Two consumers attach to one `source` handle and both drive `ready` | Drive `ready` from a single consumer and fan out passive monitoring via `Stream<T>.tap` |
+| Reverse drive | Wiring a `source` view to another `source` view, or `sink` to `sink` | Pair every returned `source` binding with a downstream `sink` input port across `place` |
+| Reading an `out` view field | Reading `down.valid` inside a `source` cell or `up.ready` inside a `sink` cell | Read the internal `reg` or `signal` driving that output, or attach an external `Stream<T>.tap` |
 
-## Exercise. Backpressured skid buffer verification
+## Exercise: Verifying a Two-Slot Skid Buffer Under Backpressure
 
-Place a `std.skid.SkidBuffer` between `CounterSource` and `CaptureSink`. At this revision a returned source view cannot be passed directly to `observe_stream` because its `ready` field is write-only at that scope. The test therefore observes the same transfer condition as the sink, using the buffer’s `valid` and the sink’s `allow and not rst`. Save the design as `stream_skid_demo.syl`.
+Chaining combinational `ready` paths across deep hierarchies eventually limits clock frequency. `std.skid.SkidBuffer` registers both forward `valid`/`payload` and reverse `ready` while sustaining 1 beat/cycle throughput using two internal slots (`head` and `tail`): when downstream stalls on cycle `N`, the skid buffer's registered `up.ready` is still `1` during cycle `N`, catching the in-flight upstream beat in `tail` before lowering `up.ready` on cycle `N + 1`.
+
+Insert `SkidBuffer<UInt<8>, D>` between `CounterSource` and `CaptureSink`. Because the returned `skidded` source binding has a write-only `ready` field in `StreamSkidDemo`'s scope rather than a `.tap` projection for `observe_stream`, compute `fire_out` directly from `skidded.valid` and the sink's readiness (`allow and not rst`). Save this file as `stream_skid_demo.syl`.
 
 ```syl
 use std.stream.Stream
@@ -321,14 +330,14 @@ cell StreamSkidDemo<D: Domain>(
 }
 ```
 
-Check and emit SystemVerilog first.
+Check and emit `StreamSkidDemo.sv`:
 
 ```bash
 sylc check stream_skid_demo.syl
 sylc emit stream_skid_demo.syl --out StreamSkidDemo.sv
 ```
 
-Next, create a self-checking Verilator driver `tb_stream_skid.cpp` that applies a two-cycle downstream stall on Cycles 4 and 5 and asserts every pre-edge `fire_out` and post-edge `captured_out` value directly.
+Create a self-checking Verilator C++ harness `tb_stream_skid.cpp` that checks pre-edge `fire_out` (`clk = 0`) and post-edge `captured_out` (`clk = 1`) across a two-cycle stall on Cycles 4 and 5:
 
 ```cpp
 #include <cassert>
@@ -375,40 +384,40 @@ int main(int argc, char** argv) {
 }
 ```
 
-Compile and run the Verilator check.
+Build and run the Verilator binary:
 
 ```bash
 verilator --cc --exe --build --top-module StreamSkidDemo StreamSkidDemo.sv tb_stream_skid.cpp
 ./obj_dir/VStreamSkidDemo
 ```
 
-### Expected cycles and failure mode
+### Cycle-by-Cycle Skid Mechanics and Fault Injection
 
-The table below tracks each cycle in `tb_stream_skid.cpp`.
+Tracing each cycle shows how `SkidBuffer` absorbs the registered `ready` turnaround without dropping or duplicating data:
 
 | Cycle | `rst` | `enable` | `allow` | Pre-edge `fire_out` | Post-edge `captured_out` | Internal skid state after edge |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | `1` | `0` | `0` | `0` | `0` | Empty, `CounterSource` holds `active = 0`, `value = 1` |
-| 1 | `0` | `1` | `1` | `0` | `0` | `CounterSource` sets `active = 1`, `SkidBuffer` stays empty |
-| 2 | `0` | `1` | `1` | `0` | `0` | `SkidBuffer` loads `head = 1`, `CounterSource` advances to `2` |
-| 3 | `0` | `1` | `1` | `1` | `1` | `CaptureSink` latches `1`, `SkidBuffer` loads `head = 2` |
-| 4 | `0` | `1` | `0` | `0` | `1` | Stall begins, `SkidBuffer` holds `head = 2` and saves `tail = 3`, `full = 1` |
-| 5 | `0` | `1` | `0` | `0` | `1` | `SkidBuffer` deasserts `up.ready`, `CounterSource` holds `value = 4` |
-| 6 | `0` | `1` | `1` | `1` | `2` | `CaptureSink` latches `2`, `SkidBuffer` promotes `tail = 3` to `head`, `full = 0` |
-| 7 | `0` | `1` | `1` | `1` | `3` | `CaptureSink` latches `3`, `SkidBuffer` accepts `4` into `head` |
-| 8 | `0` | `1` | `1` | `1` | `4` | `CaptureSink` latches `4` with zero dropped or duplicated beats |
+| 0 | `1` | `0` | `0` | `0` | `0` | Empty; `CounterSource` resets to `active = 0`, `value = 1` |
+| 1 | `0` | `1` | `1` | `0` | `0` | `CounterSource` asserts `active = 1`; `SkidBuffer` remains empty |
+| 2 | `0` | `1` | `1` | `0` | `0` | `SkidBuffer` latches `head = 1`; `CounterSource` advances to `2` |
+| 3 | `0` | `1` | `1` | `1` | `1` | `CaptureSink` captures `1`; `SkidBuffer` latches `head = 2` |
+| 4 | `0` | `1` | `0` | `0` | `1` | Stall starts; `SkidBuffer` holds `head = 2`, captures `tail = 3`, and sets `full = 1` |
+| 5 | `0` | `1` | `0` | `0` | `1` | `SkidBuffer` drives `up.ready = 0`; `CounterSource` holds `value = 4` steady |
+| 6 | `0` | `1` | `1` | `1` | `2` | `CaptureSink` captures `2`; `SkidBuffer` promotes `tail = 3` into `head` and clears `full = 0` |
+| 7 | `0` | `1` | `1` | `1` | `3` | `CaptureSink` captures `3`; `SkidBuffer` accepts waiting `4` into `head` |
+| 8 | `0` | `1` | `1` | `1` | `4` | `CaptureSink` captures `4`; monotonic sequence `1..4` completes cleanly |
 
-To reproduce a dropped transfer, change `fire => value + 1` to `active => value + 1` in `CounterSource`. Emit the RTL again, rebuild the Verilator model and rerun `VStreamSkidDemo`. Cycles 5 and 6 both start with `full = 1`, so `up.ready = 0` on both edges. The faulty source advances from `4` to `5` and then to `6`. The buffer accepts `6` on cycle 7. On cycle 8 the testbench expects `4` but sees `captured_out = 6`, so the assertion fails.
+To reproduce a dropped-beat bug, change `fire => value + 1` to `active => value + 1` in `CounterSource`, re-emit `StreamSkidDemo.sv`, and rebuild `VStreamSkidDemo`. Because `SkidBuffer` starts Cycles 5 and 6 with `full = 1` (`up.ready = 0` on both edges), the faulty producer increments `4` to `5` and then `6` while blocked. Cycle 7 latches `6` into `head`, and Cycle 8 aborts the testbench when `CaptureSink` outputs `captured_out = 6` instead of `4`.
 
-### Design tradeoffs
+### Choosing the Right Stream Coupling Element
 
-Select the lightest stream element that meets your timing and buffering targets.
+Match each boundary primitive to your timing and buffering targets:
 
-| Element | Forward latency | Combinational `valid` path | Combinational `ready` path | Storage slots | Typical use |
+| Element | Forward latency | Combinational `valid` path | Combinational `ready` path | Storage slots | Typical architectural role |
 | --- | --- | --- | --- | --- | --- |
-| `stream_connect` | 0 cycles | Yes | Yes | 0 | Direct structural wiring |
-| `FallThroughBuffer` | 0 cycles when empty | Yes | Yes | 1 | Minimal buffering when combinational `ready` is acceptable |
-| `SkidBuffer` | 1 cycle | No (registered) | No (registered) | 2 | Timing closure across module boundaries at full throughput |
-| `StreamSyncFifo` | 1 cycle | No (registered `empty`) | No (registered `full`) | `DEPTH` | Rate decoupling and burst absorption |
+| `stream_connect` | 0 cycles | Yes | Yes | 0 | Zero-overhead wiring inside a local sub-block |
+| `FallThroughBuffer` | 0 cycles when empty | Yes | Yes | 1 | Zero-latency pass-through when reverse `ready` timing is unconstrained |
+| `SkidBuffer` | 1 cycle | No (registered) | No (registered) | 2 | Full-throughput timing closure across module boundaries |
+| `StreamSyncFifo` | 1 cycle | No (registered `empty`) | No (registered `full`) | `DEPTH` | Rate decoupling and multi-beat burst absorption |
 
-For burst queues and asynchronous crossings, continue to the [FIFO Guide](/docs/how-to/synthesizable-ram-fifo) and the [Standard Library Storage Reference](/docs/reference/standard-library-storage). For cancelable multi-stage pipelines, see the [Pipeline Guide](/docs/how-to/pipeline).
+For SRAM-backed queues and asynchronous clock-domain crossings, continue to [Synthesizable RAM & FIFO](/docs/how-to/synthesizable-ram-fifo) and the [Standard Library Storage Reference](/docs/reference/standard-library-storage). For lockstep alignment and cancelable multi-stage pipelines, see [Pipeline](/docs/how-to/pipeline).

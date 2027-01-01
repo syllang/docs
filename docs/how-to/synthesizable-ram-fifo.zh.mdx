@@ -1,29 +1,29 @@
 ---
 title: 可综合 RAM 与 FIFO
-description: 使用 mem 原语、std.mem 与 std.fifo 在 Syl 中建模同步与分布式存储器、SyncFifo 与 AsyncFifo，并在编译期检查位宽与深度约束。
+description: 使用 mem 原语、std.mem 与 std.fifo 在 Syl 中构建同步块 RAM、分布式 LUT RAM、字节掩码表、SyncFifo 与 AsyncFifo，并在编译期完成几何参数校验。
 ---
 
 # 可综合 RAM 与 FIFO
 
-将大型缓冲区声明为寄存器数组会迫使每个存储比特都映射到触发器。Syl 提供了专用的存储器原语（`mem`、`mem_write` 和 `mem_read_sync`）以及位于 `std.mem` 和 `std.fifo` 中的标准库封装。在 `syllang/syl` 提交 `58b6424` 中，`sylc` 内置了 `std.*`，可以直接导入这些单元，并在运行 `sylc check` 时校验深度与位宽约束。
+若将大容量缓冲区或查找表声明为普通 `reg` 数组，综合工具会为每个存储比特分配独立触发器与使能多路器，迅速耗尽逻辑与布线资源。Syl 通过专用存储器原语（`mem`、`mem_write`、`mem_read_sync`）以及 `std.mem`、`std.fifo` 标准库封装，让存储结构干净映射到 FPGA Block RAM（BRAM）、分布式 LUT-RAM 与 ASIC SRAM 宏单元。在 `syllang/syl` 修订版 `58b6424` 中，`sylc` 已默认内置 `std.*`，可在运行 `sylc check` 时静态校验深度、地址位宽与指针约束。
 
-## 存储器原语与 `std.mem` 拓扑
+## 存储器原语与 `std.mem` 标准拓扑
 
-`mem` 语句声明可寻址存储阵列 `mem storage: [DEPTH] T`。写操作使用 `mem_write(storage, clk, we, waddr, wdata)`。读操作使用同步读 `mem_read_sync(storage, clk, re, raddr, rdata)` 或组合索引 `storage[raddr]`。
+`mem storage: [DEPTH] T` 声明无复位的可寻址存储阵列：写端口通过 `mem_write(storage, clk, we, waddr, wdata)` 在时钟沿同步写入；读端口支持匹配专用块 RAM 模板的同步寄存读 `mem_read_sync(storage, clk, re, raddr, rdata)`，以及面向分布式 LUT-RAM 与首字直出（FWFT）通路的组合索引读 `storage[raddr]`。
 
-`std.mem` 模块提供五种标准拓扑，每个单元都显式声明元素类型（或字节通道数）、深度、地址位宽与时钟域泛型参数。
+`std.mem` 提供五种参数化标准拓扑：
 
-| 单元 | 泛型签名 | 读时序 | 目标相关假设 |
+| 单元 | 泛型签名 | 读时序 | 架构契约与综合映射目标 |
 | --- | --- | --- | --- |
-| `SinglePortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | `en = 0` 或 `we = 1` 时保持 `rdata` 不变 |
-| `SimpleDualPortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | 同地址同时读写在仿真中返回旧值，物理 RAM 冲突行为取决于综合目标 |
-| `DistributedRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 组合读 | 面向分布式 RAM 与首字直出场景 |
-| `DualClockSdpRam` | `<T, DEPTH = 8, ADDR_W = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` | 同步读 | 调用方必须避免跨时钟同时访问同一存储字 |
-| `ByteMaskedRam` | `<LANES = 4, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | 未使能字节回写旧值，在 Yosys 展平后多路选择器折叠为字节写使能 |
+| `SinglePortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | `en = 0` 或 `we = 1` 时保持 `rdata` 上一次读出字不变 |
+| `SimpleDualPortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | 独立读写端口；同拍同址读写在仿真中返回写前旧值 |
+| `DistributedRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 组合读 | 同步写、零延迟组合读，面向分布式 RAM 与 FWFT 队头 |
+| `DualClockSdpRam` | `<T, DEPTH = 8, ADDR_W = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` | 同步读 | 独立读写时钟域；外围控制逻辑避免跨时钟并发访问同址 |
+| `ByteMaskedRam` | `<LANES = 4, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | 同步读 | 按字节写掩码；未使能通道回写旧字节，Yosys 展平后折叠为字节写使能 |
 
-所有原始 `mem` 阵列与 `std.mem` 封装都遵循两条硬件规则。第一，**未初始化字段**在复位后保持未定义状态，因为 `mem` 存储体和同步读寄存器不支持整块清零，读取任何地址前都应先写入有效数据。第二，**地址合法性**要求 `DEPTH` 不超过 `ADDR_W` 位地址空间，当 `DEPTH` 小于 `2^ADDR_W` 时，调用方必须保证读写索引始终小于 `DEPTH`。 RAM 封装通过 `CheckRamGeometry` 检查深度与位宽。例如深度为六时，默认的三位端口仍能表示六和七这两个越界地址。
+所有 `mem` 阵列与 `std.mem` 封装均遵循两条硬件准则：第一，物理 RAM 存储体与同步读锁存级无全局复位，上电及复位后未写入槽位均为未定义态，控制逻辑须先写后读；第二，`CheckRamGeometry` 在编译期校验 `DEPTH >= 1` 且 `2^ADDR_W >= DEPTH`，当选用非 2 幂次深度（如深度 `6`、3 位地址）时，外部地址逻辑须保证读写索引严格小于 `DEPTH`（避免访问越界编码 `6` 和 `7`）。
 
-将下面这个最小化的原始简单双端口 RAM 单元保存为 `raw_sdp_ram.syl`，直接观察原语用法。
+将以下 32 字深、16 位宽的原始简单双端口 RAM 保存为 `raw_sdp_ram.syl`：
 
 ```syl
 cell RawSdpRam<D: Domain>(
@@ -40,14 +40,14 @@ cell RawSdpRam<D: Domain>(
 }
 ```
 
-使用 `sylc` 检查并生成该存储器单元。
+校验并导出 SystemVerilog：
 
 ```bash
 sylc check raw_sdp_ram.syl
 sylc emit raw_sdp_ram.syl --out RawSdpRam.sv
 ```
 
-如果下游逻辑在首次同步读完成前需要确定的零值输出，可以用可复位的 `read_seen` 标志和 `select priority` 多路选择器封装 `std.mem.SimpleDualPortRam`。将以下单元保存为 `guarded_sdp_ram.syl`。
+若下游逻辑在复位释放后、首次同步读发生前需要确定性的全零输出，切勿在 RAM 内部强加清零（会导致退化为触发器），而应在外围用 1 比特 `read_seen` 标志寄存器与 `select priority` 多路器包裹 `std.mem.SimpleDualPortRam`。保存为 `guarded_sdp_ram.syl`：
 
 ```syl
 use std.mem.SimpleDualPortRam
@@ -86,16 +86,16 @@ cell GuardedSdpRam<D: Domain>(
 }
 ```
 
-检查并生成 `GuardedSdpRam`。
+检查并导出 `GuardedSdpRam.sv`：
 
 ```bash
 sylc check guarded_sdp_ram.syl
 sylc emit guarded_sdp_ram.syl --out GuardedSdpRam.sv
 ```
 
-## 字节掩码存储器与综合推断说明
+## 按字节掩码更新与综合推断
 
-对于带按字节写使能的 32 位配置表等部分字更新场景，可实例化 `std.mem.ByteMaskedRam`。通道 0 位于最低字节，`wdata` 与 `rdata` 的类型为 `[LANES] UInt<8>`，`wmask` 的类型为 `UInt<LANES>`。将以下单元保存为 `byte_table_ram.syl`。
+对于带字节写使能的 32 位配置表或缓存数据阵列，实例化 `std.mem.ByteMaskedRam`：数据端口类型为 `[LANES] UInt<8>`（通道 `0` 对应最低字节），写掩码为 `UInt<LANES>`。保存为 `byte_table_ram.syl`：
 
 ```syl
 use std.mem.ByteMaskedRam
@@ -122,28 +122,25 @@ cell ConfigTableRam<D: Domain>(
 }
 ```
 
-校验并生成 `ConfigTableRam`。
+校验并生成 `ConfigTableRam.sv`：
 
 ```bash
 sylc check byte_table_ram.syl
 sylc emit byte_table_ram.syl --out ConfigTableRam.sv
 ```
 
-在 `std.mem.ByteMaskedRam` 内部，未使能的字节通道会从 `storage[waddr]` 读取旧值并经由 `MergeBytes` 与 `ByteLane` 回写。在 Yosys 展平设计后，这些字节多路选择器会折叠为存储器的字节写使能。`SinglePortRam`、`SimpleDualPortRam`、`DualClockSdpRam` 与 `ByteMaskedRam` 中的同步读遵循同步 RAM 推断模式，而 `DistributedRam` 与 `SyncFifo` 中的组合读面向分布式 RAM 或小容量寄存存储。最终映射到的物理存储原语以及同地址读写冲突结果始终取决于具体综合工具与目标器件。
+`ByteMaskedRam` 内部通过 `MergeBytes` 与 `ByteLane` 将未使能字节从 `storage[waddr]` 读回拼合写入；经 Yosys 展平后，这组字节多路器会自动折叠为目标 Block RAM 的硬件字节写使能引脚。面向具体 FPGA 或 SRAM 宏综合时，请根据目标原语的 Read-First / Write-First 模式核对同址读写行为。
 
-## 使用 `std.fifo.SyncFifo` 构建同步 FIFO
+## 使用 `std.fifo.SyncFifo` 构建单时钟 FWFT 队列
 
-`std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>` 实现单时钟域首字直出（FWFT）队列。第一个泛型参数 `T` 是 Syl 类型（例如 `UInt<16>`），深度支持单槽位以及非 2 的幂次大小。
+`std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>` 提供单时钟首字直出（FWFT）队列（流握手场景可直接用 `std.fifo.StreamSyncFifo`），支持单槽位与非 2 幂次深度。展开阶段 `CheckSyncFifo` 静态校验三项参数：
+- **`DEPTH >= 1`**；
+- **`ADDR_W >= max(1, clog2(DEPTH))`**；
+- **`CNT_W >= max(1, clog2(DEPTH + 1))`**，确保 `count` 完整覆盖 `0..DEPTH` 全部占用值。
 
-`PacketQueue` 中的 `SyncFifo` 会自动调用 `CheckSyncFifo`。执行 `sylc check` 时，编译器会在展开阶段校验实例的三个参数。
+读写接收依据边沿前占用寄存器 `used` 判定：`full == 1` 时拒绝 `push`（即便同拍 `pop == 1`，切断组合反压环路）；`empty == 1` 时忽略 `pop` 并将 `rdata` 门控清零为 `zero<T>()`；中间占用态下同拍 `push` 与 `pop` 同时生效且 `count` 不变；`rst` 有效时清零 `wptr`、`rptr` 与 `used`。
 
-- **`DEPTH`** 必须至少为 `1`。
-- **`ADDR_W`** 必须至少为 `1` 且不小于 `clog2(DEPTH)`。
-- **`CNT_W`** 必须至少为 `1` 且不小于 `clog2(DEPTH + 1)`，以便 `count` 能表示从 `0` 到 `DEPTH` 的全部占用值。
-
-读写接收判定依据时钟边沿之前的占用计数 `used`。当 `full` 为 `1` 时，即使同拍 `pop` 为 `1` 也会拒绝 `push`。当 `empty` 为 `1` 时，即使同拍 `push` 为 `1` 也会拒绝 `pop`。处于中间占用量时，同时 `push` 与 `pop` 都会成功且 `count` 保持不变。`rst` 有效时将 `wptr`、`rptr` 和 `used` 清零，抑制读写并丢弃已排队数据。当 `empty` 为 `1` 时，`SyncFifo` 将 `rdata` 置为 `zero<T>()`，避免下游读到未初始化的 `storage` 内容。若需要 `Stream<T>` 握手接口，可直接使用封装单元 `std.fifo.StreamSyncFifo`。
-
-下面示例创建一个深度为 6 的队列（`clog2(6)` 为 `3`，`clog2(7)` 为 `3`），保存为 `sync_fifo_queue.syl`。
+将深度为 6 的报文队列（`clog2(6) = 3`、`clog2(7) = 3`）保存为 `sync_fifo_queue.syl`：
 
 ```syl
 use std.fifo.SyncFifo
@@ -173,33 +170,31 @@ cell PacketQueue<D: Domain>(
 }
 ```
 
-检查并生成 `PacketQueue`。
+检查并导出 `PacketQueue.sv`：
 
 ```bash
 sylc check sync_fifo_queue.syl
 sylc emit sync_fifo_queue.syl --out PacketQueue.sv
 ```
 
-### `PacketQueue` 正确性逐拍追踪
+### `PacketQueue` 八周期状态追踪
 
-当 `DEPTH = 6` 时，`CheckSyncFifo` 将 `last_addr` 设为 `5`，因此 `wptr` 与 `rptr` 会在 `5` 之后回绕到 `0`。下表列出每个时钟上升沿之后的状态。
+`DEPTH = 6` 时尾地址 `last_addr = 5`，读写指针在 `5` 之后显式回绕至 `0`：
 
 | 周期 | 输入（`rst`、`push`、`pop`、`wdata`） | 实际生效操作 | 边沿后 `wptr` / `rptr` | 边沿后 `count` | 边沿后 `full` / `empty` | 边沿后 `rdata` |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | `1, 0, 0, 0x0000` | 复位 | `0 / 0` | `0` | `0 / 1` | `0x0000` |
-| 1 | `0, 1, 1, 0x1111` | 仅写入（`empty` 拒绝读出） | `1 / 0` | `1` | `0 / 0` | `0x1111` |
+| 0 | `1, 0, 0, 0x0000` | 复位清零 | `0 / 0` | `0` | `0 / 1` | `0x0000` |
+| 1 | `0, 1, 1, 0x1111` | 仅写入（`empty` 屏蔽读出） | `1 / 0` | `1` | `0 / 0` | `0x1111` |
 | 2 至 5 | `0, 1, 0, 0x2222..0x5555` | 连续写入四次 | `5 / 0` | `5` | `0 / 0` | `0x1111` |
 | 6 | `0, 1, 0, 0x6666` | 在 `last_addr = 5` 写入并回绕 | `0 / 0` | `6` | `1 / 0` | `0x1111` |
-| 7 | `0, 1, 1, 0x7777` | 仅读出（`full` 拒绝写入） | `0 / 1` | `5` | `0 / 0` | `0x2222` |
-| 8 | `0, 1, 1, 0x7777` | 写入与读出同时成功 | `1 / 2` | `5` | `0 / 0` | `0x3333` |
+| 7 | `0, 1, 1, 0x7777` | 仅读出（`full` 屏蔽写入） | `0 / 1` | `5` | `0 / 0` | `0x2222` |
+| 8 | `0, 1, 1, 0x7777` | 读写同时成功 | `1 / 2` | `5` | `0 / 0` | `0x3333` |
 
-追踪中有两处关键现象。在第 1 拍写入边沿后，FWFT 立刻在 `rdata` 上呈现 `0x1111`，无需额外读周期。在第 7 拍，因为边沿前 `is_full` 为 `1`，`0x7777` 被拒绝写入，上游必须保持驱动 `0x7777` 直到第 8 拍 `full` 降为 `0`。
+注意第 1 拍写入边沿后 FWFT 立即在 `rdata` 呈现 `0x1111`；第 7 拍因边沿前已满而拒绝写入 `0x7777`，上游保持驱动至第 8 拍 `full` 降为 `0` 后成功写入。
 
-## 使用 `std.fifo.AsyncFifo` 构建异步 FIFO
+## 使用 `std.fifo.AsyncFifo` 构建跨时钟域异步 FIFO
 
-要在独立的写时钟域 `W_DOM` 与读时钟域 `R_DOM` 之间传输数据，使用 `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` 或其流接口封装 `std.fifo.StreamAsyncFifo`。
-
-异步 FIFO 要求 `ADDR_W` 至少为 `1`，且深度必须等于 `2^ADDR_W`。`AsyncFifo` 会自动调用 `CheckAsyncFifo` 校验这两个条件。将下面的 8 槽队列保存为 `async_fifo_top.syl`。
+跨独立时钟域 `W_DOM` 与 `R_DOM` 传字时，使用 `std.fifo.AsyncFifo`（或 `StreamAsyncFifo`）。`CheckAsyncFifo` 要求 `ADDR_W >= 1` 且深度严格满足 `DEPTH == 2^ADDR_W`。将 8 槽异步队列保存为 `async_fifo_top.syl`：
 
 ```syl
 use std.fifo.AsyncFifo
@@ -231,33 +226,22 @@ cell DualClockFifo<W_DOM: Domain, R_DOM: Domain>(
 }
 ```
 
-检查并生成 `DualClockFifo`。
+检查并导出 `DualClockFifo.sv`：
 
 ```bash
 sylc check async_fifo_top.syl
 sylc emit async_fifo_top.syl --out DualClockFifo.sv
 ```
 
-在 `AsyncFifo` 内部，`wbin`、`wgray`、`rbin` 和 `rgray` 都采用 `PTR_W = ADDR_W + 1` 位宽。跨时钟域传递的只有经过寄存的格雷码指针，分别通过 `std.cdc.GraySync<PTR_W, W_DOM>` 和 `std.cdc.GraySync<PTR_W, R_DOM>` 同步。数据存储采用 `std.mem.DualClockSdpRam`，读侧同步端口将队头数据预取到 `head`，并在 `empty` 为 `1` 时由 `valid` 寄存器将 `rdata` 门控为 `zero<T>()`。
+内部读写指针采用 `PTR_W = ADDR_W + 1` 位宽，仅寄存后的格雷码经 `std.cdc.GraySync` 跨域同步；底层 `DualClockSdpRam` 将队头预取至 `head`，并在 `empty == 1` 时由 `valid` 门控 `rdata` 输出零值。物理集成时须遵守两项约束：通过时序约束将格雷码多比特总线偏斜限制在小于一个源时钟周期以内；复位时同时拉高 `wrst` 与 `rrst` 并在各自时钟域保持至少两个上升沿后再同步释放。
 
-使用异步 FIFO 时必须遵守 `std.cdc` 与 `std.fifo` 源码中记录的三条时钟域与物理约束。
+## 非 2 幂次深度编译期拦截与扩容练习
 
-- **格雷码总线物理偏斜。** `GraySync` 只采样寄存后的格雷码。后端物理实现必须将多比特格雷码总线的偏斜约束在小于一个源时钟周期以内，确保目标域每次采样窗口内最多只有一位发生翻转。
-- **仿真覆盖范围。** 数字仿真只检验两级同步器的周期延迟，不会模拟物理触发器的亚稳态行为。
-- **协同复位。** 必须同时拉高两个同步复位 `wrst` 与 `rrst`，并在各自时钟域中至少维持两个上升沿，再分别在本地时钟域释放。单独复位某一侧会破坏两端指针的一致性。
+若在 `async_fifo_top.syl` 中改为 `AsyncFifo<UInt<16>, 6, 3, W_DOM, R_DOM>`，`sylc check` 会在 `CheckAsyncFifo` 报告 `E_MIDDLE_COMPILE_ERROR`（验证后恢复为 `8`）：`DEPTH = 6` 时 `clog2(6) == clog2(7) == 3`，触发 `compile_error("AsyncFifo requires DEPTH == 2^ADDR_W and ADDR_W >= 1")`。硬件判满公式 `wgray eq (rgray_w xor (DEPTH + DEPTH / 2))` 依赖二进制指针在 `2^ADDR_W` 自然溢出，非 2 幂次回绕会同拍翻转多位格雷码而破坏同步安全性。
 
-## 教学反例改动
+在本地完成以下三项练习：
+1. **同步队列扩容至 8：** 在 `sync_fifo_queue.syl` 中将 `count` 扩为 `UInt<4>` 并使用 `SyncFifo<UInt<16>, 8, 3, 4, D>`，检查通过（4 位可覆盖 `0..8`）；若改回 `UInt<3>` 并配 `SyncFifo<UInt<16>, 8, 3, 3, D>`，则因 3 位上限为 `7` 而报 `E_MIDDLE_COMPILE_ERROR`。
+2. **异步队列扩容至 16：** 在 `async_fifo_top.syl` 中改用 `AsyncFifo<UInt<16>, 16, 4, W_DOM, R_DOM>`，`check` 与 `emit` 均通过，内部格雷码指针自动扩为 5 位。
+3. **验证 `GuardedSdpRam` 首读保护：** 释放 `rst` 且 `re = 0` 时 `read_seen = 0`、`rdata = 0`；写入地址 `3` 后置 `re = 1` 读地址 `3`，上升沿后 `read_seen` 置 `1` 并输出同步读出字。
 
-在 `async_fifo_top.syl` 中改用 `AsyncFifo<UInt<16>, 6, 3, W_DOM, R_DOM>`。运行 `sylc check async_fifo_top.syl` 后，编译器会在 `CheckAsyncFifo` 中报告 `E_MIDDLE_COMPILE_ERROR`。继续之前，请将深度恢复为 `8`。
-
-报错原因很明确。对于 `DEPTH = 6`，`clog2(6)` 等于 `3` 且 `clog2(7)` 也等于 `3`，因此 `MIN_COUNT` 不等于 `MIN_ADDR + 1`，触发 `compile_error("AsyncFifo requires DEPTH == 2^ADDR_W and ADDR_W >= 1")`。在硬件实现上，`AsyncFifo` 通过 `wgray eq (rgray_w xor (DEPTH + DEPTH / 2))` 判断队列已满，这一格雷码判满公式依赖二进制指针在 `2^ADDR_W` 处自然回绕，使每次加一仅翻转一位格雷码，且相距 `DEPTH` 恰好对应翻转最高两位格雷码。
-
-## 练习与预期结果
-
-在本地尝试以下修改并用 `sylc` 验证结果。
-
-1. **将 `PacketQueue` 扩容到深度 8。** 在 `sync_fifo_queue.syl` 中使用 `SyncFifo<UInt<16>, 8, 3, 4, D>`，并把 `count` 改为 `UInt<4>`。运行 `sylc check sync_fifo_queue.syl`，检查通过，因为 `count` 能表示从 `0` 到 `8` 的全部 9 个计数值。再试试 `SyncFifo<UInt<16>, 8, 3, 3, D>`，同时将 `count` 改回 `UInt<3>`。3 位最多只能数到 `7`，此时检查会报告 `E_MIDDLE_COMPILE_ERROR`。
-2. **将 `DualClockFifo` 扩容到深度 16。** 在 `async_fifo_top.syl` 中使用 `AsyncFifo<UInt<16>, 16, 4, W_DOM, R_DOM>`。运行 `sylc check async_fifo_top.syl` 与 `sylc emit async_fifo_top.syl --out DualClockFifo.sv`，两条命令都能成功执行，内部格雷码指针从 4 位扩展到 5 位。
-3. **追踪 `GuardedSdpRam` 复位后的首笔读取。** 释放 `rst` 且 `re = 0` 时，`read_seen` 保持 `0`，`rdata` 输出 `0`。向地址 `3` 写入数据后再拉高 `re = 1` 读取地址 `3`，时钟上升沿后 `read_seen` 变为 `1`，`rdata` 输出 `SimpleDualPortRam` 读出的同步字。
-
-要构建为这些存储器与队列提供背压的多级数据通路，请参阅 [流水线](/zh/docs/how-to/pipeline)。
+构建衔接这些存储与队列的多级反压通路，请继续阅读[流水线](/zh/docs/how-to/pipeline)。

@@ -1,17 +1,22 @@
 ---
 title: Check parameterized hardware before emitting RTL
-description: Verify parameterized index bounds, bounded analysis limits, and per-field output coverage in Syl before generating RTL.
+description: Catch out-of-bounds drivers across parameterized instances, understand bounded elaboration analysis, and verify per-field output coverage before emitting SystemVerilog.
 ---
 
 # Check parameterized hardware before emitting RTL
 
-Parameterized cells can hide width mismatches and missing drivers behind default values until a specific instantiation expands the circuit. This lab covers what to write in Syl, how to run `sylc` before emitting RTL, and how to trace a diagnostic back to the failing instance and driver line.
+Default parameter values make generic hardware cells easy to read in isolation, yet they can mask latent structural bugs until a caller overrides a port width or loop bound. A bit index that fits comfortably inside an 8-bit default bus overflows when an integrator narrows that instance to 4 bits, and an elaboration-time `for` loop whose guard stays dormant under a small default trip count can activate an illegal hardware driver once scaled up in a real subsystem. Catching those defects during static checking—before writing a single line of SystemVerilog to disk—keeps broken netlists out of downstream synthesis and simulation flows.
 
-Assume the preview `sylc` binary is on `PATH` at revision `58b6424`. Start each design in a fresh empty directory. Each design defines its own `Top` cell and uses no package or standard library imports. Separate directories prevent filename collisions and keep each experiment self-contained.
+In this guide, you will work through two standalone hardware verification experiments using `sylc` at preview revision `58b6424`:
 
-## Locate an out-of-bounds driver across a parameterized instance
+1. **Parameterized index bounds and bounded analysis (`bounds.syl`)**: Trace an out-of-bounds bit driver (`E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`) across a narrowed child instance, test half-open loop boundaries, distinguish valid index fixes from unreachable dead-code guards, and inspect how `sylc` enforces deterministic bounded analysis limits (`E_MIDDLE_BOUNDS_UNRESOLVED`).
+2. **Per-field output driver coverage (`pair.syl`)**: Verify bit-level driver completeness across an array of `bundle` lanes, compute exact packed output vectors (`10101010` and `01010101`), and diagnose missing output fields (`E_MIDDLE_UNDRIVEN_OUT`) alongside conflicting concurrent drivers (`E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`).
 
-Create a fresh empty directory for the first design and save this source as `bounds.syl`.
+Make sure the `sylc` binary from preview revision `58b6424` is available on your `PATH`. Run each of the two designs in its own clean, empty directory: both files declare a top-level `Top` cell without package or standard library imports, so separate directories keep source files and emitted `.sv` artifacts completely isolated.
+
+## Trace an Out-of-Bounds Driver Across a Parameterized Instance
+
+In a fresh empty directory, save the following two-cell design as `bounds.syl`:
 
 ```syl
 cell Drive<K: nat = 3, C: nat = 2>(q: inout [pow2(K)] Bit, d: in Bit) {
@@ -24,54 +29,70 @@ cell Top(q: inout [4] Bit, d: in Bit) {
 }
 ```
 
-In `bounds.syl`, `Drive` declares defaults `K=3` and `C=2`, an `inout` port `q` of width `[pow2(K)] Bit`, and an input `d`. Inside `for i in 0..C`, a guarded assignment drives `q[7] := d` when `i * 2 == 2048` holds. `Top` narrows `q` to `[4] Bit` and instantiates `place Drive<2, 2002>(q: q, d: d)`.
+Look at how `Drive` and `Top` interact across parameter overrides. `Drive` declares two compile-time `nat` parameters with defaults `K = 3` and `C = 2`, sizing its bidirectional port `q` to `[pow2(K)] Bit`. Inside its elaboration-time `for i in 0..C` loop, `Drive` conditionally wires `q[7] := d` whenever `i * 2 == 2048`. In `Top`, however, the external port `q` is declared as `[4] Bit`, and `place Drive<2, 2002>(q: q, d: d)` overrides `K` down to `2` while raising the loop bound `C` up to `2002`.
 
-Run both commands in that directory.
+Run static checking and RTL emission in that directory:
 
 ```bash
 sylc check bounds.syl
 sylc emit bounds.syl --top Top --out bounds.sv
 ```
 
-Each command independently exits with status `1` and reports `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`. Neither command writes new RTL, so `bounds.sv` does not appear on disk. Running `sylc check bounds.syl` catches the defect before emission, and `sylc emit bounds.syl --top Top --out bounds.sv` enforces the same check before writing output.
+Both commands fail with exit status `1`, report `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`, and refuse to write `bounds.sv` to disk. Running `sylc check bounds.syl` gives fast feedback during editing and CI, while `sylc emit` runs the exact same middle-end verification gate automatically so an unchecked design can never slip through into generated SystemVerilog.
 
-Read the diagnostic fields to isolate the failing instance. The report names `Top.Drive_0` with concrete arguments `K=2`, `C=2002`, and `i=1024`. The primary location points to the `place` statement in `Top`, where the narrower width and larger loop bound originate. The related location points to `q[7]` inside `Drive`, identifying the exact driver that exceeded the actual port limit. Inspect both locations together before editing. Changing `Drive` without checking the `place` site risks breaking wider instances, while editing `Top` without inspecting `q[7]` leaves the hardcoded bit index unexamined.
+Inspect the structured diagnostic output carefully—it pairs two source locations with the concrete elaboration context so you do not have to mentally simulate parameter substitution:
 
-## Understand default widths, half-open ranges, and elaboration loops
+- **Elaborated instance and parameter context**: The diagnostic message names `Top.Drive_0` and prints the exact parameter and loop state that triggered the failure: `K=2`, `C=2002`, and `i=1024`.
+- **Primary span (`Top`, line 7)**: Points to `place Drive<2, 2002>(q: q, d: d)`, showing the instantiation that narrowed `q` to `pow2(2) = 4` bits and expanded the iteration count to `2002`.
+- **Related span (`Drive`, line 3)**: Points directly to `q[7]` inside the guarded driver statement, pinpointing the hardcoded bit projection that exceeded the 4-bit port's legal index range `0..4` (`0` through `3`).
 
-Three rules explain why `bounds.syl` looks valid at the definition of `Drive` and fails at `Top.Drive_0`.
+Always read the primary instantiation span and the related driver span together before choosing a fix. Rewriting `Drive` blindly without checking `Top` can break other call sites that legitimately instantiate 8-bit ports, whereas widening `Top` without examining `Drive` leaves a hardcoded `q[7]` magic number inside supposedly generic `K`-parameterized logic.
 
-First, compare the default port width against the actual instantiated width. With default `K=3`, `pow2(K)` equals `8`, giving valid indices `0` through `7` so `q[7]` fits. At `Top.Drive_0`, `K=2` evaluates `pow2(K)` to `4`, limiting valid indices to `0` through `3` and placing `q[7]` out of bounds. Default `C=2` also stops after `0` and `1`, so `i * 2 == 2048` never activates under default parameters. Checking only default values misses this defect completely.
+## How Default Parameters, Half-Open Ranges, and Elaboration Loops Interact
 
-Second, `0..C` is a half-open range. The loop index `i` takes integer values from `0` through `C - 1`, excluding `C`.
+Why would `Drive` look harmless at first glance under its default parameters yet fail deterministically at `Top.Drive_0`? Three language mechanics govern this behavior:
 
-Third, `for i in 0..C` runs at elaboration time and constructs static hardware connections. Every iteration whose guard holds contributes a hardware driver to the elaborated circuit. The loop never steps sequentially across clock cycles in time.
+1. **Per-instance port sizing versus default widths**: Under `Drive`'s defaults (`K = 3`, `C = 2`), `pow2(3)` produces an 8-bit port (`q[0]` through `q[7]`), so index `7` would fit—and even more subtly, `0..2` only visits `i = 0` and `i = 1`, meaning `i * 2 == 2048` never activates at all! At `Top.Drive_0`, overriding `K = 2` shrinks `[pow2(K)] Bit` to `[4] Bit` (valid indices `0..3`), while overriding `C = 2002` reaches `i = 1024`, activating `q[7] := d` against a 4-bit wire array. Validating concrete instantiated hierarchies rather than uninstantiated defaults is what exposes this cross-parameter interaction.
+2. **Half-open range bounds (`0..C`)**: In Syl, `0..C` is a half-open integer interval containing `0, 1, ..., C - 1` and excluding the upper bound `C`.
+3. **Static hardware unrolling**: An elaboration `for` loop does not execute sequentially across clock cycles at runtime. Instead, `sylc` unrolls `0..C` during elaboration, evaluates compile-time guards like `if i * 2 == 2048`, and emits a permanent physical wire connection for every iteration whose guard evaluates to `true`.
 
-The adjacent boundary between `C=1024` and `C=1025` shows how `0..C` interacts with `i * 2 == 2048`. At `C=1024`, the range `0..1024` ends at `1023`, yielding a maximum product of `2046`, so `i=1024` never occurs and `q[7] := d` stays inactive. Raising the bound by one to `C=1025` includes `i=1024`, satisfies `1024 * 2 == 2048`, and triggers `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` on the four-bit port. Testing adjacent bounds separates off-by-one parameter bugs from wrong target indices.
+You can observe the half-open `0..C` boundary directly by testing the two adjacent values `C = 1024` and `C = 1025` in `Top`:
 
-## Repair the target bit and verify an adjacent control
+- Change `2002` to `1024` (`place Drive<2, 1024>(q: q, d: d)`) and run `sylc check bounds.syl`. Because `0..1024` stops at `i = 1023` (where `1023 * 2 = 2046`), iteration `i = 1024` is excluded, the `q[7] := d` branch emits no hardware driver, and checking passes.
+- Increment the upper bound by one to `1025` (`place Drive<2, 1025>(q: q, d: d)`) and re-run `sylc check bounds.syl`. Now `0..1025` includes `i = 1024`, `1024 * 2 == 2048` evaluates to `true`, and `sylc` immediately reports `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS` at `i=1024`. Probing adjacent bounds like `1024` versus `1025` is a fast, reliable way to distinguish off-by-one loop bounds from wrong bit-index formulas.
 
-Judge the repair from the circuit you intend to build. If you meant to drive the highest available bit of this four-bit port, replace `q[7]` with `q[3]` in `bounds.syl`. Repeat `sylc check bounds.syl` and `sylc emit bounds.syl --top Top --out bounds.sv`. Both commands succeed and write `bounds.sv`.
+## Repair the Target Bit and Contrast Against an Unreachable Guard
 
-Check the electrical result of that edit before accepting it. Driving `q[3]` leaves the other three pins (`q[0]`, `q[1]`, and `q[2]`) floating because `q` is an `inout` port with no drivers assigned to those three bits. Confirm that three floating pins match the intended circuit. If the real design required eight bits with `K=3`, editing `q[7]` to `q[3]` hides a port-width mistake in `Top`.
+Choosing the right repair depends on the physical circuit you intend to synthesize:
 
-Next, run an adjacent negative control. Leave `q[7]` in `bounds.syl` and change only `2048` to `2049`, forming `i * 2 == 2049`. Run `sylc check bounds.syl` and `sylc emit bounds.syl --top Top --out bounds.sv`. Because `i * 2` always produces an even integer, `2049` cannot be reached across `0..2002`. Both commands succeed without reporting `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`, and all four pins of `q` float.
+- **Targeting the MSB of the instantiated port**: If the design genuinely requires a 4-bit bus (`K = 2`) and `Drive` meant to drive the highest bit of `q` (`pow2(K) - 1`, which is `3` for `K = 2`), replace `q[7]` with `q[3]` in `bounds.syl` (or parameterize the index as `q[pow2(K) - 1]`). Run `sylc check bounds.syl` and `sylc emit bounds.syl --top Top --out bounds.sv`—both commands succeed and write `module Top` into `bounds.sv`.
+- **Verifying `inout` electrical behavior**: Before committing that edit, inspect what happens to the remaining bits of `q`. Because `q` is declared `inout [4] Bit`, driving only `q[3]` leaves `q[0]`, `q[1]`, and `q[2]` undriven (high-impedance / floating from `Drive`'s perspective so external bidirectional peers or pull-ups can drive them). If all 8 bits were supposed to exist, the real bug is `K = 2` and `[4] Bit` in `Top`, not `q[7]` in `Drive`.
 
-This control highlights a practical risk. Making a guard unreachable clears the bounds error while silently removing the intended hardware connection and leaving all four pins floating.
+Now contrast that genuine fix against a deceptive negative control. Restore `q[7]` in `bounds.syl` (with `K = 2` and `C = 2002`), and change only the constant `2048` to `2049` so the guard reads `if i * 2 == 2049 { q[7] := d }`. Run `sylc check bounds.syl` and `sylc emit bounds.syl --top Top --out bounds.sv`. Both commands pass and emit `bounds.sv` without reporting `E_MIDDLE_DRIVER_PLACE_OUT_OF_BOUNDS`!
 
-## Handle bounded analysis limits
+Why did the error vanish? Because `i * 2` is always even for every natural number `i`, `i * 2 == 2049` is unsatisfiable across `0..2002`. Elaboration prunes the dead branch completely, emitting zero drivers onto `q` and leaving all four `inout` pins floating. Whenever a bounds error disappears after a parameter or guard edit, verify in the emitted RTL or simulation that your intended driver is still active rather than accidentally pruned into dead code.
 
-Test the analysis limit with a stress case. Restore the original `bounds.syl` source (`q[7]`, `2048`, and `2002`). Replace the guard expression `i * 2 == 2048` with `i % 50021 == 1024`, and change the actual argument `2002` in `Top` to `50000`.
+## Understand and Resolve Bounded Analysis Limits
 
-Run `sylc check bounds.syl` and `sylc emit bounds.syl --top Top --out bounds.sv`. Bounded analysis reports `E_MIDDLE_BOUNDS_UNRESOLVED` and writes no new RTL. Run `sylc explain E_MIDDLE_BOUNDS_UNRESOLVED` to read the diagnostic explanation.
+Next, test what happens when an elaboration loop combines a massive trip count with modular arithmetic that exceeds `sylc`'s static analysis budget. Restore the original `bounds.syl` (`q[7]`, `2048`, and `2002`), replace `i * 2 == 2048` with `i % 50021 == 1024`, and raise `2002` in `Top` to `50000`.
 
-This error marks a deliberate compiler boundary. `sylc` performs bounded analysis with no guessing about reachability and no general solver. When an iteration space and modular guard exceed what bounded analysis resolves, `sylc` refuses to emit RTL that could contain an active out-of-bounds driver.
+Run `sylc check bounds.syl` and `sylc emit bounds.syl --top Top --out bounds.sv`. Instead of guessing whether `q[7]` is reachable or silently emitting potentially invalid SystemVerilog, the compiler halts with `E_MIDDLE_BOUNDS_UNRESOLVED` and writes no RTL output. You can inspect the built-in reference entry for this diagnostic at any time from your terminal:
 
-Resolve `E_MIDDLE_BOUNDS_UNRESOLVED` by matching the source to the intended circuit. Simplify the guard expression, narrow `C` to the real hardware range, write an index inside `[pow2(K)] Bit`, or widen the port in `Top` when eight bits are required. Keep diagnostics active and repair the design structure directly.
+`sylc explain E_MIDDLE_BOUNDS_UNRESOLVED`
 
-## Check per-field output coverage across generated lanes
+`E_MIDDLE_BOUNDS_UNRESOLVED` reflects a deliberate compiler engineering principle: `sylc` guarantees predictable compile times through deterministic bounded analysis rather than embedding an unbounded SMT/number-theory solver. When an iteration space and guard expression exceed the bounded analyzer's window while guarding a potentially out-of-bounds index, `sylc` fails closed.
 
-Create a second separate empty directory for the next design so its `Top` cell stays isolated from the first lab. Save this source as `pair.syl`.
+To resolve `E_MIDDLE_BOUNDS_UNRESOLVED` cleanly in real hardware generators:
+
+1. **Constrain the index expression statically** so its validity depends on `K` (`pow2(K)`) rather than an opaque modular guard over tens of thousands of iterations.
+2. **Tighten loop bounds (`C`)** to match the actual number of hardware lanes (`0..pow2(K)`) instead of iterating over sparse arithmetic spaces to pick out single indices.
+3. **Align port widths (`Top`)** when the target bit index genuinely belongs to a wider bus.
+
+## Verify Per-Field Output Coverage Across Generated Bundle Lanes
+
+Index bounds checking guarantees that every driver lands *inside* a declared port's width; output coverage checking enforces the complementary invariant that every single bit of an `out` port has *exactly one* hardware driver—neither undriven nor multiply driven.
+
+Create a second clean, empty directory so its `Top` module stays separate from `bounds.syl`, and save the following design as `pair.syl`:
 
 ```syl
 bundle Pair {
@@ -86,27 +107,43 @@ cell Top<N: nat = 4>(d: in Bit, q: out [N] Pair) {
 }
 ```
 
-Run both commands in that second directory.
+Run static checking and SystemVerilog emission in this second directory:
 
 ```bash
 sylc check pair.syl
 sylc emit pair.syl --top Top --out pair.sv
 ```
 
-Both commands succeed and emit `pair.sv`. With default `N=4`, elaboration generates four lanes of `Pair`, indexed `0` through `3`, each containing `Bit` fields `x` and `y`.
+Both commands succeed and generate `pair.sv`. Under the default parameter `N = 4`, `q: out [4] Pair` elaborates into four bundle lanes (`q[0]` through `q[3]`), each containing two `Bit` fields (`x` and `y`), for `4 * 2 = 8` total output bits.
 
-Index bounds checking and field coverage checking catch distinct classes of hardware defects. Index bounds checking confirms that every `q[i]` stays within `0..N`. Field coverage checking confirms that every field bit of every lane in an `out` port has exactly one hardware driver. Inside `for i in 0..N`, `q[i].x := d` and `q[i].y := not d` assign disjoint fields within lane `i`, so they coexist without conflict and cover the full `Pair` bundle.
+Inside `for i in 0..N`, `sylc` tracks driver ownership down to individual fields and bits of each array element:
 
-Verify the packed bit order for default `N=4` before connecting surrounding logic. In each `Pair`, `x` is the high bit and `y` is the low bit. Lane `0` occupies the low bits of `[4] Pair`, and all four lanes carry equal values. With `d=1`, each lane holds `10` (`x=1` and `y=0`), producing the output `10101010`. With `d=0`, each lane holds `01` (`x=0` and `y=1`), producing `01010101`.
+- `q[i]` stays strictly within `0..N` across all iterations (`0`, `1`, `2`, `3`), satisfying index bounds checking.
+- Within each lane `i`, `q[i].x := d` and `q[i].y := not d` target disjoint fields of `Pair`, so they compose cleanly without overlap and together cover 100% of every lane's bits.
 
-## Diagnose undriven outputs, duplicate drivers, and overlap rules
+Before wiring `Top` into a larger datapath or testbench, trace its exact packed bit ordering across the 8-bit flattened vector `q`:
 
-Run two controlled edits on `pair.syl` to inspect how `sylc` reports missing and conflicting drivers.
+- Within each `Pair`, declaration order places `x` at the high bit (bit `1`) and `y` at the low bit (bit `0`).
+- Across the array `[4] Pair`, element `q[0]` occupies the least significant bits `[1:0]` up through `q[3]` at `[7:6]`, and all four lanes carry identical field values.
+- When `d = 0`, each lane evaluates to `x = 0, y = 1` (`2'b01`), producing the 8-bit binary vector `01010101`.
+- When `d = 1`, each lane evaluates to `x = 1, y = 0` (`2'b10`), producing the 8-bit binary vector `10101010`.
 
-First, delete the line `q[i].y := not d` and run `sylc check pair.syl` and `sylc emit pair.syl --top Top --out pair.sv`. Checking fails with `E_MIDDLE_UNDRIVEN_OUT`, identifying `q[*].y`, and stops RTL emission. Although every lane drives `x`, `q` is an `out` port, so every field in every generated lane must have a driver. Unlike the `inout` port in `bounds.syl` where undriven pins float, an `out` port missing `y` fails checking.
+You can confirm both vectors directly in native simulation (`sylc sim pair.syl --top Top --stimulus pair.json`) by driving `d = 0` to check `q = 01010101` and `d = 1` to check `q = 10101010`.
 
-Second, restore that line and change its target from `q[i].y` to `q[i].x`, leaving `q[i].x := d` and `q[i].x := not d` inside the loop. Re-run `sylc check pair.syl` and `sylc emit pair.syl --top Top --out pair.sv`. Now `sylc` reports both `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` for `q[*].x` and `E_MIDDLE_UNDRIVEN_OUT` for `q[*].y`, emitting no new RTL.
+## Diagnose Undriven Outputs and Duplicate Hardware Drivers
 
-Interpret both diagnostics together to restore `pair.syl` accurately. `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` on `q[*].x` reports two concurrent hardware drivers connected to the same field `x` across the generated lanes. `E_MIDDLE_UNDRIVEN_OUT` on `q[*].y` reports zero drivers on the sibling field `y`. Seeing both diagnostics together indicates that the inverted driver targets the wrong field inside `for i in 0..N`. Change the second target back from `q[i].x` to `q[i].y` so the line reads `q[i].y := not d`, save `pair.syl`, and re-run `sylc check pair.syl` and `sylc emit pair.syl --top Top --out pair.sv` to confirm both diagnostics clear and `pair.sv` emits without errors.
+Now perform two targeted edits on `pair.syl` to see how `sylc` pinpoints incomplete and overlapping drivers across generated lanes:
 
-Two further driver rules follow from how `sylc` tracks coverage per bit. Writing a whole word and a field of that same word simultaneously creates a conflict, because the whole-word assignment already drives every bit inside the word, including that field. In addition, driving one array element leaves the other generated lanes undriven, because each index in `0..N` represents separate physical wires in `[N] Pair`. Finally, keep the scope of static checking clear. Passing `sylc check pair.syl` verifies index bounds and per-field driver coverage on the elaborated structure, while leaving arbitrary logical equivalence unproved. Confirm functional values such as `10101010` for `d=1` and `01010101` for `d=0` separately against your design intent. For parameter syntax and diagnostic reference entries, see [Parameterization](/docs/how-to/parameterization) and [Diagnostics](/docs/reference/diagnostics).
+1. **Trigger an undriven field error**: Delete `q[i].y := not d` from `pair.syl` and run `sylc check pair.syl` and `sylc emit pair.syl --top Top --out pair.sv`. Unlike `inout` ports (which permit floating pins for tri-state buses), `out` ports require full bit coverage. Both commands fail with `E_MIDDLE_UNDRIVEN_OUT`, naming `q[*].y` specifically so you know immediately that field `y` lacks a driver across the array lanes while `x` is properly driven.
+2. **Trigger paired duplicate-driver and missing-driver errors**: Restore the second assignment inside the loop, but point its left-hand side at `q[i].x` instead of `q[i].y` (so the loop body contains both `q[i].x := d` and `q[i].x := not d`). Re-run `sylc check pair.syl` and `sylc emit pair.syl --top Top --out pair.sv`. Now `sylc` reports two simultaneous diagnostics and blocks RTL emission:
+   - `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` on `q[*].x`, flagging two concurrent continuous assignments contending for the `x` wire in every lane.
+   - `E_MIDDLE_UNDRIVEN_OUT` on `q[*].y`, flagging zero drivers on the sibling `y` wire.
+
+Seeing `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` on one bundle field paired with `E_MIDDLE_UNDRIVEN_OUT` on its neighbor is the classic signature of a copy-pasted field assignment inside an unrolled generator loop. Change the second target back from `q[i].x` to `q[i].y` (`q[i].y := not d`), save `pair.syl`, and re-run `sylc check pair.syl` and `sylc emit pair.syl --top Top --out pair.sv` to verify that both diagnostics clear and clean RTL is emitted.
+
+Because `sylc` tracks ownership per physical bit across aggregates and arrays, two related structural rules always hold:
+
+- **Whole-aggregate vs. single-field overlap**: Driving an entire bundle or word (`q[i] := ...`) while also driving one of its subfields (`q[i].x := ...`) triggers `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`, because the whole-bundle assignment already claims driver ownership of every bit inside `q[i]`.
+- **Single-lane vs. full-array coverage**: Driving a single element such as `q[0]` outside a loop leaves `q[1]` through `q[N - 1]` unconnected and triggers `E_MIDDLE_UNDRIVEN_OUT`, because every element in `[N] Pair` elaborates to distinct physical wires.
+
+Combining `sylc check` (for static parameter bounds and exhaustive bit-level driver ownership) with `sylc sim` stimulus checks (confirming expected bit patterns like `01010101` and `10101010`) gives your parameterized hardware generators both structural soundness and functional verification before synthesis. For generic parameter syntax and full diagnostic code documentation, see [Parameterization](/docs/how-to/parameterization) and [Diagnostics](/docs/reference/diagnostics).

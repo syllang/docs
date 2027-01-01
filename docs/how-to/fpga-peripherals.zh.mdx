@@ -5,13 +5,15 @@ description: 在 Syl 中检查、审视、生成并仿真 iCEBreaker SerialLogge
 
 # 验证 iCEBreaker SerialLogger、SPI 与 I2C 外设
 
-板级 FPGA 设计通常在单个顶层单元中集成复位同步、总线仲裁、FIFO 缓冲、UART 成帧与引脚约束。任意阶段出现缺陷，都可能导致串口字节损坏、反压路径停滞，或在四态仿真中留下未初始化的触发器。独立的 SPI 与 I2C 控制器还会引入时钟极性、采样边沿、开漏布线、时钟延展以及从设备应答等边界情况。
+## 板级遥测自检系统与标准串行外设
 
-本指南验证 `syllang/syl` 修订 `58b6424` 中的 `IcebreakerLogger` 开发板示例以及独立的 `SpiController` 和 `I2C` 控制器示例。请从公开仓库根目录开始操作，并确保匹配版本的 `sylc` 可执行文件位于 `PATH` 中。请将已有的构建产物或历史实验文件保存在其他位置，并将第一个练习产生的新文件全部写入 `target/syl-lab`。
+可上板的 FPGA 顶层设计需要打通整条硬件链路：机械按键异步复位必须安全同步至片内时钟域并滤除毫秒级抖动，多路并发数据流在低速 UART 反压下必须公平仲裁且零丢包，端口极性与引脚位置也必须与开发板跳线及低有效 LED 一致。此外，板级设计常需通过 SPI 与 I2C 访问外部 Flash 与传感器，时钟极性、采样边沿、开漏上拉以及从机时钟延展（Clock Stretching）均需要严谨的时序控制。
 
-## 静态检查、结构审视与 RTL 生成
+本指南验证 `syllang/syl` 仓库修订 `58b6424` 中的 `IcebreakerLogger` 板级设计（`examples/boards/icebreaker/logger.syl`），以及标准库中的独立外设 `SpiController`（`examples/std/spi.syl`）和 `I2cController`（`examples/std/i2c.syl`）。所有命令均在仓库根目录执行，请确保匹配的 `sylc` 已加入 `PATH`，并将输出统一写入新建的 `target/syl-lab` 目录以保持工作区隔离。
 
-首先运行无需外部硬件工具的轻量检查，仅调用 `sylc`。执行以下命令以检查 `IcebreakerLogger` 设计、导出 JSON 审视报告、生成 SystemVerilog 代码，并检查独立的 SPI 和 I2C 模块。
+## 静态检查、结构审视与 RTL 代码生成
+
+首先执行仅依赖 `sylc` 的轻量编译器检查，完成 `IcebreakerLogger` 静态校验、导出 JSON 结构报告、生成可综合 SystemVerilog，并检查独立的 SPI 与 I2C 控制器。
 
 ```bash
 mkdir -p target/syl-lab
@@ -22,54 +24,72 @@ sylc check examples/std/spi.syl
 sylc check examples/std/i2c.syl
 ```
 
-上述每条命令都应以退出码 `0` 结束。查看 `target/syl-lab/board.json` 可以确认展开后的设计摘要。在该单一源码修订下，报告中的 `schema_version` 为 `1`，`top` 为 `IcebreakerLogger`，`selected` 为 `null`，`truncated` 为 `false`。数组 `hierarchy` 的长度为 `26`，`signals` 的长度为 `223`，`cdc_edges` 的长度为 `2`。
+五条命令均以退出码 `0` 结束。打开 `target/syl-lab/board.json` 可核对修订 `58b6424` 下展开后的拓扑摘要：
 
-这些精确计数仅对应当前修订，而 `board.json` 中的路径和文件 URI 会随本地检出目录变化。三个数组各自承担不同含义。`hierarchy` 列出展开后的单元实例，`signals` 列出各实例中的信号条目，`cdc_edges` 列出编译器报告的跨时钟域边沿。在其他设计中看到 `cdc_edges` 为零，并不能保证异步边界不存在或一定安全。在 `IcebreakerLogger` 中，这两条跨时钟域记录对应 `IcebreakerReset` 内部的按键复位同步路径。
+- **报告元数据**：`schema_version` 为 `1`，`top` 为 `IcebreakerLogger`，`selected` 为 `null`，`truncated` 为 `false`（`source` 中的文件 URI 随本机检出目录变化）。
+- **结构与跨时钟域计数**：`hierarchy` 包含 `26` 个单元实例，`signals` 包含 `223` 条展开信号，`cdc_edges` 记录了 `2` 条 `two_flop_sync` 跨时钟域同步边，目标时钟均为 `IcebreakerLogger.clk`，对应 `@cdc_sync` 标注的复位同步器 `IcebreakerReset`。同时在 `hierarchy` 的 `UartTx` 实例中可确认分频参数 `CLOCKS_PER_BIT: "104"`。
 
-生成的 `target/syl-lab/board.sv` 文件包含正好 `20` 个 SystemVerilog `module` 声明。`IcebreakerLogger` 封装板级引脚，`IcebreakerReset` 与 `Sync2FFAsyncLow` 负责同步异步复位按键并在消抖稳定前保持复位。`LoggerSources` 经由 `StreamRoundRobinArbiter` 和 `StreamSyncFifo` 向 `SerialLogger` 输送数据包，内部由 `UartTx` 串行发送字节并由 `ByteMaskedRam` 记录发送日志。`LoggerReadback` 通过 `SimpleBus<4, 16>` 回读已写入的日志条目并驱动板载 LED。
+生成的 `target/syl-lab/board.sv` 按依赖顺序包含恰好 `20` 个 SystemVerilog `module` 声明：`Sync2FFAsyncLow` 与 `IcebreakerReset` 负责异步按键同步消抖；`LoggerSources` 经 `RoundRobinArbiter`、`StreamRoundRobinArbiter`（含辅助模块 `WireBit`、`GrantReady`、`GrantedLane`、`GrantedLanes`、`OneHotMux`、`PackBits`）及 `SyncFifo`、`StreamSyncFifo` 向 `SerialLogger` 供数；内部由 `UartTx` 串行发送并由 `ByteMaskedRam`（含 `ByteLane`、`MergeBytes`）记录环形日志；`LoggerReadback` 则通过 `SimpleBus<4, 16>` 实时回读自检并驱动 `IcebreakerLogger` 状态引脚。
 
-## 复位时序、日志负载、UART 时序与引脚约束
+## `IcebreakerLogger` 板级微架构详解
 
-`IcebreakerLogger` 中的全部单元均运行在同一个 `12000000` Hz 的 `Clock<D>` 时钟 `clk` 上。按键输入 `button_n` 的类型为 `Reset<D, Async, ActiveLow>`，在标注了 `@cdc_sync` 的 `IcebreakerReset` 单元中作为异步低有效清零信号接入 `Sync2FFAsyncLow`。在 iCE40 硬件上，这两级触发器上电初始为低电平。在四态 RTL 仿真中，必须在启动时将 `button_n` 拉低以确定性地清零。当 `released` 变高后，`UInt<18>` 计数器 `stable` 会连续计数 `131072` 个时钟周期（在 12 MHz 下约 11 ms），直到 `stable[17]` 置高并释放同步复位 `rst`（`Reset<D>`）。若按键发生抖动，`stable` 会归零并重新等待。
+### 异步按键复位同步与 11 ms 消抖
 
-复位释放后，`LoggerSources` 持续驱动两路 `Stream<Packet>.source` 数据流。每个 `Packet` 打包一个 8 位 `tag` 与一个 8 位 `data`（均为 `UInt<8>`）。通道 `0` 使用 `UInt<9>` 计数器 `left`，交替输出字节 `83`（ASCII 字符 `S`）与序号 `seq`（`left[8:1]`），两者的 `tag` 均为 `seq`。通道 `1` 使用 `right`，交替输出字节 `89`（ASCII 字符 `Y`）与按位取反值 `inv`（`right[8:1] xor 255`），两者的 `tag` 均为 `inv`。每路在 `dma.ready` 接收之前都会保持当前数据包，从而在 6 项深度的 `StreamSyncFifo` 反压期间保留全部字节。
+`IcebreakerLogger` 全部单元运行在单一 `12000000` Hz（`12` MHz）时钟 `clk`（`Clock<D>`）下。外部按键 `button_n` 声明为 `Reset<D, Async, ActiveLow>`，将“异步、低有效”契约直接编码进类型系统。
 
-`StreamRoundRobinArbiter` 在两路始终有效的输入间公平轮询，在 `tx` 上形成每 4 字节一条的串口记录。当 `seq` 为 `0` 时，发送负载为 `0x53`（`S`）、`0x59`（`Y`）、`0x00` 与 `0xFF`。当 `seq` 为 `1` 时，下一条记录为 `0x53`、`0x59`、`0x01` 与 `0xFE`。每当 UART 发起发送时，`SerialLogger` 从 FIFO 弹出一个 `Packet`，递增 `UInt<4>` 类型的 `log_index`，并将 `data` 写入 16 项 `ByteMaskedRam` 的低字节 `[7:0]`，同时将 `tag` 写入高字节 `[15:8]`。
+在 `@cdc_sync(run, rst, clk) cell IcebreakerReset<D>` 中，`button_n` 驱动双触发器同步器 `Sync2FFAsyncLow<D>` 的异步清零端 `dst_rst_n`，数据输入固定接高电平 `run = 1`。iCE40UP5K 芯片上电后触发器初值为低；在四态 RTL 仿真中，启动时将 `button_n` 拉低即可确定性地将两级触发器从 `X` 清零。松开按键使同步输出 `released` 拉高后，18 位计数器 `stable`（`UInt<18>`）需连续计满 `131072`（`2^17`）拍（`12` MHz 下约 `10.9` ms）才会由 `stable[17]` 释放片内同步复位 `rst: Reset<D>`；期间任何触点抖动都会令 `stable` 立即归零重计。
 
-设计通过两层机制捕获丢包或数据损坏。在芯片内部，`LoggerReadback` 比较 `checked[3:0]` 与 `log_index`，一旦日志指针前进就通过 `SimpleBus<4, 16>` 发起一次读请求，并依据 `checked`（`UInt<13>`）独立重建预期 `tag` 与 `data`。一旦出现 `bus.err` 或字节不匹配，便锁存粘性故障标志 `fault`。在芯片外部，`examples/boards/icebreaker/check_serial.py` 检查 `115200` 8N1 串口流或二进制捕获文件，校验 `SY` 帧头、在 `0..255` 之间连续递增回绕的序号以及精确的按位取反值。实时模式在前五个字节内对齐一次，随后会报告记录不匹配或超时。序号每 256 条记录回绕一次，恰好丢失 256 条完整记录或其整数倍时，序号检查可能无法发现。捕获文件模式还会拒绝残缺的记录或尾部多余字节。
+### 双通道轮询仲裁与 4 字节 `SY` 遥测帧
 
-`IcebreakerLogger` 通过 `(CLOCK_HZ + BAUD / 2) / BAUD` 计算 `DIVISOR`，将 `104` 经过 `SerialLogger` 传给 `UartTx` 的 `CLOCKS_PER_BIT` 参数。实际波特率比标称值约高 `0.16%`。所有状态和串口输出寄存器都使用 `clk`。8N1 帧占用十个位周期，数据位从最低位开始发送。停止位完整发出后 `ready` 才会拉高，因此下一帧之前至少有一个空闲时钟周期。
+`rst` 释放后，`LoggerSources` 持续驱动两路 `Stream<Packet>.source`（每个 `Packet` 含 8 位 `tag` 与 8 位 `data`）：
 
-iCEBreaker 的两颗状态 LED 均为低电平有效。`led_n` 由 `not checked[12]` 驱动，随着回读校验推进周期性翻转绿灯。`error_n` 由 `not fault` 驱动，在检测到任意不匹配或总线错误后保持红灯点亮，直到按下 `button_n` 复位开发板。`examples/boards/icebreaker/board.toml` 配置了 `target = "ice40"`、`device = "up5k"`、`package = "sg48"`、`clock = "clk"` 以及 `frequency_mhz = 12.0`。引脚约束文件 `examples/boards/icebreaker/icebreaker.pcf` 为出厂跳线状态的 iCEBreaker v1.0b 将 `clk` 绑定到引脚 `35`，`button_n` 到 `10`，`tx` 到 `9`，`led_n` 到 `37`，`error_n` 到 `11`。
+- **通道 `0`（`left: UInt<9>`）**：仅在 `dma.ready[0]` 握手时自增。取 `seq := left[8:1]`（`0..255`），偶数拍输出 `'S'`（`83` / `0x53`），奇数拍输出 `seq`，两者 `tag` 均为 `seq`。
+- **通道 `1`（`right: UInt<9>`）**：仅在 `dma.ready[1]` 握手时自增。取按位反码 `inv := right[8:1] xor 255`，偶数拍输出 `'Y'`（`89` / `0x59`），奇数拍输出 `inv`，两者 `tag` 均为 `inv`。
 
-## 独立的 SPI 与 I2C 控制器
+两路数据源在下游 6 项深度 `StreamSyncFifo` 反压期间稳持当前数据包不丢拍。`StreamRoundRobinArbiter` 在两路常有效通道间严格交替授权，在串口线上拼出确定性的 4 字节记录：`seq = 0` 时输出 `0x53`（`'S'`）、`0x59`（`'Y'`）、`0x00`、`0xFF`；`seq = 1` 时输出 `0x53`、`0x59`、`0x01`、`0xFE`，依此类推每 `256` 条记录自然回绕。
 
-`examples/std/spi.syl` 与 `examples/std/i2c.syl` 是独立于 `IcebreakerLogger` 的外设控制器设计。两者均未包含在完成布局布线的 iCEBreaker 比特流中。
+### UART 波特率分频、双重闭环自检与引脚约束
 
-`SpiController` 通过 `req_valid`、`req_ready`、`tx_data`、`last`、`rsp_valid`、`rsp_ready` 和 `rx_data` 端口提供全双工、最高有效位优先的 8 位传输。编译期检查将 `MODE` 限制在 `0..3`（`MODE = 2 * CPOL + CPHA`），并将 `HALF_PERIOD` 限制在 `1..65536`。`CPOL` 决定 `sck` 的空闲电平，模式 `0` 和 `1` 空闲为低，模式 `2` 和 `3` 空闲为高。当 `CPHA` 为 `0`（模式 `0` 与 `2`）时，`mosi` 在前导边沿之前输出 `tx_shift[7]`，并在前导边沿采样 `miso`。当 `CPHA` 为 `1`（模式 `1` 与 `3`）时，`mosi` 在前导边沿通过 `delayed` 寄存器更新，并在后沿采样 `miso`。
+`IcebreakerLogger` 按四舍五入整数除法 `(CLOCK_HZ + BAUD / 2) / BAUD` 计算 `DIVISOR = 104`（对应 `115200` 波特率，频偏仅 `+0.16%`）。`UartTx` 按低位优先发送 10 位 8N1 帧，待完整停止位结束后才拉高 `ready`，确保帧间至少留有 1 拍空闲时钟。
 
-控制器在接收字节请求时采样 `last`。多字节传输与停顿期间，`cs_n` 保持低电平。移完最后一个字节并经过保持间隔后，控制器才拉高 `cs_n`。`Hold` 与 `Gap` 分别提供保持时间和片选释放间隔。同步复位会中止传输并丢弃待取的响应。集成时需要预留外部往返延迟，确保 `miso` 在采样边沿满足建立时间。
+每当 `SerialLogger` 向 `UartTx` 发起一字节发送，便同步从 FIFO 弹出 `Packet`，将 `{tag, data}` 写入 16 项环形 `ByteMaskedRam`（`[7:0]` 存 `data`，`[15:8]` 存 `tag`）并递增 4 位 `log_index`。系统设有片内外两层校验：
 
-`I2cController` 实现单控制器、面向字节的 I2C 引擎，接收 `I2cOperation`（`Start`、`Write`、`ReadAck`、`ReadNack`、`Stop`）并报告 `I2cStatus`（`Success`、`Nack`、`Timeout`、`Conflict`、`Invalid`）。`scl_low` 和 `sda_low` 是高电平有效的输出使能。置位时引脚拉低，释放时引脚呈高阻，由外部电阻上拉。可选单元 `I2cPads` 通过 `zero<Bit>()` 与 `z<Bit>()` 将这些信号连接到 `inout Bit` 引脚。控制器内部使用 `TwoStageBitSync` 同步两路输入，`HALF_PERIOD`（默认 `60`，对应 12 MHz 下不超过 100 kHz）从同步后的电平开始计数。
+1. **片上回读自检（`LoggerReadback`）**：一旦 `checked[3:0]` 落后于 `log_index`，即通过 `SimpleBus<4, 16>` 发起单字读取（一帧 UART 耗时 `1,040` 拍，单拍 RAM 读取绝无环形覆盖风险），由 13 位计数器 `checked` 独立重建期望的 `tag` 与 `data`；若出现 `bus.err` 或数据失配，立即锁存粘滞故障位 `fault` 直至按键复位。
+2. **宿主机流校验（`examples/boards/icebreaker/check_serial.py`）**：解析实时 `115200` 8N1 串口流或二进制捕获文件，在 5 字节内锁定 `SY` 帧头并连续核对 `0..255` 序号与反码（捕获文件模式额外拦截残缺尾帧或多余字节）。
 
-在时钟延展场景中，从设备可在 `scl_low` 释放后继续拉低 `scl`，此时 `I2cPhase.High` 会暂停位计时器并保持 `sda` 稳定。`WAIT_LIMIT`（默认 `120000` 个系统时钟）限制整个阶段的时间，包含同步延迟与满足条件的高电平时间。预算耗尽时，看门狗会触发 `I2cStatus.Timeout` 并立即释放两条线。在 `I2cOperation.Write` 的第 9 位采样到高电平 `sda` 时会报告 `I2cStatus.Nack`，调用方随后必须发出 `I2cOperation.Stop` 或新的 `I2cOperation.Start`。`I2cRegisterController` 封装 `I2cController` 以执行 7 位地址从设备的单字节寄存器读写，在收到 `I2cStatus.Nack` 后自动发送 STOP，若该 STOP 失败，其错误状态会覆盖先前的 NACK。在字节接口可连续发出 `ReadAck`，最后用 `ReadNack` 结束多字节读取。寄存器封装仅传输一个数据字节。两者都不支持多控制器仲裁、总线清障恢复或 10 位寻址。`I2cStatus.Conflict` 仅在控制器主导位期间检查 `sda`，且 `Timeout` 或 `Conflict` 会立即释放双线，不保证已发出完整 STOP。
+`examples/boards/icebreaker/board.toml` 指定 `target = "ice40"`、`device = "up5k"`、`package = "sg48"`、`clock = "clk"` 与 `frequency_mhz = 12.0`；`icebreaker.pcf` 针对出厂跳线的 iCEBreaker v1.0b 将 `clk` 绑至引脚 `35`、`button_n` 至 `10`、`tx` 至 `9`、低有效绿灯 `led_n`（`not checked[12]`，每校验 `4,096` 字节翻转）至 `37`、低有效红灯 `error_n`（`not fault`）至 `11`。
 
-在这些已检查的示例单元与仓库测试范围之外，Syl 明确不提供更广泛的协议保证。上拉电阻选型、目标器件电气时序与外部互操作性仍需由集成者自行验证。
+## 独立的 `SpiController` 与 `I2cController` 外设
 
-## Linux 上的可选完整硬件验证
+`examples/std/spi.syl` 与 `examples/std/i2c.syl` 是独立于 `IcebreakerLogger` 比特流的标准外设控制器，可直接复用于外部器件通信。
 
-在 Linux 环境中将 `.github/workflows/hardware.yml` 指定的工具链加入 `PATH` 后，可以运行开发板硬件验证门禁。请直接执行以下命令，无需附加额外参数。
+### 全双工 `SpiController`（`MODE` `0..3`）
+
+`SpiController` 通过 `req_valid`、`req_ready`、`tx_data`、`last`、`rsp_valid`、`rsp_ready`、`rx_data` 提供 MSB 优先的 8 位全双工传输。编译期约束将 `MODE` 限制在 `0..3`（`2 * CPOL + CPHA`），`HALF_PERIOD` 限制在 `1..65536`：
+
+- **极性与相位**：`CPOL = 0`（模式 `0`、`1`）空闲 `sck` 为低，`CPOL = 1`（模式 `2`、`3`）空闲为高。`CPHA = 0`（模式 `0`、`2`）在前导沿前输出 `tx_shift[7]` 并在前导沿采样 `miso`；`CPHA = 1`（模式 `1`、`3`）通过 `delayed` 在前导沿更新 `mosi` 并在后沿采样 `miso`。配置 `HALF_PERIOD` 时需预留外部往返延迟以满足 `miso` 建立时间。
+- **多字节片选包络**：握手时采样 `last`。`last = 0` 时在多字节间及停顿期持续保持 `cs_n` 为低；`last = 1` 的末字节移完后依次经历 `Hold` 与 `Gap` 阶段才释放 `cs_n`。同步复位会立即终止传输并丢弃待取响应。
+
+### 开漏 `I2cController` 与 `I2cRegisterController`
+
+`I2cController` 实现单主控字节级 I2C 引擎，支持 `I2cOperation`（`Start`、`Write`、`ReadAck`、`ReadNack`、`Stop`）并返回 `I2cStatus`（`Success`、`Nack`、`Timeout`、`Conflict`、`Invalid`）：
+
+- **开漏解耦与输入同步**：输出高有效下拉使能 `scl_low` 与 `sda_low`（置高拉低总线，释放呈高阻由外部电阻上拉），顶层可用 `I2cPads`（`zero<Bit>()` 与 `z<Bit>()`）桥接 `inout Bit` 引脚。输入经 `TwoStageBitSync` 同步后，由 `HALF_PERIOD`（默认 `60`，`12` MHz 下 `<= 100` kHz）计量相位。
+- **时钟延展与 `WAIT_LIMIT` 看门狗**：`scl_low` 释放进入 `I2cPhase.High` 后，若从机拉低 `scl` 延展时钟，控制器会暂停位计时并稳持 `sda`。`WAIT_LIMIT`（默认 `120000` 拍）限制单阶段总时长，耗尽时返回 `I2cStatus.Timeout` 并立即释放双线；主控驱动高电平位期间若读到 `sda` 为低，同样报 `I2cStatus.Conflict` 并释放双线。
+- **应答串联与寄存器封装**：`Write` 第 9 位读到高电平返回 `I2cStatus.Nack`，调用方随后应发 `Stop` 或 `Start`；多字节读取连续发 `ReadAck` 并以 `ReadNack` 收尾。`I2cRegisterController` 面向 7 位从设备封装了单字节 8 位寄存器读写，遇到 `Nack` 自动补发 `Stop`（若该 `Stop` 失败则以最新错误覆盖）。两者专注于单主控 7 位寻址，不含多主仲裁、10 位地址或总线清障序列。
+
+## 运行 Linux 完整开发板硬件门禁
+
+在配齐 `.github/workflows/hardware.yml` 开源工具链的 Linux 环境中，执行以下命令运行完整 `board` 门禁：
 
 ```bash
 python3 scripts/hardware_gate.py --group board
 ```
 
-板级检查会探测 Cargo、Rust、Python 3、Bash、Make、C++ 编译器、Verilator、Icarus、`vvp`、Yosys、`yosys-config`、`nextpnr-ice40` 和 `icepack`。它会构建 `sylc`，运行板级与外设测试，然后执行 `scripts/check_icebreaker.sh`。脚本先运行回读仿真，将 Verilator 捕获的 `2048` 条记录交给 `check_serial.py` 检查，再单独执行 `tests/sim/serial_test.py`。随后完成 iCE40 综合、映射后仿真、布局布线，并解包和重新打包，逐字节比较两份位流。
+运行器在临时目录（退出自动清理）中探测 Cargo、Rust、Python 3、Bash、Make、C++ 编译器、Verilator、Icarus、`vvp`、Yosys、`yosys-config`、`nextpnr-ice40` 与 `icepack`，构建 `sylc` 并调用 `scripts/check_icebreaker.sh`：先运行回读仿真、将 Verilator 捕获的 `2048` 条记录送入 `check_serial.py` 并跑通 `tests/sim/serial_test.py`；随后用 Yosys 综合 iCE40 网表并做映射后门级仿真；最后经 `nextpnr-ice40` 布局布线与 `icepack` 打包、解包再重打包，离线逐字节比对两份比特流一致。
 
-脚本退出后会清理临时工作目录。整个流程仅在临时目录中生成并校验比特流文件，不会烧录任何物理开发板。
+## 故障排查实战指南
 
-## 调试策略与验证边界
-
-先检查 `target/syl-lab/board.json` 中 `hierarchy` 和 `cdc_edges` 的数量。如果 `error_n` 变低，核对启动复位过程，并按上面的序列找出首个异常字节。用 `tests/sim/logger_readback_test.json` 单独检查回读。硬件流程失败时请保留终端输出，临时综合和布线日志会在退出时清理。调试 SPI 时跟踪 `CPOL` 和 `CPHA`，调试 I²C 时跟踪同步后的 `scl`、`sda`、`I2cStatus` 与 `WAIT_LIMIT`。
-
-通过开发板硬件门禁可以验证当前设计在仓库测试激励下的 RTL 仿真、映射后网表仿真、布局布线与比特流打包一致性。该流程不包含任何物理开发板实测，也不能证明实际芯片上的时钟裕量。关于波形排查与工具链诊断的进一步方法，请继续阅读 [硬件调试](/zh/docs/how-to/hardware-debugging) 与 [Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。
+- **拓扑与 CDC 核对**：改动设计后先核对 `target/syl-lab/board.json` 中的 `hierarchy`（`26`）与 `cdc_edges`（`2`），确认 `@cdc_sync` 同步边界完整。
+- **红灯报警（`error_n = 0`）或串口失配**：四态仿真中确认启动已拉低 `button_n` 且跑过 `131072` 拍消抖期；对照 `0x53, 0x59, seq, ~seq` 检查首个异常字节，并用 `tests/sim/logger_readback_test.json` 隔离排查片上 `SimpleBus` 回读。
+- **SPI/I2C 时序与日志留存**：SPI 错位请核查 `CPOL`/`CPHA` 与 `last` 片选边界；I2C 异常请联看同步后的 `scl`、`sda`、`I2cStatus` 与 `WAIT_LIMIT`。因门禁退出会清理临时目录，排错时请直接保存终端输出；更多波形技巧见[硬件调试](/zh/docs/how-to/hardware-debugging)与[Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。

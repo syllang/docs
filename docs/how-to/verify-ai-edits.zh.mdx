@@ -1,21 +1,19 @@
 ---
 title: 验证 AI 建议的重复驱动修复
-description: 用一位反相器的两个输入取值验证 Syl 候选修改，拒绝过期结果，再在 VS Code 中应用和撤销修改。
+description: 使用 sylc fix 生成重复输出驱动的候选修复，在编译器内存覆盖层中对照行为测试计划完成验证、拦截过期工作区摘要，并在 VS Code 或命令行中应用与撤销修改。
 ---
 
 # 验证 AI 建议的重复驱动修复
 
-AI 建议删掉一条重复驱动输出的赋值，怎样判断这次修改是否合适？一位反相器只有两种输入取值。你可以逐一验证，故意写错一个期望值，再观察工作区增加一个源文件后，原来的候选修改还能不能用。整个过程中，你可以先预览删除的确切内容，再决定是否修改源码。
+当 AI 客户端建议删掉一行赋值以消除“重复硬件驱动”报错时，如何在不改动磁盘上任何一个字节的前提下确认这次修改符合电路需求？即便是 1 位组合反相器，可靠的补丁审查也需依次核验三件事：待删字节区间与源码 SHA-256 摘要严格一致、修改后的电路在编译器内存覆盖层中跑通完备输入测试计划，以及工作区文件变动时自动拦截过期提案。
 
-候选修改由编译器生成。一个小型 Python 脚本演示 AI 客户端如何在本地审核它，全程无需调用模型。最后，你可以在 VS Code 中确认快速修复，也可以根据命令行的验证结果手动修改。
+`sylc fix` 将这套审查机制内置为确定性的离线编译器工作流，全程无需连接外部模型。本指南将诊断 1 位 `Invert` 单元的重复输出驱动，解析 `sylc fix --json` 生成的候选提案，用 `sylc fix --verify` 与 `plan.json` 在内存中验证真值表，通过反向实验触发期望值失配（`E_TEST_EXPECT`）与工作区过期（`E_FIX_STALE`），使用本地 Python 脚本按 UTF-8 字节偏移预览修改结果，最后在 VS Code 或终端落盘修复并回放仿真激励。
 
-在现有 Syl 项目之外新建一个可写的本地空目录，确保各级上级目录都没有 `syl.toml`。请使用普通文件，避开符号链接和硬链接。下文所有路径都相对于这个目录。将预览版本 `58b6424` 的 `sylc` 加入 `PATH`，并确保 `python3` 可运行 Python 3.11 或更高版本。
+请在现有 Syl 项目外新建一个可写的本地空目录（确保上级目录均无 `syl.toml`，使用普通文件而非软硬链接）。下文路径均相对该目录解析。请确保预览修订 `58b6424` 的 `sylc` 已加入 `PATH`，且 `python3` 为 Python 3.11+。在未启用 `errexit`（关闭 `set -e`）的交互式 Bash 中逐条执行命令并核对退出码；由于 Shell 重定向会预先清空目标文件，所有 JSON 输出均须使用独立文件名。
 
-使用未启用 `errexit` 的交互式 Bash。逐条执行命令，核对退出码后再继续。有几条命令会按预期返回 `1`。Shell 在命令执行前就会创建或清空重定向的目标文件，请为输出、源码和计划分别使用不同的文件名。
+## 创建一位组合反相器样例
 
-## 创建一位反相器
-
-将下方内容保存为 `invert.syl`，使用不带字节顺序标记的 UTF-8 编码和 LF 换行。保留文件末尾的换行和注释里的破折号，这样字节偏移才能与下文一致。电路没有时钟。两条赋值同时驱动 `y`，即使它们使用相同的表达式，也会引发驱动冲突。
+将下方代码以无 BOM 的 UTF-8 编码和 LF 换行保存为 `invert.syl`（保留末尾换行及首行注释中占 3 个 UTF-8 字节的破折号 `—`，使字节偏移与摘要同下文严格一致）：
 
 ```syl
 // Inverter — check both input values.
@@ -25,9 +23,11 @@ cell Invert(x: in Bit, y: out Bit) {
 }
 ```
 
-## 诊断重复驱动并生成候选修复
+该组合电路不含时钟，两条连续赋值并发驱动输出 `y`；即便表达式同为 `not x`，仍构成多驱动冲突。
 
-在 Bash 中逐条运行以下三条命令，获取诊断、查看说明并生成候选提案。
+## 诊断重复驱动并生成候选提案
+
+在 Bash 中依次执行以下三条命令，采集诊断、查阅说明并生成只读候选提案：
 
 ```bash
 sylc check . --diagnostics-format=json 2>diagnostic.json
@@ -35,30 +35,23 @@ sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json
 sylc fix . --json > candidate.json
 ```
 
-第一条命令返回 `1`，标准输出为空。Shell 把标准错误中的一份 JSON 文档保存到 `diagnostic.json`。找到来自 `syl_sema::driver` 的 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。主要位置指向第 4 行第 5 列的第二条赋值，关联位置指出第 3 行已经有一条驱动。这里的行号和列号都从 1 开始。
+三条命令构成修复前的证据采集链：
 
-第二条命令返回 `0` 并解释这个错误码。阅读建议时，要先想清楚电路应该怎样工作。若两个驱动的值不同，设计者可能需要在两个值之间作选择。仅凭错误说明无法判定可以删掉哪一条。
+1. **驱动冲突诊断（`diagnostic.json`）：** `sylc check .` 返回 `1`、`stdout` 为空，在 `diagnostic.json` 中记录来自 `syl_sema::driver` 的 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。从 `1` 开始计数的主位置指向第 `4` 行第 `5` 列，`related[0]` 指回第 `3` 行的首条驱动。
+2. **错误码说明（`sylc explain`）：** 返回 `0` 并解释多驱动冲突成因，帮助区分需要合并为 `select` 多路分支的不同逻辑与单纯冗余行。
+3. **只读候选提案（`candidate.json`）：** `sylc fix . --json` 返回 `0` 且不改动 `invert.syl`（可通过 `sylc capabilities --json` 中 `fix` 命令的 `supported_diagnostics` 查看支持生成提案的诊断码）。
 
-虽然检查仍未通过，第三条命令会返回 `0`，表示已经生成候选修改。先保留 `invert.syl` 原样。在 `sylc capabilities --json` 中找到 `fix` 命令，查看 JSON 输出说明中的 `supported_diagnostics`，可以了解编译器能为哪些诊断提出修改。具体源码仍须满足适用条件。
+打开 `candidate.json`，确认外层 `"schema_version": 1`、`"status": "candidate"`、`"verification": null`，再核查内层 `candidate` 对象：
 
-打开 `candidate.json`，确认 `schema_version` 为 `1`、`status` 为 `candidate`、`verification` 为 `null`。接着检查其中的 `candidate` 对象。
+- **身份与前置条件：** `code` 对应原诊断码，`kind` 为 `remove_duplicate_output_drive`，`output` 为 `y`，磁盘输入 `document_version` 为 `0`；`requires` 包含 `"passing_plan_observing_output"`，要求先通过观测端口 `y` 的测试计划。
+- **三重哈希承诺：** `source_sha256`、`edited_sha256` 与 `workspace_sha256` 分别锁定原始源码字节、删行后目标字节与当前工作区快照。
+- **UTF-8 字节与 UTF-16 范围双轨坐标：** `candidate.primary` 选中字节 `[97, 107)`（`y := not x`，对应从 `0` 开始的 LSP 行 `3`、UTF-16 列 `4`）；实际整行删除区间 `candidate.remove` 则覆盖 `[93, 108)`（含前导 4 个空格与行尾 LF，即 `expected_text` 为 `"    y := not x\n"`，LSP 范围行 `3` 列 `0` 至行 `4` 列 `0`），将其替换为空字符串 `new_text`。
 
-- 用 `code` 和 `uri` 核对诊断码和已保存的文件。确认 `kind` 是 `remove_duplicate_output_drive`，`output` 是 `y`。
-- 对照两条赋值检查 `primary` 和 `previous`。实际修改会把 `remove` 范围内的 `expected_text` 替换为空字符串 `new_text`。
-- 逐项核对 `requires` 中的条件。若客户端无法保证其中任一条件，应当停止。磁盘输入的 `document_version` 为 `0`，编辑器会另行检查文档版本。
-- 保留原始字节的摘要 `source_sha256`、建议修改后字节的摘要 `edited_sha256` 和已加载项目快照的摘要 `workspace_sha256`。
+该自动删行规则仅在冗余无歧义时触发：工作区仅含这一条诊断，且同一单元内相邻两行直接驱动同一完整输出、逐字节相同、表达式简单且无行内注释。若在**另一个新建空目录**中把第二条赋值改为 `y := x` 并运行 `sylc fix . --json --diagnostics-format=json`，两条驱动表达不同电路，命令会返回 `1` 并在 `stderr` 报告原诊断与 `E_FIX_UNAVAILABLE`。实验后请切回原目录。
 
-对于这里的文件，`candidate.primary.byte_start` 为 `97`，`byte_end` 为 `107`。字节偏移从 0 开始，结束位置不计入范围，选中的内容是 `y := not x`。对应的 `primary.range.start` 使用从 0 开始的行号和 UTF-16 偏移量，分别为 `3` 和 `4`。
+## 在内存覆盖层中对照测试计划验证提案
 
-实际删除的范围更大。`candidate.remove` 覆盖字节 `[93,108)`，包括四个前导空格和末尾的 LF。它从行号 `3`、偏移量 `0` 开始，到行号 `4`、偏移量 `0` 结束。首行的破折号占三个 UTF-8 字节。改用 CRLF 换行也会改变偏移量和摘要。
-
-这条规则要求只有一个诊断，且同一单元中直接驱动同一个完整输出的两行赋值相邻、逐字节相同，表达式简单，两行都没有注释。位段选择、嵌套分支和内部信号超出这条规则的范围。
-
-可以到**另一个空目录**做一次对照实验。在相同文件中，将第二条赋值改为 `y := x`，再运行 `sylc fix . --json --diagnostics-format=json`。命令返回 `1`，标准输出为空，标准错误同时包含原诊断和 `E_FIX_UNAVAILABLE`。两个驱动现在表达不同的电路行为。继续之前，请先回到原来的目录。
-
-## 用独立测试计划验证候选修改
-
-将下方内容保存为 `invert.syl` 旁边的 `plan.json`。期望值来自电路需求。输入为低电平时输出应为高电平，输入为高电平时输出应为低电平。
+在 `invert.syl` 同目录保存覆盖反相器完整真值表的 `plan.json`：
 
 ```json
 {
@@ -71,31 +64,25 @@ sylc fix . --json > candidate.json
 }
 ```
 
-把完整的原始预览报告 `candidate.json` 传给验证器。单独的 `candidate` 对象和上次的验证结果都不能代替这份报告。
+将完整的预览报告 `candidate.json`（不能用内层子对象或先前的验证结果替代）与 `plan.json` 传给验证器：
 
 ```bash
 sylc fix . --json --verify candidate.json --plan plan.json > verified.json
 ```
 
-命令返回 `0`。编译器重新推导候选修改，在隔离的内存副本上复查修改后的设计，运行原生测试计划并回放具体步骤，最后重新加载项目。`sylc fix` 没有改动源码，Shell 将报告写入 `verified.json`。
+命令返回 `0` 且不修改磁盘源码：编译器在隔离的内存副本上套用补丁、复查静态语义、运行原生四态测试计划并回放具体步骤。在 `verified.json` 中，顶层 `status` 变为 `"verified"`，`verification` 记录 `"status": "PASS"`、`"top": "Invert"`、`"ticks": 2`、`"cycles": 0`、`"checks": 2`、`"observations": 2`、`"replay": "pass"` 以及锁定计划字节的 `plan_sha256`。传入 `--verify` 的预览报告上限为 `128 KiB`、测试计划上限为 `4 MiB`（不含外部存储器初始化文件），且计划必须以被修改模块为顶层并对目标输出 `y` 至少检查一次确定的 `0`/`1` 值。
 
-最外层的 `status` 变为 `verified`，`candidate` 保持不变。打开 `verification`，确认 `status` 为 `PASS`，`top` 为 `Invert`，`replay` 是字符串 `pass`。`checks` 和 `observations` 都是 `2`。本计划采样两次，因此 `ticks` 为 `2`。电路没有时钟沿，因此 `cycles` 为 `0`。保留 `plan_sha256`，用它核对计划文件的原始字节。
+## 反向实验：错误期望值与过期工作区摘要
 
-测试计划必须选中被修改的顶层模块，运行通过，并至少检查一次目标输出的确定二进制值。仅检查其他输出或仅接受未知值都不满足条件。这里的两步覆盖了单个输入的两种可能取值。验证结论限于所选顶层模块和参数下实际执行的检查。
-
-传给 `--verify` 的预览报告不能超过 128 KiB，测试计划不能超过 4 MiB。验证器暂不支持使用外部文件初始化存储器的设计。
-
-## 试用错误的期望值和过期的候选修改
-
-将 `plan.json` 复制为 `wrong.json`。只把新文件中第一个 `y` 的期望值从 `1` 改为 `0`，保持 `plan.json` 原样。
+将 `plan.json` 复制为 `wrong.json`，仅把第 `0` 步 `y` 的期望值从 `1` 改为 `0`（保持 `plan.json` 原样），执行反向测试：
 
 ```bash
 sylc fix . --json --verify candidate.json --plan wrong.json --diagnostics-format=json 2>mismatch.json
 ```
 
-命令返回 `1`，标准输出为空。`mismatch.json` 中的 `E_TEST_EXPECT` 指向步骤 `0`、采样时刻 `0`，期望值为 `0`，实测值为 `1`。按反相器的要求，`x=0` 时输出应为 `1`。测试准确地发现了这次故意写错的期望值。保持源码原样，后续继续使用原来的 `plan.json`。
+命令返回 `1`、`stdout` 为空；`mismatch.json` 中的 `E_TEST_EXPECT` 指出在 step `0`、tick `0` 期望 `0` 而实测 `1`，精准拦截了错误规约。后续继续使用原 `plan.json`。
 
-接下来保留反相器源码，只改变工作区中的源文件集合。
+接着不改动 `invert.syl`，仅向目录新增一个源文件 `helper.syl`：
 
 ```bash
 printf 'cell Helper() {}\n' > helper.syl
@@ -103,13 +90,11 @@ sylc fix . --json --verify candidate.json --plan plan.json --diagnostics-format=
 sylc fix . --json > current.json
 ```
 
-第一条命令创建 `helper.syl`。由于 `.` 把这个新源文件纳入分析，第二条命令会拒绝旧的 `candidate.json`，返回 `1`，标准输出为空。在 `stale.json` 中可以找到 `E_FIX_STALE`。
+由于 `.` 将 `helper.syl` 纳入工作区分析，第二条命令以退出码 `1` 拒绝旧的 `candidate.json`，在 `stale.json` 中报告 `E_FIX_STALE`。第三条命令重新生成 `current.json`：对比可见 `source_sha256` 与删除区间未变，而 `workspace_sha256` 已更新。每当工作区变动时均须重新生成提案并复核，切勿手动篡改哈希字段。请保留 `helper.syl` 继续下文。
 
-第三条命令将新报告写入 `current.json`。对比两份报告，可以看到 `source_sha256` 和删除区间都没有变，但 `workspace_sha256` 已经变化。此时应重新获取候选修改并审核新的输入，切勿手动替换摘要。后续步骤请保留 `helper.syl`。
+## 在客户端脚本中核验摘要并预览字节切片
 
-## 在客户端预览建议修改后的文件
-
-将下面的本地审核脚本保存为 `review.py`。脚本用 `--verify -` 从标准输入原样传入 `current.json`，遇到非零退出码就停止。它检查返回的候选修改和验证结果，最后只将建议的源码打印到标准输出。
+将下方本地审查脚本保存为 `review.py`：它通过 `--verify -` 从标准输入送入 `current.json`，独立核验全部 SHA-256 承诺与 UTF-8 字节区间后，仅将修改后的源码打印到标准输出：
 
 ```python
 import json
@@ -159,42 +144,33 @@ if sha256(proposed).hexdigest() != edit["edited_sha256"]:
 sys.stdout.buffer.write(proposed)
 ```
 
-脚本只读取指定的 `invert.syl` 和 `plan.json` 作为源码和计划，不会打开模型建议的路径或写入源码。它也不会锁定工作区。预览后如果输入发生变化，请重新获取报告并再次验证。
-
-注意 `source[:start] + source[end:]` 使用字节切片。偏移量以 UTF-8 字节计数。若对 Python 字符串直接使用这些偏移量，第一行的破折号只算一个字符，切片位置就会偏移两个字节。最后一次摘要核对可确认预览内容与 `edited_sha256` 一致。
-
-现在运行预览脚本。切勿将输出重定向到 `invert.syl`，否则 Shell 会在验证开始前清空输入文件。
+脚本直接对原始 UTF-8 `bytes` 执行 `source[:start] + source[end:]` 切片：首行破折号 `—` 占 3 个 UTF-8 字节，若误按解码后的字符下标切片会偏移两个字节，随后的 `edited_sha256` 校验也会立即阻断。运行预览（切勿将输出重定向到 `invert.syl`，以免在验证前清空源文件）：
 
 ```bash
 python3 -B review.py
 ```
 
-输出保留注释和单条 `y := not x` 驱动，磁盘上的 `invert.syl` 仍有重复驱动。
+标准输出展示仅含注释与单条 `y := not x` 的源码，而磁盘上的 `invert.syl` 仍保持原状。
 
-## 应用一次修改并尝试撤销
+## 应用修改并演练撤销重验
 
-下面两种方式只选一种，确保最终保留一条驱动。
+任选以下一种路径落盘修改，最终保留唯一一条驱动。
 
-### 在 VS Code 中使用快速修复
+### 在 VS Code 中使用快速修复与撤销
 
-使用当前预览版本配套的 Syl 扩展、`syl_lsp` 和 `sylc`。在 VS Code 中打开这个受信任的本地工作区，保存项目文档和测试计划。为便于练习撤销，请先关闭自动保存。
+使用配套 `58b6424` 版本的 Syl 扩展、`syl_lsp` 与 `sylc` 打开该工作区，暂时关闭自动保存（Auto Save）：
 
-1. 打开 `invert.syl`，等待第二条赋值出现诊断。选择快速修复 `Preview removal of duplicate drive to y and verify with a test plan`。
-2. 扩展会将编辑器快照与命令行工具重新生成的候选修改进行核对。在差异视图中检查只读的建议版本，确认注释和第一条驱动都保留了下来。
-3. 点击 `Choose test plan`，选择本地的 `plan.json`，再点击 `Verify`。复查、仿真和回放都通过之后，才会出现 `Apply to buffer`。
-4. 确认删除。扩展会重新生成候选修改，再次检查计划字节、源码和编辑器版本，随后对原缓冲区执行一次修改。扩展不会主动保存文件。
+1. 打开 `invert.syl`，在第二条赋值报错处触发快速修复 `Preview removal of duplicate drive to y and verify with a test plan`，在只读差异视图中核对保留的注释与首条驱动。
+2. 点击 `Choose test plan` 选择 `plan.json` 并点击 `Verify`；待内存复查、仿真与回放全部通过后点击 `Apply to buffer` 确认删除（选择 `wrong.json` 或取消确认不会修改缓冲区）。
+3. 在缓冲区按一次撤销（Undo）：两条驱动恢复，且编辑器文档版本号递增使旧操作自动失效。再次请求快速修复，用 `plan.json` 验证后应用并保存 `invert.syl`。
 
-取消确认或选择 `wrong.json` 都会阻止扩展应用修改。审核过程中如果更改了项目输入，或遇到不支持的条件，请先处理相关问题，再请求新的预览。
+### 基于命令行预览手动修改
 
-在原缓冲区撤销一次，两条驱动就会恢复。即使字节恢复原样，编辑器的文档版本也已改变，旧操作已经过期。重新请求快速修复，再用 `plan.json` 验证一次，应用修改并保存 `invert.syl`。
+纯终端环境下，对照 `python3 -B review.py` 的预览输出手动删去 `invert.syl` 第 `4` 行的第二条 `y := not x` 并保存。
 
-### 根据命令行验证结果手动修改
+## 复查、导出具体激励并回放仿真
 
-如果只使用命令行，请将打印的预览与已保存的 `invert.syl` 进行对照。确认输入仍然有效后，手动删去第二条 `y := not x` 所在的整行并保存。命令行工具读取的是已保存文件。
-
-## 检查、测试并回放已保存的电路
-
-保存仅含单条驱动的 `invert.syl` 后，在同目录运行以下三条命令。
+保存单驱动 `invert.syl` 后，在同一目录依次运行收尾验证：
 
 ```bash
 sylc check .
@@ -202,8 +178,4 @@ sylc test . --plan plan.json --replay steps.json --json
 sylc sim invert.syl --top Invert --stimulus steps.json
 ```
 
-三条命令都返回 `0`。`sylc check .` 通过且没有诊断。测试报告的 `status` 为 `PASS`，检查两次、采样两次、时钟周期数为零。请确认 `replay.kind` 为 `pass`。之前的 `sylc fix` 报告里，`verification.replay` 本身就是字符串。
-
-此处的 `--replay` 会**写出** `steps.json`，其中的数组包含具体激励和期望输出。把这个文件传给 `sylc sim`。测试计划和验证报告的格式都与它不同。模拟器输出 `Invert cycles=0` 和 `y=0`，后者是第二次采样时 `x=1` 对应的输出。两次采样都没有时钟沿。
-
-请保留 `plan.json`。仅回放具体步骤无法还原计划中的监视器、覆盖率目标和记分板判据。后续修改电路后，请重新运行测试计划。关于完整的能力发现循环与提示词规则，请参阅[基于编译器证据的 AI 辅助工作流](/zh/docs/how-to/ai-prompt)与[原生测试计划](/zh/docs/how-to/test-plans)。
+三条命令均返回 `0`：`sylc check .` 静态检查通过；`sylc test` 报告 `"status": "PASS"`（`checks: 2`、`ticks: 2`、`cycles: 0`、`replay.kind` 为 `"pass"`），并通过 `--replay` 将具体激励与期望数组导出至 `steps.json`；`sylc sim` 回放 `steps.json` 打印 `Invert cycles=0` 与 `y=0`（对应第二次组合采样 `x = 1` 的输出）。请将 `plan.json` 保留在版本库中供后续修改回归使用；完整的能力发现闭环与测试计划语法详见[基于编译器证据的 AI 辅助工作流](/zh/docs/how-to/ai-prompt)与[原生测试计划](/zh/docs/how-to/test-plans)。

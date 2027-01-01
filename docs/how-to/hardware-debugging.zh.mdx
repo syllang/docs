@@ -5,19 +5,19 @@ description: 通过 CounterPair 实验完整演练 sylc inspect、emit、原生 
 
 # 使用 Inspect、Sim 和 Trace 调试硬件
 
-当多实例硬件模块在某个时钟沿输出了错误的求和结果时，原始波形很难直接说明究竟是哪个子实例漏采了输入，也无法直接指向对应的源码寄存器声明。Syl 通过同一套编译器工具链将展开元数据、原生四态仿真、源码映射和波形对比串联起来。
+当多实例硬件模块在某个时钟沿算出了错误输出时，单看原始 VCD 波形只能发现总线从哪一拍开始偏离预期，却很难直接确认是哪个特化子实例漏采了输入，或是哪一行源码声明了故障寄存器。Syl 将结构展开检查（`sylc inspect`）、带摘要校验的源码映射生成（`sylc emit`）、原生四态仿真（`sylc sim`）与时钟沿对齐的波形对比（`sylc trace`）整合在同一套编译器工具链中，实现了从分歧时钟沿到源码声明的直接回溯。
 
-本文基于 `syllang/syl` 修订版本 `58b6424` 构建的 `sylc`，带你完成一套独立的 `CounterPair` 调试实验。你将从一个空目录出发（前提是匹配的 `sylc` 已在 `PATH` 中），检查特化后的层次结构，导出带源码映射的 SystemVerilog，运行两次原生仿真，对比生成的 VCD 文件，并验证修复结果。
+本实验基于 `syllang/syl` 修订版本 `58b6424` 构建的 `sylc`。你将从空目录出发搭建双通道计数器 `CounterPair`，检查参数特化后的实例路径与反馈结构，导出附带 SHA-256 源码映射的 SystemVerilog，对基准激励与使能晚到一拍的故障激励分别执行原生仿真，通过 `sylc trace` 精准锁定分歧沿与 `reg` 声明，并在修复后完成闭环验证。
 
-## 创建工作目录与设计文件
+## 创建实验目录与硬件设计
 
-先创建一个空目录用于存放实验产物。
+确保 `sylc` 已在 `PATH` 中，新建并进入实验目录：
 
 ```bash
 mkdir counter-lab && cd counter-lab
 ```
 
-将下面的设计保存为 `counter.syl`。文件定义了带同步优先级控制的泛型模块 `Counter`，以及实例化两个 `Counter`（`left` 和 `right`）并将两者输出相加得到 `sum` 的顶层模块 `CounterPair`。
+将下面的设计保存为 `counter.syl`。泛型单元 `Counter` 通过 `select priority` 按优先级实现同步清零 `clear`、使能递增 `enable` 与默认保持；顶层 `CounterPair` 在同一时钟复位域下放置左右两个 `Counter` 实例（`left` 与 `right`），并将两路输出组合相加驱动 `sum`。
 
 ```syl
 cell Counter<W: nat, D: Domain>(
@@ -66,37 +66,37 @@ cell CounterPair<W: nat = 16, D: Domain>(
 }
 ```
 
-## 检查精确路径、结构延迟与未标记输入
+## 检查实例路径、结构延迟与时钟归属
 
-在仿真之前，使用 `--top CounterPair` 和 `--param W=4` 对 `counter.syl` 运行 `sylc inspect`，获取规范信号 ID 并检查 `CounterPair.right.count`。
+仿真前先以 `--param W=4` 运行两条 `sylc inspect` 命令：第一条概览全设计实例与信号 ID，第二条聚焦右侧寄存器 `CounterPair.right.count` 的上下游组合路径：
 
 ```bash
 sylc inspect counter.syl --top CounterPair --param W=4
 sylc inspect counter.syl --top CounterPair --param W=4 --signal CounterPair.right.count
 ```
 
-省略 `--signal` 会列出 `CounterPair` 在 `W` 绑定为 `4` 时的全部特化实例、信号 ID 和跨时钟域边，且不枚举组合路径。传入 `--signal CounterPair.right.count` 后，`signals` 仅保留该寄存器，并补充受 `--max-depth`（1 到 256）和 `--max-paths`（1 到 1024）限制的上游和下游组合路径。
+省略 `--signal` 会展开 `W="4"` 下的三个特化实例（`CounterPair`、`CounterPair.left`、`CounterPair.right`）、全部信号元数据与跨域连接 `cdc_edges`，但不枚举组合路径。传入 `--signal CounterPair.right.count` 则仅保留该寄存器，并在 `--max-depth`（`1..256`）与 `--max-paths`（`1..1024`）预算内计算上下游组合扇入与扇出路径。追加 `--json` 可查看四项核心元数据：
 
-终端默认显示摘要。在任一条查询命令后加上 `--json`，可以直接查看下列字段。
-
-- **信号路径**可以区分同一声明的两个实例。`sylc inspect` 接受完整的 `CounterPair.right.count` 或相对于顶层的 `right.count`。如果返回字段与内部寄存器重名，返回字段保留对外名称，内部寄存器路径会用 `$local` 等标记加以区分。
-- **结构延迟**表示各条数据路径具有相同且可确定的寄存器级数。这里 `count` 经 `count_next` 反馈到自身，所以寄存器的 `latency.cycles` 为 `null`，`latency.reason` 为 `feedback`。传播延迟要看时序报告，握手等待时间要看实际传输记录。
-- **时钟信息**沿组合路径传播到寄存器边界。在完整报告中，三个 `Bit` 输入 `enable_left`、`enable_right` 与 `clear` 没有声明发起时钟，它们及组合信号 `count_next` 的 `unknown_clock` 都是 `true`。两个寄存器都由已知时钟 `CounterPair.clk` 驱动。本例的 `cdc_edges` 数组为空。
-- **遍历不确定性**会显式暴露在结果中。当 `--max-depth`、`--max-paths` 或内部遍历预算中止路径枚举时，`truncated` 为 `true`；若存在运行时位选择，位区间上的 `dynamic` 为 `true`，表示保守的包围范围。
+- **规范实例路径**：同一处 `reg count` 被展开为 `CounterPair.left.count` 与 `CounterPair.right.count`；命令行同时支持完整路径与相对顶层的 `right.count`。若返回端口与内部寄存器同名，返回端口保留外部名，内部局部声明以 `$local` 路径段区分。
+- **结构周期延迟**：当所有数据支路穿过相同级数的寄存器且无环时，`latency.cycles` 给出整数周期数。此处 `count` 经 `count_next` 自反馈回自身，因此 `latency.cycles` 为 `null`、`latency.reason` 为 `"feedback"`。
+- **时钟归属**：两个寄存器均由 `CounterPair.clk` 驱动（`unknown_clock: false`，同步高有效复位 `CounterPair.rst`）；顶层 `Bit` 输入 `enable_left`、`enable_right`、`clear` 未声明发起时钟，它们及受其驱动的 `count_next` 均标为 `unknown_clock: true`，且单时钟设计下 `cdc_edges` 为空。
+- **遍历边界显式化**：路径搜索触及深度或条数上限时 `truncated` 置为 `true`；存在运行期动态位选时，对应位区间的 `dynamic` 置为 `true`。
 
 ## 导出 SystemVerilog 与源码映射
 
-将 SystemVerilog 导出到 `counter.sv`，同时生成源码映射文件 `map.json`。此处仅使用 `--top CounterPair`、`--out` 与 `--source-map`。
+将 SystemVerilog 导出到 `counter.sv`，同时写出源码映射文件 `map.json`：
 
 ```bash
 sylc emit counter.syl --top CounterPair --out counter.sv --source-map map.json
 ```
 
-至此 `counter.sv` 和 `map.json` 已就绪，供后续带 RTL 映射的波形报告校验使用。下一步的两次仿真均由 `sylc` 原生执行，无需启动外部 RTL 仿真器。
+`map.json` 记录了 Syl 源码与 `counter.sv` 符号间的精确字节偏移、行列范围及 SHA-256 摘要。随后的 `sylc sim` 直接在编译器内执行原生仿真，而 `map.json` 可供 `sylc trace` 在波形报告中附带经校验的 RTL 位置（`CounterPair.right_inst.count`）。
 
-## 准备激励并运行原生仿真
+## 构造激励并运行原生四态仿真
 
-创建包含 6 个时钟步的 `good.json`。第 `0` 步拉高 `rst`，第 `1` 步释放 `rst` 并拉高 `enable_left`，第 `2` 步拉高 `enable_right`，第 `3` 步保持两个使能有效，第 `4` 步拉低 `enable_left`，第 `5` 步拉低 `enable_right` 并拉高 `clear`。
+`sylc sim` 按 JSON 数组逐周期推进：每步先按 `drive` 更新指定输入（未列出的输入保持原值），再触发 `clocks` 中的时钟脉冲。
+
+保存 6 周期基准激励 `good.json`：第 `0` 步拉高 `rst=1`；第 `1` 步释放复位并拉高 `enable_left=1`；第 `2` 步拉高 `enable_right=1`；第 `3` 步保持双使能；第 `4` 步拉低 `enable_left=0`；第 `5` 步拉低 `enable_right=0` 并触发同步清零 `clear=1`。
 
 ```json
 [
@@ -109,7 +109,7 @@ sylc emit counter.syl --top CounterPair --out counter.sv --source-map map.json
 ]
 ```
 
-创建 `missed.json` 来模拟右侧计数器使能晚到一拍的故障。在第 `2` 步保持 `enable_right` 为 `0`，在第 `3` 步才将 `enable_right` 置为 `1`，其余所有输入与 `good.json` 完全一致。
+再创建故障激励 `missed.json`，模拟右侧使能晚到一拍：第 `2` 步维持 `enable_right` 为 `0`，推迟到第 `3` 步才置 `1`，其余各拍完全不变：
 
 ```json
 [
@@ -122,28 +122,28 @@ sylc emit counter.syl --top CounterPair --out counter.sv --source-map map.json
 ]
 ```
 
-使用 `--top CounterPair` 和 `--param W=4` 运行两次原生仿真，分别输出 `good.vcd` 和 `missed.vcd`。
+由于第 `5` 步执行了同步 `clear=1`，两次运行在最后一拍结束时顶层 `sum` 都会归零（`sum=0000`），仅靠结束态检查无法捕捉中间周期漏计。运行两次 4 位原生仿真，分别录制 `good.vcd` 与 `missed.vcd`：
 
 ```bash
 sylc sim counter.syl --top CounterPair --param W=4 --vcd good.vcd --stimulus good.json
 sylc sim counter.syl --top CounterPair --param W=4 --vcd missed.vcd --stimulus missed.json
 ```
 
-原生 `sylc sim` 写出四态 VCD 波形（包含 `0`、`1`、`x` 与 `z`，高位在前），并在文件中嵌入源码摘要，将每份 VCD 与 `counter.syl`、`CounterPair` 及 `W=4` 绑定。
+原生 `sylc sim` 写出高位在前的四态 VCD（`0`、`1`、`x`、`z`），并在文件内嵌入绑定 `counter.syl`、`CounterPair` 与 `W=4` 的来源摘要。
 
-## 查询稳定值与变更历史
+## 按时刻采样稳定值与跳变历史
 
-在 `good.vcd` 的第 `7` 个 tick 上配合 `--changes` 查询 `CounterPair.right.count`，输出该时刻的稳定值以及截至 tick `7` 的全部历史跳变。
+先用 `sylc trace` 在 tick `7`（对应第 `3` 个上升沿）配合 `--changes` 查询 `good.vcd` 中 `CounterPair.right.count` 的稳定值及历史跳变：
 
 ```bash
 sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --signal CounterPair.right.count --at 7 --changes
 ```
 
-在 tick `7`（第 `3` 个上升沿）上，`CounterPair.right.count` 的值为 `0001`。关联 Syl 设计的 `sylc trace` 要求 `--signal` 精确匹配以 `--top` 开头的检查 ID，并在 `unmapped` 中统计未匹配的 VCD 声明数量。即使 `--at` 指向较早的时刻，`sylc trace` 也会在 `--max-value-bytes`（默认 64 MiB）预算内流式校验整份 VCD 的剩余内容。若不传入 `--top` 进行原始 VCD 查询，`--signal` 需填写剥离 `--scope` 后的精确 VCD 路径，并对字面量点号和反斜杠加反斜杠转义，且 `provenance.status` 会标记为 `unverified`。
+在 tick `7` 上，`CounterPair.right.count` 已变为 `0001`。关联设计模式下，`--signal` 须匹配以 `--top` 开头的规范 ID，未映射的额外 VCD 变量计入 `unmapped`；即便 `--at` 指向早期时刻，`sylc trace` 仍会在 `--max-value-bytes`（默认 64 MiB）预算内流式校验整份 VCD 尾部。若不传 `--top` 直接查询外部原始 VCD，`--signal` 接受剥离 `--scope` 后的原始 VCD 路径（字面量 `.` 与 `\` 用反斜杠转义），且 `provenance.status` 标为 `"unverified"`。
 
-## 对比波形并解读报告
+## 对比波形并解读结构化分歧报告
 
-沿 `CounterPair.clk` 的上升沿对比 `good.vcd` 与 `missed.vcd` 中的 `CounterPair.right.count`，并关联 `map.json`。将 JSON 报告重定向到 `mismatch.json`，将结构化诊断重定向到 `diagnostic.json`。
+沿 `CounterPair.clk` 上升沿对比 `good.vcd` 与 `missed.vcd` 中的 `CounterPair.right.count`，关联 `map.json`，并将 JSON 报告与诊断分别重定向至 `mismatch.json` 和 `diagnostic.json`：
 
 ```bash
 sylc trace counter.syl \
@@ -160,7 +160,7 @@ sylc trace counter.syl \
 echo $?
 ```
 
-由于两份波形存在分歧，该命令会按预期返回退出码 `1`。核对 `mismatch.json` 与 `diagnostic.json` 中的关键字段。
+由于两份波形在第 `3` 个上升沿分歧，命令按预期返回退出码 `1`。核对报告与诊断中的核心字段：
 
 | 文件与字段 | 预期值或语义 |
 | --- | --- |
@@ -173,19 +173,19 @@ echo $?
 | `mismatch.json` 中的 `vcd.provenance.status` 和 `comparison.vcd.provenance.status` | 两份记录均为 `"verified"` |
 | `diagnostic.json` `diagnostics[0].code` | `"E_TRACE_MISMATCH"`，其 `location` 与 `signals[0].source` 一致并指向 `reg count` |
 
-阅读任何波形报告时都需牢记三条信任与完整性规则。
+解读任何 `sylc trace` 对比报告时都可依托三条确定性规则：
 
-- **覆盖范围**说明比较了两份记录的哪些部分。比较通过要求覆盖完整且所有对齐样本一致。如果在尾部缺失前已发现分歧，报告会保留分歧并附上覆盖范围警告。如果成对的样本全部相同但边沿总数不同，命令会报 `E_TRACE`，不会输出比较报告。
-- **RTL 映射信任边界**依赖摘要核验。传入 `--source-map map.json` 时，`sylc trace` 会在内存中重新生成 RTL 并以此校验 `map.json`，不会读取映射文件中记录的磁盘路径。在跳转到 `counter.sv` 中的 `signals[0].rtl.byte_start` 或 `signals[0].rtl.range` 之前，应先运行 `sha256sum counter.sv` 并确认其与 `signals[0].rtl.sha256` 一致。
-- **来源校验与四态不确定性**明确区分原生记录与外部波形。`good.vcd` 与 `missed.vcd` 的 `provenance.status` 均为 `"verified"`，表明其内嵌摘要与当前的 `counter.syl`、`CounterPair` 和 `W=4` 一致，而外部仿真器产出的 VCD 会显示 `"unverified"`。信号 `value` 为 `null` 表示采样时刻及之前未记录任何赋值，二进制串中的 `x` 和 `z` 位也会原样保留。
+- **覆盖完整性（Coverage）**：仅当所有对齐采样沿数值一致且两侧时钟沿总数相等（`complete: true`）时对比才返回 `0`。若在较短波形结束前已出现数值分歧，报告会保留该分歧并将 `complete` 置为 `false`、填入 `warning`；若重叠采样沿全部一致但边沿总数不等，则直接报 `E_TRACE` 且不输出对比 JSON。
+- **内存 RTL 映射校验**：传入 `--source-map map.json` 时，`sylc trace` 会在内存中重新生成 RTL 校验 `map.json`（源码漂移则报 `E_TRACE_MAP`）。跳转到磁盘 `counter.sv` 的 `signals[0].rtl.byte_start` 或 `range` 前，比对 `sha256sum counter.sv` 与 `signals[0].rtl.sha256` 即可确认磁盘文件同步。
+- **来源校验与四态值**：原生 VCD 内嵌摘要匹配当前源码与参数时 `provenance.status` 为 `"verified"`（事后改动 `counter.syl` 再查旧 VCD 会报 `E_TRACE_STALE`）。首次赋值前的信号值为 `null`，`x`/`z` 四态位原样保留。
 
-## 定位、修复并验证
+## 逆向追踪根因、修复并闭环验证
 
-按以下四步闭环修复该故障。
+按四步流程即可从分歧沿锁定并消除根因：
 
-1. 查看 `mismatch.json` 和 `diagnostic.json`，锁定出错信号（`CounterPair.right.count`）、首次分歧沿（第 `3` 个上升沿、tick `7`）以及源码位置（`counter.syl` 中的 `reg count`）。
-2. 查询 `CounterPair.right.count`。它的直接输入有时钟、复位和 `CounterPair.right.count_next`。接着用 `--signal` 查询 `count_next` 的完整路径，就能继续追踪使能、清零和反馈信号。
-3. 在两份 VCD 的 tick `7` 上追踪驱动输入 `CounterPair.enable_right`，同时校验 `counter.sv` 的摘要。
+1. 从 `mismatch.json` 与 `diagnostic.json` 锁定故障信号 `CounterPair.right.count`、首次分歧沿（第 `3` 个上升沿、tick `7`）以及 `counter.syl` 中的 `reg count` 声明。
+2. 对照前文 `sylc inspect` 的扇入路径，`right.count` 由 `right.count_next` 驱动，其上游控制输入连接顶层 `CounterPair.enable_right`。
+3. 在两份 VCD 的 tick `7` 上查询 `CounterPair.enable_right` 的跳变轨迹，并核对 `counter.sv` 的哈希：
 
 ```bash
 sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --signal CounterPair.enable_right --at 7 --changes
@@ -193,9 +193,9 @@ sylc trace counter.syl --top CounterPair --param W=4 --vcd missed.vcd --signal C
 sha256sum counter.sv
 ```
 
-第一条查询显示 `CounterPair.enable_right` 在第 `3` 个上升沿之前已经变为 `1`，而第二条查询在 tick `7` 仍显示 `0`。
+`good.vcd` 中 `CounterPair.enable_right` 在 tick `6` 已升为 `1`，而 `missed.vcd` 在 tick `7` 仍为 `0`。
 
-4. 将 `missed.json` 另存为 `repaired-stimulus.json`。在副本中，把 `enable_right` 拉高的动作从下标 `3` 提前到下标 `2`，让第四步只保留 `{"clocks":["clk"]}`。原始故障记录留给后面的编辑器练习。
+4. 将 `missed.json` 另存为 `repaired-stimulus.json`（保留原始故障产物供编辑器实验使用），把 `"drive":{"enable_right":1}` 从下标 `3` 移回下标 `2`（下标 `3` 仅留 `{"clocks":["clk"]}`），重新仿真并对比：
 
 ```bash
 sylc sim counter.syl --top CounterPair --param W=4 --vcd fixed.vcd --stimulus repaired-stimulus.json
@@ -213,11 +213,11 @@ sylc trace counter.syl \
 echo $?
 ```
 
-这次退出码应为 `0`。`fixed.json` 中的 `comparison.equal` 和 `comparison.coverage.complete` 均为 `true`，`comparison.samples` 为 `"6"`，`mismatch` 为 `null`。`fixed-diagnostic.json` 中的内容是 `{"schema_version":1,"diagnostics":[]}`。
+退出码现为 `0`：`fixed.json` 中 `comparison.equal` 与 `comparison.coverage.complete` 均为 `true`、`samples` 为 `"6"`、`mismatch` 为 `null`，`fixed-diagnostic.json` 为 `{"schema_version":1,"diagnostics":[]}`。
 
-## 实践练习
+## 验证故障向顶层输出的传播
 
-使用原始的 `good.vcd` 和 `missed.vcd`，检查右侧计数器的差异如何传到顶层求和输出。
+用原始 `good.vcd` 与 `missed.vcd` 执行三条查询，观察子实例漏计一拍如何传播到后续周期与顶层求和输出：
 
 ```bash
 sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --signal CounterPair.right.count --at 10 --changes
@@ -225,10 +225,8 @@ sylc trace counter.syl --top CounterPair --param W=4 --vcd missed.vcd --signal C
 sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --compare missed.vcd --signal CounterPair.sum --clock CounterPair.clk --json
 ```
 
-预期输出可验证三项行为。
+- 在 tick `10`（第 `4` 个上升沿），`good.vcd` 的 `CounterPair.right.count` 为 `0010`，而 `missed.vcd` 滞后一拍为 `0001`。
+- 对比顶层 `CounterPair.sum` 返回退出码 `1`，同样在第 `"3"` 个上升沿（tick `"7"`）捕获首次分歧（`left` 为 `"0011"`，`right` 为 `"0010"`）。
+- 若复制 `missed.json` 并删去第 6 步后重跑对比，仍会在第 3 个上升沿捕获同一分歧，同时 `comparison.coverage.complete` 变为 `false`（`left_edges: "6"`、`right_edges: "5"`）；对 `repaired-stimulus.json` 做同样截断则会触发 `E_TRACE`。
 
-- 在 tick `10`（第 `4` 个上升沿）上，`good.vcd` 的 `CounterPair.right.count` 为 `0010`，未修复的 `missed.vcd` 为 `0001`。
-- 对比 `CounterPair.sum` 时命令返回退出码 `1`，并在第 `3` 个上升沿（tick `7`）报告首次分歧，其中 `left` 为 `"0011"`，`right` 为 `"0010"`。
-- 另复制一份 `missed.json`，删掉第六步后重新仿真。把 `good.vcd` 放在左侧与这份短记录比较，仍然能在第 3 个上升沿发现分歧。这次 `comparison.coverage.complete` 为 `false`，`left_edges` 为 `"6"`，`right_edges` 为 `"5"`。如果改用缩短后的正常记录与原始正常记录比较，会看到前面介绍的 `E_TRACE`。
-
-请在 `counter-lab` 目录中保留 `counter.syl`、`counter.sv`、`map.json` 以及包含分歧结果的 `mismatch.json`，接着阅读 [LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)，在 VS Code 中交互式浏览该设计与报告。
+请保留 `counter-lab` 中的 `counter.syl`、`counter.sv`、`map.json` 与 `mismatch.json`，继续阅读 [LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)，在 VS Code 中交互式浏览这套设计与分歧报告。

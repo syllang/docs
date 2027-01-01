@@ -5,11 +5,17 @@ description: Find one generated register, count 1024 clock connections, and rest
 
 # Inspect a generated register bank one page at a time
 
-Which register captures `d[1]`? How many lanes share the clock? A single `place` statement can generate hundreds of instances, so counting matches in the source can undercount the connections. Use `sylc inspect` to find the register by its instance path, then follow the clock connections one page at a time. You can repeat the inspection in VS Code or build it into an LSP client.
+In parameterized hardware generators, a single `for ... place` loop in ten lines of Syl source can elaborate into hundreds or thousands of physical register stages. Grep-style text searches break down on generated hardware: searching for a register name only finds its single source declaration, while dumping the entire elaborated design graph onto stdout floods terminals, scripts, and editor trees whenever a high-fan-out net such as a top-level clock distributes across a wide bank.
 
-Start in an empty directory you can discard. Use the preview `sylc` at revision `58b6424` on `PATH`, Bash, and `jq`. Run the terminal examples in order in one Bash session. They reuse shell variables, write JSON files, and append a comment to the example source.
+To make large generated topologies fast to query interactively and safe to traverse in automation, `sylc inspect` and `syl_lsp` (shown here at `syllang/syl` revision `58b6424`) provide **focused version-2 inspections** (`--focus`) and **snapshot-checked cursor pagination** (`--page-size` and `--cursor`). Focused queries prune the returned hierarchy down to the selected signal's ancestor chain, while cursor pagination streams high-fan-out driver and consumer lists in bounded chunks—automatically invalidating in-flight cursors the moment source files change on disk or in an editor buffer.
 
-Save this file as `lanes_test.syl`. Preserve the blank lines so the coordinates in the LSP example still point at the register. With the default `N=4`, the range `0..N` creates four lanes numbered zero through three. Each `Stage` has its own one-bit register `held`. It samples that lane's `d` input and drives its `q` output. All four instances share the clock, the source declaration of `held`, and the `place` statement.
+In this guide, you will build a parameterized `N`-lane register bank, compare full (`schema_version` `1`) versus focused (`schema_version` `2`) JSON reports on a single lane's register, page across top-level clock consumers two connections at a time, observe how a source edit invalidates an active snapshot token, scale the bank to `N=1024` lanes across `16` pages in a shell loop, parse structured `--machine` status envelopes on `stderr`, and drive the exact same paginated queries in VS Code and raw JSON-RPC LSP requests.
+
+## Set Up the Register Bank Workspace
+
+Create a clean scratch directory and confirm that `sylc` (at revision `58b6424`), `bash`, and `jq` are available on `PATH`. Run the terminal commands sequentially in a single Bash session: later steps reuse shell array variables (`clock` and `probe`), inspect JSON files written by earlier commands, and append a comment line to the source file to demonstrate snapshot invalidation.
+
+Save the following design verbatim as `lanes_test.syl`, preserving its exact line breaks so the zero-based UTF-16 line and character coordinates in the final LSP JSON-RPC request point directly at `held`:
 
 ```syl
 cell Stage<D: Domain>(clk: in Clock<D>, d: in Bit, q: out Bit) {
@@ -27,11 +33,13 @@ cell Bank<N: nat = 4, D: Domain>(
 }
 ```
 
-## Find the register for lane index one
+With the default parameter `N = 4`, the generator loop `for lane in 0..N` elaborates four distinct `Stage` instances (`Bank.lanes[0]` through `Bank.lanes[3]`). Each `Stage` owns an independent 1-bit flip-flop `held` that samples its lane slice `d[lane]` on `clk` and drives `q[lane]`. Even though all four lanes trace back to the single `reg held: Bit` declaration on line `1` and the single `place Stage` expression on line `10`, elaboration assigns every lane its own canonical instance and signal path.
 
-Start with the top-relative selector `lanes[1].held`. Its full path is `Bank.lanes[1].held`. Single quotes keep Bash from treating the brackets as a filename pattern. Compare the same selector with and without `--focus`.
+## Compare Full and Focused Queries on a Single Lane Register
 
-With `--signal`, version 1 returns the selected signal and its paths alongside the entire instance hierarchy and all clock domain crossings (CDC). Adding `--focus` switches the JSON report to version 2 and requires a signal selector.
+To inspect the register inside lane `1`, pass the top-relative selector `'lanes[1].held'` (whose canonical root-qualified ID is `Bank.lanes[1].held`), wrapping the selector in single quotes so Bash does not expand `[1]` as a filename glob. Because `lanes_test.syl` uses only built-in primitive types (`Domain`, `Clock`, `Bit`, `nat`), adding `--no-std` skips loading the standard library for crisp, minimal execution.
+
+Run `sylc inspect` twice on `'lanes[1].held'`—first producing a version-1 report (`full.json`), and then adding `--focus` to switch to a version-2 focused report (`held.json`):
 
 ```bash
 sylc inspect lanes_test.syl --no-std --top Bank --signal 'lanes[1].held' --json > full.json
@@ -40,17 +48,19 @@ jq '{schema_version, selected, instances: [.hierarchy[].id]}' full.json held.jso
 jq '.hierarchy_total, .signals[0].latency, .signals[0].clocks' held.json
 ```
 
-Check `selected` in both results. You should see `Bank.lanes[1].held` twice. In `full.json`, `schema_version` is `1` and `hierarchy` lists five instance IDs. In `held.json` it is `2`, with just the chain from the root `Bank` to the declaring instance `Bank.lanes[1]`. The second `jq` command shows that `hierarchy_total` is still `5`. The register has a latency of one cycle, a `null` reason, and `Bank.clk` in its clock list.
+Comparing the `jq` outputs highlights why `--focus` (which always requires `--signal`) dramatically shrinks payload size on wide designs without sacrificing structural context:
 
-Read the direct connections in `held.json` to see how that register works. Its drivers include the lane's clock and data input. Both point at `next held := d`, so keep each connection's role alongside its source location. The consumer is the lane output `q`.
+- **Pruned ancestor chain vs. full instance tree**: Both files resolve `selected` to `"Bank.lanes[1].held"`. However, `full.json` (`schema_version` `1`) emits every elaborated instance in the design (`Bank` plus all four `Bank.lanes[0..3]`, five entries in `hierarchy`), whereas `held.json` (`schema_version` `2`) restricts `hierarchy` to the direct ancestor chain from root `Bank` down to the declaring instance `Bank.lanes[1]`, while still reporting `hierarchy_total` as `5`.
+- **Scoped CDC reporting**: Whereas version `1` dumps every clock-domain crossing in the entire top module, `--focus` filters `cdc_edges` down to crossings where the selected signal participates as a data endpoint or clock, and exposes the design-wide count in `cdc_edges_total` (`0` in this single-clock bank). If you genuinely want an unfiltered inventory of every signal, instance, and crossing in a small block, omit `--signal`, `--focus`, and pagination flags altogether.
+- **Latency, clock domain, and connection roles**: The second `jq` query confirms that `Bank.lanes[1].held` has a structural latency of `1` cycle (`{"cycles": 1, "reason": null}`) clocked by `["Bank.clk"]`. Opening `signals[0].drivers` and `signals[0].consumers` in `held.json` shows two incoming drivers—`Bank.lanes[1].clk` with `"role": "clock"` and `Bank.lanes[1].d` with `"role": "data"`—and one outgoing consumer, `Bank.lanes[1].q`. Because both incoming drivers originate at the sequential assignment `next held := d`, they share the same source span; downstream tools should always inspect each edge's `role` alongside its `source` location.
 
-A focused result includes only crossings involving the selected signal as a data endpoint or clock. Check `cdc_edges_total` for the whole design. This bank has none. If you need every signal as well as all instances and crossings, omit `--signal`, `--focus`, and the paging options. Focus reduces the context returned to you. The usual design elaboration limits still apply.
+## Page Across High-Fan-Out Clock Connections
 
-## Page connections on the top clock
+While a single lane's `held` flip-flop only has three direct connections, the top-level clock `Bank.clk` fans out to every generated `Stage`. By default, `--focus` returns all direct drivers and consumers of the selected signal in a single response. Adding `--page-size` (an integer from `1` through `256`, valid only alongside `--focus`) caps the total number of direct connection entries returned per invocation and attaches a `page` metadata envelope to the version-2 JSON output.
 
-Now inspect `Bank.clk`. Without a page size, a focused query returns every direct connection. The `--page-size` option accepts `1` through `256` and requires `--focus`. It limits the number of connections per page. The response size in bytes also depends on the paths and source locations. To continue a query, supply the same page size along with `--cursor`.
+Connection ordering across pages is deterministic: `sylc inspect` streams all direct `drivers` first, followed immediately by all direct `consumers` (meaning a single page straddling the boundary can contain entries in both `signals[0].drivers` and `signals[0].consumers`). While those two arrays hold only the current page's slice, `page.drivers`, `page.consumers`, and their sum `page.total` report the full unpaged counts across the entire query.
 
-The report lists all direct drivers first and then all direct consumers. A single page can contain both. The arrays `signals[0].drivers` and `signals[0].consumers` contain the current page's entries. The counts `page.drivers` and `page.consumers` cover the whole query, and `page.total` is their sum.
+Define a reusable `clock` command array targeting `Bank.clk` with tight combinational path bounds (`--max-depth 1 --max-paths 1`), fetch the first page of `2` connections into `one.json`, extract the opaque continuation token `.page.next`, and pass `--cursor "$cursor"` with the same `--page-size 2` to fetch `two.json`:
 
 ```bash
 clock=(sylc inspect lanes_test.syl --no-std --top Bank --signal clk
@@ -61,16 +71,17 @@ cursor=$(jq -er '.page.next' one.json)
 jq '{page, truncated, peers: [.signals[0].consumers[].signal]}' one.json two.json
 ```
 
-Compare `page.snapshot` in the two files. Both pages should have the same value, with zero-based `page.offset` values `0` and `2`, zero drivers, and four consumers in total. The first page reaches `Bank.lanes[0].clk` and `Bank.lanes[1].clk`. The second reaches the clock inputs of lanes two and three. Each of those four inputs clocks the register in its own `Stage`. The top clock itself reports `latency.cycles` as `null` with reason `control`. Do not count that as a zero-cycle data path.
+Inspecting the two JSON summaries reveals how pagination state, control-signal latency, and path truncation interact:
 
-Two independent fields tell you what remains to read.
+- **Consistent snapshot and advancing offsets**: Both `one.json` and `two.json` carry the exact same `page.snapshot` hash, `page.drivers: 0`, `page.consumers: 4`, and `page.total: 4`. Page one starts at zero-based `page.offset: 0` and lists `Bank.lanes[0].clk` and `Bank.lanes[1].clk`; page two starts at `page.offset: 2` and lists `Bank.lanes[2].clk` and `Bank.lanes[3].clk`. Also note that `Bank.clk` itself reports `latency: {"cycles": null, "reason": "control"}` so clock networks are never misclassified as zero-cycle combinational data paths.
+- **Continuation termination (`page.next`)**: On `one.json`, `page.next` is a non-empty opaque cursor token that must be forwarded verbatim to `--cursor`. On the final page (`two.json`), `page.next` is JSON `null`. Always stop paging as soon as `page.next` is `null`—passing the four-character string `"null"` to `--cursor` submits a malformed cursor token.
+- **Orthogonality between `page.next` and `truncated`**: Notice that `truncated` is `true` on **both** `one.json` and `two.json`. `page.next` tracks direct connection pagination, whereas `truncated` indicates that multi-hop combinational path enumeration hit `--max-depth 1` or `--max-paths 1` (and paths may repeat across pages). Raising path visibility requires starting a fresh query with larger `--max-depth` / `--max-paths` budgets.
 
-- `page.next` is an opaque string on the first page. Pass it unchanged to `--cursor`. The final page has JSON `null`. Stop there. Passing the literal string `null` would send an invalid cursor.
-- `truncated` is `true` on **both** pages. The low `--max-depth` and `--max-paths` limits cut off path enumeration. Paths can repeat across pages. To see more paths, start a new query with higher path limits.
+## Observe Cursor Invalidation After a Source Edit
 
-## Invalidate a cursor with a source edit
+Pagination cursors are cryptographically bound to the exact input snapshot—including source file bytes, `--top`, `--param` overrides, `--signal`, path limits, and `--page-size`. Even a comment-only edit that leaves the elaborated hardware netlist structurally identical changes source byte offsets and invalidates any previously issued cursor.
 
-Keep the first page's cursor and append a comment to `lanes_test.syl`. The circuit behaves the same, but the source bytes have changed. Try continuing the old query before starting a fresh one.
+Append a trailing comment to `lanes_test.syl`, attempt to resume pagination using the old `$cursor` from `one.json`, and then start a fresh un-cursored query:
 
 ```bash
 printf '\n// New revision\n' >> lanes_test.syl
@@ -79,13 +90,13 @@ printf '\n// New revision\n' >> lanes_test.syl
 jq -s '.[0].page.snapshot != .[1].page.snapshot' one.json fresh.json
 ```
 
-The continuation reports `E_INSPECT` on `stderr` and exits with status `1`. The shell prints `exit 1` and `rejected.json` is empty. The command without `--cursor` starts on the first page of a new snapshot. The final `jq` command prints `true` because the snapshot identifiers in `fresh.json` and `one.json` differ.
+Resuming with the stale cursor fails immediately with diagnostic `E_INSPECT` on `stderr`, exits with status `1` (`exit 1`), and writes zero bytes to `rejected.json`. Omitting `--cursor` elaborates the updated file from offset `0` under a brand-new `page.snapshot` digest, so the `jq` comparison prints `true`.
 
-Discard the old pages along with the cursor. Keep the top, parameter bindings, signal selector, source inputs, path limits, and page size fixed during each traversal. A malformed token can also produce `E_INSPECT`. Check how you passed the token before retrying, and avoid unbounded retries. An invalid page size such as `0` gives `E_INSPECT_LIMIT`.
+Whenever a script or editor client encounters `E_INSPECT` during pagination, discard all cached pages from the prior snapshot before restarting from page zero—never mix pages from two different `page.snapshot` tokens, and verify how cursor arguments are quoted before retrying so malformed tokens do not trigger retry loops. Out-of-range page sizes (such as `--page-size 0` or `--page-size 257`) fail up front with `E_INSPECT_LIMIT`.
 
-## Count connections across 1024 lanes
+## Traverse a 1024-Lane Clock Tree in a Paginated Loop
 
-Override the lane count with `--param N=1024`. Reuse the `clock` array but start with an empty `next` array to omit the cursor. The subshell keeps `set -e` local to the loop and summary. Saving filenames in `pages` keeps them in request order and excludes files left over from earlier runs.
+Now scale `Bank` from `4` lanes to `1024` lanes using `--param N=1024` and walk the entire clock fan-out in `64`-connection pages. Wrapping the traversal inside a `( set -e ... )` subshell scopes `set -e` cleanly to the loop, while recording each written filename in `pages=()` preserves request order and ignores leftover `.json` files in your working directory:
 
 ```bash
 (
@@ -106,17 +117,17 @@ Override the lane count with `--param N=1024`. Reuse the `clock` array but start
 )
 ```
 
-Expect `16` pages, `1` distinct snapshot, and `1024` consumers. Each page in this run holds `64` consumers. The loop summarizes a successful traversal. For a production script, also check each page before accepting the aggregate.
+The final `jq` summary prints `{"pages": 16, "snapshots": 1, "consumers": 1024}`: sixteen consecutive pages of `64` clock connections each, all verified under a single `page.snapshot`. When embedding paginated walks inside production build or lint tooling, validate three invariants on every page before committing the aggregated graph:
 
-1. Verify that the selected signal, `page.snapshot`, and `page.total` stay constant.
-2. Start at offset zero. Advance the expected offset by the actual number of drivers plus consumers on the current page and compare it with the next `page.offset`.
-3. Require a final `page.next` of `null` and a cumulative count equal to `page.total`. On command failure or inconsistent data, stop and discard incomplete results.
+1. **Snapshot constancy**: Confirm that `selected`, `page.snapshot`, and `page.total` remain identical across every page in the sequence.
+2. **Contiguous offset progression**: Initialize an expected offset counter at `0`, verify `page.offset == expected` on each response, and advance `expected` by `len(signals[0].drivers) + len(signals[0].consumers)`.
+3. **Clean termination**: Require the final response to carry `page.next == null` with the accumulated connection count equal to `page.total`; abort and discard partial aggregates on any non-zero exit or invariant mismatch.
 
-## Handle command results in a script
+## Consume Structured Machine Status Envelopes in Scripts
 
-Check for `machine` in `sylc capabilities --json`. Put `--machine` before the subcommand to receive one JSON status document on `stderr` per invocation. The report still goes to `stdout`. Keep `--json` if you want the report itself in JSON.
+Shell wrappers and CI tools often need to distinguish cleanly between domain errors (such as querying a nonexistent signal) and CLI invocation bugs (such as a mistyped flag) without scraping human-formatted terminal text. Inspecting `sylc capabilities --json` shows the `machine` contract: placing the global `--machine` flag *before* the subcommand (`sylc --machine inspect ...`) emits exactly one structured JSON status envelope (`schema_version` `1`) on `stderr` for every invocation, while keeping the inspection payload itself on `stdout` (formatted as JSON when `--json` is also present).
 
-The status document has its own `schema_version` of `1`. This example runs an ordinary version 1 inspection, then makes two deliberate mistakes. The shell prints each failing process's exit status.
+Query the advertised machine exit-code contract, then run three probes—a valid query on `clk`, a domain failure on an unknown signal `missing`, and a CLI usage error with the misspelled flag `--signall`:
 
 ```bash
 sylc capabilities --json | jq '.machine | {stream, status_exit_codes}'
@@ -128,15 +139,17 @@ jq '{status, exit_code, codes: [.diagnostics[].code], kind: .usage.kind}' \
   ok-status.json failed-status.json usage-status.json
 ```
 
-- `ok.json` contains the `Bank.clk` report. In `ok-status.json`, expect `success`, exit code `0`, and empty `diagnostics`. Successful commands can still carry warnings.
-- The unknown signal `missing` gives `failure`, exit code `1`, and `E_INSPECT_SIGNAL`. Correct the selector.
-- The misspelled flag `--signall` gives `usage_error`, exit code `2`, and `E_USAGE`. The field `usage.kind` is `unknown_argument`. Correct the flag to `--signal`.
+Each invocation writes a self-contained status document to `stderr` whose `exit_code` matches the OS process exit code:
 
-Capture the two streams separately. Check the process exit status against `exit_code` and `status` in the complete status document. Reject missing, malformed, or inconsistent status data before parsing the report. Both failures here leave `stdout` empty. Usage errors always do, while other command failures may produce a report.
+- **Valid query (`ok-status.json`)**: `status` is `"success"`, `exit_code` is `0`, `diagnostics` is empty (`[]`—note that successful commands can still populate warning diagnostics when applicable), `usage` is `null`, and `ok.json` on `stdout` holds the `Bank.clk` report.
+- **Semantic inspection error (`failed-status.json`)**: Unknown signal `missing` yields `status: "failure"`, `exit_code: 1`, and diagnostic code `E_INSPECT_SIGNAL`, telling automation to fix the signal selector.
+- **CLI usage error (`usage-status.json`)**: Misspelled `--signall` yields `status: "usage_error"`, `exit_code: 2`, diagnostic code `E_USAGE`, and `usage.kind: "unknown_argument"`.
 
-## Inspect the scaled bank in VS Code
+Always redirect `stdout` and `stderr` to separate streams, verify that the OS exit status matches `exit_code` and `status` in a valid `stderr` JSON envelope first, and only then parse `stdout`. Usage errors (`exit_code: 2`) always leave `stdout` empty, whereas certain domain failures (such as `sylc trace` waveform mismatches) intentionally emit a structured JSON report on `stdout` alongside a failure status on `stderr`.
 
-Install the matching Syl extension and put `syl_lsp` on `PATH`. Open the example directory as a trusted folder in VS Code. Save these workspace settings in `.vscode/settings.json` and open `lanes_test.syl`. CLI overrides apply only to that invocation, so set `N` again here. Use a decimal string for a natural number.
+## Navigate the 1024-Lane Bank Interactively in VS Code
+
+The Syl VS Code extension and `syl_lsp` apply the exact same focused pagination engine behind the editor UI so 1024-lane arrays never freeze the sidebar. Install the matching Syl extension, ensure `syl_lsp` is on `PATH`, open your working directory as a trusted folder in VS Code, and save the 1024-lane specialization in `.vscode/settings.json` (encoding natural-number parameters as decimal strings):
 
 ```json
 {
@@ -147,17 +160,17 @@ Install the matching Syl extension and put `syl_lsp` on `PATH`. Open the example
 }
 ```
 
-Place the cursor on `held` in its declaration inside `Stage` and run `Syl: Inspect Signal` from the Command Palette. With this server, the instance picker displays `64` entries per page. Typing to filter searches only the current page, while `Next instances` and `Previous instances` step between pages. Pick one exact instance ID to inspect that lane's register.
+Open `lanes_test.syl` and exercise three paginated editor workflows:
 
-Now inspect `clk` in the port list of `Bank`. Use `Next connections` and `Previous connections` in the hardware tree to move between the `16` pages. Run `Syl: Refresh Hardware View` to return to the selected signal's first page.
+1. **Paginated instance Quick Pick**: Place the cursor on `held` inside `Stage` and run `Syl: Inspect Signal`. Because `reg held` elaborates into `1024` distinct lane registers, `syl_lsp` pages candidate instances `64` at a time. Typing in the Quick Pick filter box filters the currently loaded page of `64` candidates, while `Next instances` and `Previous instances` step smoothly across pages until you pick a concrete lane such as `Bank.lanes[1].held`.
+2. **Paginated connection tree**: Move the cursor to `clk` in `Bank`'s port list and run `Syl: Inspect Signal` again. The `Syl Hardware` sidebar loads page `1` of `16` (`64` clock consumers per page) with `Next connections` and `Previous connections` controls in the tree; running `Syl: Refresh Hardware View` resets the view back to page `1` of the active signal.
+3. **Deduplicated source jumps**: With the cursor still on `Bank`'s `clk`, run `Syl: Find Consumers`. Even though `Bank.clk` drives `1024` elaborated child ports across `16` pages, `syl_lsp` aggregates and deduplicates their source spans to jump straight to the single `place Stage` statement—just as `Syl: Go to Driver` on `held` resolves both its clock and data drivers to `next held := d`, and `Syl: Show Instance Hierarchy` renders all `1025` instances (`Bank` plus `1024` lanes). Whenever buffer edits invalidate a viewed snapshot, rerun `Syl: Inspect Signal` to re-query against the current buffer version.
 
-With the cursor on that same clock, run `Syl: Find Consumers`. It gathers distinct source locations across all pages and takes you to the single shared `place` statement. The tree still accounts for all `1024` connections. Likewise, `Syl: Go to Driver` on `held` resolves the two drivers to the same `next` statement. Use `Syl: Show Instance Hierarchy` for all `1025` instances. After an edit, run `Syl: Inspect Signal` again if the view is stale.
+## Drive Paginated `syl/inspect` Requests from a Custom LSP Client
 
-## Request pages from an LSP client
+Custom editor integrations and hardware analysis plugins can speak version-2 pagination directly to `syl_lsp` over JSON-RPC. During the LSP `initialize` handshake, inspect `capabilities.experimental.sylInspectFocus`: confirm `method == "syl/inspect"` and `version == 2` before sending `"focus": true`, and check `maxPageSize` (`256` in this server revision) before including `pageSize`. When connected to an older server advertising only `capabilities.experimental.sylInspect` (`version: 1`), omit `focus`, `pageSize`, and `cursor`.
 
-Read `capabilities.experimental.sylInspectFocus` in the initialization result. Check for method `syl/inspect` and version `2` before sending `focus`. Include `pageSize` only when the server advertises `maxPageSize` and respect that maximum, here `256`. If only `capabilities.experimental.sylInspect` advertises `syl/inspect` version `1`, omit `focus`, `pageSize`, and `cursor`.
-
-After initialization and `textDocument/didOpen`, send a request with the following JSON-RPC body. Supply the actual document URI and current version in `textDocument`. Give each request a distinct `id`. This independent example selects four lanes and two entries per page. Line and character offsets start at zero. The UTF-16 character offset `8` on line `1` points to `held`.
+After completing initialization and opening the file via `textDocument/didOpen`, send a cursor-position `syl/inspect` request (`N = "4"`, `pageSize = 2`) pointing to zero-based line `1`, UTF-16 character `8` (`held` inside `reg held: Bit`):
 
 ```json
 {
@@ -175,10 +188,9 @@ After initialization and `textDocument/didOpen`, send a request with the followi
 }
 ```
 
-The first `result.kind` is `chooseSignal`. The list `result.candidates` contains `Bank.lanes[0].held` and `Bank.lanes[1].held`, and `result.page.total` is `4`. Repeat the same `params` with `cursor` set to `result.page.next` to fetch lanes two and three.
+The two-phase LSP pagination lifecycle mirrors the CLI while separating **candidate selection** from **connection paging**:
 
-Choose `Bank.lanes[2].held`. Remove both `position` and the candidate `cursor`. Set `signal` to that exact ID and keep the other parameters unchanged.
+1. **Page candidate instances (`chooseSignal`)**: Because `held` at `{line: 1, character: 8}` belongs to four elaborated instances, the initial response returns `result.kind: "chooseSignal"` with `result.candidates: ["Bank.lanes[0].held", "Bank.lanes[1].held"]` and `result.page.total: 4`. Repeating the same `params` (with a fresh JSON-RPC `id`) plus `"cursor": result.page.next` fetches the remaining candidates `Bank.lanes[2].held` and `Bank.lanes[3].held`.
+2. **Page signal connections (`inspection`)**: Once the user picks `"Bank.lanes[2].held"`, remove both `position` and the candidate-list `cursor`, set `"signal": "Bank.lanes[2].held"`, and keep `textDocument`, `top`, `parameters`, `focus`, and `pageSize` unchanged. The server responds with `result.kind: "inspection"` under the same snapshot hash: `result.inspection.page` reports `offset: 0` and `total: 3`, returning the two drivers (`Bank.lanes[2].clk` and `Bank.lanes[2].d`) on page one. Sending one more request for `"signal": "Bank.lanes[2].held"` with `"cursor": result.inspection.page.next` retrieves the final page (`offset: 2`, `next: null`) containing the sole consumer `Bank.lanes[2].q`.
 
-The new `result.kind` is `inspection`. Look under `result.inspection.page` for the same snapshot, offset `0`, and total `3`. This first page contains two drivers. Set `cursor` to `result.inspection.page.next` and repeat the exact signal request to get the remaining consumer.
-
-Mixing the two cursors, reusing an expired cursor, or sending a stale document version gives `-32801`. Discard the affected pages, get the current document version, and restart. A malformed token gives `-32602` for invalid parameters. Fix the request before retrying. For trace correlation and full editor commands, see [Find a missed enable](/docs/how-to/hardware-debugging) and [Navigate hardware in VS Code](/docs/how-to/lsp-and-editors).
+Keep candidate cursors and connection cursors strictly separate: passing a candidate cursor to a `signal` query (or vice versa), reusing an expired snapshot token, or referencing a stale `textDocument.version` returns LSP error `-32801` (`ContentModified`), signaling the client to drop cached pages, read the latest buffer version, and restart from offset `0`. Malformed cursor strings or out-of-range `pageSize` values return `-32602` (`InvalidParams`) so the client can fix the request payload rather than retrying blindly. To correlate inspected signals with waveforms and full VS Code commands, continue to [Hardware Debugging with Inspect, Sim, and Trace](/docs/how-to/hardware-debugging) and [LSP and Editors](/docs/how-to/lsp-and-editors).

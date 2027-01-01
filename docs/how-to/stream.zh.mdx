@@ -1,21 +1,23 @@
 ---
 title: 流接口与握手
-description: 实用指南，讲解 Syl 中 Stream<T> 接口、握手语义、tap 观测、组合方式与反压验证。
+description: 在 Syl 中使用 std.stream.Stream<T> 构建抗反压源端与消费端、只读协议探针、多字段帧缓冲及 Skid Buffer 链路。
 ---
 
 # 流接口与握手
 
-`std.stream.Stream<T>` 是 Syl 设计中标准的 ready/valid 握手接口。标准库中的 `std.skid`、`std.fifo`、`std.arbiter`、`std.stage` 和 `std.assert` 均围绕 `Stream<T>` 进行互连。在 `syllang/syl` 的 `58b6424` 版本中，`sylc` 自动内置并解析 `std.*`，因此你可以直接导入 `std.stream.Stream` 并执行 `sylc check`。如需总览全部标准库模块，请参阅[标准库指南](/zh/docs/how-to/standard-library)和[标准库参考](/zh/docs/reference/standard-library)。
+弹性硬件模块通过前向 `valid`、`payload` 与反向 `ready` 信号完成跨模块数据同步。在 Syl 中，`std.stream.Stream<T>` 是贯穿标准库的统一 ready/valid 接口：`std.skid`、`std.fifo`、`std.arbiter`、`std.stage`、`std.assert` 与 `std.contract` 均围绕 `Stream<T>` 组合互连。
 
-## `Stream<T>` 接口与视图
+本指南将构建抗反压的生产端与消费端、挂载只读 `.tap` 握手计数器、将自定义 `bundle` 报文接入直通缓冲与同步 FIFO，并用 Verilator 逐拍验证双槽 `SkidBuffer` 的反压隔离行为。在 `syllang/syl` 提交 `58b6424` 中，`sylc` 已内置 `std.*` 包树，可直接运行 `sylc check` 与 `sylc emit`。完整模块清单见[标准库指南](/zh/docs/how-to/standard-library)与[标准库参考](/zh/docs/reference/standard-library)。
 
-`Stream<T>` 针对任意负载类型 `T` 封装了三个信号（`payload: T`、`valid: Bit` 和 `ready: Bit`），并提供三个具名视图。
+## `std.stream` 视图与辅助组件
 
-| 视图 | `payload` | `valid` | `ready` | 适用角色 |
+`Stream<T>` 封装 `payload: T`、`valid: Bit` 与 `ready: Bit` 三个信号，并通过三个方向视图在编译期保证单驱动归属：
+
+| 视图 | `payload` | `valid` | `ready` | 硬件角色 |
 | --- | --- | --- | --- | --- |
 | `Stream<T>.source` | `out` | `out` | `in` | 向下游发送数据的生产端 |
-| `Stream<T>.sink` | `in` | `in` | `out` | 从上游接收数据的消费端 |
-| `Stream<T>.tap` | `in` | `in` | `in` | 只读监测传输状态的观测端 |
+| `Stream<T>.sink` | `in` | `in` | `out` | 接收上游数据并施加反压的消费端 |
+| `Stream<T>.tap` | `in` | `in` | `in` | 只读采样握手与载荷的旁路观测端 |
 
 ```mermaid
 flowchart LR
@@ -29,26 +31,25 @@ flowchart LR
     C -.->|"ready"| T
 ```
 
-除 `Stream<T>` 外，`std.stream` 还导出了三个辅助项。
+`std.stream` 与 `std.assert` 同时提供四个常用辅助项：
 
-- `stream_fire<T>(stream: Stream<T>.tap) -> Bit` 在 `tap` 视图上计算 `stream.valid and stream.ready`。
-- `stream_connect<T>(up: in Stream<T>.sink) -> down: Stream<T>.source` 以零周期延迟直接连接上游接收端与下游发送端。
-- `FallThroughBuffer<T, D: Domain>(clk, rst, up: in Stream<T>.sink) -> down: Stream<T>.source` 提供单槽直通缓冲，空闲时直接透传，反压时暂存一个数据项。
+- `stream_fire<T>(stream: Stream<T>.tap) -> Bit`：在 `tap` 视图上计算 `stream.valid and stream.ready`。
+- `stream_connect<T>(up: in Stream<T>.sink) -> down: Stream<T>.source`：零延迟组合直连上下游端口。
+- `FallThroughBuffer<T, D: Domain>(clk, rst, up: in Stream<T>.sink) -> down: Stream<T>.source`：单槽直通缓冲，空闲时零延迟透传，下游反压时暂存一拍。
+- `std.assert.observe_stream<T>(stream: in Stream<T>.tap) -> observed: Bit`：以独立 `cell` 输出 `stream.valid and stream.ready` 成交脉冲。
 
-此外，`std.assert.observe_stream<T>(stream: in Stream<T>.tap) -> observed: Bit` 提供了单元形态的封装，可从 `tap` 端口输出 `stream.valid and stream.ready`。
+## 时钟沿前握手语义与协议铁律
 
-## 时钟沿前握手语义与协议规则
+当且仅当上升沿前 `valid` 与 `ready` 同时稳定为 `1` 时，一拍数据才在该上升沿成交。四条硬件铁律可确保流网络确定且无环：
 
-当且仅当上升沿到来前 `valid` 和 `ready` 同时为 `1` 时，一次数据传输才会在该时钟沿提交。收发双方都依据时钟沿前的信号状态计算下一拍寄存器值。遵循以下四条协议规则，可以确保任意流网络的行为保持确定。
+1. **反压锁定：** 上升沿采样到 `valid = 1` 且 `ready = 0` 时，生产端必须在后续周期维持 `valid = 1` 且 `payload` 不变，直至成交或同步复位。
+2. **`valid` 独立于 `ready`：** 生产端必须由寄存器或上游状态驱动 `down.valid`，严禁用 `down.ready` 组合生成 `down.valid`，以防形成零延迟组合环。
+3. **复位清零 `valid`：** 同步复位必须将 `valid` 清零，防止复位释放时下游误采未初始化数据。
+4. **视图读写分离：** `source` 端 `down.valid`/`down.payload` 只写、`down.ready` 可读，应由本地寄存器 `active` 计算 `signal fire: Bit := active and down.ready` 并驱动 `down.valid := active`；`sink` 端由本地条件 `can_take` 计算 `signal accept: Bit := up.valid and can_take` 并驱动 `up.ready := can_take`。
 
-- **反压期间保持稳定。** 当上升沿前 `valid` 为 `1` 且 `ready` 为 `0` 时，生产端必须在下一周期保持 `valid` 为 `1`，同时保持 `payload` 不变。
-- **`valid` 独立于 `ready`。** 生产端绝不能用 `down.ready` 组合生成 `down.valid`。由寄存器或上游状态驱动 `valid` 可以彻底避免组合环路。
-- **清晰的复位状态。** 同步复位应当将 `valid` 清零，防止下游在复位期间采样到无效负载。
-- **视图权限规范。** 在 `source` 单元内部，`down.valid` 与 `down.payload` 属于只写 `out` 字段，只有 `down.ready` 是 `in` 字段。因此应基于本地寄存器或信号计算握手（`signal fire: Bit := active and down.ready`），再用 `down.valid := active` 输出。在 `sink` 单元内部，同样应计算 `signal accept: Bit := up.valid and can_take`，再用 `up.ready := can_take` 输出。
+## 连接抗反压的生产端与消费端
 
-## 连接生产端与消费端
-
-下面的示例实现了从 `1` 开始计数的抗反压生产端 `CounterSource`、支持反压的消费端 `CaptureSink`，以及通过 `std.stream.stream_connect` 连接两者的顶层单元。将完整代码保存为 `stream_link_demo.syl`。
+以下设计将从 `1` 递增的 `CounterSource` 与受 `allow` 门控的 `CaptureSink` 通过 `stream_connect` 互联，保存为 `stream_link_demo.syl`。
 
 ```syl
 use std.stream.Stream
@@ -123,18 +124,18 @@ cell StreamLinkDemo<D: Domain>(
 }
 ```
 
-使用 `sylc` 检查并生成 SystemVerilog。
+检查并导出 SystemVerilog：
 
 ```bash
 sylc check stream_link_demo.syl
 sylc emit stream_link_demo.syl --out StreamLinkDemo.sv
 ```
 
-请注意 `CounterSource` 处理反压的方式。当 `active` 为 `1` 且 `down.ready` 为 `0` 时，`fire` 和 `start` 均为 `0`。`next active` 与 `next value` 都会落入 `default` 分支，即使反压期间 `enable` 拉低，`down.valid` 与 `down.payload` 依然保持稳定。
+当 `active = 1` 且 `down.ready = 0` 时，`fire` 与 `start` 均为 `0`，`next active` 与 `next value` 均落入 `default` 分支；即便反压期间 `enable` 拉低，`down.valid` 与 `down.payload` 仍稳定保持到成交沿才由 `fire => enable` 收起。
 
-## 使用只读视图观测握手
+## 用只读 `.tap` 视图挂载性能探针
 
-`Stream<T>.tap` 输入的字段都可读。下面的计数器分别读取这些字段。在本指南使用的编译器中，将整个视图作为位置实参传给 `map` 可能触发 `E_MIDDLE_NOT_READABLE`。请将此例保存为 `stream_tap_counter.syl`。
+`in Stream<UInt<8>>.tap` 允许旁路模块同时读取 `valid`、`ready` 与 `payload` 且禁止误写总线。在单元内请直接按字段读取（将整个视图作为位置实参传给期望不同方向投影的 `map` 会触发 `E_MIDDLE_NOT_READABLE`）。将以下成交计数与特征字节监测器保存为 `stream_tap_counter.syl`。
 
 ```syl
 use std.stream.Stream
@@ -167,16 +168,18 @@ cell StreamTapCounter<D: Domain>(
 }
 ```
 
-运行 `sylc` 验证并输出该监测模块。
+验证并导出该探针单元：
 
 ```bash
 sylc check stream_tap_counter.syl
 sylc emit stream_tap_counter.syl --out StreamTapCounter.sv
 ```
 
-## 多字段结构体负载与缓冲组合
+`hit_marker` 以 `fire` 门控比较结果，空闲总线上的残留值不会误置位 `matched`，多拍停顿的同一笔数据也只在成交沿计数一次。
 
-`Stream<T>` 支持自定义 `bundle` 类型，可以让控制标签、数据字和帧尾标志在单次握手中原子传输。下面示例将 `Packet` 流依次送入 `FallThroughBuffer` 与 8 深度 `StreamSyncFifo`，并通过显式的 `ForwardPacketStream` 单元引出到顶层端口。将代码保存为 `stream_packet_buffer.syl`。
+## 多字段 `bundle` 报文与缓冲级联
+
+将标签 `tag`、数据 `data` 与帧尾 `last` 打包进 `bundle Packet`，即可单次握手原子传输整帧元数据。`PacketIngressBuffer` 串联 `FallThroughBuffer` 与 8 深度 `StreamSyncFifo<Packet, 8, 3, 4, D>`，并通过 `ForwardPacketStream` 桥接至顶层 `out Stream<Packet>.source` 端口。保存为 `stream_packet_buffer.syl`。
 
 ```syl
 use std.stream.Stream
@@ -221,27 +224,27 @@ cell PacketIngressBuffer<D: Domain>(
 }
 ```
 
-检查并输出带缓冲的包入口模块。
+检查并输出报文入口模块：
 
 ```bash
 sylc check stream_packet_buffer.syl
 sylc emit stream_packet_buffer.syl --out PacketIngressBuffer.sv
 ```
 
-## 避免重复驱动与反向驱动
+## 常见结构连线错误速查
 
-Syl 的驱动归属检查和视图权限检查会在 `sylc check` 阶段捕获结构性连接错误。下表总结了四种最常见的连接失误及其正确写法。
+`sylc check` 会在编译期拦截以下四类典型流拓扑错误：
 
-| 结构性错误 | 根本原因 | 正确做法 |
+| 结构性错误 | 根因 | 规范模式 |
 | --- | --- | --- |
-| 重复 `source` 驱动 | 两个生产端或额外赋值同时驱动同一通道的 `valid` 与 `payload` | 使用 `StreamPriorityArbiter` 或 `StreamRoundRobinArbiter` 对多路源端进行仲裁 |
-| 重复 `sink` 驱动 | 两个消费端接入同一流通道并同时驱动 `ready`  | 仅连接一个消费端，通过独立输出观测本次传输是否成功 |
-| 反向驱动 | 将 `source` 视图接到另一个 `source`，或将 `sink` 接到 `sink` | 始终通过 `let` 绑定与显式 `place` 端口将 `source` 与 `sink` 成对连接 |
-| 读取 `out` 视图字段 | 在 `source` 单元内读取 `down.valid`，或在 `sink` 单元内读取 `up.ready` | 用本地 `reg` 或 `signal` 保存驱动值，或通过 `Stream<T>.tap` 在外部观测 |
+| 重复 `source` 驱动 | 多个源端同时驱动同一通道的 `valid`/`payload` | 用 `StreamPriorityArbiter` 或 `StreamRoundRobinArbiter` 仲裁汇聚 |
+| 重复 `sink` 驱动 | 多个消费端同时驱动同一句柄的 `ready` | 仅接单一消费端，旁路监听改用 `Stream<T>.tap` |
+| 反向对接驱动 | `source` 接 `source` 或 `sink` 接 `sink` | 跨 `place` 始终将返回的 `source` 绑定配对传入下一级 `sink` |
+| 读取 `out` 字段 | `source` 内读 `down.valid` 或 `sink` 内读 `up.ready` | 读取本地驱动信号，或在外部挂载 `Stream<T>.tap` |
 
-## 练习：带反压的 Skid Buffer 验证
+## 练习：用 Verilator 验证双槽 Skid Buffer
 
-在 `CounterSource` 与 `CaptureSink` 之间插入 `std.skid.SkidBuffer`。在此版本中，返回的源端视图在当前作用域里只能驱动 `ready`，不能直接作为 `observe_stream` 的参数。测试使用与接收端一致的传输条件，将缓冲器的 `valid` 与接收端的 `allow and not rst` 相与。请保存为 `stream_skid_demo.syl`。
+`std.skid.SkidBuffer` 用 `head` 与 `tail` 两个槽位同时寄存前向 `valid`/`payload` 与反向 `ready`，在切断双向组合路径的同时维持满吞吐。在 `CounterSource` 与 `CaptureSink` 之间插入 `SkidBuffer`；因当前作用域内返回的 `skidded` 源端句柄其 `ready` 只写、不能直接传给 `observe_stream`，故直接用 `skidded.valid and allow and not rst` 引出成交标志 `fire_out`。保存为 `stream_skid_demo.syl`。
 
 ```syl
 use std.stream.Stream
@@ -321,14 +324,14 @@ cell StreamSkidDemo<D: Domain>(
 }
 ```
 
-先执行检查并生成 SystemVerilog。
+检查并导出 `StreamSkidDemo.sv`：
 
 ```bash
 sylc check stream_skid_demo.syl
 sylc emit stream_skid_demo.syl --out StreamSkidDemo.sv
 ```
 
-接着编写自检 Verilator 驱动程序 `tb_stream_skid.cpp`，在第 4 和第 5 周期施加两拍下游反压，直接断言每一拍沿前 `fire_out` 与沿后 `captured_out` 的取值。
+编写自校验驱动 `tb_stream_skid.cpp`，在第 4、5 拍施加下游反压并逐拍断言沿前 `fire_out` 与沿后 `captured_out`：
 
 ```cpp
 #include <cassert>
@@ -375,40 +378,36 @@ int main(int argc, char** argv) {
 }
 ```
 
-编译并运行 Verilator 检查。
+编译并执行 Verilator 仿真：
 
 ```bash
 verilator --cc --exe --build --top-module StreamSkidDemo StreamSkidDemo.sv tb_stream_skid.cpp
 ./obj_dir/VStreamSkidDemo
 ```
 
-### 预期周期与故障模式
-
-下表逐拍列出 `tb_stream_skid.cpp` 的预期状态。
+### 逐拍状态表与丢拍故障复现
 
 | 周期 | `rst` | `enable` | `allow` | 沿前 `fire_out` | 沿后 `captured_out` | 时钟沿后缓冲内部状态 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | `1` | `0` | `0` | `0` | `0` | 缓冲为空，`CounterSource` 保持 `active = 0`、`value = 1` |
-| 1 | `0` | `1` | `1` | `0` | `0` | `CounterSource` 置位 `active = 1`，`SkidBuffer` 仍为空 |
-| 2 | `0` | `1` | `1` | `0` | `0` | `SkidBuffer` 装入 `head = 1`，`CounterSource` 递增到 `2` |
-| 3 | `0` | `1` | `1` | `1` | `1` | `CaptureSink` 锁存 `1`，`SkidBuffer` 装入 `head = 2` |
-| 4 | `0` | `1` | `0` | `0` | `1` | 反压开始，`SkidBuffer` 保持 `head = 2` 并存入 `tail = 3`，`full = 1` |
-| 5 | `0` | `1` | `0` | `0` | `1` | `SkidBuffer` 拉低 `up.ready`，`CounterSource` 保持 `value = 4` |
-| 6 | `0` | `1` | `1` | `1` | `2` | `CaptureSink` 锁存 `2`，`SkidBuffer` 将 `tail = 3` 移至 `head`，`full = 0` |
-| 7 | `0` | `1` | `1` | `1` | `3` | `CaptureSink` 锁存 `3`，`SkidBuffer` 接收 `4` 进入 `head` |
-| 8 | `0` | `1` | `1` | `1` | `4` | `CaptureSink` 锁存 `4`，全程无丢拍也无重复拍 |
+| 0 | `1` | `0` | `0` | `0` | `0` | 清空，`CounterSource` 复位 `active = 0`、`value = 1` |
+| 1 | `0` | `1` | `1` | `0` | `0` | `CounterSource` 置 `active = 1`，`SkidBuffer` 为空 |
+| 2 | `0` | `1` | `1` | `0` | `0` | `SkidBuffer` 装入 `head = 1`，源端递增至 `2` |
+| 3 | `0` | `1` | `1` | `1` | `1` | 接收端锁存 `1`，`SkidBuffer` 装入 `head = 2` |
+| 4 | `0` | `1` | `0` | `0` | `1` | 反压开始，保持 `head = 2` 并兜住 `tail = 3`，`full = 1` |
+| 5 | `0` | `1` | `0` | `0` | `1` | 拉低 `up.ready`，源端稳定保持 `value = 4` |
+| 6 | `0` | `1` | `1` | `1` | `2` | 接收端锁存 `2`，`tail = 3` 提升至 `head`，`full = 0` |
+| 7 | `0` | `1` | `1` | `1` | `3` | 接收端锁存 `3`，`SkidBuffer` 接收 `4` 进入 `head` |
+| 8 | `0` | `1` | `1` | `1` | `4` | 接收端锁存 `4`，序列 `1..4` 无损交付 |
 
-要复现丢失数据的故障，请把 `CounterSource` 中的 `fire => value + 1` 改为 `active => value + 1`。重新生成 RTL，重新编译 Verilator 模型，再运行 `VStreamSkidDemo`。第 5 和第 6 周期开始时均有 `full = 1`，因此两个时钟沿上都是 `up.ready = 0`。出错的源端却把计数值从 `4` 增至 `5`，再增至 `6`。缓冲器在第 7 周期接收 `6`。第 8 周期的测试预期读到 `4`，实际却是 `captured_out = 6`，因此断言失败。
+若将 `CounterSource` 中的 `fire => value + 1` 改为 `active => value + 1` 并重编运行：第 5、6 拍 `full = 1` 期间 `up.ready = 0`，故障源端却把 `4` 连续自增到 `5` 和 `6`，第 7 拍 `6` 进入 `head`，第 8 拍输出 `captured_out = 6` 而触发断言失败。
 
-### 设计权衡
+### 流耦合原语选型对照
 
-请结合时序和缓冲需求，选择开销最小的流组件。
-
-| 组件 | 前向延迟 | `valid` 组合直通 | `ready` 组合直通 | 存储槽位 | 典型场景 |
+| 组件 | 前向延迟 | `valid` 组合直通 | `ready` 组合直通 | 槽位数 | 适用场景 |
 | --- | --- | --- | --- | --- | --- |
-| `stream_connect` | 0 周期 | 是 | 是 | 0 | 直接结构连线 |
-| `FallThroughBuffer` | 空时 0 周期 | 是 | 是 | 1 | 可接受组合 `ready` 时的最小缓冲 |
-| `SkidBuffer` | 1 周期 | 否（寄存） | 否（寄存） | 2 | 满吞吐量下的跨模块边界时序收敛 |
+| `stream_connect` | 0 周期 | 是 | 是 | 0 | 模块内部紧耦合零开销连线 |
+| `FallThroughBuffer` | 空时 0 周期 | 是 | 是 | 1 | 反向 `ready` 时序充裕时的零延迟防停顿 |
+| `SkidBuffer` | 1 周期 | 否（寄存） | 否（寄存） | 2 | 跨模块边界双向时序收敛与满吞吐传输 |
 | `StreamSyncFifo` | 1 周期 | 否（寄存 `empty`） | 否（寄存 `full`） | `DEPTH` | 速率解耦与突发吸收 |
 
-如需进一步了解突发队列和异步跨时钟域 FIFO，请继续阅读[FIFO 指南](/zh/docs/how-to/synthesizable-ram-fifo)与[标准库存储参考](/zh/docs/reference/standard-library-storage)。如需构建支持取消的多级流水线，请参阅[流水线指南](/zh/docs/how-to/pipeline)。
+大容量队列与异步跨时钟域见[可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)与[标准库存储参考](/zh/docs/reference/standard-library-storage)；锁步多级流水线见[流水线](/zh/docs/how-to/pipeline)。

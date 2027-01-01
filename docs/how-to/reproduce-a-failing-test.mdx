@@ -1,17 +1,22 @@
 ---
-title: Reproduce a failing test from a saved case
-description: Share a concrete Syl failure, verify its first failing edge, compare a repair and preserve the selected ROM image.
+title: Reproduce a Failing Test from a Saved Case
+description: Package a concrete Syl test failure with its instance binding and ROM resources, replay the exact failing edge across directories, and verify repairs.
 ---
 
-# Reproduce a failing test from a saved case
+# Reproduce a Failing Test from a Saved Case
 
-A teammate runs your four recorded clock pulses and sees a passing simulation. You see an assertion failure on the fourth pulse. Both results can be right if one of you selected the default hardware parameters. In this lab you will capture the binding with the failure, reproduce it from two files and test a repair. A second lab adds a ROM image to the handoff.
+Sharing a raw four-cycle stimulus array with a teammate often leads to a familiar puzzle: the exact same pin transitions trigger an assertion failure on cycle `4` on your machine, yet pass cleanly on theirs. Whenever a parameterized cell behaves differently across builds, a bare stimulus vector tells only half the story—it omits the top-module specialization, parameter overrides, source file digests, and memory initialization images that configured the hardware under test.
 
-Use `sylc` from preview revision `58b6424` on `PATH`, Bash, Python 3 and `cmp`. Start each lab in its own empty directory outside an existing Syl project. Run the commands individually in an interactive shell with `errexit` disabled. Several commands deliberately exit `1`. Check the exit code immediately with `echo $?` if needed.
+`sylc test --case-out` and `sylc replay --case` solve this handoff gap by bundling the concrete hardware instance binding, minimized stimulus vector, PRNG seed, plan digest, and expected failure metadata into a single portable case artifact. In this guide, you will run two self-contained labs:
 
-## Prepare a failing design and bind an instance
+1. **Parameterized failure capture and repair**: Bind a faulty specialization of a stream backpressure monitor, capture and minimize an assertion failure into a portable case file, reproduce the exact failing rising edge in a clean receiver directory, and verify an RTL fix with `--compare-source` and a full-plan rerun.
+2. **External memory resource handoff**: Override a `@mem_init_file` ROM image via `--resource`, capture a post-edge expectation mismatch, and verify how `sylc replay` enforces cryptographic SHA-256 digests on external firmware files.
 
-Work in the sender directory. Save this design as `backpressure_test.syl`. Keep both initial comment lines so the assertion stays on line `26`. Preserve the original bytes when sharing the source.
+Make sure `sylc` at revision `58b6424`, Bash, Python 3, and `cmp` are available on `PATH`. Run each lab in its own empty working directory outside any existing Syl project (`Syl.toml`), and execute commands in an interactive shell without `set -e` (`errexit`), as several commands intentionally trigger verification failures that exit with status `1` (check `$?` with `echo $?` whenever you want to inspect the exit code directly).
+
+## Lab 1: Bind a concrete faulty hardware instance
+
+In your empty sender workspace, save the following parameterized design as `backpressure_test.syl`. Keep the two leading comment lines intact so the `assert` statement lands on line `26`, column `5`, and preserve exact line endings when copying files between directories:
 
 ```syl
 // INJECT deliberately advances the payload while the sink is stalled.
@@ -43,9 +48,13 @@ cell BackpressureProbe<INJECT: bool = false, D: Domain>(
 }
 ```
 
-With `INJECT=false`, the default, `BackpressureProbe` increments the 8-bit `data` counter when `active` and `ready` are both high. With `INJECT=true`, it also increments during a stall. The outputs `valid` and `payload` follow `active` and `data`.
+`BackpressureProbe` models a stream source counter and an inline stability monitor:
 
-On a rising edge, `stalled` and `previous` still describe the preceding cycle. If that cycle stalled, the assertion requires `active` to stay high and `data` to equal `previous`. It runs before the new register values take effect. Select the faulty top once and reuse that choice for checking, inspection and RTL generation.
+- Under the default specialization (`INJECT=false`), `advance` requires `active and ready`, so the 8-bit `data` counter increments only on completed transfers while `valid` mirrors `active` and `payload` exposes `data`.
+- Under `INJECT=true`, `advance` depends on `active` alone, causing `data` to increment even when the downstream sink holds `ready` low.
+- On every rising `clk` edge, sequential assertions sample register state *before* `next` updates take effect. At that moment, `stalled` and `previous` reflect the preceding cycle: if the preceding cycle stalled (`active and not ready`), the assertion requires `active` to remain high and `data` to equal `previous`.
+
+Instead of repeating `--top` and `--param` flags across every compiler subcommand, freeze the faulty specialization into a concrete instance manifest (`selected_test.json`) and drive static checking, hierarchy inspection, and SystemVerilog emission directly from that binding:
 
 ```bash
 sylc instance backpressure_test.syl --top BackpressureProbe --param INJECT=true --out selected_test.json
@@ -54,13 +63,14 @@ sylc inspect backpressure_test.syl --instance selected_test.json --json > inspec
 sylc emit backpressure_test.syl --instance selected_test.json --out bound_test.sv
 ```
 
-All four commands exit `0`. Open `selected_test.json`. The `top` field holds the canonical path `backpressure_test.BackpressureProbe` and `module` holds `BackpressureProbe`. The concrete instance has `mode` set to `concrete`, `parameters.INJECT` set to the boolean `true` and an empty `defaulted` list. Here the plan must preserve that explicit choice. The `port_widths.payload` field gives the width `8`, and `inputs` records the source digest. Continue to supply the source file. Use `--instance` alone for selection in the last three commands.
+All four commands exit `0`. Inspect the generated files to see how `--instance` locks down specialization:
 
-Check that `hierarchy[0].parameters.INJECT` is `true` in `inspect_test.json` and that `bound_test.sv` contains `localparam INJECT = 1'b1`. The static checks and RTL emission have yet to exercise a stall.
+- In `selected_test.json`, `mode` is `"concrete"`, `top` records the canonical path `"backpressure_test.BackpressureProbe"`, `module` is `"BackpressureProbe"`, `parameters` holds `{"INJECT": true}`, and `defaulted` is `[]` (because `INJECT` was explicitly overridden rather than defaulted). `port_widths.payload` records `8`, and `inputs[0].sha256` pins the SHA-256 digest of `backpressure_test.syl`.
+- In `inspect_test.json`, `hierarchy[0].parameters.INJECT` is `true`, and `bound_test.sv` emits `localparam INJECT = 1'b1`. Static elaboration and RTL emission succeed because neither exercises dynamic backpressure cycles yet.
 
 ## Capture and minimize the failing test case
 
-Save the following as `plan_test.json`. Here the short name `BackpressureProbe` identifies the same top. Passing `--instance selected_test.json` to `sylc test --plan` verifies that the plan's top and effective parameters match the saved instance before running (`E_TEST_PLAN` if they differ). Running without `--instance` lets you compare the entire instance recorded by the test against `selected_test.json` afterward.
+Next, create `plan_test.json` in the sender directory. Notice that the plan specifies `"top": "BackpressureProbe"` and `"params": { "INJECT": true }` explicitly. Passing `--instance selected_test.json` alongside `--plan` tells `sylc test` to cross-check the plan's specialization against the instance file up front (raising `E_TEST_PLAN` on mismatch); omitting `--instance` here lets us verify programmatically in the next step that `sylc test` independently records the exact same concrete instance inside `case_test.json`:
 
 ```json
 {
@@ -87,21 +97,24 @@ Save the following as `plan_test.json`. Here the short name `BackpressureProbe` 
 }
 ```
 
-The clock pulses once per tick. The plan asserts `rst` for the first tick and releases it before the second pulse. The first `16` ticks include reset and keep `active` low and `ready` high. Next the plan holds `active` high and draws `ready` from `0` and `1` for up to `200` ticks with seed `7`. The coverage bin `stalled` counts samples with `valid` high and `ready` low just before the rising edge.
+With `period: 1`, `clk` pulses once per tick. Tick `0` asserts active-high `rst` and releases it before tick `1`. The first step holds `active: false` and `ready: true` across `16` ticks (reset plus `15` idle cycles). The second step raises `active: true` and draws `ready` randomly from `{0, 1}` under `seed` `7` for up to `200` ticks while the `stalled` coverage bin counts pre-edge backpressure cycles.
 
-Capture both a case and a separate stimulus array. The report goes to the redirected standard output.
+Run the plan now, exporting the full portable case to `case_test.json`, the reduced pin array to `steps_test.json`, and the JSON `TestReport` to `report_test.json`:
 
 ```bash
 sylc test backpressure_test.syl --plan plan_test.json --case-out case_test.json --replay steps_test.json --minimize --json > report_test.json
 ```
 
-Expect exit `1` and `E_TEST_ASSERT` on standard error at line `26`, column `5`, with the message `payload changed under backpressure`. Check for that diagnostic before interpreting the files. A failure to parse the plan would also give a nonzero exit code.
+`sylc test` exits `1` and writes `E_TEST_ASSERT` to stderr at `backpressure_test.syl:26:5` (`payload changed under backpressure`). Always confirm that stderr shows `E_TEST_ASSERT` rather than `E_TEST_PLAN` so you know simulation ran and hit the hardware assertion.
 
-Open `report_test.json`. The `FAIL` result shows `ticks=19` and `cycles=18`. The run reached zero-based `failure.tick=18`, attempted `failure.cycle=19` in the `rising` phase and stopped before the register update. The first `18` cycles completed. The bounded `--minimize` search kept the same first failing assertion in `4` steps instead of `19`. It does not establish that this is the shortest possible sequence.
+Open `report_test.json` to compare the original run against the minimized trace:
 
-## Check which hardware the steps exercise
+- The unreduced run executed `ticks: 19` and committed `cycles: 18`, halting at zero-based `failure.tick: 18` during the `rising` phase of one-based `failure.cycle: 19` before register updates committed.
+- Under `replay`, `--minimize` shrank `original_steps: 19` down to `steps: 4`, moving the exact same rising-edge assertion failure to `cycle: 4`.
 
-From the sender directory, run this Python 3 comparison as a single shell command. If an assertion in this script fails, check that all the files came from the same design and plan run.
+## Inspect the case structure and compare hardware specializations
+
+Run this Python 3 verification snippet from the sender directory to inspect how the four JSON artifacts relate to one another:
 
 ```bash
 python3 - <<'PYTHON'
@@ -123,25 +136,30 @@ print(case["kind"], case["expected"]["path"], case["expected"]["phase"])
 PYTHON
 ```
 
-The script exits `0` and prints `assertion BackpressureProbe.assert[0] rising`. Keep the four records distinct.
+The script exits `0` and prints `assertion BackpressureProbe.assert[0] rising`. Each file serves a distinct engineering role:
 
-- `selected_test.json` gives you a concrete instance against which to check the test.
-- `report_test.json` describes the original run and the reduction.
-- `steps_test.json` gives the simulator the reduced input sequence. The array carries no parameter selection.
-- `case_test.json` contains the instance, reduced steps, seed, original failure, reduced cycle and a digest of the plan in `plan_sha256`. This assertion case omits `plan_json`. Keep the original plan separately for a full rerun.
+- **`selected_test.json`** pins a concrete module specialization (`top`, `parameters`, `resources`, and input SHA-256 digests) reusable across `check`, `inspect`, `emit`, `sim`, and `test`.
+- **`report_test.json`** logs the run summary, observer counters, unreduced failure location (`cycle: 19`), and minimization metrics (`cycle: 4`).
+- **`steps_test.json`** stores only the raw four-step stimulus array (`drive` maps and `clocks: ["clk"]`), without parameter bindings or source hashes.
+- **`case_test.json`** combines `instance`, `stimulus`, `seed` (`7`), `expected` failure metadata (original `cycle: 19`), `replay_cycle` (`4`), and `plan_sha256` into a single handoff package. Because assertion failures reproduce directly on pin vectors, `case_test.json` omits `plan_json`—keep `plan_test.json` alongside your repository so you can rerun all `216` ticks after editing RTL.
 
-Read the four entries in `steps_test.json`. The first pulse resets the registers. The second releases reset. The last two have `active=1` and `ready=0`. On the third edge, faulty `data` increments while `previous` stays `0`. The fourth attempted edge compares `data=1` with `previous=0` and fails. Try the same steps with two choices of hardware.
+Inspect `steps_test.json` to see why four clock pulses suffice: pulse `1` asserts `rst=1` (`active=0, ready=1`), pulse `2` releases `rst=0`, pulse `3` drives `active=1, ready=0` (stalling the sink while `INJECT=true` increments `data` from `0` to `1` and latches `stalled=1, previous=0`), and pulse `4` holds `ready=0` so the rising-edge assertion sees `stalled=1` with `data=1 != previous=0`.
+
+Now run `steps_test.json` on `sylc sim` twice—first with default module parameters, then bound to `selected_test.json`:
 
 ```bash
 sylc sim backpressure_test.syl --top BackpressureProbe --stimulus steps_test.json
 sylc sim backpressure_test.syl --instance selected_test.json --stimulus steps_test.json
 ```
 
-The first command takes the default `INJECT=false` and exits `0` after four cycles with `payload=00000000`. The second uses the saved `INJECT=true` instance and exits `1` with `E_SIM` on cycle `4`, line `26`, column `5`. Its assertion path starts with the canonical top `backpressure_test.BackpressureProbe`. The parameter choice alone accounts for the difference.
+That pair of commands reproduces the exact teammate discrepancy from our opening scenario:
+
+- The first command defaults to `INJECT=false`, holds `data` steady during the cycle-3 stall, exits `0`, and prints `BackpressureProbe cycles=4`, `valid=1`, `payload=00000000`.
+- The second command applies `selected_test.json` (`INJECT=true`), exits `1` with `E_SIM` on cycle `4` at line `26`, column `5`, and reports `backpressure_test.BackpressureProbe.assert[0]`.
 
 ## Hand off and replay in a clean receiver directory
 
-Model handoff in a fresh `receiver` subdirectory containing only `backpressure_test.syl` and `case_test.json`. Run the block from the sender directory, keeping replay inside the subshell so you remain in the sender directory afterward.
+Simulate handing the bug report to another engineer by creating a `receiver` subdirectory containing *only* `backpressure_test.syl` and `case_test.json`. Run `sylc replay` inside a subshell so your interactive shell stays in the sender directory:
 
 ```bash
 mkdir receiver
@@ -151,36 +169,41 @@ cmp steps_test.json receiver/returned_test.json
 cat receiver/replay_test.json
 ```
 
-Expect `sylc replay` to exit `0` with `status` set to `reproduced`. The saved case supplies the binding. Replay checks the input identities and compares the first failure it actually observes with the expected path, location, message, phase and reduced cycle. A silent `cmp` with exit `0` independently confirms that the two files of steps are identical.
+`sylc replay` exits `0` because reproducing the expected failure is the *success* condition of a replay check:
 
-In `receiver/replay_test.json`, `original_cycle=19` identifies the original failure and `replay_cycle=4` gives the reduced target. Check the actual result under `observed`. Its zero-based `step` is `3`, `cycle` is `4`, `phase` is `rising` and `path` is `BackpressureProbe.assert[0]`. The `location` object points to line `26`, column `5`.
+- `sylc replay` verifies the SHA-256 digest of `backpressure_test.syl` against `case.instance.inputs`, reconstructs the `INJECT=true` specialization automatically from `case_test.json`, simulates the embedded four-step stimulus, and matches the observed assertion against the recorded path, source span, message, phase, and `replay_cycle`.
+- `cmp` exits `0` silently, confirming that `--stimulus-out returned_test.json` extracted the exact byte-for-byte stimulus array from `case_test.json`.
+- In `receiver/replay_test.json`, `status` is `"reproduced"`, `kind` is `"assertion"`, `original_cycle` is `19`, `replay_cycle` is `4`, and `observed` records zero-based `step: 3`, `cycle: 4`, `phase: "rising"`, `path: "BackpressureProbe.assert[0]"`, `message: "payload changed under backpressure"`, and `location` at line `26`, column `5`.
 
-On `replay --case`, an explicit `--param` checks a recorded value. In the sender directory run `sylc replay backpressure_test.syl --case case_test.json --param INJECT=false --json`. Expect `input_mismatch`, `E_REPLAY_MISMATCH` and exit `1`. The case already selects an instance, so `--instance` is incompatible with `--case`.
+Because `--case` already embeds a complete `instance` binding, passing `--instance` alongside `--case` is rejected as a CLI usage error. Passing `--param` alongside `--case` acts as an assertion against the recorded parameters rather than an override: run `sylc replay backpressure_test.syl --case case_test.json --param INJECT=false --json` in the sender directory and observe that it exits `1` with `E_REPLAY_MISMATCH` and `status: "input_mismatch"`.
 
-## Test source edits and replay boundaries
+## Verify RTL repairs and understand replay verdicts
 
-Edit only `receiver/backpressure_test.syl` and leave the sender original untouched. In the `if INJECT` branch, replace the entire line `advance := active` with `advance := active and ready`, preserving indentation. Run these two commands individually from the sender directory.
+Now test a candidate fix in `receiver/backpressure_test.syl` while leaving the sender's `backpressure_test.syl` untouched. In `receiver/backpressure_test.syl`, edit the `if INJECT` branch by replacing `advance := active` with `advance := active and ready` (preserving indentation). Run both default and source-comparison replay modes from the sender directory:
 
 ```bash
 (cd receiver && sylc replay backpressure_test.syl --case case_test.json --json)
 (cd receiver && sylc replay backpressure_test.syl --case case_test.json --compare-source --json)
 ```
 
-Strict replay reports `input_mismatch` because the source digest changed. It stops before simulating the edited design. The second command permits a source comparison and reports `passed` for these four steps. Both exit `1` because the recorded failure was absent or could not be checked. Only `reproduced` counts as a successful replay.
+Both commands exit `1` (`E_REPLAY_MISMATCH`), yet their JSON `status` fields answer two distinct verification questions:
 
-While the repair is in place, run `sylc test receiver/backpressure_test.syl --plan plan_test.json --json` in the sender directory. Expect `PASS` and exit `0` after all `216` ticks. This exercises the rest of the seeded schedule.
+1. **Strict input provenance (without `--compare-source`)**: Reports `status: "input_mismatch"` and halts *before* simulation because `receiver/backpressure_test.syl` no longer matches the recorded SHA-256 digest in `case_test.json`. Strict mode prevents accidental drift when triaging an unedited bug report.
+2. **Repair comparison (`--compare-source`)**: Allows modified `.syl` source digests, simulates the edited design against the saved specialization and four-step stimulus, and reports `status: "passed"`. Because `sylc replay` exits `0` *only* on `"reproduced"`, `"passed"` confirms that the four-cycle counterexample no longer fails.
 
-To see `different_failure`, run `cp backpressure_test.syl receiver/backpressure_test.syl` to restore the source. Change only the receiver's assertion message to `payload moved under backpressure`. Repeat the second command above. It exits `1` because the message changed, even though the edge and assertion path agree. If an edit leaves the same failure intact, comparison still reports `input_mismatch` for the changed source.
+A four-cycle counterexample fix still needs full-schedule regression testing. From the sender directory, run `sylc test receiver/backpressure_test.syl --plan plan_test.json --json` to execute the entire seeded schedule against the repaired design—all `216` ticks complete with `status: "PASS"` and exit code `0`.
 
-## Decide when to rerun the plan
+You can also observe `"different_failure"` under `--compare-source`. Copy the original faulty source back (`cp backpressure_test.syl receiver/backpressure_test.syl`), change only the assertion string in `receiver/backpressure_test.syl` from `"payload changed under backpressure"` to `"payload moved under backpressure"`, and rerun the `--compare-source` command above. Even though line `26`, column `5`, cycle `4`, and `BackpressureProbe.assert[0]` all match, the altered diagnostic message yields `status: "different_failure"` (`E_REPLAY_MISMATCH`, exit `1`). Conversely, if you edit whitespace or comments so the SHA-256 changes while the exact original failure still occurs, `--compare-source` reports `"input_mismatch"` so source drift is never silently reported as `"reproduced"`.
 
-A passing case has no expected failure to reproduce. In a `plan_only` case, a check such as a missing scoreboard transaction needs the original observer. Replay reports `unreplayable`. Save the decoded `plan_json` string as a file and run `sylc test` with `--plan`, the recorded `--seed` and the same project and resource options. Playing the steps alone skips the missing-transaction check.
+### Plan-only verdicts and invalid case inputs
 
-If you pass `steps_test.json` to `--case`, expect `invalid`, `E_REPLAY_INPUT` and exit `1`. Use `sim --stimulus` for an array. Recover the original case file if its checksum fails.
+`sylc replay` targets concrete pin-level failures (`kind` `"assertion"` or `"mismatch"`). Passing runs have no failure to reproduce, and `"plan_only"` cases—such as an undrained scoreboard transaction or an unhit coverage bin—depend on plan-level observers rather than pin assertions alone, so `sylc replay` reports `"unreplayable"`. For `"plan_only"` cases, `case_test.json` embeds the original plan text in `plan_json`: extract `plan_json` to a file and rerun `sylc test --plan` with the recorded `--seed` and project flags.
 
-## Capture a failing case that loads a ROM image
+Finally, keep stimulus arrays and case files distinct: passing `steps_test.json` to `sylc replay --case` exits `1` with `E_REPLAY_INPUT` and `status: "invalid"`. Always feed raw stimulus arrays to `sylc sim --stimulus` and saved case objects to `sylc replay --case`.
 
-Start a second lab in a new, separate empty directory outside any Syl project. Save `rom_test.syl` below.
+## Lab 2: Capture and replay a failing case with a ROM image override
+
+Designs that initialize memories with `@mem_init_file("...")` introduce an external file dependency into hardware behavior. Start this second lab in a new empty directory outside any Syl project, and save `rom_test.syl`:
 
 ```syl
 cell Rom(clk: in Clock) -> q: UInt<8> {
@@ -190,7 +213,7 @@ cell Rom(clk: in Clock) -> q: UInt<8> {
 }
 ```
 
-Save `rom_plan_test.json` next. The ROM reads address `0`. After one pulse, the plan expects `q` to equal `0`. The replacement image will deliberately violate this expectation.
+Next, save `rom_plan_test.json`, which pulses `clk` once and expects address `0` on `q` to output `0`:
 
 ```json
 {
@@ -201,7 +224,7 @@ Save `rom_plan_test.json` next. The ROM reads address `0`. After one pulse, the 
 }
 ```
 
-Create two hex files. In `--resource fw_test.hex=images/main_test.hex`, the left side is the exact name in the declaration and the right side is relative to the working directory. A project can instead define `path` under `[resources."fw_test.hex"]` relative to its manifest. An explicit replacement must still satisfy any SHA-256 pin set there. This lab needs no manifest.
+On the command line, `--resource <declared>=<path>` redirects a `@mem_init_file` string (left of `=`) to a replacement file path relative to the current working directory (right of `=`). In a manifest-managed project (`Syl.toml`), `[resources."fw_test.hex"]` can configure a default `path` relative to the manifest directory and an optional `sha256` pin (which any CLI `--resource` override must still satisfy). Here we run standalone without a manifest, creating a default zeroed `fw_test.hex` alongside an alternate `images/main_test.hex` image whose first byte is `0x5a` (`01011010`):
 
 ```bash
 mkdir images
@@ -211,35 +234,36 @@ sylc instance rom_test.syl --top Rom --resource fw_test.hex=images/main_test.hex
 sylc sim rom_test.syl --instance rom_binding_test.json --resource fw_test.hex=images/main_test.hex --cycles 1
 ```
 
-Both `sylc` commands exit `0`. In `rom_binding_test.json`, `resources[0]` records `declared=fw_test.hex`, `source=override`, `path=images/main_test.hex` and the file's `sha256` digest. The output `q=01011010` equals hexadecimal `5a`.
+Both `sylc` commands exit `0`, and `sylc sim` prints `q=01011010` (`0x5a`). Open `rom_binding_test.json`: `resources[0]` records `declared: "fw_test.hex"`, `source: "override"`, `path: "images/main_test.hex"`, and the full `sha256` digest of `images/main_test.hex`. Notice that `sylc sim` still requires `--resource fw_test.hex=images/main_test.hex` explicitly—if you omit `--resource` on that `sylc sim` line, `sylc` exits `1` with `E_RESOURCE` rather than implicitly opening arbitrary filesystem paths recorded inside JSON metadata.
 
-Try the simulation again without `--resource fw_test.hex=images/main_test.hex`. It exits `1` with `E_RESOURCE`. A recorded path describes the input used by the sender. The caller must explicitly select the replacement again. Include the override when capturing this test.
+Now run `rom_plan_test.json` with the override active and save the failing case to `rom_case_test.json`:
 
 ```bash
 sylc test rom_test.syl --plan rom_plan_test.json --resource fw_test.hex=images/main_test.hex --case-out rom_case_test.json --json > rom_report_test.json
 ```
 
-Expect `E_TEST_EXPECT` and exit `1`. Check `rom_report_test.json` for the mismatch on `Rom.q` after the pulse at cycle `1`. The expected value is `00000000` and the observed value is `01011010`.
+`sylc test` exits `1` with `E_TEST_EXPECT`. In `rom_report_test.json`, `failure` records `path: "Rom.q"`, `phase: "post"`, `cycle: 1`, `expected: "00000000"`, and `observed: "01011010"`, while `rom_case_test.json` embeds the exact resource binding from `rom_binding_test.json`.
 
-## Replay with resource overrides and check image digests
+## Enforce resource overrides and SHA-256 image digests during replay
 
-Share `rom_test.syl`, `rom_case_test.json` and `images/main_test.hex` with the same relative layout. For this comparison, stay in the ROM lab directory and leave `fw_test.hex` in place. Run each command separately.
+When handing off a memory-backed case, distribute `rom_test.syl`, `rom_case_test.json`, and `images/main_test.hex` in the same relative directory structure. Stay in the ROM lab directory (where `fw_test.hex` still sits in the current directory) and run `sylc replay` first without and then with `--resource`:
 
 ```bash
 sylc replay rom_test.syl --case rom_case_test.json --json
 sylc replay rom_test.syl --case rom_case_test.json --resource fw_test.hex=images/main_test.hex --json
 ```
 
-The first command omits `--resource`. It exits `1` with `input_mismatch` and `E_REPLAY_MISMATCH` pointing to the declaration on line `2`. Having a file named `fw_test.hex` nearby cannot satisfy the saved override. The second command exits `0` with `status` set to `reproduced`, `kind` set to `mismatch`, `observed.phase` set to `post` and `observed.cycle` equal to `1`.
+Compare the two outcomes:
 
-For a negative control, edit only the second line of `images/main_test.hex` from `01` to `02`. Even though `Rom` reads only word `0`, the second replay now fails with `input_mismatch` and exit `1` because the recorded file digest changed. Restore the exact bytes with `printf '5a\n01\n' > images/main_test.hex`, then retry the second replay to get `reproduced` and exit `0`.
+- **Omitting `--resource`**: Exits `1` with `E_REPLAY_MISMATCH` (pointing to `@mem_init_file` on line `2`) and `status: "input_mismatch"`. Even though `fw_test.hex` exists in the working directory, `rom_case_test.json` recorded `source: "override"`, so `sylc replay` refuses to fall back to an unoverridden default image.
+- **Supplying `--resource fw_test.hex=images/main_test.hex`**: Exits `0` with `status: "reproduced"`, `kind: "mismatch"`, `observed.phase: "post"`, `observed.cycle: 1`, and `observed.observed: "01011010"`.
 
-The case also records a digest of the loaded memory contents. An unconfigured image declaration can lack a raw file hash. In either situation, the recipient still needs the image bytes and the design source.
+`sylc replay` hashes both the raw resource file and the loaded memory words. Test this integrity check by changing the *second* word of `images/main_test.hex` from `01` to `02` (`printf '5a\n02\n' > images/main_test.hex`). Even though `Rom` combinational logic reads only address `0` (`0x5a`), rerunning the second `sylc replay` command immediately exits `1` with `status: "input_mismatch"` (`E_REPLAY_MISMATCH` citing the SHA-256 mismatch). Restore the original image (`printf '5a\n01\n' > images/main_test.hex`) and rerun to confirm `status: "reproduced"` and exit `0`.
 
-## Handoff checklist
+## Engineering handoff checklist
 
-- Share the original source and case. Keep the full plan for testing repairs.
-- Check that the recipient has the same `sylc` revision on `PATH`.
-- For a concrete failure, establish the baseline with `reproduced` before comparing a change.
-- Supply the required images in the recorded layout and repeat each explicit `--resource` choice.
-- Rerun the full plan after a fix to cover the checks and steps beyond the reduced case. See [Test plans](/docs/how-to/test-plans) and [CLI Reference](/docs/reference/cli) for plan syntax and flag details.
+- **Bundle complete reproduction inputs**: Ship the unmodified `.syl` source files, the `--case-out` JSON file, and any `@mem_init_file` hex images in their matching relative paths, while keeping the full `--plan` JSON file in version control for post-fix regression testing.
+- **Align compiler revisions**: Confirm both sender and recipient run the same `sylc` revision (`58b6424`) on `PATH`.
+- **Establish baseline before patching**: Always run strict `sylc replay --case` first to confirm `status: "reproduced"` (exit `0`) before editing RTL and switching to `--compare-source`.
+- **Repeat explicit resource bindings**: Pass the exact `--resource` flags used during capture so `sylc replay` binds and verifies every external memory image against its recorded SHA-256 digest.
+- **Finish with the full test plan**: Once `--compare-source` reports `"passed"` on the reduced counterexample, rerun the complete `sylc test --plan` schedule to verify all remaining randomized cycles, scoreboards, and coverage bins. See [Declarative Test Plans and Replay Reduction](/docs/how-to/test-plans) and the [CLI Reference](/docs/reference/cli) for full schema and flag documentation.

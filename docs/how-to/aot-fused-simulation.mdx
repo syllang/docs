@@ -1,15 +1,17 @@
 ---
 title: Fused AOT System Simulation
-description: Compile and embed syl_sim's 64-bit Linux AOT C backend and syl_run_v1 fused multi-cycle batch kernel, handle MMIO and trap handovers, and reproduce the RV64 Linux boot benchmarks.
+description: Compile single-clock SoC designs into syl_sim's <24.5 KiB fused 2-state C AOT kernel (syl_run_v1), integrate MMIO and trap handovers in Rust, and reproduce the 2.51x–2.56x RV64 Linux boot speedup over PGO Verilator.
 ---
 
 # Fused AOT System Simulation
 
-At `syllang/syl` revision `58b6424` (`58b6424427bea00e438ca958ffbf2d086656d3f4`), `syl_sim` compiles single-clock two-state synchronous designs on 64-bit Linux into cached native C shared libraries (`--features aot`) and fuses combinational evaluation, inline DRAM probing, and edge updates into a multi-cycle batch kernel (`syl_run_v1`).
+Booting a full operating system on a cycle-accurate processor core exposes two structural bottlenecks in traditional generated-C++ RTL simulators: hundreds of kilobytes of flat evaluation code thrash the host CPU's `32 KiB` L1 instruction cache (L1I) and iTLB every simulated cycle, while split combinational/bus/edge callbacks repeatedly spill intermediate signals through global state memory.
 
-## Architecture and four optimization layers
+At `syllang/syl` revision `58b6424` (`58b6424427bea00e438ca958ffbf2d086656d3f4`), `syl_sim` eliminates both bottlenecks on 64-bit Linux with its ahead-of-time (AOT) C backend (`--features aot`) and fused multi-cycle batch kernel (`syl_run_v1`). `JitStepper::with_aot_batch` proves statically that bus request cones and bus response cones are disjoint, cuts the combinational graph across an inline branchless DRAM probe, memoizes invariant decode and privilege cones, and packs the hot loop into `< 24.5 KiB` of `.text.hot` inside a `2 MiB` Transparent Huge Page (`ThpSlab`). On an isolated AMD Ryzen 9 7950X core, `syl_run_v1` boots 64-bit RISC-V Linux **`2.51×` to `2.56×` faster** than two-stage PGO-optimized Verilator 5.052 with sub-second cold compilation and byte-identical architectural traces.
 
-`JitStepper::with_aot_batch` runs four static passes over the scheduled `FastOp` graph before invoking Clang or GCC:
+## Four-Layer Static Optimization Pipeline
+
+Before invoking Clang or GCC, `JitStepper::with_aot_batch` transforms the scheduled two-state `FastProgram` through four static optimization passes and a hot/cold code-packing stage:
 
 ```mermaid
 flowchart TB
@@ -21,39 +23,39 @@ flowchart TB
   Pack --> Load["2 MiB THP RX Slab (ThpSlab) or dlopen fallback"]
 ```
 
-1. **`[BitOrigin; 64]` `FastOp` DFG optimization and `syl_ico` feedback slicing.** Per-bit provenance enables forward constant, mask, and alias folding, CSE/GVN, concat-slice bypass, and dead-op elimination—cutting `syl_full` definitions on 64-bit RISC-V `SystemCore` from `16,934` to `4,415` (`-73.9%`). `syl_sim` also carves out the response-dependent combinational slice `syl_ico` (`1,013` ops), removing `93.4%` of phase-2 recomputation and localizing `143/161` private `full -> edge` pass-through slots.
-2. **Multi-region closed-cone prefix memoization (`aot-prefix`).** Disjoint pure-state closed SSA cones keep root-keyed plane caches with cold-outlined miss paths (`syl_full_memo_*`). On `SystemCore`, this captures the 2-key instruction decode cone (`{p[417..418]}`, `930` defs, `82.1%` hit rate) and 15-key static PMP cone (`{p[804..818]}`, `915` defs, `99.99998%` hit rate).
-3. **`syl_edge` reset outlining and self-hold gating.** Synchronous reset paths move to `syl_edge_cold`, while `[BitOrigin; 64]` bit-identity proofs emit `25` shared-enable self-hold gates covering `48/76` scalar registers.
-4. **`syl_run_v1` single-pass cut, `.text.hot`, and `2 MiB` THP slab.** Once the planner proves `ReqAncestors ∩ ResponseDescendants = ∅`, it splits the combinational graph at the inline DRAM probe, dissolves response-keyed memo regions, enforces the `memo_checked` dominance invariant before every memo read, and forwards `114 / 111` published combinational words directly into the edge phase as C SSA locals. The emitter generates `TRACE=0` (`syl_run_v1`, hot) and `TRACE=1` (`syl_run_trace`, cold) loops with branchless 8-byte masked (`BZHI`) DRAM loads and `valid && __builtin_expect(..., 0)` exit hints, packing `syl_full_memo_0`, `syl_run_v1`, and `syl_ram_get` into `< 24.5 KiB` of `.text.hot`. At load time, `try_map_thp_slab` copies relocation-free, zero-based ELF64 objects (`< 2 MiB`, no `SHT_RELA`/`REL`/`RELR` or `DT_RELA`/`DT_INIT`/`DT_INIT_ARRAY`) into a `2 MiB`-aligned anonymous `MADV_HUGEPAGE` RX slab (`ThpSlab`), falling back cleanly to `dlopen` otherwise.
+1. **Layer 1 — `[BitOrigin; 64]` DFG pruning and `syl_ico` response slicing:** Bit-level provenance across every 64-bit `FastOp` word drives constant/mask/alias folding, CSE/GVN, concat-slice forwarding, and dead-op elimination—shrinking 64-bit RISC-V `SystemCore` `syl_full` definitions from `16,934` to `4,415` (`-73.9%`). Simultaneously, `syl_sim` carves out the bus-response combinational slice `syl_ico` (`1,013` ops), removing `93.4%` of phase-2 recomputation and localizing `143` of `161` `full -> edge` communication slots.
+2. **Layer 2 — Multi-region closed-cone prefix memoization (`aot-prefix`):** Disjoint pure-state closed SSA cones check compact root keys on the hot path and outline miss recomputation into cold handlers (`syl_full_memo_*`). On `SystemCore`, this captures the 2-key instruction decode cone (`{p[417..418]}`, `930` defs, `82.1%` hit rate) and the 15-key PMP cone (`{p[804..818]}`, `915` defs, `99.99998%` hit rate).
+3. **Layer 3 — `syl_edge` cold reset outlining and self-hold gating:** Synchronous reset paths move out of the hot commit path into `syl_edge_cold`, while `[BitOrigin; 64]` bit-identity proofs emit `25` shared-enable self-hold gates covering `48` of `76` scalar architectural registers.
+4. **Layer 4 — Single-pass bus cut (`syl_run_v1`), `.text.hot` packing, and `2 MiB` THP slab:** After proving `ReqAncestors ∩ ResponseDescendants = ∅`, the planner splits the combinational graph at the inline DRAM probe, dissolves response-keyed memo regions, enforces `memo_checked` dominance before every memo slot read, and forwards `114` / `111` published combinational words directly into the clock-edge update as C SSA locals. Code generation separates non-tracing `TRACE=0` (`syl_run_v1`) from `TRACE=1` (`syl_run_trace`), emits branchless 8-byte masked (`BZHI`) DRAM loads and `valid && __builtin_expect(..., 0)` slow-path hints, and packs `syl_full_memo_0`, `syl_run_v1`, and `syl_ram_get` into `< 24.5 KiB` of `.text.hot`. At load time, `try_map_thp_slab` maps zero-based, relocation-free ELF64 objects (`< 2 MiB`, free of `SHT_RELA`/`REL`/`RELR` and `DT_RELA`/`DT_INIT`/`DT_INIT_ARRAY`) straight into a `2 MiB`-aligned anonymous `MADV_HUGEPAGE` RX slab (`ThpSlab`), falling back cleanly to `dlopen` otherwise.
 
-## Cache trust boundary and Cargo features
+## Cargo Feature Matrix and Executable Cache Security
 
 AOT compilation is gated by `cfg(all(feature = "aot", target_os = "linux", target_pointer_width = "64"))`:
 
-| Crate | Feature | Purpose |
+| Crate | Feature | Capabilities Enabled |
 | --- | --- | --- |
-| `syl_sim` | `aot` | Linux C backend, `JitStepper::with_aot`, `with_aot_batch`, `run_batch_v1` |
-| `syl_sim` | `aot-cone` | Cone metadata header and cone analysis hooks |
+| `syl_sim` | `aot` | 64-bit Linux C backend, `JitStepper::with_aot`, `with_aot_batch`, and `run_batch_v1` |
+| `syl_sim` | `aot-cone` | Closed-cone header metadata and static cone analysis hooks |
 | `syl_sim` | `aot-prefix` | Multi-region closed-cone prefix memoization and cold miss outlining |
-| `syl-linux-board` | `aot` | Bundles `syl_sim/aot`, `aot-cone`, `aot-prefix`, `jit-edgecut`, `jit-const-zero`, `fast-part-select`, `fast-truncated-shr` |
+| `syl-linux-board` | `aot` | Full SoC bundle (`syl_sim/aot`, `aot-cone`, `aot-prefix`, `jit-edgecut`, `jit-const-zero`, `fast-part-select`, `fast-truncated-shr`) |
 
-`with_aot` and `with_aot_batch` are `unsafe fn`: the cache directory is an executable trust boundary like Cargo's `target/`. `syl_sim` canonicalizes the path and requires a caller-owned `0700` directory (`m.uid() == geteuid()` and `m.mode() & 0o077 == 0`):
+Because `with_aot` and `with_aot_batch` load native machine code from disk, the cache directory acts as an executable trust boundary like Cargo's `target/`, making both constructors `unsafe fn`. `syl_sim` canonicalizes the directory path and enforces caller-owned `0700` permissions (`m.uid() == geteuid()` and `m.mode() & 0o077 == 0`):
 
 ```bash
 mkdir -m 700 -p /tmp/syl-aot-cache
 ```
 
-The builder prefers `/usr/bin/clang` and falls back to `/usr/bin/gcc` with `-std=gnu11 -O3 -march=native -fPIC -shared -fno-plt -fno-semantic-interposition -fno-stack-protector -nostdlib -fvisibility=hidden -o model.so model.c`. Cache entries are keyed by `Sha256(build || 0x00 || source)` (compiler, flags, `--version`, target fingerprint, and C source), published via atomic `rename`, and re-verified (`model.c`, `build.txt`, and `sha256` against `model.so`) before every `dlopen`.
+The builder prefers `/usr/bin/clang` (falling back to `/usr/bin/gcc`) with `-std=gnu11 -O3 -march=native -fPIC -shared -fno-plt -fno-semantic-interposition -fno-stack-protector -nostdlib -fvisibility=hidden -o model.so model.c`. Cache entries are keyed by `Sha256(build || 0x00 || source)` (compiler path, flags, `--version`, target fingerprint, and C source), published via atomic `rename`, and re-verified (`model.c`, `build.txt`, and `model.so` SHA-256) prior to every load.
 
-## Embed `AotBatchBindingV1` and `JitStepper::run_batch_v1`
+## Embedding `AotBatchBindingV1` and `JitStepper::run_batch_v1`
 
-`validate_binding` enforces all port and protocol contracts before code generation:
+To fuse DRAM servicing, CLINT timer/interrupt ticks, and retirement observation without per-cycle FFI calls, `validate_binding` enforces the complete hardware/software contract before C emission:
 
-- **9 bound top inputs** (non-aliasing, `<= 64` bits; extra undriven inputs are rejected): `clk` (`1`, matches design clock), `rst` (`1`), `boot` (`64`), `ticks` (`64`), `irq` (`12`), `mem_ready` (`1`), `mem_retry` (`1`), `mem_rdata` (`64`), `mem_error` (`1`).
-- **5 request outputs**: `mem_valid` (`1`), `mem_store` (`1`), `mem_addr` (`64`), `mem_size` (`2`), `mem_wdata` (`64`).
-- **7 observation outputs**: `retire` (`1`), `pc` (`64`), `insn` (`32`), `rd` (`5`), `data` (`64`), `mode` (`2`), `trap` (`1`).
-- **Board constants & cut**: `dram_len` in `8..=isize::MAX`, `ticks_div > 0`, `timer_irq_mask <= 0xfff`, and `Q ∩ R = ∅` (`ReqAncestors ∩ ResponseDescendants = ∅`).
-- **`run_batch_v1` preconditions**: unpoisoned `with_aot_batch` stepper in clean `Dirty` state (`failure.is_none()`), `1 <= budget <= 65536 - (cycle & 65535)`, `ram.len() as u64 == binding.dram_len`, and plane straps `clk == 0`, `boot == dram_base`, `mem_ready == 1`, `mem_retry == 0`.
+- **9 bound top inputs** (non-aliasing, `<= 64` bits; extra unbound inputs are rejected): `clk` (`1`, matching design clock), `rst` (`1`), `boot` (`64`), `ticks` (`64`), `irq` (`12`), `mem_ready` (`1`), `mem_retry` (`1`), `mem_rdata` (`64`), and `mem_error` (`1`).
+- **5 memory-request outputs:** `mem_valid` (`1`), `mem_store` (`1`), `mem_addr` (`64`), `mem_size` (`2`), and `mem_wdata` (`64`).
+- **7 retirement & trap outputs:** `retire` (`1`), `pc` (`64`), `insn` (`32`), `rd` (`5`), `data` (`64`), `mode` (`2`), and `trap` (`1`).
+- **Board geometry & topological cut:** `dram_len` in `8..=isize::MAX`, `ticks_div > 0`, `timer_irq_mask <= 0xfff`, and `Q ∩ R = ∅` (`ReqAncestors ∩ ResponseDescendants = ∅`).
+- **`run_batch_v1` entry invariants:** Unpoisoned `with_aot_batch` stepper in clean `Dirty` state (`failure.is_none()`), `1 <= budget <= 65536 - (cycle & 65535)`, `ram.len() as u64 == binding.dram_len`, and straps `clk == 0`, `boot == dram_base`, `mem_ready == 1`, `mem_retry == 0`.
 
 ```rust
 use std::{io, path::Path};
@@ -137,26 +139,26 @@ fn run_fused_board(
 }
 ```
 
-| `AotBatchExitV1` variant | Meaning and required host action |
+| `AotBatchExitV1` Variant | Architectural Cause & Required Host Action |
 | --- | --- |
-| `Budget` | Completed `budget` fast cycles; continue next span or finish |
-| `Chunk` | Reached the 65,536-cycle boundary; flush chunk report and resume |
-| `SlowBefore` | MMIO, misaligned/OOB DRAM access, or `trap == 1`; DRAM untouched—run one scalar `drive`/`settle`/`commit` cycle |
-| `RequestChanged { before, after }` | Runtime guard saw request outputs mutate after bus response; halt and inspect |
-| `AssertionFailed { cycle, id }` | Hardware `assert(...)` failed at `cycle`; inspect `stepper.failure()` |
+| `Budget` | Completed all `budget` fast cycles; advance to the next span or finish at `limit` |
+| `Chunk` | Reached the `65,536`-cycle chunk boundary; flush periodic chunk telemetry if needed and resume |
+| `SlowBefore` | Hit MMIO, misaligned/OOB address, or `trap == 1` before touching DRAM; service MMIO and run one scalar `settle()` + `commit()` |
+| `RequestChanged { before, after }` | Runtime guard detected request mutation after bus response; abort and inspect bus combinational paths |
+| `AssertionFailed { cycle, id }` | Hardware `assert(...)` tripped at `cycle`; read `stepper.failure()` |
 
-When `progress.done > 0`, `run_batch_v1` leaves `stepper` in `Dirty` state with `clk = 0` and writes `last_ticks`, `last_irq`, `last_rdata`, and `last_error` back to the plane. If `observer` returns `Err` or panics, DRAM writes for that cycle may already have occurred; `syl_sim` poisons the stepper until `restart()`, and the caller must reset both `ram` and `AotBatchTotalsV1`.
+Whenever `prog.done > 0` (or `SlowBefore` returns), `run_batch_v1` writes `last_ticks`, `last_irq`, `last_rdata`, and `last_error` back to the state plane and leaves `stepper` in `Dirty` state with `clk = 0`. If `observer` returns `Err` or panics after an inline DRAM store has already committed, `syl_sim` poisons the stepper until `stepper.restart()`, requiring the host to reset `ram` and `AotBatchTotalsV1` together.
 
-## Runnable verification commands
+## Reproducing the AOT Test and Equivalence Suites
 
-Run the batch unit and board suites from a `syllang/syl` `58b6424` checkout on 64-bit Linux:
+From a 64-bit Linux checkout of `syllang/syl` at `58b6424`, run the AOT batch unit and board integration suites:
 
 ```bash
 cargo test --locked -p syl_sim --all-features --test aot_batch_test
 cargo test --locked --manifest-path cpu-lab/native-sim/Cargo.toml --features aot
 ```
 
-Build the release `syl-linux-board` binary and run detail equivalence, pinned hot benchmarks, AOT block checks, and fault injection (with `$IMAGES`, `$VER_TRUE`, `$VER_FALSE`, `$OUT`, and `0700` `$AOT_DIR` outside the checkout):
+Build the native-tuned `syl-linux-board` release binary and execute detail equivalence, pinned hot benchmarks, 16-block AOT cache checks, and the 72-case fault-injection suite (placing `$IMAGES`, `$VER_TRUE`, `$VER_FALSE`, `$OUT`, and mode-`0700` `$AOT_DIR` outside the repository worktree):
 
 ```bash
 export RUSTFLAGS='-C target-cpu=native'
@@ -171,27 +173,27 @@ python3 cpu-lab/native-sim/tests/test_aot.py target/release/syl-linux-board cpu-
 python3 cpu-lab/native-sim/test_faults.py cpu-lab "$IMAGES" "$VER_TRUE" "$VER_FALSE" "$OUT/faults"
 ```
 
-## Measured full-boot 64-bit RISC-V Linux benchmarks
+## Full-Boot RV64 Linux Benchmark Analysis
 
-Benchmarks ran on AMD Ryzen 9 7950X (Zen 4, `32 KiB` L1I + `32 KiB` L1D, `1 MiB` L2, Linux 7.2.6) with children pinned to exclusive `CPU 11` (SMT sibling `CPU 27` idle). Both engines boot full Linux on `cores.privileged.system.SystemCore` (Sv39 MMU, PMP, `64 MiB` DRAM at `0x80000000`, CLINT/UART/shutdown `0x5555`, zero-initialized two-state, all assertions enabled): Syl with Rust 1.96.0 + Clang 22.1.8 vs single-threaded two-stage PGO Verilator 5.052 + GCC 16.2.1. Full data: [Linux full-boot AOT report](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot_verilator.md) and [raw JSON](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot.json).
+Benchmarks ran on an AMD Ryzen 9 7950X (Zen 4, `32 KiB` L1I + `32 KiB` L1D, `1 MiB` L2, Linux 7.2.6) pinned to exclusive `CPU 11` (SMT sibling `CPU 27` idle). Both engines boot full 64-bit RISC-V Linux on `cores.privileged.system.SystemCore` (Sv39 MMU, PMP, `64 MiB` DRAM at `0x80000000`, CLINT/UART/shutdown `0x5555`, zero-initialized two-state, all assertions enabled): Syl AOT (`rustc 1.96.0` + `Clang 22.1.8`) versus single-threaded two-stage PGO Verilator 5.052 (`GCC 16.2.1`). Full data: [Linux full-boot AOT report](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot_verilator.md) and [raw benchmark JSON](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot.json).
 
-### Primary workload (7 alternating AB/BA pairs)
+### Primary Linux Boot Workload (7 Alternating AB/BA Pairs)
 
 | Config | Cycles | Retired | Traps | 64-bit digest | Verilator PGO | Syl AOT | Mcycles/s (Ver / Syl) | Speedup `[min, max]` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `CACHE=true` | 104,366,159 | 18,658,585 | 5,412 | `17591242805629453572` | 35.679 s | **14.213 s** | 2.93 / **7.34** | **2.51×** (`2.5075×`) `[2.483×, 2.536×]` |
 | `CACHE=false` | 85,931,043 | 19,152,409 | 5,283 | `15696954772455535471` | 29.280 s | **11.481 s** | 2.93 / **7.48** | **2.56×** (`2.5587×`) `[2.541×, 2.570×]` |
 
-### Holdout Linux workload (3 alternating AB/BA pairs)
+### Holdout Linux Workload (3 Alternating AB/BA Pairs)
 
-Reusing locked binaries and cache without retuning (pair 0 of `CACHE=true` had one `19.091 s` host jitter outlier; pairs 1 and 2 ran in `13.935 s` and `13.969 s`):
+Booting an independent Linux userland image using the locked binaries and AOT cache without recompiling or retuning (pair 0 of `CACHE=true` had one `19.091 s` host OS jitter outlier; pairs 1 and 2 ran in `13.935 s` and `13.969 s`):
 
 | Config | Cycles | Retired | Traps | 64-bit digest | Verilator PGO | Syl AOT | Mcycles/s (Ver / Syl) | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `CACHE=true` | 101,966,327 | 18,187,523 | 5,321 | `14028576751579220435` | 34.755 s | **13.969 s** | 2.93 / **7.30** | **2.49×** (`2.4880×`) |
 | `CACHE=false` | 83,531,093 | 18,615,521 | 5,192 | `961591762286322233` | 28.516 s | **11.159 s** | 2.93 / **7.49** | **2.56×** (`2.5592×`) |
 
-### Layered ablation trajectory
+### Layered Optimization Ablation
 
 | Stage | `CACHE=true` | vs Verilator | `CACHE=false` | vs Verilator | Calibrated PMU (`true` / `false`) |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -201,9 +203,9 @@ Reusing locked binaries and cache without retuning (pair 0 of `CACHE=true` had o
 | Layer 3.1: Closed-cone memo + self-hold | 19.437 s | 1.8504× | 18.271 s | 1.6134× | `3,952 / 4,140` insn/cyc · `IPC 4.05 / 3.72` · `L1I 0.116 / 0.214` |
 | **Layer 3.2: `syl_run_v1` + `.text.hot` + THP** | **14.213 s** | **2.5075×** | **11.481 s** | **2.5587×** | **`3,083 / 3,017` insn/cyc · `IPC 4.30 / 4.29` · `L1I 0.0056 / 0.0058`** |
 
-### Calibrated Zen 4 PMU and code footprint
+### Zen 4 PMU Profile and Cold Build Footprint
 
-Zero-multiplexed `perf_event_open` counters (`run_pct = 100.00%`, `limit=1` startup subtracted). Cold AOT builds take `886.5 ms` / `879.8 ms` (`23.68 KiB` / `23.28 KiB` `.text.hot`) vs `92,010.4 ms` / `84,760.0 ms` for Verilator PGO (`281,771 B` / `280,691 B` `.text`):
+Zero-multiplexed `perf_event_open` counters (`run_pct = 100.00%`, `limit=1` startup calibrated out) pair with **`96×`–`104×` faster cold compilation** (`886.5 ms` / `879.8 ms` for Syl AOT vs. `92,010.4 ms` / `84,760.0 ms` for Verilator PGO):
 
 | Metric (per simulated cycle) | Ver (`true`) | Syl (`true`) | Ratio | Ver (`false`) | Syl (`false`) | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -214,9 +216,9 @@ Zero-multiplexed `perf_event_open` counters (`run_pct = 100.00%`, `limit=1` star
 | L1I demand misses | 0.2658 | **0.0056** | 0.021× | 0.5016 | **0.0058** | 0.012× |
 | L1D demand misses | 0.1384 | 0.5502 | 3.975× | 0.1177 | 5.4981 | 46.713× |
 
-Syl cuts dynamic instructions by `52.7%–54.5%`, L1I misses by `47×–86×`, branch mispredictions by `4.0×–4.1×`, and host cycles by `60.5%–60.9%`. Every primary and holdout run matched Verilator byte-for-byte across `events.bin`, `traps.bin`, `chunks.txt`, `raw.bin`, and `uart.bin`, backed by `72` fault-injection summaries and `169` passing AOT unit and integration tests.
+Packing the hot loop into `23.68 KiB` / `23.28 KiB` of `.text.hot` (versus Verilator's `281,771 B` / `280,691 B` `.text`) keeps `syl_run_v1` resident inside Zen 4's `32 KiB` L1I (`47×–86×` fewer L1I misses), while DFG pruning, memoization, and branchless `BZHI` loads cut dynamic x86-64 instructions by `52.7%–54.5%`, branch mispredictions by `4.0×–4.1×`, and host cycles by `60.5%–60.9%` at `4.29–4.30` IPC. Every primary and holdout run matched Verilator byte-for-byte across `events.bin`, `traps.bin`, `chunks.txt`, `raw.bin`, and `uart.bin`, backed by `72` fault-injection summaries and `169` passing AOT tests.
 
-## Related guides
+## Related Guides
 
-- Compare CLI traces and batch backends in [Run native simulations](/docs/how-to/native-simulation) and [Native simulation and GPU acceleration](/docs/explanation/simulation-and-gpu).
-- Drive four-state interactive sessions and formal checks from host languages in [Verify Designs from Python, Rust, and Scala](/docs/how-to/multilang-verification).
+- Compare CLI traces and SIMD/GPU batch backends in [Run Native Simulations](/docs/how-to/native-simulation) and [Native Simulation and GPU Acceleration](/docs/explanation/simulation-and-gpu).
+- Drive interactive four-state sessions and formal checks from host languages in [Verify Designs from Python, Rust, and Scala](/docs/how-to/multilang-verification).

@@ -1,17 +1,27 @@
 ---
 title: Parameterization
-description: Derive an address width from a depth, choose a registered or bypass path, pass a bundle through a generic cell, and diagnose invalid configurations.
+description: Derive hardware port widths from dependent defaults, switch between registered and combinational paths at elaboration time, pass composite types generically, and enforce compile-time parameter invariants.
 ---
 
 # Parameterization
 
-Suppose two clients need the same nine-entry address space. One needs a registered address. The other needs the current address immediately. A single cell can serve both if the depth determines the default width and a separate parameter controls the register. The two choices have different consequences for callers. Changing the depth can change every port width along the path. Changing the register setting can shift a transaction by one clock edge even if all the types still agree.
+Reusable hardware generators frequently serve callers with different capacity, latency, and payload requirements. Consider two clients addressing a 9-entry lookup table: one path needs a registered address stage to close timing across a long floorplan hop, while the other needs zero-cycle combinational feedthrough on the current clock cycle. Supporting both cleanly in a single `cell` requires separating two distinct axes of parameterization—**geometry parameters** (such as entry count and derived bit widths, which reshape port types across the hierarchy) and **structural policy parameters** (such as pipeline insertion flags, which preserve port types while shifting cycle latency by one clock edge).
 
-These examples use Syl preview `58b6424`. Save each block separately as `example.syl` in its own empty directory and run `sylc check example.syl` there. Examples 1, 2 and 5 pass. Examples 3 and 4 each produce one diagnostic. Several examples declare a cell called `Top`, so keep the files separate.
+Syl resolves all generic parameters at compile and elaboration time, giving every instantiated cell concrete port widths, deterministic register structure, and statically verified architectural invariants before any SystemVerilog is emitted.
 
-## Derive a width and choose a latency
+In this guide, you will build, inspect, and test five self-contained parameterized designs using `sylc` at preview revision `58b6424`:
 
-`AddressStage` takes four arguments in declaration order. `DEPTH` and `W` are natural numbers of kind `nat`. `PIPE` is a compile-time `bool`. `D` is a clock domain. The domain appears in both `Clock<D>` and `Reset<D>`, and the caller connects the actual clock and reset through the named ports. `Top` connects the same signals to both instances.
+1. **Dependent width defaults and latency selection**: Derive an address width automatically from a table depth (`W: nat = max(1, clog2(DEPTH))`) and toggle an internal pipeline register with a compile-time `bool`.
+2. **Type-parametric datapaths**: Pass arbitrary composite `bundle` payloads through a generic `Forward<T>` cell without coupling the forwarding logic to a specific bit width or field layout.
+3. **Missing required arguments**: Observe how `sylc` diagnoses wildcard `_` placeholders when a parameter intentionally omits a default value.
+4. **Compile-time architectural guards**: Enforce power-of-two bank counts with `inplace` helper cells and `compile_error`, tracing diagnostics from the violated rule back to the call site.
+5. **Zero-cost elaboration guards and top-level simulation overrides**: Verify that satisfied `inplace` checks emit zero hardware gates and test alternative configurations on the fly with `sylc sim --param`.
+
+Prepare a separate clean directory for each of the five code blocks below, save the listing as `example.syl`, and run `sylc check example.syl` inside that directory. Because multiple listings define a top-level cell named `Top`, keeping each experiment in its own directory prevents symbol collisions. Under preview revision `58b6424`, listings 1, 2, and 5 pass static checking cleanly, while listings 3 and 4 demonstrate targeted compile-time diagnostics.
+
+## Derive Port Widths and Select Pipeline Latency
+
+A cell's generic parameter list `<...>` can combine natural numbers (`nat`), compile-time booleans (`bool`), hardware payload types, and clock domains (`Domain`). Later parameters can reference earlier parameters in their default expressions, allowing callers to specify high-level architectural quantities—such as table depth—while letting the compiler compute exact bit widths automatically.
 
 ```syl
 cell AddressStage<
@@ -39,21 +49,33 @@ cell Top<D: Domain>(
 }
 ```
 
-Read the first two arguments together. The default for `W` refers to the earlier parameter `DEPTH`. With a depth of 9, `clog2(9)` gives 4 because three bits can encode only eight distinct addresses. The call `AddressStage<9, _, _, D>` uses the defaults for both `W` and `PIPE`. The second call, `AddressStage<9, _, false, D>`, uses the same width and explicitly disables the register. The underscores keep the later arguments in their declared positions.
+Examine the four generic parameters on `AddressStage` in declaration order:
 
-In a `place` or `inplace` call, `_` requests the default for a cell's `nat` or `bool` parameter. For the first example, the compiler gets the width from the formula in the cell declaration. Supply a required value, type or domain explicitly. The clock and reset connections in parentheses have their own names. Reordering those named connections leaves the order of the generic arguments in angle brackets unchanged.
+- `DEPTH: nat` has no default, requiring every caller to state the addressable entry count explicitly.
+- `W: nat = max(1, clog2(DEPTH))` computes the minimum unsigned bit width needed to index `DEPTH` entries. For `DEPTH = 9`, three bits only encode `8` addresses (`0..7`), so `clog2(9)` evaluates to `4`. Wrapping `clog2(DEPTH)` inside `max(1, ...)` handles single-entry edge cases cleanly: when `DEPTH = 1`, `clog2(1)` is `0`, and `max(1, 0)` preserves a valid 1-bit hardware vector `UInt<1>`.
+- `PIPE: bool = true` selects registered staging by default so timing-safe pipelining is opt-out rather than opt-in.
+- `D: Domain` binds `Clock<D>` and `Reset<D>` to the same static clock domain, while the runtime clock and reset wires themselves connect by name in `(clk: clk, rst: rst, ...)`.
 
-Try changing both depth arguments to 17. The default width grows to five bits. Update all three `UInt<4>` ports on `Top` to `UInt<5>` and run the check again. For a one-entry test, use depth 1 with `UInt<1>` ports. Since `clog2(1)` is zero and a hardware vector needs a positive width, `max(1, clog2(DEPTH))` keeps a single address bit.
+Inside `Top`, both `place` statements use positional generic arguments inside `<...>` and named port bindings inside `(...)`. Writing `_` for a `nat` or `bool` generic parameter explicitly requests the declaration's default expression while preserving positional alignment for trailing arguments like `D`:
 
-There are three distinct checks for an actual memory. First, require a positive depth. The width formula also gives 1 at depth zero. Second, if callers can override `W`, check that the chosen width still covers the depth. Third, restrict the addresses used at runtime. With nine entries the valid indices are 0 through 8, and four bits also encode 9 through 15. `AddressStage` passes those bit patterns along. It contains no bounds check or memory.
+- `AddressStage<9, _, _, D>` evaluates `W = 4` from `DEPTH = 9` and adopts `PIPE = true`.
+- `AddressStage<9, _, false, D>` evaluates the same `W = 4` default while overriding `PIPE` to `false`.
 
-With the original example, run `sylc emit example.syl --top Top --out design.sv`. Look for two instances of the same parameterized SystemVerilog module. Both set `DEPTH` to 9. Only the second sets `PIPE` explicitly. The `if PIPE` in the cell chooses which structure each instance contains. There is no input pin that switches between them at runtime.
+Note that `_` invokes the declared parameter formula rather than inferring widths backward from connected wires. If you scale both instances from `9` entries to `17` entries (`AddressStage<17, _, _, D>`), `W` automatically expands to `5` bits (`clog2(17) = 5`), and `sylc check` will require updating `Top`'s `UInt<4>` ports to `UInt<5>` so every wire width across the boundary agrees. Notice also that reordering named port connections such as `(addr: addr, clk: clk, rst: rst)` never alters the positional order of `<DEPTH, W, PIPE, D>`.
 
-To see the latency difference, start with `rst` high for a rising edge, then lower it and sample `addr=5` on the next rising edge. Both outputs now read 5. Change `addr` to 4 before the next edge. After the combinational path settles, `direct` reads 4 and `delayed` still reads 5. Raising `rst` at this point leaves `delayed` at 5 until the rising edge clears it. The bypass continues to carry 4 during reset. If an address travels with a valid bit, account for the same latency on both paths.
+Run `sylc emit example.syl --top Top --out design.sv` to inspect how elaboration lowers `if PIPE`. Because `PIPE` is a compile-time `bool`, `if PIPE` selects which hardware graph to instantiate during elaboration—there is no runtime multiplexer or control pin switching between `saved` and `addr`. In the generated SystemVerilog, `Top` instantiates the parameterized module twice with `DEPTH = 9`, keeping `PIPE` at its default on the first instance and overriding `PIPE` to `0` on the second.
 
-## Pass a complete type through a cell
+Understanding the cycle-level difference between those two instances is essential when pairing addresses with control signals:
 
-A width parameter works well when only the number of bits varies. To reuse a connection for different payload shapes, give the cell a type parameter. Here `Tagged<W>` describes the fields, `tag<W>` constructs a value, and `Forward<T>` accepts the whole value as a single argument.
+1. Assert synchronous `rst` across one rising edge of `clk` to clear `saved` to `0`, then deassert `rst` and drive `addr = 5` across the next rising edge. Both `delayed` and `direct` now output `5`.
+2. Change `addr` to `4` mid-cycle before the next rising clock edge arrives. Once combinational logic settles, `direct` immediately reflects `4`, whereas `delayed` continues holding `5` from the `saved` register.
+3. If `rst` asserts mid-cycle at this moment, `delayed` holds `5` until the upcoming rising clock edge synchronously resets `saved` to `0`, while the combinational `direct` path continues forwarding `4` unaffected by reset. Whenever an address travels alongside a `valid` strobe or write enable, match its `PIPE` configuration on the companion control path so data and control stay cycle-aligned.
+
+Finally, keep in mind what `AddressStage` itself covers versus what an actual memory block adds. `AddressStage` only sizes and stages an address bus; a real memory wrapper additionally validates `DEPTH >= 1` (since `max(1, clog2(0))` would otherwise evaluate to `1`), verifies `pow2(W) >= DEPTH` in case a caller manually overrides `W` to a narrower value, and guards runtime accesses against out-of-range indices (`9..15` on a 9-entry, 4-bit bus).
+
+## Pass Composite Types Generically Through a Cell
+
+Width parameters (`W: nat`) work well when every caller carries a plain integer vector `UInt<W>`. When a routing stage, pipeline register, or crossbar needs to transport structured records of arbitrary field composition, parameterize the cell over a complete hardware type `T` instead.
 
 ```syl
 bundle Tagged<W: nat> {
@@ -76,15 +98,19 @@ cell Top(x: in UInt<8>, present: in Bit) -> y: Tagged<8> {
 }
 ```
 
-The unannotated `T` in `Forward<T>` denotes a type parameter. At this call site `T` is `Tagged<8>`. The arguments to `tag<8>(x, present)` follow the map's parameter order. In the returned bundle literal, each field name on the left selects the destination field and the expression on the right supplies its value. Supply each field once with the declared type.
+In `cell Forward<T>`, the bare identifier `T` (written without a `: nat`, `: bool`, or `: Domain` kind annotation) declares a hardware type parameter. `Forward<T>` requires zero knowledge of `T`'s internal fields or bit width—it accepts `item: in T` and drives `result: T` directly, making the exact same cell reusable for `UInt<16>`, `[4] Bit`, or nested bundles.
 
-The emitted connection carries nine bits. In declaration order, `data` occupies the upper eight bits and `valid` occupies the low bit. With `x=5` and `present=1` the packed result is 11. Lowering `present` changes that result to 10 while the data field stays 5. The map describes combinational wiring and `Forward` adds no register.
+Above `Forward<T>`, `map tag<W: nat>` defines a pure combinational hardware transform that constructs a `Tagged<W>` bundle literal from positional arguments `(data, valid)`. Inside the bundle literal `Tagged<W> { data: data, valid: valid }`, each identifier to the left of `:` names a declared bundle field, and each expression to the right supplies its hardware value; every field declared on `Tagged<W>` must be initialized exactly once with its matching type.
 
-Use `let forwarded = place Forward<Tagged<8>>(item: word)` to capture the named result of the instance, then drive `y` from that binding. Putting the placement directly on the right of `y :=` in this example produces `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR` in this preview. The local binding gives the result a name without adding a clock edge.
+In `Top`, `tag<8>(x, present)` produces a 9-bit composite value where `data` (`UInt<8>`) occupies the upper eight bits and `valid` (`Bit`) occupies bit `0`. Driving `x = 5` with `present = 1` yields a packed bit pattern of `(5 << 1) | 1 = 11`; dropping `present` to `0` while keeping `x = 5` changes the packed value to `10`. Neither `map tag` nor `Forward` inserts sequential registers, so changes propagate purely combinationally.
 
-## Diagnose a missing argument
+Notice how `Top` instantiates `Forward`: it binds `let forwarded = place Forward<Tagged<8>>(item: word)` first and then assigns `y := forwarded`. In preview revision `58b6424`, `place` is a structural instantiation expression rather than an inline continuous-assignment RHS; writing `y := place Forward<Tagged<8>>(item: word)` directly produces `E_MIDDLE_UNSUPPORTED_HW_VALUE_EXPR`. Binding the placed instance output with `let` names the interconnecting net cleanly without introducing any register or cycle delay.
 
-Suppose the design partitions storage into a power-of-two number of banks. The following helper checks the count without allocating any banks. `inplace` expands the helper in the caller. The first attempt asks for a default count.
+## Diagnose Omitted Required Arguments
+
+Not every generic parameter should carry a default value. Architectural parameters that fundamentally partition a subsystem—such as the number of interleaved memory banks—are often left without defaults on purpose so every integrator makes an explicit choice.
+
+In the listing below, `Banks<N: nat>()` acts as a compile-time design-rule helper expanded directly into its caller via `inplace`. Calling `inplace Banks<_>()` attempts to request a default value where none exists.
 
 ```syl
 cell Banks<N: nat>() {
@@ -98,11 +124,11 @@ cell Top() {
 }
 ```
 
-`E_MIDDLE_TYPE_MISMATCH` points to `_` on line 8, column 19. The declaration `N: nat` specifies the kind of value the caller must supply, but gives no default. Choose a count at the call site if each design must make this decision. If four banks are an appropriate default, changing the declaration to `N: nat = 4` makes this same call valid.
+Running `sylc check example.syl` reports `E_MIDDLE_TYPE_MISMATCH` pointing directly at the `_` placeholder on line 8, column 19. Because `N: nat` declares the required parameter kind without an `= <default>` clause, `_` cannot resolve to a natural number. You resolve this in whichever way matches your architectural intent: supply an explicit bank count at every call site (`inplace Banks<4>()`), or—if four banks truly represent a sensible standard configuration—add a default to the cell signature (`cell Banks<N: nat = 4>()`).
 
-## Check the value against the design constraint
+## Enforce Architectural Constraints with `compile_error`
 
-Keep the original declaration and supply a concrete count. This separates the requirement to provide a natural number from the architectural rule about which counts the design supports.
+Type kinds like `N: nat` guarantee that a caller passes a non-negative integer, whereas architectural rules frequently restrict *which* integers are valid hardware configurations (for example, power-of-two bank counts so bank selection reduces to simple bit slicing rather than modulo division). Combining elaboration-time `if` guards with `compile_error` separates kind checking from domain-specific architectural validation.
 
 ```syl
 cell Banks<N: nat>() {
@@ -116,13 +142,18 @@ cell Top() {
 }
 ```
 
-Three is a valid `nat`. Since `is_pow2(3)` returns `false`, the condition selects the call to `compile_error`. The resulting `E_MIDDLE_COMPILE_ERROR` points to line 3, column 9. Its related location, line 8, column 13, identifies the instantiation that supplied 3. In a larger design, use those two locations to find the rule and the caller that needs to change.
+Here `3` satisfies `N: nat`, so kind checking succeeds and elaboration expands `Banks<3>()`. During elaboration, built-in `is_pow2(3)` evaluates to `false`, activating the `if !is_pow2(N)` branch and executing `compile_error("bank count must be a power of two")`.
 
-`is_pow2(0)` also returns `false`. This rule rejects zero banks and accepts one bank. Apply it only where the architecture needs powers of two. A memory that permits nine entries can check `DEPTH < 1` separately and still support its full range of valid depths.
+Run `sylc check example.syl` to inspect the two-part diagnostic report for `E_MIDDLE_COMPILE_ERROR`:
 
-## Test a concrete override
+- **Primary location (line 3, column 9)**: Points directly to the `compile_error(...)` call inside `Banks`, showing the exact architectural rule that failed and its human-readable message.
+- **Related location (line 8, column 13)**: Points back to the `inplace Banks<3>()` instantiation inside `Top` that supplied the invalid argument `3`.
 
-The final example selects four banks. The guard succeeds and checking produces no diagnostics.
+In deep module hierarchies, reading both spans together tells you immediately what invariant broke and which upstream caller passed the offending parameter. Note also how `is_pow2` behaves at boundary values: `is_pow2(0)` evaluates to `false` (automatically rejecting zero banks) while `is_pow2(1)` evaluates to `true` (`2^0 = 1`, permitting a single degenerate bank). Reserve `is_pow2` specifically for structures that depend on power-of-two binary indexing; for arbitrary-depth buffers or lookup tables (such as our earlier 9-entry `AddressStage`), guard `DEPTH < 1` instead so non-power-of-two capacities remain legal.
+
+## Verify Zero-Cost Guards and Override Top-Level Parameters in Simulation
+
+Supplying a power-of-two bank count satisfies the elaboration guard, allowing static checking and RTL emission to complete cleanly.
 
 ```syl
 cell Banks<N: nat>() {
@@ -136,12 +167,17 @@ cell Top() {
 }
 ```
 
-Run `sylc emit example.syl --top Top --out design.sv`. With `N` fixed at 4, the inlined check contributes no hardware. The selected `Top` module is empty because the helper has no other work to do.
+Run `sylc check example.syl` (which succeeds with zero diagnostics) and then emit SystemVerilog via `sylc emit example.syl --top Top --out design.sv`. Inspect `design.sv`: because `N = 4` evaluates `!is_pow2(4)` to `false` during elaboration, the `inplace` helper contributes zero gates, wires, or sub-instances, leaving `module Top` completely empty. Factoring parameter validation into reusable `inplace` check cells like `CheckRamGeometry` or `CheckSyncFifo` therefore adds zero synthesis overhead.
 
-To exercise the guard independently, choose `Banks` itself as the simulation top. Run `sylc sim example.syl --top Banks --param N=4 --cycles 0`. The simulator constructs the design and prints `Banks cycles=0`. Run `sylc sim example.syl --top Banks --param N=3 --cycles 0` to try the invalid count. The simulator reports `E_SIM` with the bank-count message during setup, before any cycles run. The override applies to the selected simulation top. It leaves the fixed `Banks<4>` call in `Top` and any previously emitted RTL unchanged.
+You can also test a parameterized cell across multiple configurations directly from the command line without editing Syl source files by selecting the parameterized cell as `--top` and passing `--param`:
 
-## Related examples
+1. Run `sylc sim example.syl --top Banks --param N=4 --cycles 0`. The simulator elaborates `Banks` with `N = 4`, passes the power-of-two check, and prints `Banks cycles=0`.
+2. Run `sylc sim example.syl --top Banks --param N=3 --cycles 0`. During elaboration setup—before cycle `0` even begins—the simulator catches the violated guard and exits with `E_SIM` displaying `"bank count must be a power of two"`.
 
-For reusable static calculations, use a Syl `fn` and a `const`. For a hardware transform like `tag`, use a `map`. The names `check_fn` and `check_map` in `crates/syl_sema/src/tir/check/mod.rs` are Rust methods inside the compiler. Syl provides `clog2`, `max` and `is_pow2` directly. See [Compile-Time Constructs](/docs/reference/compile-time-constructs) and [Built-in Types and Primitives](/docs/reference/builtins).
+Command-line `--param` overrides apply strictly to the `--top` cell chosen for that simulation run; hardcoded child instantiations such as `inplace Banks<4>()` inside `Top` and any previously emitted `design.sv` file on disk remain untouched.
 
-For a memory with explicit depth and width checks, see `examples/std/mem.syl`. To replicate typed stream connections with `for`, see `examples/mvp/lane_array.syl` and [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware). Further examples of dependent defaults are in `crates/sylc/tests/generic_defaults_test.rs`. Use [SystemVerilog Emission](/docs/how-to/systemverilog-emission) and [Native Simulation](/docs/how-to/native-simulation) to compare the parameterized module with a particular running configuration.
+## Related Constructs and Next Steps
+
+- **Compile-time functions vs. combinational maps**: Use Syl `fn` and `const` declarations for pure compile-time arithmetic (evaluated during elaboration), and use `map` declarations (like `tag<W>` above) for reusable combinational hardware transforms. Built-in functions such as `clog2`, `max`, `min`, `pow2`, and `is_pow2` are available everywhere without imports; see [Compile-Time Constructs](/docs/reference/compile-time-constructs) and [Built-in Types and Primitives](/docs/reference/builtins). (If you browse the compiler source tree, `check_fn` and `check_map` in `crates/syl_sema/src/tir/check/mod.rs` implement type checking for these two constructs, and `crates/sylc/tests/generic_defaults_test.rs` covers dependent parameter default chains.)
+- **Standard library geometry checks and replication loops**: Read `examples/std/mem.syl` to see `CheckRamGeometry` guard RAM depth and address width combinations in production library cells, and read `examples/mvp/lane_array.syl` alongside [Elaboration vs Hardware](/docs/how-to/elaboration-vs-hardware) to replicate typed stream lanes with `for`.
+- **RTL emission and simulation workflows**: Compare emitted parameterized SystemVerilog modules against concrete runtime waveforms in [SystemVerilog Emission](/docs/how-to/systemverilog-emission) and [Native Simulation](/docs/how-to/native-simulation).

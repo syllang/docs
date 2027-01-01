@@ -1,19 +1,30 @@
 ---
 title: Elaboration vs Hardware
-description: Decide when to use a static loop or branch, when to build a combinational selector, and when to store a value in a register.
+description: Decide when to shape circuit topology with static loops and branches, when to build combinational selectors, and when to retain samples in registers.
 ---
 
 # Elaboration vs Hardware
 
-A three-lane datapath raises two different questions. How many lanes should the circuit contain? Which lanes should process data on this cycle? The first choice fixes the shape of the circuit. The second can change whenever the inputs change. In Syl, the time at which a value must be available determines where you can use it.
+Designing a multi-lane datapath forces you to separate two fundamentally different engineering questions: **How many physical lanes exist on the die?** and **Which data values flow through those lanes on the current cycle?** The answer to the first question fixes the physical wiring topology before synthesis begins; the answer to the second changes dynamically whenever live input signals toggle. In Syl, the moment a value becomes known dictates both its type and the language constructs allowed to consume it.
 
-These examples use Syl preview `58b6424`. Put each block in its own empty directory as `example.syl` and run `sylc check example.syl` from that directory. Examples 1, 4 and 5 pass. Examples 2 and 3 each produce one error. The two definitions of `Gate` show successive versions of the same cell and belong in separate files.
+This guide walks through five compact designs using Syl preview `58b6424` to draw a sharp boundary between compile-time elaboration, combinational data selection, and sequential state storage:
+1. Generating parallel word lanes from compile-time `fn`, `const`, `nat`, and `bool` constructs (`Lanes`).
+2. Diagnosing why a runtime hardware port cannot bound a spatial `for` loop (`BadRange` / `E_MIDDLE_REQUIRES_NAT`) and how to architect variable active lane counts within a fixed spatial capacity.
+3. Diagnosing why a runtime `Bit` input cannot control a structural `if` branch (`Gate` / `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`).
+4. Steering live values without state retention using combinational `select priority` (`Gate`).
+5. Preserving the last enabled sample across idle clock cycles using a clocked `reg` with synchronous reset priority (`Hold`).
 
-## Build parallel lanes from static parameters
+Place each of the five `syl` blocks into its own clean directory as `example.syl` and run `sylc check example.syl` inside that directory. Snippets 1, 4, and 5 compile and emit cleanly, while snippets 2 and 3 intentionally trigger targeted elaboration diagnostics (note that snippets 3 and 4 show broken and repaired versions of `Gate` and belong in separate directories).
 
-Elaboration evaluates constants, determines types and selects hardware structure. In the first example, `bytes_to_bits` is a compile-time `fn`. Calling it with 2 sets `WIDTH` to 16. That width appears in both the map and the array ports. Each array contains `N` elements of type `UInt<16>`. The default configuration therefore carries three lanes, or 48 bits, in each direction.
+| Design Phase | Governing Types | Primary Constructs | Physical Hardware Produced |
+| --- | --- | --- | --- |
+| Compile-time elaboration | `nat`, `bool`, `const` | `fn`, `var` (`=`), cell-body `for` / `if` | Sizes bit widths and stamps out parallel spatial wires/instances |
+| Combinational runtime | `Bit`, `UInt<W>`, `SInt<W>`, `enum` | `map`, `:=`, `select priority`, `match` | Multiplexers, arithmetic operators, and zero-cycle logic cones |
+| Sequential runtime | `Clock<D>`, `Reset<D>`, word/composite types | `reg ... reset(...)`, `next ... :=` | Edge-triggered flip-flops that sample and hold state across cycles |
 
-Two similar arithmetic expressions do different jobs here. The multiplication in `bytes_to_bits` computes a number the compiler needs to size the vectors. The addition in the `increment` map operates on whatever bits reach a lane while the circuit runs. You can see the difference in the generated SystemVerilog.
+## Stamping Out Parallel Hardware Lanes from Static Parameters
+
+During elaboration, `sylc` evaluates compile-time functions and constants, resolves bit widths, unrolls or parameterizes structural loops, and prunes inactive static branches. Examine the first snippet below, where `bytes_to_bits` is a compile-time `fn` that computes `WIDTH = 16`, `increment` is a combinational `map` operating on `UInt<16>` hardware signals, and `Lanes` stamps out `N` parallel 16-bit channels:
 
 ```syl
 fn bytes_to_bits(bytes: nat) -> nat {
@@ -37,23 +48,36 @@ cell Lanes<N: nat = 3, INC: bool = true>(
 }
 ```
 
-The built-in kinds for these static values are lowercase `nat` and `bool`. The loop variable `i` takes the indices in `0..N`, including zero and excluding `N`. With the default count the indices are 0, 1 and 2. Each iteration reads a different `x[i]` and drives the matching `y[i]`. The bounds have to be static, but the connections inside the loop can carry changing hardware data.
+Look closely at the two arithmetic expressions in this file—`bytes * 8` inside `fn bytes_to_bits` and `x + 1` inside `map increment`—because they execute in completely different worlds:
+- `bytes * 8` runs purely inside the compiler over arbitrary-precision compile-time natural numbers (`nat`). By the time hardware generation starts, `bytes_to_bits(2)` has already collapsed to the constant `16`, sizing each element of `x` and `y` to `UInt<16>` (so the default `N = 3` configuration exposes `48` input bits and `48` output bits). Inside a compile-time `fn`, you can even run imperative loops that mutate local `var` bindings with `=` to precompute lookup constants or logarithm widths during elaboration.
+- `x + 1` inside `map increment` operates on a `UInt<WIDTH>` hardware net. Rather than computing a single number at compile time, it synthesizes a physical 16-bit adder per lane whose output tracks incoming wire transitions continuously via `:=` (`//` line comments are handy when annotating static `=` assignments versus continuous `:=` hardware drives).
 
-`INC` makes one structural choice shared by the lanes. At `true` each lane increments its input. At `false` each lane connects input to output directly. Changing this parameter requires elaborating another configuration. Once the circuit is running, changing a data input affects only the corresponding output. There is no counter stepping from one lane to the next and the loop adds no clock cycles. The incrementers still have combinational delay and can consume area.
+Inside `Lanes`, the built-in compile-time kinds `nat` and `bool` (both spelled lowercase) control spatial replication:
+- The structural loop `for i in 0..N` iterates over the half-open interval `[0, N)`—indices `0`, `1`, and `2` under the default `N = 3`. Unlike a software loop that steps sequentially over time, this loop introduces **zero clock cycles and no state counter**: it lays down `N` independent spatial circuits side by side, where lane `i` reads `x[i]` and drives `y[i]` simultaneously.
+- The boolean parameter `INC` selects the per-lane datapath topology at elaboration time. When `INC = true`, every lane instantiates the 16-bit incrementer (contributing combinational adder delay and LUT/gate area); when `INC = false`, every lane reduces to a direct wire bypass `y[i] := x[i]`.
 
-A loop inside a compile-time `fn` can also calculate a constant by updating a local `var` with `=`. Such an update changes a value used during elaboration. In the cell above, `:=` describes a hardware connection that remains active after elaboration. Use `//` for comments when experimenting with these two forms.
+### Observing Symbolic Parameters vs Unrolled RTL in SystemVerilog
 
-Run `sylc emit example.syl --top Lanes --out design.sv`. Look for the literal width 16, the parameters `N` and `INC`, a `genvar` loop and a conditional inside `generate`. The call to `bytes_to_bits` has already supplied the width. The addition from `increment` appears in a continuous assignment. Each result has 16 bits, so incrementing 65535 wraps to zero within that lane.
+Run `sylc emit example.syl --top Lanes --out design.sv` and open `design.sv`. You will find that `bytes_to_bits(2)` has already resolved to literal width `16` (`[15:0]`), while the cell parameters `N` and `INC` remain preserved as SystemVerilog `parameter` declarations driving a `genvar` loop and conditional `generate` block, with `increment` lowered to a continuous assignment `+` inside each generated slice. Keeping `N` and `INC` symbolic in `design.sv` lets downstream RTL integrators instantiate `Lanes` at different widths without re-invoking `sylc`.
 
-A static choice can remain symbolic in the emitted RTL. The downstream SystemVerilog tool can still choose parameter values while elaborating an instance. To see the other case, work on a copy. Remove the generic list after `Lanes`, use `[3]` for both array lengths, replace `0..N` with `0..3` and change `if INC` to `if true`. Emit the cell again. With both choices fixed, the output contains three continuous assignments and no generate loop. Further synthesis optimizations determine the final gate count.
+To see full concrete unrolling by contrast, experiment on a scratch copy of `example.syl`: remove `<N: nat = 3, INC: bool = true>` from `Lanes`, hardcode `[3]` on both port arrays, change `0..N` to `0..3`, and replace `if INC` with `if true`. Emitting that fixed cell eliminates the `generate` loop altogether and outputs three flat continuous assignments directly.
 
-Return to the original example for a two-lane experiment. Save `[{"drive":{"x":65535},"expect":{"y":65536}}]` as `steps.json` next to `example.syl`. Run `sylc sim example.syl --top Lanes --param N=2 --stimulus steps.json --fail-on-x`. Array element zero occupies the low 16 bits. Its input is 65535 and its output wraps to zero. The upper lane starts at zero and produces one, giving the packed result 65536. The simulator reports `Lanes cycles=0` because the step changed inputs without pulsing a clock.
+### Verifying Lane Isolation in Native Simulation
 
-The first result alone could also come from adding one to the entire 32-bit input. To tell the cases apart, set `x` to 0 and the expected `y` to 65537. Each 16-bit lane now produces 1, giving `0x00010001`. A single 32-bit increment would yield 1. To test the bypass, set both the input and the expected result to 65535 and add `--param INC=false` to the command. These overrides select a configuration for that simulation run. They leave `design.sv` unchanged.
+Restore the parameterized `Lanes` source so you can exercise two-lane wrap-around behavior in `sylc sim`. Save the following stimulus array as `steps.json` alongside `example.syl`:
 
-## Choose a fixed capacity for a changing count
+`[{"drive":{"x":65535},"expect":{"y":65536}}]`
 
-A three-bit input can represent a small range of numbers. That tells us how wide a wire to build, but its current value is still unknown when the circuit needs a loop bound.
+Run `sylc sim example.syl --top Lanes --param N=2 --stimulus steps.json --fail-on-x`. In packed stimulus integers for `[2] UInt<16>`, element `0` occupies bits `[15:0]` and element `1` occupies bits `[31:16]`. Driving packed `65535` (`0x0000ffff`) feeds `65535` (`0xffff`) into lane `0` and `0` (`0x0000`) into lane `1`:
+- Lane `0` computes `65535 + 1` in 16-bit unsigned arithmetic and wraps cleanly to `0` (`0x0000`) without leaking a carry into lane `1`.
+- Lane `1` computes `0 + 1` and outputs `1` (`0x0001`).
+- Packed together, `[1, 0]` forms `0x00010000`, or `65536` in decimal, settling immediately with `Lanes cycles=0`.
+
+Notice why a second vector makes an even stronger regression check: packed `0x0000ffff + 1` would accidentally equal `0x00010000` (`65536`) even if someone mistakenly built a single monolithic 32-bit adder! Change `steps.json` to drive `x` as `0` and expect `y` as `65537` (`0x00010001`): two independent 16-bit incrementers produce `1` in both lanes (`0x00010001`), whereas a buggy 32-bit adder would output `1`. Similarly, setting both `x` and expected `y` to `65535` and passing `--param INC=false` verifies the zero-adder bypass configuration for that simulation run while leaving `design.sv` untouched on disk.
+
+## Architecting Variable Active Counts Within Fixed Hardware Capacity
+
+What if the number of active items changes dynamically from packet to packet while the chip runs? A common beginner mistake is passing a hardware integer port as the upper bound of a structural `for` loop. Save this second snippet in a new directory and run `sylc check example.syl`:
 
 ```syl
 cell BadRange(limit: in UInt<3>, data: in Bit) {
@@ -63,15 +87,15 @@ cell BadRange(limit: in UInt<3>, data: in Bit) {
 }
 ```
 
-`E_MIDDLE_REQUIRES_NAT` points at `limit` on line 2, column 17. The compiler needs a natural-number expression for the end of this range. Even if the testbench drives a constant into the port on every step, the port retains its hardware type.
+The checker rejects `BadRange` with `E_MIDDLE_REQUIRES_NAT` pointing directly at `limit` on line 2, column 17. Knowing that `limit` has type `UInt<3>` tells the compiler that three wires carry an integer between `0` and `7` at runtime, **not** which integer sits on those wires during elaboration—and physical silicon cannot grow or delete logic gates on the fly when an input bus changes value. Even if a testbench tied `limit` to a constant on every cycle, `limit` remains a hardware port of type `UInt<3>`, whereas `0..limit` requires a compile-time `nat`.
 
-If every instance knows its lane count in advance, use the header `cell BadRange<COUNT: nat = 4>(data: in Bit)` and the range `0..COUNT`. That version passes the check. The local copies in this small example have no consumers, so a synthesis tool may remove them.
+Resolve `E_MIDDLE_REQUIRES_NAT` according to when the lane count is actually decided:
+- **Count known per instance at build time**: Move the count into a generic parameter `cell BadRange<COUNT: nat = 4>(data: in Bit)` and iterate over `0..COUNT`. The checker accepts the static `nat` bound immediately (though in a real cell you will connect each per-lane signal to an output or register so synthesis does not trim unused local nets).
+- **Active count varies dynamically during operation**: Provision the **maximum physical capacity** at elaboration time (`MAX_LANES: nat = 8`), stamp out all `MAX_LANES` hardware lanes with `for i in 0..MAX_LANES`, and compare each lane's static index against the runtime `limit` port inside combinational or sequential enable logic (gating outputs to `0` or inhibiting `reg` updates whenever lane index `i` reaches or exceeds the active count). Pay careful attention to bit-width sizing for the runtime count port: while `3` bits (`0..=7`) suffice to *index* eight lanes, representing an active *count* ranging from `0` active lanes up to all `8` active lanes (`0..=8`, nine distinct states) requires `UInt<4>`.
 
-If the number of active lanes changes during operation, choose a fixed capacity at elaboration. For each lane, compare its index with the current count and use the resulting bit to select a value or control an update. Size the count for the entire range including the all-active case. Three bits can index eight lanes from 0 through 7. A count that must represent 0 through 8 needs four bits.
+## Diagnosing a Hardware `Bit` Inside a Structural `if` Branch
 
-## Diagnose an input in a structural branch
-
-The same issue arises when a cell-body `if` tries to decide between two output connections using an input pin. This example intends to pass `x` when enabled and drive zero otherwise.
+The exact same compile-time vs runtime boundary governs conditional branching inside a `cell`. Suppose you want an 8-bit bus gate that forwards `x` when `enable` is high and drives `0` when `enable` is low, and you write a structural `if` statement over the `enable: in Bit` port in the third directory:
 
 ```syl
 cell Gate(enable: in Bit, x: in UInt<8>) -> y: UInt<8> {
@@ -83,13 +107,13 @@ cell Gate(enable: in Bit, x: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-The check reports `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` on `enable` at line 2, column 8. A structural `if` requires a static `bool`. The input supplies a hardware `Bit`. Trying `if enable == 1` produces the same diagnostic because comparing a hardware input with 1 still yields a hardware bit.
+Running `sylc check example.syl` reports `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` at line 2, column 8 (`enable`). A cell-body `if` chooses *which wires to construct during elaboration*, so its condition must evaluate to a compile-time `bool`. Writing `if enable == 1` triggers the exact same diagnostic because comparing a hardware `Bit` against `1` produces another runtime hardware signal rather than a static `bool`.
 
-Keep `enable` as an input if a caller needs to change it during operation. A boolean parameter like `INC` would commit the instance to one behavior for its entire lifetime. To support both behaviors in the same circuit, compute one value from the input signals and drive the output once.
+Whenever an external controller needs to toggle `enable` while the circuit runs, `enable` belongs on the port list as `in Bit` (converting it to a `bool` generic parameter like `INC` would lock the module permanently into either always-open or always-zero at build time). Supporting both states dynamically in the same circuit means driving `y` once from a runtime selection expression.
 
-## Select a value without storing it
+## Selecting Live Data Without Storage (`select priority`)
 
-The corrected `Gate` uses `select priority`. When several conditions are true the first matching arm wins. Here there is only one condition, and the default supplies zero when `enable` is low.
+Replace the structural `if` in `Gate` with a combinational `select priority` expression in your fourth directory:
 
 ```syl
 cell Gate(enable: in Bit, x: in UInt<8>) -> y: UInt<8> {
@@ -100,13 +124,17 @@ cell Gate(enable: in Bit, x: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-The generated RTL has a continuous conditional assignment. With `x` held at 11, changing `enable` from 0 to 1 and back to 0 gives 0, 11 and 0 after the logic settles. There is no remembered value. While enabled, the output also follows any change to `x`. This is appropriate for masking a bus, but a consumer that needs to keep the last enabled sample requires storage.
+`sylc check example.syl` passes cleanly, and emitting SystemVerilog lowers `Gate` to a single continuous conditional assignment (`enable ? x : 8'd0`). When multiple guards appear inside `select priority`, arms evaluate top-to-bottom and the first active guard wins; here `enable => x` passes the input bus whenever `enable` is `1`, and `default => 0` masks the output to `0` whenever `enable` is `0`.
 
-For a runtime choice among named operations, a `match` expression can select a result from an enum. See `examples/mvp/comb_alu.syl` for a combinational map using this pattern.
+Because `Gate` is purely combinational, it has **zero memory**:
+- Hold `x = 11` and toggle `enable` through `0 -> 1 -> 0`: as soon as gate delays settle at each step, `y` reads `0`, then `11`, then immediately drops back to `0`.
+- While `enable` stays `1`, any transition on `x` propagates straight through to `y` in the same cycle.
 
-## Retain the last enabled sample
+Combinational selection is ideal for bus masking, ALU result steering, and multiplexer networks (when steering across named opcodes or protocol states rather than single-bit guards, use an exhaustive `match` over an `enum`, as demonstrated in `examples/mvp/comb_alu.syl`). However, whenever a downstream consumer expects the output to *remember* the last enabled value after `enable` drops low, you must introduce sequential storage.
 
-In `Hold`, the selection drives the register's next value. The output reads its current value. `D: Domain` associates the clock and reset, and the default `Reset<D>` in this example is synchronous and active high.
+## Retaining the Last Sample Across Cycles (`reg` and `next`)
+
+In the fifth directory, `Hold` pairs `select priority` with an edge-triggered register `saved` governed by clock and reset domain `D: Domain` (where `Reset<D>` defaults to synchronous, active-high reset):
 
 ```syl
 cell Hold<D: Domain>(
@@ -121,12 +149,17 @@ cell Hold<D: Domain>(
 }
 ```
 
-At a rising edge of `clk`, reset takes precedence. If `rst` is high, `saved` becomes zero. Otherwise an asserted `enable` loads `x`. With `enable` low, `default => saved` feeds back the current register value. The continuous connection `y := saved` exposes the updated value after the edge.
+Notice how `Hold` separates combinational next-state computation from sequential state storage:
+- `y := saved` wires the output port continuously to the register's *current* stored state.
+- `next saved := select priority { ... }` computes the candidate value to load on the *next* rising edge of `clk`.
+- At each rising edge of `clk`, synchronous reset `rst` takes highest priority: if `rst == 1`, `saved` clears to `0` regardless of `enable`. When `rst == 0`, an asserted `enable == 1` captures `x`, whereas `enable == 0` hits `default => saved`, recirculating the existing register state across the clock edge.
 
-Try three rising edges. Start with reset high, enable high and `x=10`. The output clears to 0. Release reset and set `x=11` with enable still high. The output becomes 11. Finally set `enable=0` and `x=12`. After the third edge `y` still reads 11. Compare that last step with `Gate`, whose disabled output is zero. The key design decision is what a disabled consumer should see.
+Stepping through three consecutive rising edges of `clk` highlights the exact behavioral contrast between `Hold` and `Gate`:
+1. **Edge 1 (`rst = 1`, `enable = 1`, `x = 10`)**: Synchronous reset overrides `enable` and clears `saved` to `0`, so `y` reads `0`.
+2. **Edge 2 (`rst = 0`, `enable = 1`, `x = 11`)**: With reset released and `enable` asserted, `saved` captures `11`, so `y` updates to `11` after the edge.
+3. **Edge 3 (`rst = 0`, `enable = 0`, `x = 12`)**: Even though `x` changes to `12` and `enable` drops to `0`, `saved` recirculates its prior sample, so `y` continues outputting `11`—whereas combinational `Gate` would immediately drop to `0`. Deciding whether a disabled downstream stage requires zeroed masking (`Gate`) or sample retention (`Hold`) settles whether your path needs a combinational multiplexer or a clocked register.
 
-## Further reading
+## Further Reading and Compiler Internals
 
-See [Parameterization](/docs/how-to/parameterization) for derived defaults, [Choosing bool and Bit](/docs/how-to/bool-vs-bit) for control types and [Compile-Time Constructs](/docs/reference/compile-time-constructs) for static calculations. The synchronous memory examples in `examples/std/mem.syl` show how read enables and clock edges interact with stored data.
-
-[SystemVerilog Emission](/docs/how-to/systemverilog-emission) and [Native Simulation](/docs/how-to/native-simulation) cover the two ways of observing these choices. For the compiler implementation, see [Elaboration and EIR](/docs/explanation/elab-and-eir). The checker handles static conditions and ranges in `crates/syl_sema/src/tir/check/body/elab.rs`. The corresponding hardware generation code is in `crates/syl_elab/src/eir/build/statements/for_emit.rs` and `crates/syl_elab/src/eir/build/statements/mod.rs`.
+- **Language and workflow guides**: Explore [Parameterization](/docs/how-to/parameterization) for derived generic defaults and compile-time assertions, [Choosing bool and Bit](/docs/how-to/bool-vs-bit) for four-state simulation nuances on control wires, and [Compile-Time Constructs](/docs/reference/compile-time-constructs) for `fn`, `const`, and static loop rules. Inspect `examples/std/mem.syl` to see how synchronous SRAM read enables interact with clock edges and registered data outputs.
+- **Observation and compiler architecture**: See [SystemVerilog Emission](/docs/how-to/systemverilog-emission) and [Native Simulation](/docs/how-to/native-simulation) for RTL generation and JSON stimulus verification workflows. To dive into how `sylc` lowers these constructs internally, read [Elaboration and EIR](/docs/explanation/elab-and-eir)—semantic validation of static `if` conditions and `for` ranges lives in `crates/syl_sema/src/tir/check/body/elab.rs`, while EIR loop unrolling and structural branch lowering live in `crates/syl_elab/src/eir/build/statements/for_emit.rs` and `crates/syl_elab/src/eir/build/statements/mod.rs`.

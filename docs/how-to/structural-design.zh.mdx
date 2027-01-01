@@ -1,15 +1,19 @@
 ---
 title: 结构化设计
-description: 例化子单元，生成并行加法器，定位缺失的反向连接，并在背压下测试带缓冲的流接口。
+description: 在 Syl 中通过子单元例化、并行通道空间展开、互补接口视图双向接线以及标准库流缓冲串联构建层次化硬件电路。
 ---
 
 # 结构化设计
 
-要在层次化电路中追踪一个信号，可以先找出驱动它的单元，再找到沿途第一个采样它的寄存器。下面从一个加法器和一个寄存器开始，先把加法器复制成多条并行通道，再追踪正向传数据、反向传控制信号的连接。最后用同样的接线方法串联两个标准库缓冲单元。
+在多级硬件层次中追踪信号，只需在每层边界确认两件事：**哪一个唯一驱动源产生这根信号？** 以及 **沿途哪一个触发器在下一拍采样它？** Syl 的单元例化将并发工作的物理电路在空间上直接互联——跨过实例边界本身**不增加任何时钟周期**，而双向总线接口则同时承担正向传递数据与反向回传流控的职责。
 
-本页使用预览版本 `58b6424`。每次只取一个代码块，保存为空目录下的 `example.syl`，然后运行 `sylc check example.syl`。第一版 `Link` 故意留了一根线没有驱动，其他四个示例都能通过检查。遇到 JSON 数组时，把它保存为对应源码旁的 `stimulus.json`。每一步的 `expect` 会在输出稳定后核对结果。
+本指南基于 Syl 预览版 `58b6424`，依次构建并验证四类结构化模式：组合子单元结果采样（`CaptureSum`）、并行通道空间复制（`Bank`）、互补接口视图双向接线（`ReadBus` / `Link`），以及标准库两级流缓冲串联与背压测试（`BufferedQueue`）。
 
-## 用寄存器采样组合逻辑的结果
+请将以下五段 `syl` 代码分别保存到各自新建的空目录中并命名为 `example.syl`，运行 `sylc check example.syl`。第三段（初版 `Link`）特意留空了一根反向请求线以演示诊断报错，其余四段均能通过检查。文中给出的 JSON 激励请保存为对应源码旁的 `stimulus.json`，每步 `expect` 会在电路稳定后核验输出。
+
+## 跨实例边界采样组合子单元结果
+
+将纯算术通路与状态存储解耦：下方 `Add<W>` 用返回端口 `-> sum: UInt<W>` 定义参数化组合加法器，外层 `CaptureSum` 通过 `let total = place Add<W>(...)` 例化它，并在 `load` 有效时将结果锁存进寄存器 `saved`：
 
 ```syl
 cell Add<W: nat>(a: in UInt<W>, b: in UInt<W>) -> sum: UInt<W> {
@@ -30,19 +34,17 @@ cell CaptureSum<W: nat = 8, D: Domain>(
 }
 ```
 
-从里向外看 `let total = place Add<W>(a: x, b: y)`。`place` 表达式创建一个 `Add` 实例。每个具名连接左侧是子单元端口名，右侧来自父单元作用域。这里 `x` 接到 `a`，`y` 接到 `b`。子单元把返回值命名为 `sum`，父单元用 `let` 给这个结果取了局部名称 `total`。
+在 `let total = place Add<W>(a: x, b: y)` 中，具名绑定左侧为子单元端口名、右侧为父单元信号（`x` 接 `a`，`y` 接 `b`），子单元返回端口 `sum` 在父作用域中绑定为 `total`。`W: nat` 设定字宽；`Add<W>` 是纯组合电路，无需时钟与复位；持有状态的外层 `CaptureSum` 声明域 `D: Domain`，为 `saved` 绑定时钟与默认同步高有效复位 `rst`（若寄存器省略 `reset(...)` 子句，外层复位端口不会自动作用于它）。
 
-`W` 的参数类型是小写的 `nat`，它决定两个操作数和结果的位宽。`D: Domain` 标明 `CaptureSum` 中时钟和复位所属的域。加法器本身是组合电路，无需这两个端口。状态保存在外层单元的 `saved` 中，使用同步、高电平有效的复位。声明寄存器时也可以省略复位子句，这时单元内的复位端口不会自动作用于该寄存器。
-
-运行 `sylc inspect example.syl --top CaptureSum --json --signal result`。在 `hierarchy` 中找到 `CaptureSum.total`，确认它对应的模块是 `Add`。从输出 `CaptureSum.result` 向上追踪，会找到 `CaptureSum.saved`。跨过实例边界不会增加时钟周期，决定新结果何时出现的是寄存器。
-
-用下面的激励测试默认的八位加法。
+运行 `sylc inspect example.syl --top CaptureSum --json --signal result`：在 `hierarchy` 中可确认 `CaptureSum.total` 对应模块 `Add`，从 `CaptureSum.result` 反向追踪直达 `CaptureSum.saved`——划定周期边界的是寄存器而非模块实例框。用以下激励测试默认 8 位加法：
 
 `[{"drive":{"rst":1,"load":1,"x":250,"y":10},"clocks":["clk"],"expect":{"result":0}},{"drive":{"rst":0},"clocks":["clk"],"expect":{"result":4}},{"drive":{"load":0,"x":1,"y":2},"clocks":["clk"],"expect":{"result":4}}]`
 
-运行 `sylc sim example.syl --top CaptureSum --stimulus stimulus.json`。第一个上升沿虽然 `load=1`，仍优先复位到 `0`。第二个上升沿到来时，复位已经拉低，其余输入保持原值。加法器输出 `250 + 10` 的低八位，因此寄存器采到 `4`。第三个上升沿时，加法器输出已变为 `3`，但 `load=0` 使寄存器保持旧值。最终输出为 `result=00000100`。采样顺序详见[时序逻辑](/zh/docs/reference/sequential-logic)。
+执行 `sylc sim example.syl --top CaptureSum --stimulus stimulus.json`：第一拍虽 `load=1`，同步复位仍优先清零得 `0`；第二拍复位释放，`250 + 10` 低 8 位回绕得 `4` 并锁存；第三拍组合和变为 `3`，但 `load=0` 令寄存器保持 `4`（最终输出 `result=00000100`）。采样优先级详见[时序逻辑](/zh/docs/reference/sequential-logic)。
 
-## 生成独立的并行通道
+## 空间复制独立的并行计算通道
+
+当子单元声明了显式输出端口 `sum: out UInt<W>` 时，用独立的 `place` 语句将输出直接绑向父单元目标信号。`Bank` 用 `for i in 0..N` 并排例化 `N` 个独立的 `AddLane<W>`：
 
 ```syl
 cell AddLane<W: nat>(a: in UInt<W>, b: in UInt<W>, sum: out UInt<W>) {
@@ -58,27 +60,25 @@ cell Bank<N: nat = 4, W: nat = 8>(
 }
 ```
 
-这次 `AddLane` 把输出声明为 `sum: out UInt<W>`。用独立的 `place` 语句将它直接接到父单元的目标信号上。`sum: result[i]` 与两个输入使用同样的具名连接语法，信号方向却是从子单元到父单元。
+`sum: result[i]` 虽与输入绑定语法相同，信号方向却是由子单元驱动父单元数组元素。`0..N` 遍历 `0` 至 `N - 1`，各通道并行独立，无时钟也无跨通道状态。运行 `sylc inspect example.syl --top Bank --json --param N=2` 会针对当次查询展开两个 `AddLane` 实例；而运行 `sylc emit example.syl --top Bank` 生成的 SystemVerilog 则保留默认值为 `4` 的参数 `N` 与复用同一 `AddLane` 模块的 `generate` 循环。
 
-当 `N` 确定后，`0..N` 从零开始，右端点 `N` 不包含在内。每次迭代描述一个加法器，读取 `x[i]` 和 `y[i]`，只驱动 `result[i]`。各通道并行工作，既不使用时钟，也不在迭代之间共享状态。
-
-可以从两个角度查看这个设计。先运行 `sylc inspect example.syl --top Bank --json --param N=2`，得到的层次结构包含 `Bank` 和两个 `AddLane` 实例。再运行 `sylc emit example.syl --top Bank`，生成的 SystemVerilog 仍保留默认值为 `4` 的参数 `N`，并在 `generate` 循环中复用同一个 `AddLane` 模块定义。检查层次结构时指定的参数只对那次调用生效。
-
-在 `Bank` 所在目录保存以下数组，仿真两条通道。
+在 `Bank` 目录保存如下 `stimulus.json`，对双通道（`N = 2`）运行仿真：
 
 `[{"drive":{"x":513,"y":5130},"expect":{"result":5643}},{"drive":{"x":255,"y":1},"expect":{"result":0}}]`
 
-运行 `sylc sim example.syl --top Bank --param N=2 --stimulus stimulus.json`。两个输入各自打包了两个八位数。第一步将 `0x0201` 和 `0x140a` 逐通道相加。元素 `0` 位于低字节，计算得到 `0x01 + 0x0a = 0x0b`。元素 `1` 则得到 `0x02 + 0x14 = 0x16`。打包后的结果为 `0x160b`，即十进制的 `5643`。
+执行 `sylc sim example.syl --top Bank --param N=2 --stimulus stimulus.json`：
+- **第 1 步**：打包输入 `513`（`0x0201`）与 `5130`（`0x140a`）逐字节相加，低字节通道 `0` 算得 `0x01 + 0x0a = 0x0b`，高字节通道 `1` 算得 `0x02 + 0x14 = 0x16`，合并为 `0x160b`（十进制 `5643`）。
+- **第 2 步**：低字节 `255 + 1` 回绕为 `0`，由于实例间无进位串扰，高字节保持 `0`（若误写成单次 16 位宽加法则会算出 `256`）。通道位宽设计见[参数化设计](/zh/docs/how-to/parameterization)。
 
-第二步专门检查通道边界。低字节的 `255` 加 `1` 后回绕到 `0`。由于进位不会从一个实例传到另一个实例，高字节仍为 `0`。如果误把两路加法写成一次宽向量加法，第一步看不出差异，第二步就能查出问题。通道位宽的选择见[参数化设计](/zh/docs/how-to/parameterization)。
+## 多路归约求和时避开多驱动与组合反馈
 
-## 多路求和时避免组合反馈
+若要将 4 个元素归约为单个总和，切勿写成过程式累加：声明 `signal total: UInt<8> := 0` 已绑定一个驱动源，再在 `for i in 0..4` 中写 `total := total + x[i]` 会制造 4 个竞争驱动并形成无寄存器的自反馈环，同时触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 与 `E_MIDDLE_COMBINATIONAL_CYCLE`。
 
-假设现在需要将四个元素加成一个和。声明 `signal total: UInt<8> := 0` 时已经为 `total` 提供了驱动。若在 `for i in 0..4` 中写 `total := total + x[i]`，就会额外产生四个竞争驱动，还让同一个信号依赖自身。每次迭代都会触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，反馈路径还会触发 `E_MIDDLE_COMBINATIONAL_CYCLE`。
+单拍空间归约应使用独立中间网线构建加法树：分别用独立信号计算 `x[0] + x[1]` 与 `x[2] + x[3]`，再用单条驱动将两个中间和相加（需保留进位时先用 `zext` 扩宽）；跨多拍时间累加则使用寄存器配合单条 `next` 更新语句。详见[驱动重叠](/zh/docs/explanation/driver-overlap)。
 
-若仍以原位宽计算四路和，可以用两根独立信号分别计算 `x[0] + x[1]` 和 `x[2] + x[3]`，最后用一条驱动语句把两个中间结果相加。若需保留进位，应在相加前扩展操作数。若要跨多个时钟沿累加，则使用一个寄存器和一条 `next` 更新语句。详见[驱动重叠](/zh/docs/explanation/driver-overlap)。
+## 定位缺失的反向控制连接
 
-## 定位缺失的反向连接
+在第三个目录检查初版 `Link`：`ReadBus` 的 `source` 视图从 `ReadPort` 视角定义方向（驱动 `data`、读取 `request`），外层 `Link` 只接了正向 `y := tx.data`，遗漏了反向 `tx.request` 的驱动：
 
 ```syl
 interface ReadBus {
@@ -97,13 +97,11 @@ cell Link(d: in UInt<8>) -> y: UInt<8> {
 }
 ```
 
-`source` 视图中的方向是从 `ReadPort` 一侧看的。它驱动 `data`，读取 `request`。有请求时输出 `d`，否则输出 `0`。
+运行 `sylc --diagnostics-format json check example.syl`，诊断 `E_MIDDLE_UNDRIVEN_READ` 会点名 `tx_request`，并定位到第 12 行第 14 列的 `place ReadPort(d: d)`——父单元在此引入了该信号，而子单元内部正在读取它。若要常开请求，在例化语句后补上 `tx.request := 1` 即可通过检查（`d=42` 输出 `y=42`）；若由接收端动态控制请求，则采用下一节的互补视图。规则详见[缺失驱动](/zh/docs/explanation/missing-drivers)。
 
-在 `Link` 中，`y := tx.data` 接通了正向数据路径。那谁来驱动 `tx.request`？运行 `sylc --diagnostics-format json check example.syl`。诊断 `E_MIDDLE_UNDRIVEN_READ` 会指出信号 `tx_request`，并定位到第 12 行第 14 列的 `place ReadPort`。这条例化语句在父单元中引入了这根线，而读取它的表达式位于子单元内部。
+## 用互补视图对接发送端与接收端
 
-若希望始终请求数据，可在 `Link` 的例化语句后插入 `tx.request := 1`，然后重新检查。这样连接时，`d=42` 就能得到 `y=42`。若要由接收端决定何时请求数据，请在新目录里试用下一版。检查规则见[缺失驱动](/zh/docs/explanation/missing-drivers)。
-
-## 用互补视图连接接收端
+第四个目录为 `ReadBus` 增补方向反转的 `view sink`，并引入接收单元 `Reader`：
 
 ```syl
 interface ReadBus {
@@ -129,13 +127,11 @@ cell Link(d: in UInt<8>, enable: in Bit) -> y: UInt<8> {
 }
 ```
 
-沿 `enable` 进入 `Reader`。端口 `rx: in ReadBus.sink` 允许 `Reader` 驱动视图中声明为 `out request` 的字段。连接 `rx: tx` 把这个请求送到 `ReadPort`，同时把选中的数据送回 `Reader`。外层单元再把返回值 `reading` 送到 `y`。
+`rx: in ReadBus.sink` 赋予 `Reader` 驱动 `out request` 的权限；父单元中的 `rx: tx` 同时将请求反向送入 `ReadPort` 并将选出的 `data` 正向送回 `Reader`。运行 `sylc emit example.syl --top Link` 可见父模块的 `tx_request` 连接了 `Reader` 的 `rx_request` 输出与 `ReadPort` 的 `tx_request` 输入（若此时仍保留 `tx.request := 1`，则会报 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`）。该通路为纯组合逻辑：保持 `d=42` 将 `enable` 从 `0` 置 `1`，无需时钟沿输出即变为 `42`；请求为高时改 `d=23`，输出实时跟随。需暂存事务与停顿时参阅[接口与数据束](/zh/docs/how-to/interfaces)。
 
-运行 `sylc emit example.syl --top Link`，在父模块中找到 `tx_request`。`Reader` 的输出 `rx_request` 和 `ReadPort` 的输入 `tx_request` 都接在这根线上。加入 `Reader` 后若仍保留原先的 `tx.request := 1`，就会触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。
+## 串联标准库流缓冲并测试背压
 
-保持 `d=42`，将 `enable` 从 `0` 改为 `1`，无需时钟沿，稳定后的输出就从 `0` 变为 `42`。请求保持高电平时再把 `d` 改为 `23`，`y` 也随之变化。这里没有存储事务的电路。需要让传输暂停时，可参考[接口与数据束](/zh/docs/how-to/interfaces)。
-
-## 串联缓冲单元并测试背压
+第五个目录中的 `BufferedQueue` 将标准库双槽 `SkidBuffer` 与深度为 4 的 `StreamSyncFifo` 首尾串联：
 
 ```syl
 use std.stream.Stream
@@ -155,16 +151,12 @@ cell BufferedQueue<D: Domain>(
 }
 ```
 
-随编译器提供的标准库包含这里导入的三项定义。`SkidBuffer` 返回一个名为 `stage` 的 `source` 端点。将它接到 `StreamSyncFifo` 的 `up` 接收端后，`payload` 和 `valid` 向前传递，`ready` 反向传回。在 `down` 端，外层单元把同样的三条连接逐一写了出来。运行 `sylc emit example.syl --top BufferedQueue`，可以追踪两个实例之间的 `stage_ready`。
+`SkidBuffer` 返回 `source` 端点 `stage`，传入 `StreamSyncFifo` 的 `up` 端口后自动接通正向 `payload`/`valid` 与反向 `stage_ready`（可运行 `sylc emit example.syl --top BufferedQueue` 查看网表中的 `stage_ready`）；外层在 `down` 端显式写出了同构的三条字段连接。在 `StreamSyncFifo<UInt<8>, 4, 2, 3, D>` 中，4 个槽位需 `2` 位地址宽度（`0..3`），而占用计数需覆盖 `0..4` 共 5 种状态，故用 `3` 位；流输入端口名为 `up`（误写为 `input` 会触发 `E_MIDDLE_UNKNOWN_PARAMETER`），内部封装了底层 `SyncFifo` 的 `push`、`pop` 与状态端口。
 
-在 `StreamSyncFifo<UInt<8>, 4, 2, 3, D>` 中，四个存储位置的地址从 `0` 到 `3`，用两位即可表示。占用计数最大能达到 `4`，需要三位。流输入的端口名是 `up`，误写为 `input` 会触发 `E_MIDDLE_UNKNOWN_PARAMETER`。底层的 `SyncFifo` 提供 `push`、`pop`、数据和状态端口，适配器负责在这些端口和流握手信号之间转换。
-
-为 `BufferedQueue` 保存以下数组，运行 `sylc sim example.syl --top BufferedQueue --stimulus stimulus.json`。
+保存如下五拍激励并运行 `sylc sim example.syl --top BufferedQueue --stimulus stimulus.json`：
 
 `[{"drive":{"rst":1,"up_valid":0,"up_payload":0,"down_ready":0},"clocks":["clk"],"expect":{"up_ready":1,"down_valid":0}},{"drive":{"rst":0,"up_valid":1,"up_payload":42},"clocks":["clk"],"expect":{"down_valid":0}},{"drive":{"up_valid":0,"up_payload":99},"clocks":["clk"],"expect":{"down_valid":1,"down_payload":42}},{"clocks":["clk"],"expect":{"down_valid":1,"down_payload":42}},{"drive":{"down_ready":1},"clocks":["clk"],"expect":{"down_valid":0}}]`
 
-释放复位后，某个接口上的 `valid` 和 `ready` 在同一上升沿同时为高，就完成一次传输。第 2 步，前级缓冲接收 `42`。第 3 步，上游将负载改为 `99` 并置 `up_valid=0`。FIFO 收到的是先前的字节，因此输出为 `42`，同时 `down_valid=1`。第 4 步，下游继续停顿，字节保持不变。最后一个上升沿，接收端取走 `42`。沿后检查见到 `down_valid=0`，因为队列此时已经为空。
+复位释放后，接口上沿前 `valid` 与 `ready` 同时为高即完成一次传输：第 2 拍 `42` 进入 `SkidBuffer`；第 3 拍上游置 `up_valid=0` 并改驱动 `99`，同时 `42` 移交进入后级 FIFO，令 `down_valid=1`、`down_payload=42`；第 4 拍在 `down_ready=0` 背压下稳态保持；第 5 拍拉高 `down_ready=1` 取走 `42`，沿后队列排空（`down_valid=0`）。
 
-要测试容量，可再次复位，保持 `down_ready=0`，在连续的上升沿依次送入字节 `1` 到 `6`。FIFO 的四个位置和 `SkidBuffer` 的两个位置会先后占满。接收第六个字节后，`up_ready` 拉低。若此时给出下一个字节，就要让它保持稳定，直到某个上升沿完成接收。存储与控制逻辑见 `examples/std/skid.syl` 和 `examples/std/fifo.syl`。背压处理详见[流式流水线](/zh/docs/how-to/stream)。
-
-例化语法见[结构化语法](/zh/docs/reference/structural-constructs)。若要继续追踪生成的连线或调整激励，可参阅 [SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)和[原生仿真](/zh/docs/how-to/native-simulation)。
+验证极限容量时，复位后保持 `down_ready=0`，连续 6 拍送入字节 `1` 至 `6` 填满 4 槽 FIFO 与 2 槽 `SkidBuffer`，第 6 拍后 `up_ready` 拉低，后续字节须保持稳定直至出队腾出空位。标准库源码见 `examples/std/skid.syl` 与 `examples/std/fifo.syl`，背压专题见[流式流水线](/zh/docs/how-to/stream)，例化语法与验证工具详见[结构化语法](/zh/docs/reference/structural-constructs)、[SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)及[原生仿真](/zh/docs/how-to/native-simulation)。

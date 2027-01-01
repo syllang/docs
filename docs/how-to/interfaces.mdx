@@ -1,15 +1,27 @@
 ---
 title: Interfaces and Bundles
-description: Pack a write address, assign handshake signals to their drivers, stall one write channel at a time, and observe an AXI4-Lite bus.
+description: Group multi-field payloads into packed bundles, enforce per-wire driver ownership with interface views, test independent channel backpressure, and tap an AXI4-Lite bus non-intrusively.
 ---
 
 # Interfaces and Bundles
 
-A write can present its data before its address. How do you check that the data can advance while the address waits? Start with a `bundle` to fix the bits that travel together. Give each endpoint an `interface` view that specifies which fields it drives. Then test the two channels with different readiness signals and follow the response back.
+In decoupled on-chip protocols such as AXI4-Lite, write data often arrives at an interconnect or target before the corresponding write address, or stalls while the address advances. Verifying and synthesizing that behavior cleanly requires separating two distinct hardware concerns: **data layout** (which fields travel together as a single payload value and how they pack into bits) and **wire ownership** (which endpoint drives forward payload and validity signals versus reverse backpressure signals).
 
-Use one clean directory per code block. Save the block as `example.syl` and run `sylc check example.syl`. On preview revision `58b6424`, the example named `Broken` reports a direction error. The other four files pass with the bundled standard library. All the circuits below are combinational. For each simulation, save the indicated array as `stimulus.json` beside the source. The simulator checks `expect` after each set of inputs settles. These steps require no clock pulses.
+Syl models these two layers explicitly. A `bundle` defines a pure composite value type—such as an address paired with protection attributes, or a data word paired with byte strobes—without imposing handshake semantics or port directions. An `interface` groups bidirectional channel wires and defines named `view` declarations (`master`, `slave`, `source`, `sink`, or `tap`) that assign `in` or `out` capability to every wire from each participant's perspective. Together, bundles and interfaces let you connect multi-channel buses with a single binding while catching reversed drivers, illegal output readbacks, and width mismatches during static checking before RTL emission.
 
-## Pack a write address
+In this guide, you will build and simulate five progressive combinational designs using `sylc` at preview revision `58b6424`:
+
+1. **Packed bundle serialization**: Define a parameterized `WriteAddr<W>` bundle and verify its MSB-to-LSB bit layout across `pack` and `unpack`.
+2. **View capability enforcement**: Declare a ready/valid `Channel<T>` interface and inspect how `sylc` rejects a consumer attempting to drive a producer-owned signal.
+3. **Single-channel stall mechanics**: Wire a producer cell to a consumer cell through an interface return value and trace payload visibility versus handshake acceptance under backpressure.
+4. **Independent multi-channel backpressure**: Construct a three-channel AXI4-Lite write bridge (`AW`, `W`, and `B`) using `std.stream.Stream` and stall the address channel while letting write data advance.
+5. **Non-intrusive protocol monitoring**: Attach a read-only probe to a five-channel `std.bus.Axi4Lite` bus via its `tap` view to track per-channel handshake completions.
+
+Run each section in its own clean working directory. Save the Syl listing as `example.syl` and run `sylc check example.syl`. At preview revision `58b6424`, the second listing (`Broken`) intentionally triggers a capability diagnostic, while the remaining four listings compile cleanly with the bundled standard library. Because all five circuits are purely combinational, native simulation requires no clock edges: save each stimulus JSON array as `stimulus.json` next to `example.syl`, and `sylc sim` will evaluate the combinational network and check `expect` assertions after each input step settles.
+
+## Pack and Unpack a Structured Write Address
+
+When a bus channel carries multiple logical fields on every beat—such as a byte address alongside a 3-bit access protection code—passing them as separate ports quickly clutters module signatures and generic wrappers. Grouping them into a `@layout(packed)` bundle creates a single typed value with a deterministic bit-vector representation.
 
 ```syl
 @layout(packed)
@@ -30,17 +42,22 @@ cell Decode(bits: in Bits<35>, addr: out UInt<32>, prot: out UInt<3>) {
 }
 ```
 
-`WriteAddr<W: nat>` groups a byte address and a protection field. The lowercase `nat` parameter controls the address width. The bundle carries no handshake behavior by itself. Here `@layout(packed)` makes the packed representation explicit. With `W=32` the two fields occupy `32 + 3 = 35` bits.
+`WriteAddr<W: nat>` takes a compile-time natural-number parameter `W` (`nat` is lowercase because it classifies a compile-time value kind rather than a hardware wire type) and pairs an unsigned address `UInt<W>` with `UInt<3>`. Annotating the declaration with `@layout(packed)` instructs the compiler to lay out fields contiguously in declaration order from most significant bit (MSB) to least significant bit (LSB). Instantiating `WriteAddr<32>` yields a total packed width of `32 + 3 = 35` bits, where `addr` occupies bits `[34:3]` and `prot` occupies bits `[2:0]`.
 
-Run `sylc emit --top Encode example.syl`. The concatenation `{addr, prot}` follows declaration order, with the first field at the most significant end. Run `sylc emit --top Decode example.syl` and check the slices. The address occupies bits 34 through 3, and the protection field occupies bits 2 through 0. A useful test uses nonzero values in both fields so a swapped layout is visible.
+You can inspect this exact bit mapping in the generated SystemVerilog. Run `sylc emit --top Encode example.syl` to observe how `pack(beat)` lowers into the concatenation `{addr, prot}`, placing the first declared field at the MSB end. Next, run `sylc emit --top Decode example.syl` to verify that `unpack<WriteAddr<32>>(bits)` extracts `[34:3]` into `addr` and `[2:0]` into `prot`.
 
-Save `[{"drive":{"addr":5,"prot":3},"expect":{"bits":43}}]` and run `sylc sim example.syl --top Encode --stimulus stimulus.json`. Shifting `5` left by three bits and adding `3` gives `43`. Now replace the file contents with `[{"drive":{"bits":43},"expect":{"addr":5,"prot":3}}]` and run `sylc sim example.syl --top Decode --stimulus stimulus.json`. This checks that decoding the same vector recovers both original fields.
+To verify round-trip serialization in simulation, choose distinct non-zero values for both fields so any accidental MSB/LSB reversal would immediately fail the check. Save `[{"drive":{"addr":5,"prot":3},"expect":{"bits":43}}]` to `stimulus.json` and run `sylc sim example.syl --top Encode --stimulus stimulus.json`. Because `addr = 5` shifts left by 3 bits (`5 * 8 = 40`) and combines with `prot = 3`, the packed output settles to `43`. Then replace `stimulus.json` with `[{"drive":{"bits":43},"expect":{"addr":5,"prot":3}}]` and run `sylc sim example.syl --top Decode --stimulus stimulus.json` to confirm that `Decode` reconstructs both fields identically.
 
-`pack`, `unpack<T>` and `bits_of<T>()` are built into the language. Use `Bits<bits_of<WriteAddr<32>>()>` in place of `Bits<35>` to derive the width from the type. The input to `unpack<T>` must be `Bits` of exactly the packed width. Changing the input of `Decode` to `Bits<34>` gives `E_MIDDLE_TYPE_MISMATCH`. Even `UInt<35>` gives that error. For an unsigned port of the correct width, use `unpack<WriteAddr<32>>(as_bits(bits))` to preserve the bit pattern.
+Syl provides `pack`, `unpack<T>`, and `bits_of<T>()` as built-in primitives that enforce strict width and type discipline:
 
-The helpers in `examples/std/bundle.syl` serve a different purpose. `ReadyValid<T>` groups a payload with two control bits. `Maybe<T>` represents a value and a validity bit, with `some` and `none` to construct it. A bundle can hold the values of these signals together. For a connection with a return path, assign the direction of each field in a view.
+- **Derived bit widths**: Instead of hardcoding `Bits<35>`, generic code can write `Bits<bits_of<WriteAddr<32>>()>`, keeping port widths synchronized automatically when fields or parameters change.
+- **Exact `Bits<N>` input typing**: `unpack<T>` accepts only a `Bits` vector whose width equals `bits_of<T>()`. Narrowing `Decode`'s input to `Bits<34>` triggers `E_MIDDLE_TYPE_MISMATCH`, and passing an arithmetic type such as `UInt<35>` triggers the same error because Syl distinguishes raw bit containers (`Bits`) from numeric values (`UInt`/`SInt`). When decoding an unsigned port of matching width, convert explicitly with `as_bits(bits)` via `unpack<WriteAddr<32>>(as_bits(bits))`.
 
-## Identify the driver of each field
+Standard library modules such as `examples/std/bundle.syl` build on this pattern: `Maybe<T>` pairs a `value: T` with a `valid: Bit` flag (constructed via `some` and `none`) for unidirectional optional data, while `ReadyValid<T>` records a snapshot of payload and handshake bits. Whenever two cells must drive signals in *opposite* directions across the same connection—such as a consumer returning `ready` upstream—a unidirectional `bundle` is no longer enough, and you move up to an `interface`.
+
+## Enforce Per-Field Driver Ownership with Views
+
+An `interface` declares a shared set of physical wires together with one or more `view` blocks. Each view assigns `in` or `out` directionality to every wire in the interface from the perspective of a specific endpoint role.
 
 ```syl
 interface Channel<T> {
@@ -57,15 +74,18 @@ cell Broken(aw: in Channel<UInt<8>>.slave) {
 }
 ```
 
-`master` and `slave` are names chosen by the author of `Channel<T>`. Read the directions inside each view. The producer using `master` drives `payload` and `valid` and reads `ready`. The consumer using `slave` reads the offer and drives `ready` back to the producer.
+In `Channel<T>`, the view names `master` and `slave` are user-chosen identifiers representing the initiator and target endpoints of a ready/valid link:
 
-In `Broken`, the outer `in` on `aw: in Channel<UInt<8>>.slave` still allows the cell to drive the field declared `out ready`. The first assignment is legal. The second tries to drive `aw.valid` from the consumer. Run `sylc --diagnostics-format json check example.syl` to locate `E_MIDDLE_NOT_DRIVABLE` at line 11, column 5.
+- A cell holding the `master` view drives `payload` and `valid` outward (`out`) while reading `ready` inward (`in`).
+- A cell holding the `slave` view reads `payload` and `valid` inward (`in`) while driving `ready` outward (`out`).
 
-Delete `aw.valid := 1` and check again. The consumer can now indicate that it is always ready. The next example gives the producer responsibility for `valid` and lets the consumer decide readiness based on available space. See [Capability Violations](/docs/explanation/capability-violations).
+Look closely at the port signature `aw: in Channel<UInt<8>>.slave` on `Broken`. When an interface view is attached to a cell port with `in`, the cell adopts that view's exact field directions (`in payload`, `in valid`, `out ready`). Consequently, driving `aw.ready := 1` is completely legal because `slave` grants output capability on `ready`. On the next line, however, `aw.valid := 1` attempts to drive an input-only wire from the consumer side.
 
-## Test a stalled offer
+Run `sylc --diagnostics-format json check example.syl` to inspect the structured compiler report: `sylc` flags `E_MIDDLE_NOT_DRIVABLE` on `aw.valid` at line 11, column 5. Removing `aw.valid := 1` restores valid wire ownership, leaving a consumer that permanently asserts readiness (`aw.ready := 1`). For a deeper breakdown of how port modes and views compose into read and drive permissions, see [Capability Violations](/docs/explanation/capability-violations).
 
-For a small wiring test, use an eight-bit address as the entire payload.
+## Connect Producer and Consumer Cells Across a Stalled Handshake
+
+Once each endpoint respects its view capabilities, connecting a multi-wire bidirectional handshake between cells takes a single structural binding. In the circuit below, `Offer` acts as an 8-bit address producer returning a `Channel<UInt<8>>.master` interface value, `Receive` consumes that channel via `Channel<UInt<8>>.slave`, and `AddressPath` wires them together.
 
 ```syl
 interface Channel<T> {
@@ -98,21 +118,31 @@ cell AddressPath(
 }
 ```
 
-`Offer` returns an interface value named `channel` in the parent. Passing it to `Receive` as `aw: channel` connects the two forward signals and the reverse signal together. Run `sylc emit --top AddressPath example.syl` and look for `channel_payload`, `channel_valid` and `channel_ready`. Follow `channel_ready` from the output of `Receive` to the input of `Offer`.
+Inside `AddressPath`, `let channel = place Offer(...)` binds the returned `master` interface instance to `channel`. Passing `aw: channel` into `Receive` automatically pairs all three wires across the complementary views: `channel_payload` and `channel_valid` flow forward from `Offer` into `Receive`, while `channel_ready` flows backward from `Receive` into `Offer`. Run `sylc emit --top AddressPath example.syl` to see these three flattened nets in the emitted SystemVerilog and trace `channel_ready` from `Receive`'s output directly into `Offer`'s input.
 
-Why does `Receive` compute `fire := aw.valid and space`? The same `space` signal drives `aw.ready`. Reading `aw.ready` back through this output field inside `Receive` would give `E_MIDDLE_NOT_READABLE`. Use the local source of the value in both expressions. Inside `Offer`, the same field is an input, so `ready := aw.ready` is legal.
+Notice an important Syl idiom inside `Receive`: the handshake completion signal is written as `fire := aw.valid and space` rather than `fire := aw.valid and aw.ready`. Because `aw.ready` is an `out` field in the `slave` view, reading `aw.ready` inside `Receive` would violate output-only capability and trigger `E_MIDDLE_NOT_READABLE`. Using the local driving expression `space` for both `aw.ready := space` and `fire := aw.valid and space` keeps signal dataflow explicit and acyclic. Conversely, inside `Offer`, `aw.ready` has `in` capability under the `master` view, so `ready := aw.ready` is a legal read.
 
-Run `sylc sim example.syl --top AddressPath --stimulus stimulus.json` with the following array.
+Simulate `AddressPath` across three combinational phases by saving the following array to `stimulus.json` and running `sylc sim example.syl --top AddressPath --stimulus stimulus.json`:
 
 `[{"drive":{"addr":42,"valid":1,"space":0},"expect":{"ready":0,"accepted":0,"observed":42}},{"drive":{"space":1},"expect":{"ready":1,"accepted":1,"observed":42}},{"drive":{"valid":0,"addr":17},"expect":{"ready":1,"accepted":0,"observed":17}}]`
 
-The first step offers `42` with `space=0`. The address is visible at `observed` even though `ready=0` and `accepted=0`. The next step changes only `space`. Now `ready=1` and `accepted=1` with the same address. In the third step `observed` follows `17` even with `valid=0`. The address wires alone tell you nothing about acceptance.
+Stepping through these three vectors illustrates the fundamental distinction between wire state and handshake transfer:
 
-In a clocked system, count a transfer at a rising edge when both `valid` and `ready` are high. If an edge samples a stalled offer, the producer must keep `valid` high and hold the payload stable through the edge that accepts it. This adapter has no storage to enforce that requirement. A channel with only `valid` gives the receiver no way to apply backpressure. A request-driven interface needs an agreement about when the response becomes available.
+1. **Stalled offer (`valid=1, space=0`)**: The producer presents `addr=42`, which immediately propagates onto `observed=42`. Because the consumer has no buffer space (`space=0`), `ready` and `accepted` both remain `0`—no transaction has occurred despite valid data sitting on the payload wires.
+2. **Handshake completion (`valid=1, space=1`)**: Space becomes available while `addr=42` and `valid=1` remain asserted. Now `ready=1` propagates back to `Offer`, and `accepted=1` signals a completed transfer.
+3. **Idle bus activity (`valid=0, space=1`)**: The producer deasserts `valid` while `addr` changes to `17`. Although `observed` tracks `17` and `ready` stays `1`, `accepted` drops to `0`, instructing downstream logic to ignore the idle payload wires.
 
-## Stall the address independently of the data
+When you embed this combinational handshake in a synchronous design, transfers occur on rising clock edges where `valid` and `ready` are simultaneously `1`. Standard ready/valid protocol rules require a stalled producer (`valid=1, ready=0` at a clock edge) to hold `valid` high and keep `payload` stable until a subsequent rising edge observes `ready=1`. Because combinational adapters like `Offer` contain no internal registers, upstream register stages or skid buffers are responsible for holding stalled beats steady.
 
-Use one `std.stream.Stream` per channel for this AXI4-Lite-style write path.
+## Stall Write Address and Write Data Channels Independently
+
+An AXI4-Lite write transaction decouples request delivery from response acknowledgement across three independent ready/valid channels:
+
+- **Write Address (`AW`, downstream)**: Carries `WriteAddr<32>` (`32`-bit address + `3`-bit protection = `35` payload bits).
+- **Write Data (`W`, downstream)**: Carries `WriteData` (`32`-bit word + four `1`-bit byte strobes = `36` payload bits).
+- **Write Response (`B`, upstream)**: Carries a `2`-bit status code (`UInt<2>`) back from target to initiator.
+
+Instead of redefining custom channel interfaces for every protocol, you can compose standard `std.stream.Stream<T>` instances parameterized by your packed payload bundles. `Stream<T>` defines `source` (producer: `out payload`, `out valid`, `in ready`) and `sink` (consumer: `in payload`, `in valid`, `out ready`) views.
 
 ```syl
 use std.stream.Stream
@@ -146,19 +176,26 @@ cell WriteBridge(
 }
 ```
 
-The write address channel `AW` carries a 35-bit payload. The write data channel `W` carries 32 data bits and four byte strobes, for 36 payload bits. Both travel downstream. The two-bit response on `B` travels upstream. On every channel, `ready` travels opposite to `payload` and `valid`. These widths exclude the handshake signals.
+Note how `in` and `out` port qualifiers work on `WriteBridge`. Writing `up_aw: in Stream<WriteAddr<32>>.sink` adopts the `sink` view directly (`payload` and `valid` enter from upstream; `ready` exits upstream). Writing `down_aw: out Stream<WriteAddr<32>>.source` exposes a `source` view outward to downstream logic (`payload` and `valid` exit downstream; `ready` enters from downstream). For the reverse `B` channel, `down_b` takes `in Stream<UInt<2>>.sink` to receive the target's response, and `up_b` exposes `out Stream<UInt<2>>.source` to forward that response back to the master.
 
-Run `sylc emit --top WriteBridge example.syl` to see how fields such as `down_aw.ready` become ports such as `down_aw_ready`. Use those port names in `stimulus.json` and run `sylc sim example.syl --top WriteBridge --stimulus stimulus.json`.
+Run `sylc emit --top WriteBridge example.syl` to inspect how interface ports flatten into clean underscore-joined SystemVerilog ports (`up_aw_payload`, `up_aw_valid`, `up_aw_ready`, `down_aw_ready`, and so forth), with bundle payloads packed to `[34:0]` on `AW` and `[35:0]` on `W`.
+
+Using those flattened port names, save the four-step stimulus below to `stimulus.json` and run `sylc sim example.syl --top WriteBridge --stimulus stimulus.json`:
 
 `[{"drive":{"up_aw_payload":67,"up_aw_valid":1,"down_aw_ready":0,"up_w_payload":175,"up_w_valid":1,"down_w_ready":1,"down_b_payload":0,"down_b_valid":0,"up_b_ready":0},"expect":{"up_aw_ready":0,"up_w_ready":1,"down_aw_payload":67,"down_w_payload":175,"down_aw_valid":1,"down_w_valid":1}},{"drive":{"up_w_valid":0,"down_aw_ready":1},"expect":{"up_aw_ready":1,"down_aw_valid":1,"down_aw_payload":67,"down_w_valid":0}},{"drive":{"up_aw_valid":0,"down_b_valid":1,"down_b_payload":2},"expect":{"up_b_valid":1,"up_b_payload":2,"down_b_ready":0}},{"drive":{"up_b_ready":1},"expect":{"down_b_ready":1,"up_b_valid":1,"up_b_payload":2}}]`
 
-The packed address `67` contains address `8` and protection value `3`. The packed data `175` contains data `10` and the low four strobe bits `1111`. The first step holds `down_aw_ready=0` while `down_w_ready=1`. The upstream side sees `up_aw_ready=0` and `up_w_ready=1`. Only the data channel is ready to transfer. The next step withdraws the data offer and lets the address advance. The last two steps exercise backpressure in the reverse direction. The response stays at `2` until `up_b_ready` goes high.
+Here `up_aw_payload = 67` encodes `addr = 8` (`8 << 3 = 64`) with `prot = 3`, while `up_w_payload = 175` encodes `data = 10` (`10 << 4 = 160`) with all four byte strobes enabled (`strb = 0b1111 = 15`). The four simulation steps exercise full decoupled channel dynamics:
 
-The bridge connects wires and holds no requests. A downstream target must track the address and data separately if it accepts them on different edges. Correct field directions alone cannot establish that a design pairs the right beats, makes progress or implements the entire protocol. See [Stream Pipelines](/docs/how-to/stream) for ways to buffer individual channels.
+- **Step 1 (`W` advances while `AW` stalls)**: Both `AW` and `W` present valid beats, while downstream asserts `down_w_ready=1` and holds `down_aw_ready=0`. Upstream observes `up_w_ready=1` and `up_aw_ready=0`, allowing the write data beat to complete immediately while the write address waits.
+- **Step 2 (`AW` completes after `W` finishes)**: Upstream drops `up_w_valid=0` (having transferred its data) while keeping `up_aw_valid=1` and `up_aw_payload=67` steady. Downstream raises `down_aw_ready=1`, completing the delayed address handshake.
+- **Step 3 (`B` response stalls going upstream)**: Upstream drops `up_aw_valid=0`. Downstream now issues a write response (`down_b_valid=1`, `down_b_payload=2` for `SLVERR`), which appears at `up_b_valid=1` and `up_b_payload=2`, while `up_b_ready=0` stalls acceptance via `down_b_ready=0`.
+- **Step 4 (`B` response completes)**: Upstream asserts `up_b_ready=1`, driving `down_b_ready=1` and retiring the transaction.
 
-## Observe the five-channel bus
+Because `WriteBridge` is purely combinational wiring, any target peripheral sitting behind it that accepts `AW` and `W` on different cycles latches each channel into its own holding register before executing the write. To insert timing isolation or elastic buffering on individual stream channels, see [Stream Pipelines](/docs/how-to/stream).
 
-The standard library groups both write and read channels in `std.bus.Axi4Lite`. Its `master` and `slave` views connect the endpoints. The `tap` view exposes every field as an input for observation.
+## Monitor a Five-Channel Bus Non-Intrusively with a Tap View
+
+Verification monitors, performance counters, and protocol checkers need visibility into *both* sides of a bus handshake—reading `valid` from the master alongside `ready` from the slave—without claiming driver ownership of any wire. Standard library bus interfaces such as `std.bus.Axi4Lite` provide a dedicated `tap` view alongside `master` and `slave` where every signal across all five AXI4-Lite channels (`AW`, `W`, `B`, `AR`, and `R`) is declared `in`.
 
 ```syl
 use std.bus.Axi4Lite
@@ -173,14 +210,25 @@ cell WriteProbe(
 }
 ```
 
-`WriteProbe` reads the three write handshakes and leaves the read address and read data channels `AR` and `R` alone. Driving `bus.awready` here would give `E_MIDDLE_NOT_DRIVABLE`. The probe can observe readiness without taking control of it.
+`WriteProbe` binds `bus: in Axi4Lite<32, 32>.tap`, configuring 32-bit address and 32-bit data widths. Inside the cell, `WriteProbe` freely reads `bus.awvalid`, `bus.awready`, `bus.wvalid`, `bus.wready`, `bus.bvalid`, and `bus.bready` while ignoring the read channels (`AR` and `R`). Because every field in `.tap` carries read-only capability, an accidental assignment such as `bus.awready := 1` inside a probe is caught immediately at compile time with `E_MIDDLE_NOT_DRIVABLE`, preventing monitor logic from ever perturbing the bus under test.
 
-Run `sylc sim example.syl --top WriteProbe --stimulus stimulus.json` with this sequence.
+Save the four-step handshake trace below to `stimulus.json` and run `sylc sim example.syl --top WriteProbe --stimulus stimulus.json`:
 
 `[{"drive":{"bus_awvalid":1,"bus_awready":0,"bus_wvalid":1,"bus_wready":1,"bus_bvalid":0,"bus_bready":0},"expect":{"aw_fire":0,"w_fire":1,"b_fire":0}},{"drive":{"bus_wvalid":0,"bus_awready":1},"expect":{"aw_fire":1,"w_fire":0,"b_fire":0}},{"drive":{"bus_awvalid":0,"bus_bvalid":1},"expect":{"aw_fire":0,"w_fire":0,"b_fire":0}},{"drive":{"bus_bready":1},"expect":{"aw_fire":0,"w_fire":0,"b_fire":1}}]`
 
-Read the result as `(aw_fire, w_fire, b_fire)`. The four steps give `(0, 1, 0)`, `(1, 0, 0)`, `(0, 0, 0)` and `(0, 0, 1)`. The response is valid but stalled in step 3. Each output stays high for as long as its two inputs are high. In a clocked monitor, sample `b_fire` at each rising edge to count accepted write responses. Count `aw_fire` or `w_fire` separately to track accepted addresses or data. Waiting for all three to coincide would miss the entire sequence.
+Reading the probe outputs as the tuple `(aw_fire, w_fire, b_fire)`, the four phases yield `(0, 1, 0)`, `(1, 0, 0)`, `(0, 0, 0)`, and `(0, 0, 1)`:
 
-For a target that captures `AW` and `W` in either order, see `AxiLiteTarget` in `examples/std/axi.syl`. That file also defines the separate `Axi4` interface with burst fields. The `Axi4Lite` definition in `examples/std/bus.syl` uses `[DATA_W / 8] Bit` for the strobes. Bit zero selects the low byte.
+- Phase 1 records the write data handshake (`w_fire=1`) while write address stalls.
+- Phase 2 records the delayed write address handshake (`aw_fire=1`).
+- Phase 3 observes a valid write response stalled by backpressure (`b_fire=0`).
+- Phase 4 records the completed write response (`b_fire=1`).
 
-See [Structural Design](/docs/how-to/structural-design) to connect buffered stages and [Interfaces and Views](/docs/reference/interfaces-and-views) for view syntax. [Standard Library Protocols](/docs/reference/standard-library-protocols) and [AXI DMA](/docs/how-to/axi-dma) cover the bundled bus types and larger transfer examples.
+This staggered trace demonstrates why a clocked AXI4-Lite monitor tracks `aw_fire`, `w_fire`, and `b_fire` in independent counters on rising clock edges: requiring all three fire signals to assert on the same clock cycle would completely miss decoupled transactions where data, address, and response complete across separate beats.
+
+To inspect a complete clocked endpoint that latches decoupled `AW` and `W` beats in arbitrary arrival order, read `AxiLiteTarget` in `examples/std/axi.syl` (which also defines full burst-capable `Axi4`). In `examples/std/bus.syl`, `Axi4Lite<ADDR_W, DATA_W>` derives its write-strobe width automatically as `[DATA_W / 8] Bit`, with bit `0` masking the least significant byte.
+
+## Next Steps
+
+- Connect multi-stage buffered pipelines across cells in [Structural Design](/docs/how-to/structural-design).
+- Look up complete view declaration and port-mode composition rules in [Interfaces and Views](/docs/reference/interfaces-and-views).
+- Explore bundled bus protocols and multi-beat memory transfers in [Standard Library Protocols](/docs/reference/standard-library-protocols) and [AXI DMA](/docs/how-to/axi-dma).

@@ -1,17 +1,22 @@
 ---
-title: 用保存的测试用例复现故障
-description: 交接带有硬件参数的 Syl 测试用例，定位首次失败的时钟沿，比较修复结果，并核对 ROM 镜像。
+title: 使用保存的测试用例复现失败
+description: 将 Syl 失败用例与硬件实例参数绑定及 ROM 资源镜像一并打包，跨目录精确复现首次失败边沿并验证修复方案。
 ---
 
-# 用保存的测试用例复现故障
+# 使用保存的测试用例复现失败
 
-你交给同事一段只有四个时钟脉冲的激励。你在第四个脉冲看到断言失败，同事却顺利跑完了仿真。如果两人中有一人用了默认硬件参数，这两个结果都可能是对的。第一个实验会把故障和当时选用的硬件实例一起保存，让同事只凭两个文件复现问题，再试着修复。第二个实验会用到一份需要随用例交付的 ROM 镜像。
+把一段四拍引脚激励发给同事时，同样的翻转在你的机器上第 `4` 拍断言失败，在对方机器上却顺利通过——对于参数化硬件单元，纯激励向量缺少顶层特化、参数覆盖、源码哈希摘要与存储器镜像等实例元数据，无法单独锁定待测硬件形态。
 
-请把预览版 `58b6424` 的 `sylc` 放到 `PATH` 中，准备好 Bash、Python 3 和 `cmp`。两个实验分别在现有 Syl 工程之外的独立空目录中进行。部分命令会故意以 `1` 退出，请在未启用 `errexit` 的交互式终端里逐条执行。若要查看退出码，在对应命令后立即执行 `echo $?`。
+`sylc test --case-out` 与 `sylc replay --case` 将具体硬件实例绑定、缩减激励、随机种子、计划摘要及预期失败元数据封装为单一可移植用例。本指南包含两个独立实验：
 
-## 选定会触发故障的硬件实例
+1. **参数化故障捕获与修复核验**：绑定反压监测单元的故障特化实例，捕获并缩减断言失败，在全新的接收方目录精确复现首次失败上升沿，并用 `--compare-source` 与完整计划验证修复。
+2. **外部 ROM 镜像交接校验**：通过 `--resource` 覆盖 `@mem_init_file` 镜像，捕获沿后输出失配，并核验 `sylc replay` 对外部固件的 SHA-256 摘要门禁。
 
-先在发送方的目录里将下列设计保存为 `backpressure_test.syl`。保留开头两行注释，让断言位于第 `26` 行。稍后交接时请原样复制文件，换行符也要保留。
+请确保 `PATH` 中具备修订版本 `58b6424` 的 `sylc`、Bash、Python 3 与 `cmp`。两个实验分别在任何既有 Syl 工程（`Syl.toml`）外的独立空目录中进行，请在关闭 `set -e`（`errexit`）的交互式终端逐条执行命令（多条命令按设计返回退出码 `1`，可用 `echo $?` 检查）。
+
+## 实验一：绑定故障硬件实例
+
+在发送方空目录中将以下设计保存为 `backpressure_test.syl`。保留开头两行注释使 `assert` 位于第 `26` 行第 `5` 列，跨目录复制时保持原始字节不变：
 
 ```syl
 // INJECT deliberately advances the payload while the sink is stalled.
@@ -43,9 +48,9 @@ cell BackpressureProbe<INJECT: bool = false, D: Domain>(
 }
 ```
 
-`BackpressureProbe` 默认使用 `INJECT=false`。只有 `active` 和 `ready` 同时为高电平，八位无符号计数器 `data` 才会递增。打开故障开关 `INJECT=true` 后，下游施加反压时，计数器也会递增。输出 `valid` 跟随 `active`，`payload` 则直接反映 `data`。
+默认 `INJECT=false` 时，`advance` 取 `active and ready`，8 位计数器 `data` 仅在传输成立时递增；开启 `INJECT=true` 后，下游反压（`ready=0`）期间 `data` 仍会违规递增。`assert` 在每个上升沿提交 `next` 更新*之前*采样上一拍锁存的 `stalled` 与 `previous`，一旦上一拍停顿便要求本拍 `active` 为高且 `data eq previous`。
 
-上升沿到来时，寄存器 `stalled` 和 `previous` 仍记录着上一周期的反压状态和数据。若上一周期出现反压，断言就要求当前的 `active` 保持高电平，且 `data` 与 `previous` 相等。这项检查发生在寄存器写入新值之前。先把带故障的顶层及其参数保存为一个具体实例，再沿用这个选择做静态检查、查看层次结构并生成 RTL。
+使用 `sylc instance` 将故障特化固化为 `selected_test.json`，并直接复用该绑定完成静态检查、层次探查与 SystemVerilog 生成：
 
 ```bash
 sylc instance backpressure_test.syl --top BackpressureProbe --param INJECT=true --out selected_test.json
@@ -54,13 +59,11 @@ sylc inspect backpressure_test.syl --instance selected_test.json --json > inspec
 sylc emit backpressure_test.syl --instance selected_test.json --out bound_test.sv
 ```
 
-四条命令都应以 `0` 退出。打开 `selected_test.json`，其中 `top` 是完整路径 `backpressure_test.BackpressureProbe`，`module` 是模块名 `BackpressureProbe`。`mode` 的值为 `concrete`，`parameters.INJECT` 是布尔值 `true`。`defaulted` 为空，说明本例中的布尔参数来自显式选择。稍后测试计划也要保留这个选择。`port_widths.payload` 给出端口位宽 `8`，`inputs` 记录了源码摘要。后三条命令都要提供源文件，选实例时只用 `--instance`，无需再传 `--top` 或 `--param`。
+四条命令均以 `0` 退出。`selected_test.json` 记录了 `mode: "concrete"`、`top: "backpressure_test.BackpressureProbe"`、`module: "BackpressureProbe"`、`parameters: {"INJECT": true}`、`defaulted: []`、`port_widths.payload: 8` 及源码 `sha256`；`inspect_test.json` 中 `hierarchy[0].parameters.INJECT` 为 `true`，`bound_test.sv` 则生成了 `localparam INJECT = 1'b1`。
 
-在 `inspect_test.json` 中核对 `hierarchy[0].parameters.INJECT` 是否为 `true`，再到 `bound_test.sv` 中查找 `localparam INJECT = 1'b1`。此时可以确认两条命令使用了相同的参数，但静态检查和 RTL 生成都还没有让电路经历一次反压。
+## 捕获失败用例并缩减激励
 
-## 保存故障用例并精简激励
-
-将以下内容保存为 `plan_test.json`。这里只有一个名为 `BackpressureProbe` 的顶层，可以直接用短名指向刚才选定的设计。在 `sylc test --plan` 中传入 `--instance selected_test.json` 会在执行前核对计划的顶层与生效参数是否与保存的实例一致（不一致时报 `E_TEST_PLAN`）。此处先不传 `--instance`，稍后再把测试实际保存的完整实例与 `selected_test.json` 逐项比对。
+在发送方目录保存 `plan_test.json`。若向 `sylc test --plan` 同时传入 `--instance selected_test.json`，运行器会在开跑前校验计划特化与实例一致（不符报 `E_TEST_PLAN`）；此处不传 `--instance`，稍后用脚本核验 `case_test.json` 自动记录的实例与 `selected_test.json` 完全一致：
 
 ```json
 {
@@ -87,21 +90,17 @@ sylc emit backpressure_test.syl --instance selected_test.json --out bound_test.s
 }
 ```
 
-每个调度时刻都会产生一次 `clk` 脉冲。第一个时刻拉高 `rst`，在第二个脉冲之前解除复位。初始阶段共 `16` 个时刻，包含复位期间，此时 `active` 为低电平，`ready` 为高电平。随后 `active` 保持高电平，测试使用种子 `7`，在接下来的最多 `200` 个时刻里随机让 `ready` 取 `0` 或 `1`。覆盖项 `stalled` 统计上升沿前 `valid` 为高、`ready` 为低的采样次数。
-
-下面同时保存用例和一份独立的激励数组，并把标准输出中的测试报告重定向到文件。
+`clk` 每 tick 触发一次，首 tick 拉高 `rst`，前 `16` 个 tick 空闲，随后在种子 `7` 下保持 `active: true` 并随机抽取 `ready` 运行最多 `200` 个 tick。运行测试并同时导出用例 `case_test.json`、缩减激励 `steps_test.json` 与报告 `report_test.json`：
 
 ```bash
 sylc test backpressure_test.syl --plan plan_test.json --case-out case_test.json --replay steps_test.json --minimize --json > report_test.json
 ```
 
-预期退出码为 `1`。标准错误中应出现指向第 `26` 行第 `5` 列的 `E_TEST_ASSERT`，消息为 `payload changed under backpressure`。请先核对诊断再读文件。测试计划解析失败同样会返回非零退出码。
+命令以 `1` 退出，stderr 报出 `backpressure_test.syl:26:5` 的 `E_TEST_ASSERT`（`payload changed under backpressure`）。`report_test.json` 显示 `status: "FAIL"`、`ticks: 19`、已提交 `cycles: 18`，仿真在 `failure.tick: 18`（第 `19` 次尝试上升沿 `failure.cycle: 19`、`rising` 相位）于寄存器更新前中止；`--minimize` 将 `original_steps: 19` 缩减至 `steps: 4`（`cycle: 4`）。
 
-打开 `report_test.json`。报告中 `status` 为 `FAIL`，`ticks=19`，`cycles=18`。从零开始计数的 `failure.tick=18` 对应第 `19` 次尝试执行上升沿，因而 `failure.cycle=19`，`failure.phase` 为 `rising`。这一次在寄存器更新前就停止了，完整执行的周期只有前 `18` 个。`--minimize` 在保留首次失败断言的前提下，把 `19` 步激励精简到了 `4` 步。搜索有预算上限，无法保证结果是全局最短序列。
+## 核查用例结构并对比硬件特化
 
-## 核对这段激励驱动的硬件
-
-在发送方目录用 Python 3 核对文件。把下面整段作为一条终端命令执行。如果脚本中的断言失败，请先确认这些文件来自同一份设计和同一次计划执行。
+在发送方目录运行 Python 3 脚本核对四份 JSON 文件的映射关系：
 
 ```bash
 python3 - <<'PYTHON'
@@ -123,25 +122,20 @@ print(case["kind"], case["expected"]["path"], case["expected"]["phase"])
 PYTHON
 ```
 
-脚本应以 `0` 退出，并打印 `assertion BackpressureProbe.assert[0] rising`。交接前请区分四个文件各自记录的内容。
+脚本以 `0` 退出并打印 `assertion BackpressureProbe.assert[0] rising`。四份产物职责分明：`selected_test.json` 固化实例配置；`report_test.json` 记录原始与缩减指标；`steps_test.json` 仅存无参数的四步引脚数组；`case_test.json` 则整合了 `instance`、`stimulus`、`seed`（`7`）、原始 `expected`（`cycle: 19`）、`replay_cycle`（`4`）与 `plan_sha256`（断言用例无需内嵌 `plan_json`，回归全量随机测试请保留 `plan_test.json`）。
 
-- `selected_test.json` 是预先选定的具体实例，用它来核对测试实际使用的配置。
-- `report_test.json` 记录原始测试的结果和精简情况。
-- `steps_test.json` 只给模拟器提供精简后的激励序列，数组里没有硬件参数。
-- `case_test.json` 保存完整实例、精简激励、种子、原始故障、精简后的失败周期和计划摘要 `plan_sha256`。本例是断言失败，用例中没有 `plan_json`。若要重跑整个测试，须另行保留原计划。
-
-查看 `steps_test.json` 中的四条记录。第一个脉冲使寄存器复位，第二个脉冲时复位已经解除。最后两个脉冲的输入都是 `active=1`、`ready=0`。第三个上升沿到来时，故障使 `data` 递增，`previous` 仍为 `0`。第四次尝试执行上升沿时，断言发现 `data=1` 和 `previous=0`，于是触发失败。下面让同一份激励分别驱动两种硬件配置。
+`steps_test.json` 的四拍依次为：第 `1` 拍复位，第 `2` 拍解复位，第 `3` 拍 `active=1, ready=0` 使故障 `data` 增至 `1` 并锁存 `stalled=1, previous=0`，第 `4` 拍上升沿检测到 `data != previous` 触发断言。用同一份 `steps_test.json` 驱动默认参数与 `selected_test.json` 实例：
 
 ```bash
 sylc sim backpressure_test.syl --top BackpressureProbe --stimulus steps_test.json
 sylc sim backpressure_test.syl --instance selected_test.json --stimulus steps_test.json
 ```
 
-第一条命令使用默认的 `INJECT=false`，运行四个周期后以 `0` 退出，打印 `payload=00000000`。第二条命令使用保存的 `INJECT=true` 实例，在第 `4` 周期报 `E_SIM`，指向第 `26` 行第 `5` 列，以 `1` 退出。此时断言路径以顶层全名 `backpressure_test.BackpressureProbe` 开头。两次运行使用的激励完全相同，参数选择就足以解释结果的差异。
+第一条默认 `INJECT=false`，4 拍后以 `0` 退出并输出 `payload=00000000`；第二条应用 `INJECT=true`，在第 `4` 拍第 `26` 行第 `5` 列报 `E_SIM`（`backpressure_test.BackpressureProbe.assert[0]`）并以 `1` 退出。
 
-## 在接收方的空目录中重放
+## 在接收方目录交接重放与验证修复
 
-新建 `receiver` 子目录来模拟交接，最初只复制 `backpressure_test.syl` 和 `case_test.json`。从发送方目录执行下面的命令。括号内的重放在子终端中完成，后续的比较和查看命令仍在发送方目录执行。
+新建仅含 `backpressure_test.syl` 与 `case_test.json` 的 `receiver` 子目录，在子 Shell 中重放故障：
 
 ```bash
 mkdir receiver
@@ -151,36 +145,24 @@ cmp steps_test.json receiver/returned_test.json
 cat receiver/replay_test.json
 ```
 
-`sylc replay` 应以 `0` 退出，`status` 为 `reproduced`。用例提供了硬件参数。重放时，编译器先核对输入，再把实际观察到的首个失败与用例记录的路径、位置、消息、采样阶段和精简周期进行比较。`cmp` 没有输出且退出码为 `0`，可以独立确认导出的两份激励文件逐字节一致。
+`sylc replay` 核验源码 SHA-256 与实例参数后复现第 `4` 拍断言，返回 `status: "reproduced"` 并以 `0` 退出；`cmp` 以 `0` 确认导出的 `returned_test.json` 与 `steps_test.json` 逐字节一致。`receiver/replay_test.json` 记录 `original_cycle: 19`、`replay_cycle: 4`，`observed` 下为 `step: 3`、`cycle: 4`、`phase: "rising"`、`path: "BackpressureProbe.assert[0]"` 及第 `26` 行第 `5` 列。
 
-查看 `receiver/replay_test.json`。`original_cycle=19` 指出原始失败周期，`replay_cycle=4` 给出精简后的目标周期。再看实测结果 `observed`。从零开始计数的 `step` 为 `3`，`cycle` 为 `4`，`phase` 为 `rising`，`path` 为 `BackpressureProbe.assert[0]`。`location` 指向第 `26` 行第 `5` 列。
+`--case` 已内含实例，故与 `--instance` 互斥；而传 `--param` 会校验已记录的参数值：在发送方目录执行 `sylc replay backpressure_test.syl --case case_test.json --param INJECT=false --json` 会返回 `input_mismatch`、`E_REPLAY_MISMATCH` 并以 `1` 退出。
 
-给 `replay --case` 传入 `--param` 时，命令会核对用例中已记录的值。试着在发送方目录执行 `sylc replay backpressure_test.syl --case case_test.json --param INJECT=false --json`。此时会得到 `input_mismatch`、诊断 `E_REPLAY_MISMATCH` 和退出码 `1`。用例已包含实例，因此 `--case` 与 `--instance` 互斥。
-
-## 比较修复后的设计
-
-只改 `receiver/backpressure_test.syl`，保留发送方的原件。在 `if INJECT` 分支中把整行 `advance := active` 替换为 `advance := active and ready`，保持缩进不变。从发送方目录分别运行下面两条命令。
+现在仅修改 `receiver/backpressure_test.syl`，将 `if INJECT` 分支中的 `advance := active` 改为 `advance := active and ready`，从发送方目录对比两种重放模式：
 
 ```bash
 (cd receiver && sylc replay backpressure_test.syl --case case_test.json --json)
 (cd receiver && sylc replay backpressure_test.syl --case case_test.json --compare-source --json)
 ```
 
-第一条命令严格核对输入。源码摘要发生了变化，因此它在启动仿真前就返回 `input_mismatch`。第二条命令允许比较修改后的源码，报告 `passed`，说明这四步激励在修复后已经通过。两条命令的退出码都是 `1`。前者没能核验原故障，后者没有再次触发它。只有 `reproduced` 才算成功复现。
+默认严格模式在仿真前因源码哈希变化拦截为 `"input_mismatch"`；`--compare-source` 放行源码修改并运行四拍激励，返回 `"passed"`（两者均因未复现原故障而以 `1` 退出）。接着在发送方目录运行 `sylc test receiver/backpressure_test.syl --plan plan_test.json --json`，跑完完整 `216` 个 tick 并以 `"PASS"`（退出码 `0`）确认全量修复。
 
-趁接收方的修复还在，从发送方目录执行 `sylc test receiver/backpressure_test.syl --plan plan_test.json --json`。这次会完整跑完种子指定的 `216` 个调度时刻，返回 `PASS` 和退出码 `0`，从而检查精简步骤之外的其余输入。
+若执行 `cp backpressure_test.syl receiver/backpressure_test.syl` 恢复源码，仅将接收方断言文本改为 `"payload moved under backpressure"` 再跑 `--compare-source`，即使周期与位置相同也会报 `"different_failure"`；若改动空白或注释后原故障依旧，则报 `"input_mismatch"`。对于依赖计划观察器的 `"plan_only"` 用例（重放报 `"unreplayable"`），可提取用例内的 `plan_json` 并带 `--seed` 重跑 `sylc test --plan`；若误把 `steps_test.json` 传给 `--case`，则会报 `E_REPLAY_INPUT`（`"invalid"`）。
 
-要观察 `different_failure`，先执行 `cp backpressure_test.syl receiver/backpressure_test.syl` 恢复原始源码，再只把接收方的断言消息改为 `payload moved under backpressure`。重新执行上面的第二条重放命令。虽然触发失败的上升沿和断言路径都与原来一致，消息变化仍会导致退出码为 `1`。即使源码编辑后仍能观察到完全相同的故障，比较模式也会因输入变化返回 `input_mismatch`。
+## 实验二：带 ROM 镜像覆盖的用例交接
 
-## 判断何时要重跑计划
-
-原本通过的用例没有预期失败可供复现。若用例的 `kind` 为 `plan_only`，则必须由原计划中的检查项作出判定。例如，记分板在测试结束时发现少了一笔事务，重放就会报告 `unreplayable`。把解码后的 `plan_json` 字符串原样保存到文件，再运行 `sylc test`，用 `--plan` 指向该文件，用 `--seed` 指定保存的种子，并沿用原来的工程及资源选项。只运行激励会跳过缺失事务的检查。
-
-把 `steps_test.json` 传给 `--case` 会得到 `invalid`、`E_REPLAY_INPUT` 和退出码 `1`。播放数组请用 `sim --stimulus`。如果用例摘要校验失败，请找回原始用例。
-
-## 保存依赖 ROM 镜像的故障用例
-
-第二个实验也要在现有 Syl 工程之外进行。另建一个空目录，进入其中，把下面的内容保存为 `rom_test.syl`。
+在工程外另建空目录保存 `rom_test.syl`：
 
 ```syl
 cell Rom(clk: in Clock) -> q: UInt<8> {
@@ -190,7 +172,7 @@ cell Rom(clk: in Clock) -> q: UInt<8> {
 }
 ```
 
-接着保存 `rom_plan_test.json`。这块 ROM 始终读取地址 `0`。计划期望一个时钟脉冲结束后，输出 `q` 为 `0`。随后选用的镜像会故意让这项检查失败。
+保存期望地址 `0` 输出 `0` 的计划 `rom_plan_test.json`：
 
 ```json
 {
@@ -201,7 +183,7 @@ cell Rom(clk: in Clock) -> q: UInt<8> {
 }
 ```
 
-创建两个十六进制文件。`--resource fw_test.hex=images/main_test.hex` 中，等号左侧是声明中使用的名字，右侧的相对路径从当前工作目录算起。在工程里也可以通过清单的 `[resources."fw_test.hex"]` 配置 `path`，此时相对路径从清单所在目录算起。若清单还指定了 SHA-256 摘要，显式替换的文件也必须满足这项要求。本实验无需清单。
+`--resource fw_test.hex=images/main_test.hex` 将声明名重定向到相对于工作目录的替换镜像（若有 `Syl.toml`，也可在 `[resources."fw_test.hex"]` 下配置相对清单的路径与 SHA-256 锁定）。创建全零默认镜像与首字节为 `5a`（`01011010`）的替换镜像，完成实例绑定与单拍仿真：
 
 ```bash
 mkdir images
@@ -211,35 +193,25 @@ sylc instance rom_test.syl --top Rom --resource fw_test.hex=images/main_test.hex
 sylc sim rom_test.syl --instance rom_binding_test.json --resource fw_test.hex=images/main_test.hex --cycles 1
 ```
 
-两条 `sylc` 命令都以 `0` 退出。`rom_binding_test.json` 中的 `resources[0]` 记录了 `declared=fw_test.hex`、`source=override`、`path=images/main_test.hex` 和文件摘要 `sha256`。输出 `q=01011010` 对应十六进制的 `5a`。
-
-再运行一次仿真，这次去掉 `--resource fw_test.hex=images/main_test.hex`。命令会报 `E_RESOURCE` 并以 `1` 退出。记录中的路径说明发送方曾使用哪个文件，接收方仍须显式指定替换镜像。下面保存测试用例时也要带上这个选项。
+两条命令均以 `0` 退出并输出 `q=01011010`，`rom_binding_test.json` 记录了 `source: "override"`、`path: "images/main_test.hex"` 与文件 `sha256`（若 `sylc sim` 省去 `--resource` 会直接报 `E_RESOURCE`）。接着捕获期望失配用例：
 
 ```bash
 sylc test rom_test.syl --plan rom_plan_test.json --resource fw_test.hex=images/main_test.hex --case-out rom_case_test.json --json > rom_report_test.json
 ```
 
-预期诊断为 `E_TEST_EXPECT`，退出码为 `1`。查看 `rom_report_test.json` 中的 `Rom.q` 失配记录。第 `1` 周期的脉冲结束后，计划期望 `00000000`，实测为 `01011010`。
+命令报 `E_TEST_EXPECT` 并以 `1` 退出，`rom_report_test.json` 记录第 `1` 拍 `post` 相位 `Rom.q` 期望 `00000000`、实测 `01011010`。
 
-## 带上替换镜像重放并核对摘要
-
-按相同的相对目录结构交付 `rom_test.syl`、`rom_case_test.json` 和 `images/main_test.hex`。为了进行对照，这里仍在 ROM 实验目录中操作，保留原来的 `fw_test.hex`，分别运行下面两条命令。
+在当前目录保留 `fw_test.hex`，先后运行不带与带 `--resource` 的重放命令：
 
 ```bash
 sylc replay rom_test.syl --case rom_case_test.json --json
 sylc replay rom_test.syl --case rom_case_test.json --resource fw_test.hex=images/main_test.hex --json
 ```
 
-第一条命令省去了 `--resource`，会以 `1` 退出，返回 `input_mismatch`，并报出指向第 `2` 行声明的 `E_REPLAY_MISMATCH`。当前目录里即使有同名文件 `fw_test.hex`，也无法代替已记录的显式选择。第二条命令以 `0` 退出，`status` 为 `reproduced`，`kind` 为 `mismatch`，`observed.phase` 为 `post`，`observed.cycle` 为 `1`。
+第一条省去 `--resource` 时拒绝回退到默认 `fw_test.hex`，在第 `2` 行声明处报 `E_REPLAY_MISMATCH`（`"input_mismatch"`，退出码 `1`）；第二条以 `0` 退出并返回 `"reproduced"`（`kind: "mismatch"`，`phase: "post"`，`cycle: 1`）。若把 `images/main_test.hex` 第二行从 `01` 改为 `02`，即便 `Rom` 只读地址 `0`，重放仍因文件 SHA-256 变化拦截为 `"input_mismatch"`；用 `printf '5a\n01\n' > images/main_test.hex` 恢复后即重新返回 `"reproduced"`。
 
-现在只把 `images/main_test.hex` 第二行的 `01` 改为 `02`。虽然这块 ROM 只读第一个字，重新执行第二条命令时仍会因文件摘要变化返回 `input_mismatch`，退出码为 `1`。执行 `printf '5a\n01\n' > images/main_test.hex` 恢复原始字节，再运行第二条命令即可得到 `reproduced` 和退出码 `0`。
+## 交接检查清单
 
-用例还记录了实际加载到内存中的内容摘要。未配置替换的镜像声明可能没有原始文件的哈希值。无论哪种情况，接收方都还需要镜像文件和设计源码。
-
-## 交接前的检查清单
-
-- 交付原始源码与用例。保留完整计划，以便验证修复。
-- 确认接收方 `PATH` 上的 `sylc` 与发送方使用的是同一修订版本。
-- 对于可直接重放的故障，先确认收到 `reproduced`，再比较源码修改的影响。
-- 按记录的目录结构提供镜像，逐项重现原来的 `--resource` 选择。
-- 修复后重跑完整计划，检查精简用例没有覆盖到的步骤和检查项。关于测试计划结构与命令行参数细节，请参阅[原生测试计划](/zh/docs/how-to/test-plans)与[CLI 参考](/zh/docs/reference/cli)。
+- **打包完整输入**：按原相对路径交付 `.syl` 源码、`--case-out` 用例与替换镜像，保留完整 `--plan` 供修复后全量回归。
+- **对齐版本与基准**：确认双方运行相同的 `sylc` 修订 `58b6424`，先在严格模式下拿到 `"reproduced"`，再用 `--compare-source` 验证改动。
+- **重现资源并全量收尾**：重放时显式传入相同的 `--resource` 选项，修复后重跑完整 `sylc test --plan`。更多细节见[声明式测试计划与回放缩减](/zh/docs/how-to/test-plans)与 [CLI 参考](/zh/docs/reference/cli)。

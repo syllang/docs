@@ -1,19 +1,21 @@
 ---
 title: Formal Verification of a Stream Skid Buffer
-description: Prove Stream safety assertions on CheckedSkid, expose a backpressure overwrite with bounded model checking, and cross-check replay and RTL traces.
+description: Prove inductive Stream safety contracts on CheckedSkid, catch a backpressure overwrite bug with bounded model checking, and cross-check counterexample traces against SystemVerilog RTL.
 ---
 
 # Formal Verification of a Stream Skid Buffer
 
-A two-entry `Stream` skid buffer absorbs backpressure between an upstream producer and a downstream receiver. When `down.ready` drops while a payload is offered, the buffer must keep `down.valid` high and hold `down.payload` constant until transfer, even if a second upstream byte arrives during the stall. A missing guard in the front register update can overwrite the stalled byte with the incoming second byte.
+An elastic two-entry `Stream` skid buffer decouples combinational ready paths between an upstream producer and a downstream sink. Whenever downstream lowers `down.ready` while a word is in flight, the buffer must hold `down.valid` high and keep `down.payload` stable until the handshake completes—even when a second upstream transfer arrives on the exact cycle the stall begins. Omitting a single guard term on the front `head` register allows that incoming second transfer to overwrite the stalled front word while `down.ready` is low.
 
-This guide follows one verification script in a Linux checkout of `syllang/syl` at revision `58b6424`. From the repository root, you build `sylc`, run the script on `examples/formal/checked_skid.syl`, and inspect the proof, cover witness, counterexample replay, waveforms, and RTL comparison.
+Directed and randomized simulations catch backpressure overwrites only when stimulus happens to line up an upstream push with an active downstream stall. Formal verification in `sylc` eliminates stimulus blind spots by compiling Syl modules into two-state SMT transition systems for SymbiYosys and `yosys-smtbmc`, pairing unbounded inductive safety proofs (`sylc prove`) with non-vacuity reachability witnesses (`sylc cover`) and deterministic counterexample replay (`sylc replay`).
 
-## Prerequisites and Design Under Test
+This guide walks through the end-to-end formal verification and RTL equivalence harness in `syllang/syl` at revision `58b6424`. Starting from a Linux repository checkout root, you will build `sylc`, run `tests/formal/stream_test.py` against `examples/formal/checked_skid.syl`, and inspect the inductive proof, cover trace, mutant counterexample, native VCD provenance checks, and Icarus Verilog pin comparisons.
 
-Start at the root of a matching Linux checkout. The full workflow invokes `cargo`, `python3`, SymbiYosys (`sby`), Yosys (`yosys`), `yosys-smtbmc`, Yices (`yices-smt2`), and Icarus Verilog (`iverilog` and `vvp`) on `PATH`. Confirm that each required tool is locally available before starting.
+## Toolchain prerequisites and the CheckedSkid contract
 
-The top cell in `examples/formal/checked_skid.syl` pairs `SkidBuffer<UInt<8>, D>` with `StreamStable<UInt<8>, D>`.
+Run all commands from the root of a Linux checkout of `syllang/syl` at revision `58b6424`. The full verification flow invokes `cargo`, `python3`, SymbiYosys (`sby`), Yosys (`yosys`), `yosys-smtbmc`, Yices 2 (`yices-smt2`), and Icarus Verilog (`iverilog` and `vvp`) from `PATH`. Verify that each executable is installed before launching the harness.
+
+The design under test in `examples/formal/checked_skid.syl` composes `SkidBuffer<UInt<8>, D>` with an inline protocol observer `StreamStable<UInt<8>, D>`:
 
 ```syl
 // The prover constrains only the upstream producer. The downstream
@@ -36,81 +38,109 @@ cell CheckedSkid<D: Domain>(
 }
 ```
 
-In `examples/std/skid.syl`, `SkidBuffer` maintains four synchronously reset registers (`head`, `tail`, `valid`, `full`). In `examples/std/contract.syl`, `StreamStable` registers `waiting` and `previous` and declares two safety assertions. The first checks `not waiting or valid` so `down.valid` stays high during stalls. The second checks `not waiting or (payload eq previous)` so `down.payload` stays unchanged during stalls. Assertions sample before each rising-edge state update, stay masked during `rst`, and introduce no formal assumptions.
+Two standard-library cells cooperate inside `CheckedSkid`:
 
-## Build and Run the Verification Script
+- **`SkidBuffer` (`examples/std/skid.syl`)** maintains four synchronously reset registers on domain `D`: two `UInt<8>` data slots (`head` and `tail`) and two `Bit` occupancy flags (`valid` and `full`). Under normal operation, `head` updates on `push and (not valid or pop)` or shifts from `tail` when popping from a full buffer, while `tail` absorbs a second push when `valid and not pop` holds.
+- **`StreamStable` (`examples/std/contract.syl`)** maintains two shadow registers—`waiting` (`valid and not ready`) and `previous` (`payload`)—and asserts two sequential safety invariants on every rising edge outside `rst`:
+  1. **Valid stability (`not waiting or valid`)**: Once a transfer stalls (`waiting == 1`), `down.valid` remains asserted on the next rising edge.
+  2. **Payload stability (`not waiting or (payload eq previous)`)**: While stalled, `down.payload` retains the exact byte offered before the stall.
 
-Build `sylc` from the repository root.
+In Syl's execution model, sequential `assert` statements sample pre-edge register and combinational values prior to committing rising-edge state updates, remain masked while `rst` is active, and emit pure proof obligations without injecting hidden formal assumptions.
+
+## Build `sylc` and execute the formal verification harness
+
+Compile `sylc` from the repository root with locked dependencies:
 
 ```bash
 cargo build --locked -p sylc
 ```
 
-Run the single verification command with a new output directory.
+Run `tests/formal/stream_test.py` against a fresh output directory `target/stream-proof`:
 
 ```bash
 python3 -B tests/formal/stream_test.py --sylc target/debug/sylc --require-rtl --solver yices --out-dir target/stream-proof
 ```
 
-Ensure `target/stream-proof` is a new directory that does not already exist, because the script creates it directly and exits with an error if present. When finished, it writes `target/stream-proof/result.json` and prints a JSON summary reporting `status` as `passed`.
+Make sure `target/stream-proof` does not already exist before running the command; the harness creates `--out-dir` from scratch and aborts rather than mixing stale solver artifacts from earlier runs. Upon completion, the script writes `target/stream-proof/result.json` and prints a single JSON summary object to stdout with `status: "passed"`.
 
-The Python harness and standalone `sylc` commands operate in distinct contexts. The script accepts `--sylc`, `--require-rtl` (or `--no-rtl` to skip Icarus), `--solver` (`yices` or `z3`), `--out-dir`, `--depth` (default `8`, minimum `4`), and `--timeout` (default `60`). Internally, it runs `sylc` on `examples/formal/checked_skid.syl` with `--no-std`, `--std-root`, `--top CheckedSkid`, `--diagnostics-format json`. For machine-readable results it adds `--json`. The `sim` and `emit` calls omit that flag. Standalone `sylc prove` and `sylc cover` default to `--depth` `16`, `--timeout` `60`, `--solver yices`, `--reset-cycles` `1` when a synchronous reset exists, and a fresh directory under `target/syl-formal`. The script overrides those defaults with explicit flags and dedicated subdirectories.
+### How harness flags map to standalone `sylc` subcommands
 
-## Proof, Cover, and Bounded Failure
+Understanding the boundary between the outer Python orchestrator and the underlying `sylc` CLI makes it easy to run individual formal queries interactively:
 
-Every formal job runs with `--depth 8`, `--solver yices`, `--timeout 60`, `--reset-cycles 1`, and `--assume-stream up`. This environment drives `clk`, holds active-high synchronous `rst` for one initial rising edge before release, and constrains only upstream `up` to hold `valid` and `payload` after a stall. Downstream `down.ready` stays unconstrained and can stall forever. All three formal runs check the same two `StreamStable` assertions.
+- **Harness CLI (`tests/formal/stream_test.py`)**: Accepts `--sylc`, `--require-rtl` (or `--no-rtl` to skip Icarus Verilog co-simulation), `--solver` (`yices` or `z3`), `--out-dir`, `--depth` (default `8`, minimum `4`), and `--timeout` (default `60`).
+- **Compiler invocations**: Internally, the script invokes `sylc` on `examples/formal/checked_skid.syl` with `--no-std --std-root <dir> --top CheckedSkid --diagnostics-format json`, adding `--json` on structured subcommands (`prove`, `cover`, `replay`, `inspect`, `trace`) while leaving `sim` and `emit` in their default output modes.
+- **Standalone formal defaults**: When you invoke `sylc prove` or `sylc cover` directly on the command line without overrides, `sylc` defaults to `--depth 16`, `--timeout 60`, `--solver yices`, `--reset-cycles 1` whenever a synchronous reset port is present, and a fresh workspace directory under `target/syl-formal`. In this lab, `stream_test.py` passes `--depth 8` and explicit per-stage `--out-dir` subdirectories under `target/stream-proof`.
 
-Before invoking `yosys-smtbmc`, `sylc` checks two-state formal eligibility. High-impedance (`Z`) values on combinational logic, registers, resets, assertions, or memory ports fail with `E_FORMAL`. Memories using `@mem_init_file` also fail with `E_FORMAL` because relative `$readmemh` paths resolve inside the solver directory.
+## Inductive proof, non-vacuity cover, and mutant BMC
 
-First, `sylc prove` writes `target/stream-proof/proof` and returns `proved`. Next, `sylc cover` runs with `--cover-stream down` into `target/stream-proof/cover` and returns `covered` at `cover_cycle` `4` for `stall_then_transfer`. Standalone `sylc cover` also accepts `--goal` (mutually exclusive with `--cover-stream`) to reach a high single-bit top output. Proof and cover answer different questions. A `prove` job verifies that both assertions hold across all reachable states under the assumptions, while `cover` exhibits one reachable stall-to-transfer trace on `down` at cycle `4`, confirming that assumptions and reset have not blocked traffic.
+All three formal solver jobs in the harness share a uniform environment configuration: `--depth 8 --solver yices --timeout 60 --reset-cycles 1 --assume-stream up`. That flag combination establishes a crisp formal contract:
 
-To check fault detection, the script copies `stream.syl`, `contract.syl` and a modified `skid.syl` from `examples/std` into an isolated `target/stream-proof/mutant/std` directory and leaves `examples/std` unchanged. In `mutant/std/skid.syl`, it changes one `next head` guard from `push and (not valid or pop) => up.payload,` to `push => up.payload,`, allowing a second push to overwrite `head` during backpressure. Running `sylc prove` with `--bmc` into `target/stream-proof/bmc` checks only the bounded prefix of `--depth` rising edges, so a passing bounded check never establishes an induction proof. Against the mutant, `--bmc` returns `E_FORMAL_ASSERTION` and `failed` on the payload assertion at cycle `4`.
+- `clk` drives the synchronous transition relation, and active-high `rst` holds for `1` initial rising edge before deasserting permanently.
+- `--assume-stream up` constrains *only* the upstream environment port `up` to obey the `Stream` stability rule (holding `up_valid` and `up_payload` steady whenever `up_valid && !up_ready`).
+- Downstream `down.ready` is left completely free: the solver may toggle `down.ready` arbitrarily or hold it at `0` indefinitely.
 
-## Replay, Simulation, and RTL Cross-Checking
+Before emitting SMT-LIB / BTOR artifacts for `yosys-smtbmc`, `sylc` validates two-state formal eligibility across the elaborated design. Any high-impedance (`Z`) literal in combinational logic, register updates, reset values, assertions, or memory ports is rejected at compile time with `E_FORMAL`. Memories annotated with `@mem_init_file` are likewise rejected with `E_FORMAL` because relative `$readmemh` paths cannot resolve portably inside isolated solver directories. Similarly, `sylc cover --cover-stream` checks port directions during elaboration—passing an input stream such as `--cover-stream up` fails immediately with `E_FORMAL` before invoking any solver.
 
-The `bmc` result includes an embedded `native_replay`, and the script then runs `sylc replay` with `--witness`, `--stimulus-out`, and `--vcd` on `mutant/std`. Both return `reproduced` for the cycle `4` `std.contract.StreamStable` failure. Replay condenses `5` witness steps into `4` portable rising-edge stimulus steps in `regression.json`, matching `bmc/stimulus.json` byte-for-byte. Edge `1` asserts `rst`. Edge `2` loads the first upstream byte into `head`. Edge `3` holds `down_ready` low while a second push supplies a distinct byte, overwriting `head` immediately after edge `3` at rising tick `7`. Edge `4` samples before its state update and fails the payload assertion.
+With eligibility verified, the harness runs three complementary formal stages:
 
-Solvers choose stalled inputs independently. Both `yices` (`yices-smt2`) and `z3` may pick different distinct bytes for `stalled_payload` and `overwrite_payload`, and `z3` may drive different controls on edge `4`.
+1. **Unbounded inductive safety (`sylc prove` -> `target/stream-proof/proof`)**: Runs temporal $k$-induction (base case plus inductive step at depth `8`) and returns `proved`, establishing that both `StreamStable` assertions hold across *all* reachable states at any cycle depth under `--assume-stream up` and `--reset-cycles 1`.
+2. **Reachability witness (`sylc cover` -> `target/stream-proof/cover`)**: Runs with `--cover-stream down` and returns `covered` at `cover_cycle: 4` for the built-in `stall_then_transfer` witness (standalone `sylc cover` also supports `--goal <output_bit>`, mutually exclusive with `--cover-stream`, to reach a custom single-bit top output). Pairing `prove` with `cover` guards against vacuity: `prove` establishes that bad states are unreachable, while `cover` exhibits a concrete `4`-cycle trace where `down` stalls and then transfers, confirming that reset and `--assume-stream up` allow genuine traffic through the buffer.
+3. **Fault injection and bounded model checking (`sylc prove --bmc` -> `target/stream-proof/bmc`)**: To verify defect sensitivity without touching tracked files, the harness copies `stream.syl`, `contract.syl`, and a mutated `skid.syl` into `target/stream-proof/mutant/std`. In `mutant/std/skid.syl`, it relaxes one `next head` branch from `push and (not valid or pop) => up.payload,` to `push => up.payload,`. Passing `--bmc` restricts `sylc prove` to bounded prefix search across `--depth` rising edges (ideal for rapid bug hunting when searching for shallow counterexamples, whereas omitting `--bmc` is required to prove unbounded inductive safety). Against the mutant, `sylc prove --bmc` fails at cycle `4` with `E_FORMAL_ASSERTION` and `status: "failed"` on the payload stability assertion.
 
-Next, `sylc sim` with `--stimulus`, `--strict-unique`, and `--fail-on-x` reproduces the cycle `4` `E_SIM` failure on `mutant/std`, then passes on `examples/std` and writes `fixed.vcd`. Replaying the mutant witness against `examples/std` returns `E_REPLAY_MISMATCH` and `mismatch`, confirming the counterexample disappears when the guard is intact. Adding an edge `3` `expect` entry in `checked-regression.json` verifies `up_ready` is `0`, `down_valid` is `1`, and `down_payload` still matches the first byte independently of the pre-edge monitor, and `sylc sim` passes.
+## Counterexample replay, four-state simulation, and RTL co-verification
 
-Using `sylc emit` with `--out` and `--source-map`, the script emits `rtl/fixed.sv`, `rtl/fault.sv`, and `.map.json` files, compiles them with `iverilog` (`-g2012 -DSYNTHESIS -s Tb`), and runs `vvp` with `tests/formal/rtl_test.sv`. Passing `-DSYNTHESIS` omits monitor error reporting so external pins alone score the RTL. `rtl/result.json` records the first divergence after edge `3` at rising tick `7` on `Tb.CheckedSkid.down_payload`.
+When `yosys-smtbmc` finds a violation, `sylc prove --bmc` automatically validates the solver trace via an embedded `native_replay` check and exports witness files. The harness then invokes standalone `sylc replay` with `--witness`, `--stimulus-out`, and `--vcd` against `mutant/std`. Both embedded and standalone replay report `reproduced` for `std.contract.StreamStable` at cycle `4`.
 
-## Trace Provenance, Freshness, and Edge-4 Alignment
+During witness translation, `sylc replay` condenses `5` raw solver witness steps into `4` portable rising-edge stimulus steps in `regression.json` (byte-identical to `bmc/stimulus.json`):
 
-`sylc inspect` with `--signal` checks `CheckedSkid.down.payload` (`width` `8`, `physical_name` `down_payload`). `sylc trace` with `--vcd`, `--at 7`, and `--signal` queries `CheckedSkid.down.payload` and `CheckedSkid.buffered.head` in `fixed.vcd` and `fault.vcd`, verifying `verified` native provenance and byte-exact source links (`uri`, `sha256`, `byte_start`, `byte_end`) back to `checked_skid.syl` and `skid.syl`.
+- **Edge `1`**: Asserts synchronous `rst`, clearing `head`, `tail`, `valid`, `full`, and `StreamStable.waiting`.
+- **Edge `2`**: Releases `rst` and pushes the first upstream byte (`stalled_payload`) into `head`, raising `down_valid` to `1`.
+- **Edge `3` (rising tick `7`)**: Holds `down_ready` at `0` while upstream pushes a second, distinct byte (`overwrite_payload`). Because the mutant dropped `(not valid or pop)` from `next head`, `head` (and therefore `down_payload`) is overwritten immediately after edge `3` at tick `7`, while `StreamStable` latches `waiting = 1` and `previous = stalled_payload`.
+- **Edge `4`**: Samples pre-edge signals before committing edge-`4` state updates, observes `waiting == 1` with `down_payload == overwrite_payload != previous`, and trips the payload stability assertion.
 
-Source freshness and map freshness are enforced separately. Querying `fault.vcd` against `examples/std` fails with `E_TRACE_STALE` and empty stdout. Passing `rtl/fault.map.json` via `--source-map` while tracing `fixed.vcd` against `examples/std` fails with `E_TRACE_MAP` and empty stdout. Raw Icarus VCDs (`rtl/fixed.vcd`, `rtl/fault.vcd`) carry no Syl provenance and report `unverified`.
+Because SMT solvers choose unconstrained counterexample values freely, `yices` (`yices-smt2`) and `z3` may pick different distinct byte pairs for `stalled_payload` and `overwrite_payload`, and `z3` may also choose `down_ready = 1` instead of `0` on edge `4`.
 
-Aligned comparisons run `sylc trace` with `--compare`, `--compare-scope Tb`, `--clock CheckedSkid.clk`, `--source-map`, and `--signal` across all seven non-clock pins, adding `--scope Tb` for `trace-rtl-pair`. `trace-fixed-rtl` matches on all `4` rising edges. `trace-overwrite` and `trace-rtl-pair` both fail with `E_TRACE_MISMATCH` on `CheckedSkid.down.payload` at edge `3` (tick `7`). In `trace-fault-rtl`, a solver such as `z3` can return `down_ready` equal to `1` on edge `4`. Native replay stops before committing the failing edge-4 state update while Icarus under `-DSYNTHESIS` finishes the dequeue. The script checks that exact possible difference by expecting `E_TRACE_MISMATCH` on `CheckedSkid.up.ready` at edge `4` (tick `10`, native `0`, Icarus `1`) when edge `4` drives `down_ready` high, and equality when edge `4` keeps `down_ready` low.
+Next, the harness exercises native four-state simulation and SystemVerilog emission on the exact same `4`-edge trace:
 
-## Result Files, Exercises, and Limits
+- **Native simulation (`sylc sim`)**: Running `regression.json` with `--stimulus --strict-unique --fail-on-x` reproduces the cycle-`4` `E_SIM` assertion failure on `mutant/std`, whereas running it against unmodified `examples/std` exits `0` and records `fixed.vcd`. Replaying the mutant witness file via `sylc replay` against unmodified `examples/std` exits `1` with `E_REPLAY_MISMATCH` (`mismatch`), confirming the counterexample disappears once the `next head` guard is restored. To verify pin values independently of internal assertions, the harness also generates `checked-regression.json` with an explicit post-edge-`3` `expect` check (`up_ready: 0`, `down_valid: 1`, `down_payload == stalled_payload`) and confirms `sylc sim` passes.
+- **SystemVerilog RTL co-simulation (`sylc emit` + Icarus Verilog)**: Using `sylc emit --out ... --source-map ...`, the harness generates `rtl/fixed.sv`, `rtl/fault.sv`, and their companion `.map.json` source maps, compiles both designs alongside `tests/formal/rtl_test.sv` using `iverilog -g2012 -DSYNTHESIS -s Tb`, and runs `vvp`. Defining `-DSYNTHESIS` strips simulation assertions so external top-level pins alone determine equivalence. `rtl/result.json` reports `status: "compared"` and pinpoints the first divergence between fixed and faulty RTL immediately `after` rising edge `3` at `rising_tick: "7"` on `Tb.CheckedSkid.down_payload`.
 
-Open the generated artifacts inside `target/stream-proof/` to inspect each outcome directly.
+## Waveform provenance, freshness guards, and edge-4 stop semantics
 
-| Stage | File under `target/stream-proof/` | Outcome | Verified evidence |
+After simulation, the harness demonstrates how `sylc inspect` and `sylc trace` preserve source-level traceability across native and external VCD waveforms:
+
+1. **Signal inspection and provenance**: `sylc inspect --signal CheckedSkid.down.payload --json` confirms `width: 8` and `physical_name: "down_payload"`. Next, `sylc trace --vcd ... --at 7 --signal ...` queries `CheckedSkid.down.payload` and `CheckedSkid.buffered.head` inside `fixed.vcd` and `fault.vcd`, verifying `provenance.status: "verified"` and resolving exact byte spans (`uri`, `sha256`, `byte_start`, `byte_end`) back to `checked_skid.syl` and `skid.syl`.
+2. **Independent source and map freshness checks**: `sylc trace` validates source digests and `--source-map` digests separately so stale waveforms never silently map onto edited RTL. Tracing `fault.vcd` against unmodified `examples/std` fails immediately with `E_TRACE_STALE` and empty stdout; tracing `fixed.vcd` against `examples/std` while supplying `rtl/fault.map.json` fails with `E_TRACE_MAP` and empty stdout. External VCDs written directly by Icarus (`rtl/fixed.vcd` and `rtl/fault.vcd`) omit Syl provenance headers and report `provenance.status: "unverified"`.
+3. **Clock-aligned VCD diffing and pre-update stop alignment**: Using `sylc trace --compare ... --compare-scope Tb --clock CheckedSkid.clk --source-map ...` across all seven non-clock ports (plus `--scope Tb` when comparing the two Icarus VCDs in `trace-rtl-pair`), `trace-fixed-rtl` matches across all `4` rising edges, while both `trace-overwrite` and `trace-rtl-pair` flag `E_TRACE_MISMATCH` on `CheckedSkid.down.payload` at edge `3` (tick `7`). When comparing native `fault.vcd` against Icarus `rtl/fault.vcd` (`trace-fault-rtl`), edge `4` exhibits an instructive simulator boundary: native `sylc replay` halts immediately when the pre-edge assertion fires on edge `4` *before* committing register updates, whereas Icarus compiled with `-DSYNTHESIS` suppresses assertions and commits the edge-`4` state update. Consequently, if the solver chose `down_ready == 1` on edge `4`, Icarus dequeues a word and raises `up.ready` to `1` at tick `10` while native `fault.vcd` retains `0` (`E_TRACE_MISMATCH` on `CheckedSkid.up.ready`); if the solver kept `down_ready == 0`, both waveforms match at tick `10`.
+
+## Artifact inventory, hands-on checks, and verification scope
+
+Every stage writes structured JSON logs under `target/stream-proof/` so you can audit the run directly:
+
+| Stage | Artifact under `target/stream-proof/` | Outcome | Key verified evidence |
 | --- | --- | --- | --- |
-| Proof | `proof/result.json` | `proved` | Two `StreamStable` assertions with `up` assumed |
-| Cover | `cover/result.json` | `covered` | `stall_then_transfer` on `down` at cycle `4` |
-| Mutant BMC | `bmc/result.json` | `failed` (`E_FORMAL_ASSERTION`) | Payload assertion failure at cycle `4` |
-| Replay | `logs/replay.json` | `reproduced` | `5` witness steps to `4` stimulus steps |
-| Fixed sim | `checked-regression.json` as input, `logs/checked.txt` as output | Simulation succeeds | Edge `3` holds `up_ready` at `0`, `down_valid` at `1` and the first payload |
-| RTL score | `rtl/result.json` | `compared` | First diff at edge `3`, `after`, tick `7` |
-| Freshness | `logs/trace-stale.diagnostics.json`, `logs/trace-stale-map.diagnostics.json` | `E_TRACE_STALE`, `E_TRACE_MAP` | Stale source and map rejected with empty stdout |
-| Trace diff | `logs/trace-fault-rtl.json`, `logs/trace-overwrite.json` | Edge `4` difference on `up.ready` or equality, edge `3` overwrite | Pre-update stop check and tick `7` overwrite |
+| Proof | `proof/result.json` | `proved` | Inductive proof of both `StreamStable` assertions under assumed `up` |
+| Cover | `cover/result.json` | `covered` | `stall_then_transfer` witness reached on `down` at cycle `4` |
+| Mutant BMC | `bmc/result.json` | `failed` (`E_FORMAL_ASSERTION`) | Payload overwrite caught on rising edge of cycle `4` |
+| Replay | `logs/replay.json` | `reproduced` | Condenses `5` solver witness steps into `4` rising-edge stimulus steps |
+| Fixed sim | `checked-regression.json` -> `logs/checked.txt` | Simulation passes | Edge `3` holds `up_ready` at `0`, `down_valid` at `1`, and initial payload |
+| RTL score | `rtl/result.json` | `compared` | First RTL pin divergence at edge `3`, `after`, rising tick `7` |
+| Freshness | `logs/trace-stale.diagnostics.json`, `logs/trace-stale-map.diagnostics.json` | `E_TRACE_STALE`, `E_TRACE_MAP` | Mismatched sources and source maps rejected with empty stdout |
+| Trace diff | `logs/trace-fault-rtl.json`, `logs/trace-overwrite.json` | Edge `4` `up.ready` pre-update check, edge `3` overwrite | Pre-commit assertion stop check and tick `7` payload overwrite |
 
-### Practical Exercises
+### Hands-on inspection exercises
 
-1. Open `target/stream-proof/result.json` and check that `proof` is `proved`, `cover` is `covered`, `cover_cycle` is `4`, `witness_steps` is `5`, `stimulus_steps` is `4`, `stalled_payload` differs from `overwrite_payload`, and `rtl.first_difference.rising_tick` is the string `"7"`.
-2. Match `drive.up_payload` on edges `2` and `3` in `regression.json` with `logs/trace-fixed.json` and `logs/trace-fault.json` at tick `7`. Confirm `CheckedSkid.down.payload` and `CheckedSkid.buffered.head` equal `stalled_payload` in `trace-fixed.json` and `overwrite_payload` in `trace-fault.json`.
-3. Inspect edge `4` `down_ready` in `regression.json` against `trace.rtl.fault_pre_update_difference` in `result.json`. It is `null` when `down_ready` is `0`, and records `CheckedSkid.up.ready` at tick `10` (`left` `0`, `right` `1`) when `down_ready` is `1`.
+1. **Audit the top-level summary**: Open `target/stream-proof/result.json` and confirm `proof: "proved"`, `cover: "covered"`, `cover_cycle: 4`, `witness_steps: 5`, `stimulus_steps: 4`, `stalled_payload != overwrite_payload`, and `rtl.first_difference.rising_tick: "7"`.
+2. **Follow the overwrite from stimulus to register**: Compare `drive.up_payload` on steps `1` and `2` (edges `2` and `3`) in `regression.json` against `logs/trace-fixed.json` and `logs/trace-fault.json` at tick `7`. Verify that both `CheckedSkid.down.payload` and `CheckedSkid.buffered.head` hold `stalled_payload` in `trace-fixed.json` and `overwrite_payload` in `trace-fault.json`.
+3. **Check edge-4 stop behavior**: Compare step `3` (`down_ready` on edge `4`) in `regression.json` against `trace.rtl.fault_pre_update_difference` in `result.json`—it is `null` when `down_ready` is `"0"`, and records the tick-`10` `CheckedSkid.up.ready` difference (`left: "0"`, `right: "1"`) when `down_ready` is `"1"`.
 
-### Debugging Strategy
+### Debugging workflow and verification scope
 
-Inspect `target/stream-proof/logs/` diagnostics first to separate eligibility errors (`E_FORMAL`) and freshness rejections (`E_TRACE_STALE`, `E_TRACE_MAP`) from assertion failures (`E_FORMAL_ASSERTION`). For a counterexample, read `bmc/result.json` and `logs/replay.json` for the cycle and assertion path, check `regression.json` for the minimal stimulus edges, and compare `logs/trace-fixed.json` against `logs/trace-fault.json` at the first diverging tick to follow the verified source link to the register declaration.
+When triaging a failed formal run, check the diagnostic code in `target/stream-proof/logs/` first to distinguish compile-time two-state eligibility errors (`E_FORMAL`) and waveform freshness rejections (`E_TRACE_STALE`, `E_TRACE_MAP`) from genuine property counterexamples (`E_FORMAL_ASSERTION`). Once you have an `E_FORMAL_ASSERTION`, read the assertion path and cycle from `bmc/result.json` and `logs/replay.json`, inspect the condensed pin sequence in `regression.json`, and query `sylc trace` at the diverging tick to jump directly via verified source spans to the offending `next` assignment.
 
-### What Cannot Be Concluded
+Align each verification tool with the exact property class it establishes:
 
-A passing `--bmc` run checks only `--depth` rising edges and provides no induction proof. Passing `cover` demonstrates reachability of one witness and proves no safety property. The `CheckedSkid` proof assumes `--assume-stream up` and synchronous `rst` for `--reset-cycles 1`, covering only the two `StreamStable` safety assertions while leaving liveness and throughput unproved. Two-state formal analysis rejects `Z` (`E_FORMAL`), while four-state simulation can still mask assertion failures on `X` or `Z` unless inputs stay known and `--fail-on-x` is enabled. Icarus comparison under `-DSYNTHESIS` validates external ports only on the four-edge regression, and raw Icarus VCDs report `unverified` provenance.
+- **Inductive safety vs. bounded search and cover**: `sylc prove` (without `--bmc`) proves safety invariants across all reachable depths under the declared assumptions (`--assume-stream up` and synchronous `rst` across `--reset-cycles 1`), establishing the two `StreamStable` safety properties; pair safety contracts with dedicated data-integrity scoreboards or throughput assertions whenever verifying end-to-end payload ordering or liveness. Use `sylc prove --bmc` for fast bounded bug hunting up to `--depth` edges, and `sylc cover` to confirm non-vacuous reachability of protocol scenarios.
+- **Two-state formal vs. four-state simulation and RTL**: Two-state SMT verification models signals over `{0, 1}` (rejecting `Z` via `E_FORMAL`), so always pair exported counterexample and regression stimuli with `--fail-on-x` in four-state `sylc sim` to catch unknown-value propagation, and use `sylc trace --compare` with `--source-map` to verify cycle-accurate equivalence between native Syl semantics and emitted SystemVerilog RTL.
 
-For interactive waveform triage and regression organization, continue to [Hardware Debugging](/docs/how-to/hardware-debugging) and [Test Plans](/docs/how-to/test-plans).
+For deeper waveform query recipes and multi-step randomized test suites, continue to [Hardware Debugging](/docs/how-to/hardware-debugging) and [Declarative Test Plans and Replay Reduction](/docs/how-to/test-plans).

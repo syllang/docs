@@ -5,25 +5,38 @@ description: 将 Chisel 计数器迁移到 Syl，保留更新优先级，验证 
 
 # 从 Chisel 迁移
 
-## 运行示例
+熟悉 Chisel 的工程师早已习惯参数化生成器、强类型 `Bundle`、`Decoupled` 握手流与编译期元编程。Chisel 将电路构造嵌入在 Scala 宿主程序中——依靠 JVM 运行期执行、隐式 `clock`/`reset` 作用域以及“后连接覆盖前连接（last-connect `:=`）”生成 FIRRTL；Syl 则将这些抽象直接构建在一门独立的静态分析硬件语言中，无需启动 JVM 即可在毫秒级完成类型、位宽、单驱动完整性与时钟域检查。
 
-先看一个带使能的计数器。如果同一个时钟沿上 `enable` 和 `clear` 都为高，计数器应该递增还是清零？迁移时要保留这一优先级，还要确认计数到多少会回绕、什么事件能触发递增。验证完独立计数器后，再把它接入数据流，统计接收完成的数据包。
+从 Chisel 迁移到 Syl 只需把握三项核心转换：
 
-示例使用 Syl 预览版 `58b6424`。四段代码各自独立，其中两段都定义了 `Counter`。请为每段代码新建一个空目录，保存为 `example.syl`，在各自目录下执行 `sylc check example.syl`。需要结构化诊断时可以运行 `sylc --diagnostics-format json check example.syl`。第一段特意保留了一个错误。其余三段通过检查后，可执行 `sylc emit example.syl --out probe.sv` 查看生成的 SystemVerilog。示例使用编译器自带的标准库，无需创建 `syl.toml`。
+1. **显式域端口取代 `Module` 隐式时钟复位**：时序 `cell` 在端口中显式声明 `Clock<D>` 与 `Reset<D>`，由域参数 `D: Domain` 静态关联。
+2. **唯一完整驱动取代后赋值覆盖（`:=`）**：每个 `signal` 和寄存器的 `next` 只能有一处完整驱动，原本分散在文件首尾的多个 `when` 覆盖逻辑合并进同一个自上而下求值的 `select priority`。
+3. **原生编译期展开取代 Scala 宿主循环**：用小写展开期类型（`nat`、`bool`、`fn`、`const`、`for`、`if`、`compile_error`）直接推导位宽与展开通道，与硬件运行时信号（`UInt<W>`、`SInt<W>`、`Bit`、`[N] T`）清晰分离。
 
-## 映射模块、类型与寄存器
+本文将依次迁移一个带覆盖优先级的 Chisel 计数器、一个通过 `CheckedStream` 检验背压稳定性的 `Decoupled` 数据包计数器，以及一个 2 的幂次通道译码器。示例基于 Syl 预览版 `58b6424`，直接使用内置标准库而无需 `syl.toml`。请为四段代码分别新建空目录并存为 `example.syl`（前两段均定义 `Counter`），运行 `sylc check example.syl`（或 `sylc --diagnostics-format json check example.syl`）。第 1 段按预期报重复驱动错误；后三段通过检查后可用 `sylc emit example.syl --out probe.sv` 检视生成的 SystemVerilog。
 
-迁移通过 `IO(new Bundle ...)` 声明接口的 Chisel `Module` 时，把每个端口的名称和方向写进 Syl 的 `cell` 头部。例如，`Input(Bool())` 对应 `in Bit`，`Output(UInt(8.W))` 对应 `out UInt<8>`。时钟和复位也要列为端口。`D: Domain` 将 `Clock<D>` 和 `Reset<D>` 关联到同一时钟域。这里的 `Reset<D>` 表示同步高有效复位。采用这一默认值前，先核对原模块的复位方式与有效电平。
+## 心智模型映射：从 Chisel / Scala 到 Syl
 
-将 `UInt(w.W)` 和 `SInt(w.W)` 分别映射到 `UInt<W>` 和 `SInt<W>`，将 `Vec(n, t)` 映射到定长数组 `[N] T`。如果 Scala 生成器使用了 `VecInit`，迁移时除了数组类型，还要保留元素顺序和各元素的初始化表达式。涉及位宽或符号变化时，请对照[数值字类型](/zh/docs/reference/numeric-word-types)。
+| Chisel / Scala 写法 | Syl 对应写法 | 迁移关键点 |
+| :--- | :--- | :--- |
+| `class M(w: Int = 8) extends Module` + `IO(new Bundle ...)` | `cell M<W: nat = 8, D: Domain>(...)` | 泛型与显式时钟、复位、信号端口统一写在 `cell` 头部 |
+| `Input(Bool())` / `Output(UInt(8.W))` | `in Bit` / `out UInt<8>` | Chisel 硬件 `Bool()` 对应 `Bit`；Syl 小写 `bool` 仅用于编译展开期 |
+| `UInt(w.W)`、`SInt(w.W)`、`Vec(n, t)` | `UInt<W>`、`SInt<W>`、`[N] T` | 算术运算保持操作数位宽（若需对标 `+&` 保留进位，相加前先调用 `zext`） |
+| `val w = Wire(UInt(8.W))` 与 `val c = Module(...)` | `signal w: UInt<8> := ...` 与 `let c = place ...` | `signal` 声明组合线网，`reg` 声明状态，`let` 绑定子单元实例 |
+| `RegInit(0.U(8.W))` | `reg value: UInt<8> reset(rst, 0)` + `next value := ...` | 寄存器直接绑定复位与初值，次态逻辑收敛在唯一一条 `next` 中 |
+| 先 `when (a) { r := x }` 后 `when (b) { r := y }` | `next r := select priority { b => y, a => x, default => r }` | 将 Chisel“后写覆盖”反转为 `select priority`“自上而下先中胜出” |
+| `Flipped(Decoupled(new Packet))` / `Decoupled(new Packet)` | `in Stream<Packet>.sink` / `out Stream<Packet>.source` | 用语义明确的 `sink` / `source` 接口视图替代 `Flipped(...)` |
+| `require(isPow2(lanes), "...")` + `for (i <- 0 until lanes)` | `if !is_pow2(LANES) { compile_error("...") }` + `for i in 0..LANES` | 编译器原生执行参数断言与硬件阵列展开 |
 
-Scala 的 `val` 可以给连线、寄存器、表达式或子模块命名。在 Syl 中，按名称所代表的对象选择声明方式。用 `let` 绑定子单元实例等局部名称，用 `signal` 声明类似 `Wire(UInt(8.W))` 的连线，用 `reg` 保存状态。采用上述复位配置时，可把 `RegInit(0.U(8.W))` 改写为 `reg value: UInt<8> reset(rst, 0)`，再用 `next value` 描述更新逻辑。详见[时序逻辑](/zh/docs/reference/sequential-logic)。
+## 映射模块、数据类型与寄存器声明
 
-## 识别重复的次态驱动
+迁移使用 `IO(new Bundle ...)` 的 Chisel `Module` 时，将各端口连同 `clk: in Clock<D>`、`rst: in Reset<D>` 写入 `cell` 头部。这里的 `Reset<D>` 默认代表同步高有效复位（`Reset<D, Sync, ActiveHigh>`），采用默认值前请核对原模块是否通过 `withReset` 或 `AsyncReset` 改用了其他复位策略。将 `UInt(w.W)`、`SInt(w.W)`、`Vec(n, t)` 分别译为 `UInt<W>`、`SInt<W>` 与 `[N] T`（使用了 `VecInit` 时一并保留元素顺序与初值表达式；位宽与符号转换见[数值字类型](/zh/docs/reference/numeric-word-types)）。
 
-假设 Chisel 中有两个独立的 `when` 块写同一个寄存器。前一个在 `enable` 有效时递增，后一个在 `clear` 有效时写入零。复位无效且两个条件同时成立时，后写的清零操作优先。迁移前先找全这个寄存器的赋值位置，包括默认赋值和模块末尾的覆盖赋值。
+不同于用单一 Scala `val` 绑定一切对象，Syl 按硬件本质选择声明关键字：子单元实例绑定用 `let`，组合连线用 `signal`，寄存器用 `reg value: UInt<8> reset(rst, 0)` 搭配 `next value`（见[时序逻辑](/zh/docs/reference/sequential-logic)）。
 
-第一种写法给两个条件分别安排了一条完整的次态赋值。运行 `sylc check example.syl` 可以看到冲突。
+## 识别 Chisel 后连接覆盖引发的次态重复驱动
+
+假设原 Chisel 模块里有两个独立的 `when` 块写同一个寄存器：前面在 `enable` 时自增，末尾在 `clear` 时写零。由于 Chisel 按最后连接生效，`enable` 与 `clear` 同高时清零胜出。若直译成两条并列的 `next value` 语句：
 
 ```syl
 cell Counter<W: nat = 8, D: Domain>(
@@ -37,13 +50,11 @@ cell Counter<W: nat = 8, D: Domain>(
 }
 ```
 
-检查器在第 7 行第 5 列报出 `E_MIDDLE_DUPLICATE_NEXT_DRIVER`。第 6 行已经完整描述了下一拍的值，连使能无效时保持原值的情况也包含在内。交换两条语句的顺序，依然有两个驱动。即使把两个条件改成互斥，只要两条语句各自给出了完整次态，冲突就仍然存在。详见[驱动重叠](/zh/docs/explanation/driver-overlap)。
+运行 `sylc check example.syl` 会在第 7 行第 5 列报 `E_MIDDLE_DUPLICATE_NEXT_DRIVER`：第 6 行已给出包含 `default => value` 在内的完整次态驱动，交换顺序或改写互斥条件仍会留下双驱动冲突。详见[驱动重叠](/zh/docs/explanation/driver-overlap)。
 
-## 合并优先级分支并回放激励
+## 合并优先级分支并回放仿真激励
 
-将所有分支合并到一条 `next value` 中。`select priority` 选取第一个成立的条件，类似 Chisel 的 `when` / `.elsewhen` 链或有序的 `MuxCase`。因此，原先写在最后的清零操作要移到最前面。迁移二选一的 `Mux(c, a, b)` 时，也可以用同样的结构，只保留一个条件分支 `c => a` 和一个默认分支 `default => b`。
-
-在第二个目录中检查修正后的 `Counter`。复位无效时，先判断是否清零，再判断是否使能递增。两个控制信号都为低时，`default => value` 保持原值。
+将所有次态分支合并到唯一一条 `next value := select priority { ... }` 中，把原 Chisel 末尾优先级最高的 `clear => 0` 移到最上方（二选一 `Mux(c, a, b)` 同样写作 `c => a` 加 `default => b`）。在第二个目录中检查修正后的 `Counter`：
 
 ```syl
 cell Counter<W: nat = 8, D: Domain>(
@@ -61,19 +72,17 @@ cell Counter<W: nat = 8, D: Domain>(
 }
 ```
 
-`value` 和 `incremented` 的位宽都是 `W`，默认为 8。加法结果按这个位宽回绕。例如，将 `W` 设为 2，复位后计数为 0。之后让 `clear` 保持为低，连续使能四拍，就会依次得到 1、2、3、0。如果原 Chisel 电路要保留进位，应先扩展操作数的位宽再相加。
-
-保留默认位宽，在第二个目录的 `example.syl` 旁创建 `trace.json`，写入下面的数组。
+`value` 与 `incremented` 位宽均为 `W`（默认 `8`），加法按 `W` 位回绕（例如 `W=2` 时复位为 `0`，保持 `clear=0` 连续使能四拍依次输出 `1, 2, 3, 0`）。在该目录旁创建 `trace.json`：
 
 `[{"drive": {"rst": 1, "clear": 0, "enable": 0}, "clocks": ["clk"], "expect": {"count": 0}}, {"drive": {"rst": 0, "enable": 1}, "clocks": ["clk"], "expect": {"count": 1}}, {"drive": {"clear": 1}, "clocks": ["clk"], "expect": {"count": 0}}]`
 
-运行 `sylc sim example.syl --top Counter --stimulus trace.json --fail-on-x`。第一拍复位，第二拍递增，第三拍拉高 `clear`。后续步骤省略的输入会保留前值，因此第三拍的 `enable` 仍然为高。最后一个期望值直接检验了这两个操作的优先级。输出包含 `Counter cycles=3` 和 `count=00000000`。在 `probe.sv` 的次态表达式中，外层分支先判断 `clear`，内层分支才判断 `enable`。
+执行 `sylc sim example.syl --top Counter --stimulus trace.json --fail-on-x`。后续步骤省略的输入沿用前值，因此第 3 拍在 `enable` 仍为 `1` 的同时拉高 `clear = 1`，直接验证清零胜出，输出 `Counter cycles=3` 与 `count=00000000`。导出的 `probe.sv` 外层分支同样先判断 `clear` 再判断 `enable`。
 
-## 用 `CheckedStream` 检查 `Decoupled` 通道
+## 用 `Stream` 与 `CheckedStream` 迁移 `Decoupled` 数据流
 
-Chisel 的 `Decoupled` 端口包含 `bits`、`valid` 和 `ready`。使用 `Flipped(Decoupled(...))` 后，方向随之翻转。在 Syl 中，用 `bundle` 描述数据布局，用[接口视图](/zh/docs/how-to/interfaces)选择握手方向。面向上游的 `up` 是接收端，接收 `valid` 和 `payload`，返回 `ready`。面向下游的 `down` 是发送端，驱动 `valid` 和 `payload`，读取 `ready`。
+Syl 用 `bundle` 描述载荷，用[接口视图](/zh/docs/how-to/interfaces)表达握手方向：入向 `in Stream<Packet>.sink` 接收 `valid` 与 `payload`（对应 `bits`）并回传 `ready`，出向 `out Stream<Packet>.source` 反之。对标 `Cat(data, last)` 拼接时使用 `@layout(packed)`：下方 9 位 `Packet` 中 `data` 占 `[8:1]`、`last` 占第 `0` 位，原始载荷 `85` 编码了 `data = 42` 且 `last = 1`。
 
-在第三个目录中检查 `PacketCounter`。将 `bits` 映射为 `payload`。如果原发送端通过 `Cat(data, last)` 拼接数据，需要核对打包后的位序。下面的 `Packet` 共 9 位，先声明的 `data` 占 `[8:1]`，`last` 占第 0 位。载荷 85 表示数据为 42，且这一拍是包的最后一拍。
+在第三个目录检查 `PacketCounter`：
 
 ```syl
 use std.stream.Stream
@@ -102,21 +111,17 @@ cell PacketCounter<D: Domain>(
 }
 ```
 
-`CheckedStream` 的数据通路是组合直通的。内部检查器会记住受阻的传输。如果某个时钟沿上 `valid` 为高而 `ready` 为低，发送端就要保持 `valid` 为高，且载荷不变，直到接收成功的那个时钟沿为止。`Decoupled` 的端口形式本身无法保证这一点，接入检查器前请确认原发送端的行为。检查器只负责检测违例，既不缓存新数据，也不保证接收端最终会恢复接收。
+`CheckedStream` 数据通路为组合直通，内部时序监测器负责校验 ready/valid 背压稳定性：一旦某上升沿出现 `valid = 1` 且 `ready = 0`，上游必须持续保持 `valid = 1` 且 `payload` 不变直至握手成交（如需弹性缓冲而非被动监测，请串联流式缓冲组件，见[数据流与背压](/zh/docs/how-to/stream)）。发包前先在 `up_valid = 0` 下同步复位一拍；退出复位后，`done` 仅在带 `last = 1` 的尾拍成交时令计数器递增。
 
-发送数据前，先让同步复位信号在一个时钟沿上有效。复位期间断言会被屏蔽，但信号仍然直通，因此该拍应保持 `up_valid` 为低。复位结束后，只有接收端成功接收 `last` 为高的尾拍时，`done` 才会触发计数器递增。
-
-第三个目录的 `trace.json` 使用展开后的端口名。
+使用展平端口名将以下四拍激励存入第三个目录的 `trace.json`：
 
 `[{"drive": {"rst": 1, "up_valid": 0, "up_payload": 0, "down_ready": 0}, "clocks": ["clk"]}, {"drive": {"rst": 0, "up_valid": 1, "up_payload": 85}, "clocks": ["clk"], "expect": {"count": 0}}, {"clocks": ["clk"], "expect": {"count": 0}}, {"drive": {"down_ready": 1}, "clocks": ["clk"], "expect": {"count": 1}}]`
 
-运行 `sylc sim example.syl --top PacketCounter --stimulus trace.json --fail-on-x`。停顿的两拍里计数一直为 0，第四拍接收尾拍，计数变为 1。现在给第三步加上 `"drive": {"up_payload": 87}`，保留其他字段。载荷在停顿期间发生变化，会在该拍触发 `E_SIM`。可在 `examples/std/stream.syl` 和 `examples/std/contract.syl` 中查看接口视图和触发的断言。
+运行 `sylc sim example.syl --top PacketCounter --stimulus trace.json --fail-on-x`：两拍背压停顿期间计数保持 `0`，第 4 拍成交后计数变为 `1`。若给第 3 拍加上 `"drive": {"up_payload": 87}` 在停顿期篡改载荷，仿真会在该拍立即报 `E_SIM`（对应视图与断言实现见 `examples/std/stream.syl` 与 `examples/std/contract.syl`）。
 
-## 展开通道译码器
+## 用原生编译期展开构建通道译码器
 
-迁移 Scala 的 `0 until n` 循环时，先区分生成电路时就能确定的值和电路运行时才能得到的信号。Syl 用小写的 `nat`、`bool` 表示展开期的值。下面用 `fn` 计算位宽，用 `if` 检查设计约束，再用 `for` 展开每条通道的赋值。硬件信号 `index` 和 `enable` 可以随输入变化。
-
-在第四个目录中检查 `LaneDecode`。生成 `probe.sv`，找到分别驱动 `selected` 四个元素的四条赋值语句。
+迁移 Scala `0 until n` 生成循环时，用 `fn` 推导展开期 `nat` 位宽，用 `if` + `compile_error` 校验设计约束，再用 `for` 展开每条通道的硬件比较器。在第四个目录检查 `LaneDecode` 并导出 `probe.sv`：
 
 ```syl
 fn index_width(n: nat) -> nat {
@@ -136,16 +141,14 @@ cell LaneDecode(
 }
 ```
 
-四条通道需要两位 `index`。`enable` 为高且 `index` 为 2 时，`selected` 为 `0100`。数组下标 0 对应最低位。只有一条通道时，`clog2(1)` 为零，`max(1, clog2(n))` 让索引位宽保持为 1，此时只有索引 0 能选中该通道。
+`LANES = 4` 时 `index` 宽 2 位，`enable = 1` 且 `index = 2` 输出 `selected = 0100`（下标 `0` 对应最低位）；单通道 `LANES = 1` 时 `max(1, clog2(n))` 将 `index` 保底为 1 位。将 `LANES` 改为 `3` 运行检查会在第 11 行第 26 列触发 `E_MIDDLE_COMPILE_ERROR`（验证后改回 `4`）。打包规则与展开期边界详见 `docs/hardware-values-and-memory.md` 与[展开期与硬件期](/zh/docs/how-to/elaboration-vs-hardware)。
 
-把 `LANES` 改为 3，再运行 `sylc check example.syl`。这个设计要求通道数为 2 的幂，因此第 11 行第 26 列会触发 `E_MIDDLE_COMPILE_ERROR`。改回 4 即可继续。打包顺序与位宽规则见 `docs/hardware-values-and-memory.md`。展开循环与硬件计数器的区别见[展开期与硬件期](/zh/docs/how-to/elaboration-vs-hardware)。
+迁移 Chisel `BlackBox` 时，可参照 `examples/std/vendor.syl` 用 `extern cell` 声明外部端口边界，核对生成的端口名、位宽与时钟连接，通过不透明摘要声明外部契约，并向仿真或综合工具另行提供底层 RTL 实现。
 
-迁移 Chisel 的 `BlackBox` 时，可参考 `examples/std/vendor.syl`，用 `extern cell` 声明外部端口。对照原模块核查生成的实例所用的端口名、位宽和时钟连接。可信的不透明摘要向编译器描述外部模块的契约。使用该模块的工具仍需另行取得相应的 RTL 或模型。
+## 对照原设计签核清单
 
-## 对照原设计验收
-
-- 对比复位、保持、回绕和多个控制信号同时有效的情形。用[原生仿真](/zh/docs/how-to/native-simulation)回放相同的输入序列。
-- 比较成功接收的数据包序列，覆盖尾拍遇到背压的情形。增加缓存前可参考[数据流与背压](/zh/docs/how-to/stream)。
-- 测试支持的最小通道数，再试一个不符合约束的配置。详见[编译期结构](/zh/docs/reference/compile-time-constructs)。
-- 参照[外部单元与 IP](/zh/docs/how-to/extern-and-ip)，逐项核对外部模块的契约与实现。
-- 从其他项目复用元数据前，先核对[不透明摘要格式](/zh/docs/reference/manifest-and-opaque-schema)。
+- 对照原模块验证复位、保持、回绕与并发控制优先级，用[原生仿真](/zh/docs/how-to/native-simulation)回放相同向量。
+- 验证多拍及尾拍遭遇背压的数据包序列；插入缓冲级前先参阅[数据流与背压](/zh/docs/how-to/stream)。
+- 同时测试最小合法通道数与一组触发编译期报错的非法参数（见[编译期结构](/zh/docs/reference/compile-time-constructs)）。
+- 按[外部单元与 IP](/zh/docs/how-to/extern-and-ip)核对每个 `extern cell` 契约与实现。
+- 跨工程复用外部 IP 元数据前，先核查[不透明摘要格式](/zh/docs/reference/manifest-and-opaque-schema)。

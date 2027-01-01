@@ -1,17 +1,19 @@
 ---
 title: Choosing bool and Bit
-description: Selecting compile-time bool elaboration branches and hardware Bit multiplexers in Syl.
+description: Distinguish compile-time bool elaboration branches from dynamic Bit hardware multiplexers in Syl, and verify both across simulation and SystemVerilog emission.
 ---
 
 # Choosing `bool` and `Bit`
 
-When should a choice take effect? In the example below, one setting decides whether a cell inverts its output. Another input chooses between two four-bit words whenever the circuit runs. Changing the setting calls for a different configuration of the cell. Changing the input only requires a new signal value.
+Every conditional decision in a hardware description happens at one of two distinct points in time: either **during elaboration**, when the compiler stamps out the fixed wiring topology of an instance, or **during circuit execution**, when live voltage levels steer data through physical logic gates. Conflating those two phases in legacy HDLs often leads to unintended hardware multiplexers for static build options or confusing elaboration errors when runtime ports appear inside `generate` conditions.
 
-Use a `bool` parameter with `if` for the configuration. Use a `Bit` port with `select priority` for the signal. This guide uses `sylc` at revision `58b6424` to show where those choices appear in simulation, in the emitted SystemVerilog and in a compiler diagnostic.
+Syl separates these two domains cleanly at the type level. You use a lowercase `bool` parameter paired with structural `if` / `else` when a choice configures which circuit structure to build for an instance, and an uppercase `Bit` port or signal paired with `select priority` when a single-wire control input switches between data paths while the hardware runs.
 
-## Reproducing Both Mechanisms in One Design
+Using `sylc` at revision `58b6424`, this guide builds a compact design that exercises both mechanisms side by side, inspects how each lowers to SystemVerilog `generate` blocks versus continuous ternary assignments, diagnoses the `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` compiler error when a `Bit` port slips into an elaboration condition, and compares four-state (`0`, `1`, `x`, `z`) simulation behavior across candidate repairs.
 
-With `sylc` on your `PATH`, save the following two cells as `choice.syl` in an empty directory. Read `Pick` first, then look at how `Demo` connects it twice.
+## Combining Static Configuration and Live Selection in One Design
+
+Ensure `sylc` is available on your `PATH` and save the two cells below as `choice.syl` inside an empty working directory. In `Pick`, the input port `sel: in Bit` dynamically chooses between two four-bit constants (`9` and `2`), while the generic parameter `FLIP: bool = false` statically decides whether the elaborated instance wires `y` through a bitwise inverter (`not data`) or forwards `data` unchanged. The top-level wrapper `Demo` then instantiates `Pick<FLIP>` twice—tying `sel` low on instance `a` and high on instance `b`—while forwarding its own `FLIP` parameter to both children:
 
 ```syl
 cell Pick<FLIP: bool = false>(sel: in Bit) -> y: UInt<4> {
@@ -27,7 +29,7 @@ cell Demo<FLIP: bool = false>(low: out UInt<4>, high: out UInt<4>) {
 }
 ```
 
-Check the file and simulate both parameter configurations with the three commands below. The first simulation runs with the default parameter value, and the second overrides `FLIP`.
+Run the type checker first, then simulate `Demo` twice: once using its default parameter `FLIP = false`, and once overriding `FLIP` from the command line with `--param FLIP=true`:
 
 ```bash
 sylc check choice.syl
@@ -35,40 +37,52 @@ sylc sim choice.syl --top Demo
 sylc sim choice.syl --top Demo --param FLIP=true
 ```
 
-All three commands exit with status `0`. The checker is silent. Each simulation prints `Demo cycles=0` followed by two output lines. The circuit has no registers or clocks, so the simulator can settle the outputs without a clock pulse.
+All three invocations exit cleanly with status `0`. `sylc check` emits no diagnostics, and each `sylc sim` run prints `Demo cycles=0` followed by the settled binary values of `low` and `high`. Because neither `Pick` nor `Demo` declares a `Clock` port or sequential `reg` storage, the native simulator evaluates the combinational graph immediately in zero clock cycles:
 
-| Configuration | Output from instance `a` | Output from instance `b` |
+| Configuration | Output from instance `a` (`sel: 0`) | Output from instance `b` (`sel: 1`) |
 | --- | --- | --- |
-| Default | `low=0010` | `high=1001` |
-| `--param FLIP=true` | `low=1101` | `high=0110` |
+| Default (`FLIP=false`) | `low=0010` | `high=1001` |
+| Override (`--param FLIP=true`) | `low=1101` | `high=0110` |
 
-Each `place` creates an instance of `Pick<FLIP>`. The first has `sel: 0` and drives `low`. The second has `sel: 1` and drives `high`. Both receive the same parameter. Comparing columns isolates the effect of the input. Comparing rows isolates the effect of the parameter.
+Reading this matrix along both axes isolates the two selection mechanisms cleanly:
+- **Across columns (same row)**: Both instances share the exact same `FLIP` configuration, so the change between `low` and `high` comes solely from the `Bit` input `sel` choosing `2` (`0010`) on instance `a` versus `9` (`1001`) on instance `b`.
+- **Down rows (same column)**: Each instance keeps the exact same `sel` input, so the bitwise inversion from `0010` to `1101` and from `1001` to `0110` comes solely from elaborating `Demo` with `FLIP=true`.
 
-## Using `bool` for Static Elaboration
+## Controlling Circuit Topology with `bool`
 
-Both cells declare `FLIP: bool = false`. The parameter is fixed when a particular instance is elaborated. In `Pick`, the statement `if FLIP { y := not data } else { y := data }` chooses which assignment drives the output. The default value `false` selects `y := data`. That explains why the first row contains the selected words unchanged.
+Both `Pick` and `Demo` declare the generic parameter `FLIP: bool = false` inside angle brackets (`<...>`). During elaboration, every concrete instance of `Pick` resolves `FLIP` to either `false` or `true` before any simulation vector runs or any netlist gate is synthesized. Inside `Pick`, the structural conditional `if FLIP { y := not data } else { y := data }` selects *which hardware driver equation exists* inside that elaborated instance:
 
-Passing `--param FLIP=true` to `sylc sim` selects `y := not data` before simulation starts. Here `not` inverts each of the four bits. The pattern `0010` becomes `1101` (unsigned 13), and `1001` becomes `0110` (unsigned 6). The result still has type `UInt<4>`. A useful check is to add each result to its original value. Both pairs sum to 15, the largest four-bit unsigned number.
+- When `FLIP` evaluates to `false`, only `y := data` is elaborated; no inverter hardware is placed on the output path, so `low` and `high` expose `0010` (unsigned `2`) and `1001` (unsigned `9`) directly.
+- When `--param FLIP=true` overrides the top-level parameter on `Demo`, that `true` value propagates into both `place Pick<FLIP>(...)` sites. Elaboration discards the `else` branch and wires `y := not data`, inverting all four bits of `UInt<4>`. Binary `0010` becomes `1101` (unsigned `13`), and `1001` becomes `0110` (unsigned `6`). Notice that each inverted output plus its uninverted counterpart sums to `15` (`2 + 13 = 15` and `9 + 6 = 15`), the exact bitwise one's-complement invariant for `UInt<4>`.
 
-Use the exact boolean spellings `true` and `false`. For example, `sylc sim choice.syl --top Demo --param FLIP=1` exits with status `1` and reports `E_SIM` because the numeric parameter has the wrong type for `Demo.FLIP`.
+Because `bool` is a distinct compile-time type rather than a 1-bit integer, command-line parameter overrides enforce strict boolean syntax. Passing `--param FLIP=true` or `--param FLIP=false` succeeds, whereas running `sylc sim choice.syl --top Demo --param FLIP=1` exits with status `1` and reports `E_SIM` because an integer literal `1` does not match the `bool` type declared by `Demo.FLIP`.
 
-## Using `Bit` for Combinational Hardware
+## Steering Live Signals with `Bit`
 
-In `Pick`, the port `sel: in Bit` carries a single bit. The expression `select priority { sel => 9, default => 2, }` describes combinational logic. For a known high input, the first arm selects 9 (`1001`). For a known low input, the default arm selects 2 (`0010`). The declaration of `data` provides the four-bit context for both numeric literals.
+Whereas `FLIP` shapes the circuit before execution, `sel: in Bit` represents a physical single-bit wire carrying runtime logic values. Inside `Pick`, the combinational assignment
 
-The same instance of `Pick` can respond to a changing input. In `Demo`, each selector is tied to a constant. A synthesis tool can simplify the resulting logic. To exercise an input change on one instance, select `Pick` as the simulation top.
+`signal data: UInt<4> := select priority { sel => 9, default => 2, }`
 
-| Aspect | `bool` | `Bit` |
+builds a hardware multiplexer feeding the four-bit net `data`:
+- Whenever `sel` carries a known high value (`1`), the guard `sel` matches first and drives `9` (`1001`) onto `data`.
+- Whenever `sel` carries a known low value (`0`), evaluation falls through to `default => 2`, driving `2` (`0010`) onto `data`.
+- Because `data` is explicitly typed as `UInt<4>`, both unsuffixed decimal literals `9` and `2` inherit their four-bit unsigned width directly from the target signal declaration without requiring verbose width prefixes.
+
+Unlike a `bool` parameter—which stays frozen for the lifetime of an instance—a `Bit` port on a single `Pick` instance can toggle freely from cycle to cycle (or step to step in combinational simulation). In `Demo`, `a` and `b` happen to tie `sel` to constant `0` and `1` so downstream synthesis can constant-fold each child's multiplexer, whereas simulating `Pick` directly as `--top Pick` lets a testbench toggle `sel` dynamically on one physical circuit.
+
+| Aspect | Compile-Time `bool` | Hardware `Bit` |
 | --- | --- | --- |
-| Exact spelling | Lowercase `bool` | Case-sensitive `Bit` |
-| Known values in this example | `false`, `true` | `0`, `1` |
-| Branch construct | Static `if` and `else` | `select priority` |
+| Exact type spelling | Lowercase `bool` | Capitalized `Bit` |
+| Known binary values | `false`, `true` | `0`, `1` |
+| Four-state simulation values | Not applicable (resolved before simulation) | Supports `0`, `1`, unknown `x`, and high-impedance `z` |
+| Conditional construct | Structural `if` / `else` | Combinational `select priority` |
+| Lowered SystemVerilog | `parameter bit` + `generate if (...)` | Module port / `logic` wire + ternary `sel ? ... : ...` |
 | Role in `choice.syl` | Generic parameter `FLIP` | Input port `sel` |
-| Simulation control | `--param FLIP=true` | Drive `sel` on `Pick` |
+| How to vary in `sylc sim` | `--param FLIP=true` or `--param FLIP=false` | Stimulus `"drive": {"sel": ...}` with `--top Pick` |
 
-## Reproducing and Fixing the Elaboration Error
+## Diagnosing and Fixing `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`
 
-What happens if you move a port directly into a static condition? Save this separate example as `wrong.syl`. It keeps the working design in `choice.syl` available for comparison.
+A common stumbling block when transitioning from software languages—or from behavioral Verilog `always_comb if (sel)` blocks—is writing a cell-body `if` statement over a hardware `Bit` port. To observe how `sylc` diagnoses this mismatch without disturbing your working `choice.syl`, save the following three-line cell in a separate file named `wrong.syl`:
 
 ```syl
 cell Wrong(sel: in Bit) -> y: Bit {
@@ -76,32 +90,55 @@ cell Wrong(sel: in Bit) -> y: Bit {
 }
 ```
 
-Run the following check separately. The example is intended to fail.
+Run the checker against `wrong.syl`—this check intentionally fails:
 
 ```bash
 sylc check wrong.syl
 ```
 
-The command exits with status `1` and reports `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` with the message `elaboration if requires bool condition`. At `wrong.syl:2:8` the compiler underlines `sel`. Even if every instance connects this port to a constant, the declaration still gives it the hardware type `Bit`. The condition in this `if` must have type `bool`.
+`sylc check` exits with status `1` and reports `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` (`elaboration if requires bool condition`), underlining `sel` at `wrong.syl:2:8`. In Syl, an `if` statement directly inside a `cell` body is always a **structural elaboration branch**, equivalent to SystemVerilog `generate if`. Because `sel` is declared as an `in Bit` port, its value does not exist at elaboration time—even if every caller in a larger design happened to tie `sel` to a constant wire, `Wrong` itself must elaborate against an arbitrary runtime `Bit` signal.
 
-For a hardware choice, replace the statement on line 2 with `y := select priority { sel => 1, default => 0, }`. For the two known selector values, the output simply follows the input. If you want a direct connection, you can write `y := sel`. The two forms differ for a high-impedance input in four-state simulation, as the next exercise shows.
+Depending on your hardware intent, you have two clean ways to express this runtime path:
+1. **Explicit combinational multiplexer**: Replace line 2 with `y := select priority { sel => 1, default => 0, }`. When `sel` is `1`, the multiplexer outputs `1`; when `sel` is `0`, the `default` arm outputs `0`.
+2. **Direct wire forwarding**: Replace line 2 with `y := sel`, connecting input to output without an intervening multiplexer expression.
 
-## Practical Exercises
+For clean two-state inputs (`0` and `1`), both repairs produce identical truth tables, yet their four-state simulation behavior diverges in an instructive way when driven with high impedance (`z`).
 
-**Check the default and then vary the input.** Run `sylc sim choice.syl --top Demo --param FLIP=false`. The output matches the default row. To switch one selector, save `[{"drive":{"sel":0},"expect":{"y":2}},{"drive":{"sel":1},"expect":{"y":9}}]` as `pick.json` and run `sylc sim choice.syl --top Pick --stimulus pick.json`. The command checks both values and prints the final `y=1001`. If you add `--param FLIP=true`, change both expectations to 13 and 6 in that order. The final value becomes `y=0110`. A stimulus for `sel` belongs to `Pick` because `Demo` exposes only outputs.
+## Verification Walkthroughs and RTL Inspection
 
-**Compare the two repairs.** In `wrong.syl` try the selection and the direct connection in turn. For each, run `sylc check wrong.syl` and `sylc sim wrong.syl --top Wrong`. Both commands succeed. The checker is silent, and the simulator prints `Wrong cycles=0` followed by `y=0`. Automatic simulation sets this input low. To check both known values, save `[{"drive":{"sel":0},"expect":{"y":0}},{"drive":{"sel":1},"expect":{"y":1}}]` as `select.json` and run `sylc sim wrong.syl --top Wrong --stimulus select.json`. Both repairs pass and finish with `y=1`.
+### Driving Dynamic Stimulus Against Fixed Elaboration Parameters
 
-Now put `[{"drive":{"sel":"z"}}]` in `probe.json`. Run `sylc sim wrong.syl --top Wrong --stimulus probe.json` for each repair. The direct connection preserves high impedance and prints `y=z`. The selection has an indeterminate guard and different possible results, so it prints `y=x`. Adding `--fail-on-x` rejects both outputs. Choose the behavior that fits the interface.
+First, verify explicit `false` override parity by running `sylc sim choice.syl --top Demo --param FLIP=false`; the output matches the default row (`low=0010`, `high=1001`). Next, target `Pick` directly as the simulation top so `sel` becomes an exposed top-level input port (`Demo` only exposes `low` and `high` outputs). Save the following two-step stimulus array as `pick.json`:
 
-**Read the generated RTL.** Run `sylc emit choice.syl --top Demo`. Look in the emitted `Pick` module for the parameter `FLIP`, the `generate` block containing `if (FLIP)` and the signal expression `sel ? 9 : 2`. In `Demo`, both instances forward the parameter with `.FLIP(FLIP)`. The selector connections differ. This is why the emitted RTL can keep the choice of inversion open for later elaboration while the simulation uses one fixed configuration per run.
+`[{"drive":{"sel":0},"expect":{"y":2}},{"drive":{"sel":1},"expect":{"y":9}}]`
 
-## Debugging Strategy
+Run `sylc sim choice.syl --top Pick --stimulus pick.json --fail-on-x`. Within a single elaborated `Pick<false>` instance, step 1 drives `sel = 0` and verifies `y == 2`, then step 2 flips `sel = 1` and verifies `y == 9`, concluding with `Pick cycles=0` and `y=1001`. If you re-run with `--param FLIP=true`, update the two expected values in `pick.json` to `13` and `6` respectively; the inverted configuration passes both steps and finishes at `y=0110`.
 
-For `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`, start at the highlighted condition and trace it to its declaration. Does the choice stay fixed for an instance, or can a signal change it? A fixed choice can come from a `bool` parameter or constant. A live control belongs on a `Bit` port or signal. Check the receiving type as well. Here `sel` determines which value to use, and `data` determines the width of that value.
+### Comparing Multiplexer Selection vs Direct Wire Forwarding Under `z`
 
-For the original failing cell, `sylc check wrong.syl --diagnostics-format json` writes a JSON report to stderr. The first entry in `diagnostics` has a `location` on line 2, starting at column 8 and ending before column 11. Run `sylc explain E_MIDDLE_ELAB_IF_REQUIRES_BOOL` for a second example with a different data input. Look up other explainable codes with `sylc capabilities --json`.
+Apply the `select priority` repair to `wrong.syl` (`y := select priority { sel => 1, default => 0, }`) and run both `sylc check wrong.syl` and `sylc sim wrong.syl --top Wrong`. With no stimulus file, automatic simulation drives unstimulated `Bit` inputs low (`0`), printing `Wrong cycles=0` and `y=0`. To verify both known logic levels, save `[{"drive":{"sel":0},"expect":{"y":0}},{"drive":{"sel":1},"expect":{"y":1}}]` as `select.json` and run `sylc sim wrong.syl --top Wrong --stimulus select.json`; both steps pass and finish with `y=1`. Repeating those exact commands after changing line 2 to `y := sel` yields the exact same `0` and `1` results.
 
-## Related Guides
+Now test how each circuit handles a floating tri-state bus by saving `[{"drive":{"sel":"z"}}]` as `probe.json` and running `sylc sim wrong.syl --top Wrong --stimulus probe.json` against each version:
+- **Direct wire connection (`y := sel`)**: The net simply forwards the four-state signal without logic evaluation, printing `y=z`.
+- **Priority selector (`y := select priority { sel => 1, default => 0, }`)**: Because the guard `sel` is indeterminate (`z`) and the two arms drive conflicting binary constants (`1` versus `0`), hardware multiplexer resolution cannot pick either arm and conservatively outputs unknown `y=x`.
+- Appending `--fail-on-x` to `sylc sim` rejects non-binary (`x` or `z`) settled outputs in both cases, catching uninitialized or floating control lines early in CI regressions.
 
-Read [Numeric Word Types](/docs/reference/numeric-word-types) to examine how fixed-width word types such as `UInt<4>` behave under reinterpretation, extension, and truncation. Read [Native Simulation](/docs/how-to/native-simulation) to explore stimulus files, waveform capture, and additional `sylc sim` options.
+### Inspecting Emitted SystemVerilog (`generate` vs Ternary)
+
+Run `sylc emit choice.syl --top Demo` to inspect how Syl preserves both mechanisms in portable SystemVerilog:
+- Inside module `Pick`, `FLIP` becomes a module `parameter`, `data` is driven by a continuous conditional operator (`sel ? ... 9 : ... 2`), and `y` is driven inside a `generate if (FLIP) ... else ...` block.
+- Inside module `Demo`, both child instantiations forward `.FLIP(FLIP)` symbolically while binding `.sel` to `1'b0` and `1'b1` respectively. Keeping `FLIP` parameterized in the emitted RTL allows downstream synthesis or IP integrators to instantiate `Demo #(.FLIP(1'b1))` without re-running `sylc`, whereas `sylc sim` always elaborates one concrete configuration per simulation run.
+
+## Fast Triage for Elaboration vs Hardware Diagnostics
+
+Whenever `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` appears during development, trace the underlined condition expression back to its declaration and ask one architectural question: **Must one synthesized chip instance switch between both behaviors at runtime, or does each instance commit to one structure when built?**
+
+- If the choice is fixed per instance (feature flags, optional pipeline stages, endianness inversion, debug tap insertion), declare a `bool` generic parameter or `const` expression so `if` prunes unused logic during elaboration.
+- If a controller, register bit, or external pin switches the behavior while the chip is running, keep the control wire as `Bit` (or an `enum`) and merge both outcomes into a single assignment using `select priority` or `match`. Remember to verify the target signal's width type (`data: UInt<4>` in `Pick`) so literal arms resolve to the intended bit width.
+
+For machine-readable IDE or CI integration, run `sylc check wrong.syl --diagnostics-format json`; the JSON payload on `stderr` pinpoints `location` at line `2`, columns `8` through `11` (`sel`). You can also run `sylc explain E_MIDDLE_ELAB_IF_REQUIRES_BOOL` from your terminal to view a self-contained reference example, or query `sylc capabilities --json` to list every diagnostic code supported by `sylc explain`.
+
+## Next Steps
+
+- Review [Numeric Word Types](/docs/reference/numeric-word-types) to master fixed-width unsigned and signed arithmetic, width extensions, and bitwise operations on `UInt<W>`, `SInt<W>`, and `Bits<W>`.
+- Explore [Native Simulation](/docs/how-to/native-simulation) for multi-step JSON stimulus authoring, four-state `--fail-on-x` checks, and VCD/FST waveform dumping with `sylc sim`.

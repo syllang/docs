@@ -1,17 +1,19 @@
 ---
 title: Configure syl.toml
-description: Set up a Syl project with syl.toml, run check, emit, and simulation on a verified example, and apply manifest discovery and override rules.
+description: Set up a reproducible multi-file Syl workspace with syl.toml, verify combinational elaboration and simulation, and control manifest discovery and search-root precedence.
 ---
 
 # Configure syl.toml
 
-When a Syl hardware design spans multiple files, passing every source path and library directory on the command line becomes fragile. Both `sylc` and `syl_lsp` rely on a shared project root so module imports resolve consistently across terminal checks and editor sessions. Placing `syl.toml` at the project root records those roots in one validated file. This guide targets Syl public source revision `58b6424` (`syllang/syl`).
+As soon as a hardware design grows beyond a single `.syl` file, passing explicit file lists and library directories on every command invocation becomes error-prone. Terminal builds, CI scripts, and editor sessions driven by `syl_lsp` all need an identical view of where modules live; if any tool resolves relative paths differently, an import that compiles in your shell can fail inside your editor or silently pick up the wrong file.
 
-## Create a Reproducible Project
+Placing a `syl.toml` manifest at the root of your workspace establishes a single, strictly validated configuration contract for both `sylc` and `syl_lsp`. In this guide—verified against `syllang/syl` public source revision `58b6424`—you will build a self-contained two-module combinational design from scratch, run static checks, emit synthesizable SystemVerilog, verify four-state stimulus expectations, and explore how upward manifest discovery, schema versioning, and CLI path overrides interact.
 
-Create an empty project directory such as `link`, and create an empty `rtl` subdirectory inside it. Leave out any unrelated source files so workspace scanning reads only the four files below.
+## Build a Self-Contained Multi-File Workspace
 
-Create `syl.toml` in the project root.
+Start by creating an empty directory named `link` and an `rtl` subdirectory inside it. Keeping this scratch directory free of unrelated `.syl` files ensures that workspace scanning discovers only the exact modules you define below.
+
+First, create `syl.toml` at the root of `link`:
 
 ```toml
 schema_version = 1
@@ -24,7 +26,9 @@ version = "0.1.0"
 workspace_roots = ["rtl"]
 ```
 
-Create `rtl/gates.syl` with a combinational `Gate` cell parameterized by `W` of kind `nat`, taking `word` of type `UInt<W>` and `en` of type `Bit` to drive `y` of type `UInt<W>`. When `en` is `1`, `y` receives `word`. Otherwise `y` receives `0`.
+Setting `schema_version = 1` opts into the versioned manifest schema, `[project]` assigns human-readable package metadata (`name` and `version`), and `workspace_roots = ["rtl"]` tells the compiler to treat `rtl` (resolved relative to the directory containing `syl.toml`) as the root directory for local source discovery and module naming. Because this workspace declares neither `[dependencies]` nor `[ip]` entries, it operates in unmanaged offline mode and does not require a `syl.lock` file.
+
+Next, create `rtl/gates.syl` to define a reusable parameterized gating cell:
 
 ```syl
 cell Gate<W: nat>(word: in UInt<W>, en: in Bit) -> y: UInt<W> {
@@ -35,7 +39,9 @@ cell Gate<W: nat>(word: in UInt<W>, en: in Bit) -> y: UInt<W> {
 }
 ```
 
-Create `rtl/top.syl` to import `gates.Gate` and instantiate `Gate<8>` inside `Top` using `UInt<8>` for `x` and `y` and `Bit` for `en`. Under `workspace_roots = ["rtl"]`, `rtl/gates.syl` maps to module `gates`.
+`Gate` is parameterized over a natural bit width `W: nat`. It accepts an unsigned data input `word` of width `UInt<W>` and a single-bit enable `en: in Bit`, driving output `y: UInt<W>` combinationally. The `select priority` construct evaluates guards top to bottom: when `en` is `1`, `y` forwards `word`; otherwise the mandatory `default` arm drives `W`-bit zero.
+
+Now create `rtl/top.syl` to import `Gate` and instantiate an 8-bit specialization inside `Top`:
 
 ```syl
 use gates.Gate
@@ -46,7 +52,9 @@ cell Top(x: in UInt<8>, en: in Bit) -> y: UInt<8> {
 }
 ```
 
-Create `inputs.json` in the project root with two combinational vectors. The first drives `x` to `37` and `en` to `1` and expects `y` equal to `37`. The second drives `en` to `0` and expects `y` equal to `0`.
+Notice how `use gates.Gate` resolves without specifying `rtl` in the import path. Because `workspace_roots` lists `"rtl"`, every `.syl` file inside `rtl` maps to a module path relative to that root—so `rtl/gates.syl` defines module `gates`. Inside `Top`, `place Gate<8>(word: x, en: en)` preserves a physical child module boundary in emitted SystemVerilog rather than inlining the selection logic.
+
+Finally, create `inputs.json` in the project root with two combinational test vectors:
 
 ```json
 [
@@ -55,11 +63,11 @@ Create `inputs.json` in the project root with two combinational vectors. The fir
 ]
 ```
 
-This project leaves `[dependencies]` and `[ip]` empty, uses no managed dependencies or third-party IP, and requires no `syl.lock` lockfile.
+Each JSON step drives one or more top-level input ports, lets combinational logic settle, and compares top-level outputs against `expect`. Step 0 drives `x` to `37` (`8'b0010_0101`) with `en` asserted (`1`) and checks that `y` equals `37`. Step 1 clears `en` to `0` while leaving `x` driven at `37`, confirming that `Gate<8>` masks the output to `0`.
 
-## Check, Emit, and Simulate
+## Check, Emit, and Simulate the Workspace
 
-Run these five commands from the project root directory.
+Run the following five commands from the root of the `link` directory to exercise three manifest-loading modes, SystemVerilog emission, and stimulus-driven simulation:
 
 ```bash
 sylc check
@@ -69,67 +77,72 @@ sylc emit --top Top --out top.sv
 sylc sim rtl/top.syl --top Top --stimulus inputs.json --fail-on-x
 ```
 
-1. `sylc check` discovers `syl.toml` from the working directory, checks every `.syl` source under `rtl`, and exits cleanly with empty output.
-2. `sylc check rtl/top.syl` discovers `syl.toml` upward from `rtl/top.syl`, resolves `use gates.Gate` via `workspace_roots`, and exits cleanly.
-3. `sylc check --manifest syl.toml` loads the manifest directly without automatic discovery and checks all configured workspace roots.
-4. `sylc emit --top Top --out top.sv` writes SystemVerilog to `top.sv` containing two modules named `Gate` and `Top`.
-5. `sylc sim rtl/top.syl --top Top --stimulus inputs.json --fail-on-x` verifies both combinational expectations in `inputs.json`, rejects any unknown `X` state, and prints final stdout containing `Top cycles=0` and `y=00000000`.
+Each command demonstrates a distinct mechanism in the `sylc` frontend:
 
-The simulator reports `Top cycles=0` because neither `Top` nor `Gate` declares a clock port or sequential state, and `inputs.json` applies only combinational `drive` and `expect` steps. After the second step sets `en` to `0`, the 8-bit `UInt<8>` output `y` equals `00000000`. If an `expect` value disagrees with the simulated output of `Top`, `sylc sim` reports the expectation failure and exits with a non-zero status.
+1. **Workspace-wide automatic discovery (`sylc check`)**: With no positional file paths and no `--manifest` flag, `sylc` searches the current working directory (and parent directories upward if needed) for `syl.toml`, scans `workspace_roots` (`rtl`), type-checks and elaborates both `rtl/gates.syl` and `rtl/top.syl`, and exits with status `0` and empty output.
+2. **Input-anchored upward discovery (`sylc check rtl/top.syl`)**: When given an explicit entry file, `sylc` walks upward from `rtl/top.syl` to locate the enclosing `syl.toml` in the parent directory. That manifest supplies `workspace_roots = ["rtl"]`, allowing `use gates.Gate` to locate `rtl/gates.syl` seamlessly.
+3. **Explicit manifest pinning (`sylc check --manifest syl.toml`)**: Passing `--manifest` loads the specified manifest file directly and skips upward directory traversal altogether. Because no positional files are passed, `sylc` checks every source tree listed in `workspace_roots`.
+4. **Dependency-ordered RTL emission (`sylc emit --top Top --out top.sv`)**: `sylc` elaborates the graph reachable from `Top` and writes `top.sv` containing `module Gate` followed by `module Top`, where `Top` instantiates `Gate #(.W(8))`.
+5. **Four-state combinational verification (`sylc sim rtl/top.syl --top Top --stimulus inputs.json --fail-on-x`)**: The native four-state simulator evaluates both stimulus steps, verifies that no top-level output settles to an unknown `X` or high-impedance `Z` value after any step (`--fail-on-x`), and prints two summary lines to standard output: `Top cycles=0` followed by `y=00000000`.
 
-## Legacy and Versioned Manifest Semantics
+Why does `sylc sim` report `Top cycles=0`? Neither `Gate` nor `Top` declares a `Clock` port or sequential `reg` state, and `inputs.json` contains purely combinational `drive`/`expect` vectors with zero clock edges. After the second vector deasserts `en`, `Top.y` settles to 8-bit binary zero (`00000000`). Whenever an observed output disagrees with an `expect` field, `sylc sim` halts immediately with diagnostic code `E_SIM`, pinpoints the step index and binary bit mismatch against `rtl/top.syl`, and returns a non-zero exit code.
 
-`syl.toml` uses strict TOML decoding (`deny_unknown_fields`). Any unrecognized section or key fails parsing immediately. Blank `project.name` values and blank strings inside `[paths]` also fail validation.
+## Strict Schema Validation and Path Normalization
 
-Every relative path in `[paths]` resolves from the directory holding `syl.toml`. Existing paths are canonicalized, missing paths are lexically normalized, and duplicate paths are removed in declaration order. Omitting `paths.workspace_roots` defaults to `["."]`, which targets the manifest directory. Setting `workspace_roots = []` supplies zero default inputs.
+`syl.toml` is deserialized with strict field validation (`deny_unknown_fields`). Any misspelled key or unrecognized table fails immediately at parse time with `E_MANIFEST_PARSE` rather than being ignored. Semantic validation runs right after TOML parsing and rejects blank `project.name` strings as well as blank path entries inside `[paths]` with `E_MANIFEST_INVALID`.
 
-Manifest capabilities depend on `schema_version`.
+Every relative path declared inside `[paths]`—including `workspace_roots`, `package_roots`, `std_roots`, and `opaque_summaries`—is resolved relative to the directory containing `syl.toml`, regardless of the shell working directory from which you invoke `sylc`. Existing directories and files are canonicalized on disk, non-existent paths are lexically normalized, and duplicate entries are deduplicated while preserving declaration order. If you omit `workspace_roots` entirely, Syl defaults to `["."]`, scanning the manifest directory itself. By contrast, writing `workspace_roots = []` explicitly configures zero default source directories, requiring callers to supply explicit `.syl` paths on the command line.
 
-- Omit `schema_version` for a legacy project with ordinary `[project]` metadata and `[paths]` search roots. Empty dependency and IP tables are allowed. Nonempty dependencies, nonempty IP file lists and explicit `project.exports` require version 1.
-- A versioned manifest sets `schema_version = 1`. Any other integer fails validation. Setting `schema_version = 1` enables `[dependencies]`, `[ip]`, and `project.exports`.
+Manifest features are gated cleanly by `schema_version`:
 
-Ordinary manifest loading runs offline and never writes `syl.lock`. Managed lockfile verification activates when `[dependencies]` is non-empty, when `[ip].files` is non-empty, or when `schema_version = 1` is set alongside an existing `syl.lock`. Because `link` declares neither dependencies nor IP and has no `syl.lock`, loading stays unmanaged and needs no lockfile.
+- **Legacy unversioned manifests (omitting `schema_version`)**: Support `[project]` metadata (`name`, `version`, `edition`) and `[paths]` search directories (`workspace_roots`, `package_roots`, `std_roots`, `opaque_summaries`). Empty `[dependencies]` or `[ip]` tables are tolerated, whereas non-empty dependencies, non-empty IP file lists, or an explicit `project.exports` list fail validation with `E_MANIFEST_INVALID`.
+- **Versioned manifests (`schema_version = 1`)**: Unlock managed `[dependencies]`, checksum-pinned passive `[ip]` file lists, and explicit module visibility boundaries via `project.exports`. Passing any integer other than `1` (such as `schema_version = 2`) is rejected with `E_MANIFEST_INVALID`.
 
-## Nearest Discovery, CLI Overrides, and `std` Fallbacks
+Normal compilation and editor sessions never mutate or generate `syl.lock` behind your back. Offline lockfile verification engages automatically when `[dependencies]` is non-empty, when `[ip].files` is non-empty, or when `schema_version = 1` is paired with an existing `syl.lock` on disk. Because `link` declares no dependencies or passive IP and has no `syl.lock`, `sylc` skips lockfile checks altogether.
 
-Without `--manifest` and without positional input paths, `sylc` checks the current working directory and each ancestor directory upward for the nearest `syl.toml`. With positional inputs and no `--manifest`, `sylc` runs upward discovery per input. One shared manifest loads even when companion inputs have none. If inputs span two or more distinct `syl.toml` files, `sylc` fails with `E_CLI` and requires `--manifest`.
+## Upward Discovery, Search Precedence, and `syl_lsp` Parity
 
-Passing `--manifest` loads that exact file directly, bypasses automatic discovery across input paths, and fails if the file is missing. When no positional inputs are given, `sylc` reads `workspace_roots` from the loaded manifest. When neither positional inputs nor non-empty `workspace_roots` exist, `sylc` fails with `E_CLI`.
+Understanding how `sylc` locates `syl.toml` and merges CLI flags prevents surprises in multi-project repositories and monorepos:
 
-CLI search flags take priority over manifest roots. Paths given via `--std-root` and `--package-root` resolve from the current working directory and precede `[paths].std_roots` and `[paths].package_roots` from `syl.toml`. Canonicalized duplicates are dropped in left-to-right order across flags before and after the subcommand. Both flags also work without a `syl.toml` file.
+- **Zero positional inputs without `--manifest`**: `sylc` inspects the current working directory and walks ancestor directories upward until it finds the nearest `syl.toml`. Running `sylc check` from inside `link/rtl` therefore discovers `link/syl.toml` and checks the whole workspace cleanly. However, if an inner directory contains its own stray `syl.toml`, upward discovery stops at that nearer file first.
+- **Positional inputs without `--manifest`**: `sylc` performs upward discovery independently from each input path. If all discovered paths resolve to the same `syl.toml` (even if an auxiliary file sits outside any manifest directory), that single shared manifest loads. If two inputs resolve to two distinct `syl.toml` files, `sylc` refuses to guess and aborts with `E_CLI`, instructing you to select the intended workspace explicitly via `--manifest`.
+- **Direct selection with `--manifest`**: Passing `--manifest <path>` loads that exact TOML file, bypasses upward discovery across all positional inputs, and fails immediately if the manifest path does not exist. When neither positional inputs nor non-empty `workspace_roots` provide any `.syl` sources to compile, `sylc` reports `E_CLI`.
 
-Explicit `--std-root` entries precede manifest `std_roots`. When both lists are empty, Syl can select an installed standard library or its embedded copy. Use `--no-std` to disable that implicit fallback. Explicit standard library roots still work with this flag.
+When combining manifest search roots with command-line flags, CLI flags always win. Directories passed via `--std-root` and `--package-root` resolve relative to your current working directory and are prepended ahead of `[paths].std_roots` and `[paths].package_roots` from `syl.toml`. Canonicalized duplicates are removed left to right across flags placed either before or after the subcommand name, and both flags function identically in standalone runs without any `syl.toml`.
 
-The `syl_lsp` server uses the same manifest discovery and offline loader, reporting resolved package directories and declared IP files to its file watcher. Read [LSP and Editors](/docs/how-to/lsp-and-editors) for editor setup.
+Standard library resolution follows the same layered hierarchy: explicit `--std-root` directories come first, followed by `[paths].std_roots` in `syl.toml`. Only when both lists are empty does `sylc` fall back to an installed standard library distribution or its embedded compiler copy. Passing `--no-std` disables that implicit fallback so builds stay hermetic, while still honoring any explicit `--std-root` directories you supply.
 
-## Metadata, Aliases, Exports, `[ip]`, and Opaque Summaries
+The language server `syl_lsp` shares this exact discovery and offline manifest loader. When you open `rtl/top.syl` in an editor, `syl_lsp` locates `syl.toml`, resolves `use gates.Gate` through `workspace_roots`, and registers resolved package roots and declared `[ip].files` with its workspace file watcher. For editor setup details, see [LSP and Editors](/docs/how-to/lsp-and-editors).
 
-In a root project manifest, `project.name`, `project.version`, and `project.edition` are optional strings, with blank `project.name` entries rejected. In a dependency graph, every dependency package carries a concrete `name` and `version` recorded in `syl.lock` and must contain at least one `.syl` source or declared IP file.
+## Package Metadata, Module Exports, `[ip]`, and Opaque Summaries
 
-Dependency aliases and module paths are distinct concepts. Under `[dependencies]`, each key is the local import alias chosen by the consuming manifest. Inside a workspace or package root, module paths follow `.syl` file locations relative to that root, so `rtl/gates.syl` defines module `gates`.
+As a workspace evolves from a standalone design into a reusable hardware package, `syl.toml` separates package identity, module encapsulation, passive RTL assets, and static black-box summaries into distinct sections:
 
-Both `project.exports` and `[ip]` require `schema_version = 1`. The `project.exports` array lists dot-separated source module paths exposed by a package and rejects unknown or duplicate names. Omitting `project.exports` on a dependency exports every discovered module in that package. The `[ip]` section accepts `files`, listing passive third-party IP files that are checksum-pinned in `syl.lock` and protected from writes.
+- **Root vs. dependency `[project]` metadata**: In a top-level application manifest, `project.name`, `project.version`, and `project.edition` are optional strings (though blank `project.name` values are invalid). Once a package is referenced inside a managed dependency graph, it must declare concrete `name` and `version` strings for `syl.lock` recording and contain at least one `.syl` source file or declared IP file.
+- **Local import aliases vs. file-derived module paths**: Keys under `[dependencies]` define the local import alias chosen by the consuming workspace, whereas module paths inside a workspace or package follow the `.syl` file layout relative to its root directory (`rtl/gates.syl` maps to `gates`). For full import grammar rules, see [Packages and Imports](/docs/reference/packages-and-imports).
+- **Module encapsulation (`project.exports`)**: Under `schema_version = 1`, `project.exports` lists the exact dot-separated module names a package exposes to direct dependents, rejecting duplicate or non-existent modules. Omitting `project.exports` in a dependency package exports every discovered `.syl` module in that package.
+- **Passive IP (`[ip].files`) vs. semantic summaries (`[paths].opaque_summaries`)**: These two mechanisms solve different problems and remain completely independent. Listing third-party Verilog or memory assets under `[ip].files` (requires `schema_version = 1`) pins their raw SHA-256 digests in `syl.lock` and write-protects them against accidental compiler output overwrites without parsing or binding them as Syl cells. By contrast, files listed in `[paths].opaque_summaries` (supported in both legacy and versioned manifests) are parsed into static semantic summary tables so the compiler can verify clock domains, reset contracts, and combinational paths across `extern` black-box cells. See [Packages and IP](/docs/how-to/packages-and-ip) for lockfile workflows and [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema) for complete field specifications.
 
-Opaque summaries under `[paths].opaque_summaries` are separate from `[ip].files`. Opaque summary files parse into semantic summary tables for `extern` checking and design rule checks, and work in both legacy and versioned manifests. Entries in `[ip].files` declare passive IP assets under lockfile verification. See [Packages and IP](/docs/how-to/packages-and-ip) and [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema).
+## Hands-On Verification Exercises
 
-## Practical Exercises
+Run these four targeted experiments inside `link` to see how `sylc` diagnoses stimulus mismatches, schema violations, missing roots, and nested manifests in practice:
 
-Use the `link` project to verify manifest validation, workspace roots, and simulation checks.
+1. **Observe a bit-accurate simulation failure**: Open `inputs.json`, change the first expected `y` from `37` to `38`, and re-run `sylc sim rtl/top.syl --top Top --stimulus inputs.json --fail-on-x`. The simulator exits non-zero with `E_SIM`, reporting `step 0, Top.y: expected 00100110, observed 00100101` at `rtl/top.syl`. Restore `37` and re-run to confirm `Top cycles=0` and `y=00000000`.
+2. **Test strict schema and unknown-field guards**: Change `schema_version = 1` to `schema_version = 2` in `syl.toml` and run `sylc check`; the compiler rejects the unsupported version with `E_MANIFEST_INVALID`. Restore `schema_version = 1`, append `invalid_key = true` to `syl.toml`, and run `sylc check` again to observe `E_MANIFEST_PARSE` from `deny_unknown_fields`. Remove the extra key and confirm `sylc check` passes silently.
+3. **Inspect empty `workspace_roots` behavior**: Replace `workspace_roots = ["rtl"]` with `workspace_roots = []`. Running bare `sylc check` now fails with `E_CLI` because no default inputs exist. Next, pass an explicit entry file with `sylc check rtl/top.syl`: `sylc` parses `rtl/top.syl` but fails with `E_IMPORT_RESOLVE` on `gates.Gate` because `rtl` is no longer registered as a module search root. Restore `workspace_roots = ["rtl"]` and verify both commands succeed.
+4. **Override a nested manifest from a subdirectory**: Change into `rtl`, write a one-line invalid `rtl/syl.toml` containing `schema_version = 2`, and run `sylc check`. Upward discovery stops at `rtl/syl.toml` and fails with `E_MANIFEST_INVALID`. Run `sylc check --manifest ../syl.toml` from inside `rtl` to bypass discovery and validate the parent workspace cleanly, then delete the temporary `rtl/syl.toml`.
 
-1. Trigger a simulation expectation failure. Change the first expected `y` in `inputs.json` from `37` to `38` and re-run the `sylc sim` command above. Expected outcome is a reported mismatch and a non-zero exit status. Restore `37` and re-run to confirm `Top cycles=0` and `y=00000000`.
-2. Trigger strict schema errors. Set `schema_version = 2` in `syl.toml` and run `sylc check` to observe `E_MANIFEST_INVALID`. Restore `schema_version = 1`, add an unknown key under `[paths]`, and run `sylc check` to observe `E_MANIFEST_PARSE`. Remove the extra key and confirm `sylc check` exits cleanly.
-3. Check empty `workspace_roots`. Change `workspace_roots = ["rtl"]` to `workspace_roots = []` and run `sylc check` to observe `E_CLI`. Next run `sylc check rtl/top.syl` to confirm `use gates.Gate` fails to resolve. Restore `workspace_roots = ["rtl"]` and verify both commands succeed.
+## Troubleshooting Manifest Diagnostics
 
-## Debugging Manifest Issues
+When troubleshooting a broken workspace setup, isolate failures from configuration outward: first validate manifest syntax directly with `sylc check --manifest syl.toml`, then verify single-entry import resolution with `sylc check rtl/top.syl`, and only run `sylc emit` or `sylc sim` once static workspace checks pass cleanly.
 
-Isolate manifest failures in stages. First run `sylc check --manifest syl.toml` from the project root to verify manifest syntax and schema rules without upward discovery. Next run `sylc check rtl/top.syl` to confirm workspace module resolution. Run `sylc emit` and `sylc sim` after `sylc check` passes cleanly.
-
-| Diagnostic Code | Verified Trigger | Fix |
+| Diagnostic Code | Root Cause | Resolution |
 | --- | --- | --- |
-| `E_MANIFEST_PARSE` | Invalid TOML syntax or an unknown section or field under `deny_unknown_fields`. | Fix TOML syntax and key spelling in `syl.toml`. |
-| `E_MANIFEST_INVALID` | Unsupported `schema_version`, blank `project.name` or `[paths]` entry, or versioned sections without `schema_version = 1`. | Set `schema_version = 1` for versioned features and remove blank strings. |
-| `E_CLI` | No inputs with empty or absent `workspace_roots`, or inputs spanning multiple `syl.toml` files. | Pass input files, configure `workspace_roots`, or pass `--manifest`. |
-| `E_OPAQUE_SUMMARY_PARSE` | Invalid syntax in a `[paths].opaque_summaries` file. | Fix the summary file syntax. |
-| `E_OPAQUE_SUMMARY_INVALID` | Unsupported schema version or invalid summary fields. | Match [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema). |
-| `E_PROJECT` | Missing opaque summary file or project I/O failure. | Write `[paths]` entries relative to the `syl.toml` directory. |
-| `E_IO` | Unwritable `--out` target such as a directory. | Pass a writable file path to `--out`. |
+| `E_MANIFEST_PARSE` | Malformed TOML syntax, or an unrecognized table or key rejected by `deny_unknown_fields`. | Fix TOML syntax and verify every table and field name in `syl.toml`. |
+| `E_MANIFEST_INVALID` | Unsupported `schema_version`, blank `project.name` or `[paths]` entry, or versioned fields used without `schema_version = 1`. | Set `schema_version = 1` when using `[dependencies]`, `[ip]`, or `project.exports`, and remove empty strings. |
+| `E_CLI` | Zero positional inputs combined with empty `workspace_roots`, or positional inputs spanning multiple distinct `syl.toml` files. | Configure `workspace_roots`, pass explicit `.syl` files, or pin one manifest via `--manifest`. |
+| `E_IMPORT_RESOLVE` | Target module path cannot be found under any configured `workspace_roots` or `package_roots`. | Ensure `workspace_roots` points to the parent directory that maps to your `use` module prefix. |
+| `E_OPAQUE_SUMMARY_PARSE` | Syntax error inside a file referenced by `[paths].opaque_summaries`. | Repair syntax errors in the opaque summary file. |
+| `E_OPAQUE_SUMMARY_INVALID` | Unsupported summary schema version or malformed semantic summary attributes. | Align summary fields with [Manifest and Opaque Schema](/docs/reference/manifest-and-opaque-schema). |
+| `E_PROJECT` | Missing opaque summary file on disk or workspace I/O read failure. | Write all `[paths]` entries relative to the directory containing `syl.toml`. |
+| `E_IO` | Unwritable output target passed to `--out` (such as an existing directory path). | Point `--out` to a writable file path outside protected workspace inputs. |

@@ -1,17 +1,17 @@
 ---
 title: 运行原生仿真
-description: 用四态激励跟踪寄存器，在采样沿回放失败的断言，并用参考模型核对含外部单元的 Syl 电路。
+description: 使用 sylc sim 驱动四态 JSON 激励、检查采样沿断言现场、将 SIMD/GPU 批量失败自动回放为 VCD 波形，并与外部 IP 参考模型联合仿真。
 ---
 
 # 运行原生仿真
 
-用 `sylc sim` 驱动寄存器，观察 JSON 文件中的输入值何时出现在输出波形上。随后改用自动生成的激励，在多条轨迹中定位断言失败的时钟沿。最后一个示例引入外部寄存器，用独立运行的参考模型核对整个电路。
+硬件迭代验证需要两套互补的执行管线：面向协议调测、复位核查与未知态（`X`/`Z`）追踪的四态（`0`、`1`、`x`、`z`）单轨迹仿真，以及面向大规模回归与故障搜寻的高吞吐两态并行批处理。Syl 在 `sylc sim` 与 `sylc trace` 中原生集成了这两种能力。
 
-本页命令适用于 Syl 预览版 `58b6424`。请为下方三段代码各建一个空目录，将每段单独保存为 `example.syl`，先在各自目录中运行 `sylc check example.syl`。三个示例均能通过静态检查，没有诊断信息。下文有几次仿真会故意触发错误，此时命令会报告 `E_SIM` 并以退出码 `1` 结束。
+本指南对应 Syl 预览版 `58b6424`。请为下方三段 `syl` 代码各自新建空目录并保存为 `example.syl`，先运行 `sylc check example.syl`（三者均零诊断通过）。故意触发运行期断言或期望失败的命令会报告 `E_SIM` 并以退出码 `1` 结束。
 
-## 记录四态波形
+## 记录并检视四态波形
 
-第一个示例中的寄存器 `saved` 在 `clk` 的每个上升沿采样四位输入 `d`。同步复位 `rst` 高电平有效，优先于数据输入。输出 `q` 直接反映寄存器的值。
+在第一个目录中，`Sample` 在 `clk` 上升沿采样四位输入 `d`，高有效同步复位 `rst` 优先清零寄存器 `saved`：
 
 ```syl
 cell Sample<D: Domain>(
@@ -23,37 +23,35 @@ cell Sample<D: Domain>(
 }
 ```
 
-运行 `sylc sim example.syl --top Sample --cycles 2`，仿真器会打印 `Sample cycles=2` 和 `q=0000`。自动激励将数据输入置零，仅在首个周期按声明的极性使顶层复位信号有效，并让所有顶层时钟一起产生脉冲。第一个上升沿将 `saved` 清零，第二个上升沿从 `d` 采到零。省略 `--cycles` 时只运行一个周期，其中包含复位。
+直接运行 `sylc sim example.syl --top Sample --cycles 2` 会打印 `Sample cycles=2` 与 `q=0000`：无激励文件时，仿真器将数据输入置零，首拍按声明极性拉高顶层复位并同步脉冲所有顶层时钟（省略 `--cycles` 时默认运行含复位在内的 `1` 拍）。
 
-要观察非零数据、未知态和高阻态，请在 `example.syl` 所在目录中创建 `steps.json`，将下面的 JSON 数组写入文件。
+要注入非零值、未知态与高阻态，在同目录创建 `steps.json`：
 
 `[{"drive":{"rst":true,"d":9},"clocks":["clk"],"expect":{"q":0}},{"drive":{"rst":false},"clocks":["clk"],"expect":{"q":"1001"}},{"drive":{"d":"0X1Z"},"clocks":["clk"],"expect":{"q":"0X1Z"}}]`
 
-运行 `sylc sim example.syl --top Sample --stimulus steps.json --vcd sample.vcd`，命令会打印 `Sample cycles=3` 和 `q=0x1z`。这里的 `0x1z` 是从高位到低位排列的四个二进制位，第二位是未知态 `x`，最后一位是高阻态 `z`。`expect` 会逐位区分这两种状态，只有对应位完全相同才通过。
+执行 `sylc sim example.syl --top Sample --stimulus steps.json --vcd sample.vcd`，终端打印 `Sample cycles=3` 与 `q=0x1z`（从高位到低位排列，`x` 与 `z` 逐位严格匹配）。随后直接用命令行检索波形跳变：
 
-用 `sylc trace example.syl --top Sample --vcd sample.vcd --signal Sample.saved --signal Sample.q --changes` 查看波形变化。在时间戳 `#0`，两个信号的初值都是 `xxxx`。到 `#1` 时，虽然 `d` 的值为九，复位仍然将寄存器清为 `0000`。第二步释放复位并保留上一步的数据，所以寄存器在 `#4` 采到 `1001`。第三步则在 `#7` 采到 `0x1z`。
+`sylc trace example.syl --top Sample --vcd sample.vcd --signal Sample.saved --signal Sample.q --changes`
 
-这三个激励步骤各记录三个采样点，分别位于驱动输入并求稳之后、时钟上升沿之后和下降沿之后。因此第三个上升沿对应时间戳 `#7`。VCD 时间戳记录仿真阶段，不能根据相邻时间戳的间隔推断硬件时钟周期。
+时间戳 `#0` 处两信号初值为 `xxxx`；`#1` 处复位覆盖 `d = 9` 清零为 `0000`；`#4` 处因第 1 步释放复位且保留上一步的 `d`，采入 `1001`；`#7` 处采入 `0x1z`。每个带时钟步骤依次在输入驱动求稳后、上升沿后与下降沿后各记录一次采样，因此第 3 个上升沿落在 `#7`（VCD 编号代表仿真相位而非物理时钟周期）。
 
-## 设置激励并检查未知态
+## 激励编码规则与 `--fail-on-x` 拦截
 
-JSON 数组中的步骤从零开始编号。每一步先由 `drive` 改变指定端口的值，未列出的输入保持上一步的值。使用激励文件时，仿真器不再自动施加复位。请在需要时写明复位电平。输入稳定后，`clocks` 中的所有时钟一起拉高，再一起拉低。最后仿真器核对 `expect`。省略 `clocks` 就能在不施加时钟脉冲的情况下让信号稳定并检查结果。
+JSON 步骤从 `0` 起编，启用 `--stimulus` 后自动复位关闭，需显式驱动复位电平：
+- **输入保持与时钟列表：** `drive` 仅列出变化的非时钟输入，省略端口延续旧值；`clocks` 中的时钟在输入稳定后同步拉高再拉低（每名限出现一次），省略 `clocks` 则仅做组合求稳与 `expect` 校验。
+- **字面量范围：** 支持布尔值、64 位无符号整数与四态二进制串（超 64 位必用二进制串）；允许前导零扩展，但截断高位非零或未知位的值（如四位端口传入 `16` 或 `"x0000"`）会被拒绝。`--cycles` 与 `--stimulus` 混用返回用法错误码 `2`。
 
-每个时钟在列表中只能出现一次，不能通过 `drive` 驱动。单个映射中也不能重复填写同一端口。`drive` 和 `expect` 都接受布尔值、64 位无符号整数和二进制字符串。较短的值会在高位补零，也允许额外的前导零。对于这里的四位输入，`16` 和 `"x0000"` 分别会丢失高位的 `1` 和 `x`，都会被拒绝。数值超出整数范围时可用二进制字符串。显式指定 `--cycles` 与 `--stimulus` 冲突，命令会以用法错误退出，退出码为 `2`。
+加上 `--fail-on-x` 重跑 `sylc sim example.syl --top Sample --stimulus steps.json --fail-on-x`：尽管第 3 步吻合 `expect`，额外检查仍会在 `example.syl:3:6` 报 `cycle 3: unknown output q=0x1z`。`--fail-on-x` 要求每步结束时顶层输出全为已知位，且断言采样沿处断言复位与已启用断言条件均为已知布尔值（内部寄存器初始化前的短暂 `xxxx` 只要未漏至顶层输出即不受影响）。
 
-试运行 `sylc sim example.syl --top Sample --stimulus steps.json --fail-on-x`。第三步的输出与预期相符，但额外检查仍会在 `example.syl:3:6` 报告 `cycle 3: unknown output q=0x1z`。要让输出全部为已知位，可将两处 `"0X1Z"` 都改为同一个已知的四位二进制字符串。若要检验 X 和 Z 的传播，保留原激励并去掉这个选项。
+## 切换单轨迹跟踪与两态批处理
 
-`--fail-on-x` 在每步结束后检查顶层输出。在断言采样沿，如果断言的复位信号未知，或者断言已启用但条件值未知，该选项也会使仿真失败。其他时刻的内部状态仍可包含未知位。例如，`saved` 的初始值为 `xxxx`，第一步结束时它已经清零。
+在同一目录执行 `sylc sim example.syl --top Sample --cycles 2 --backend auto`，输出变为 `Sample backend=cpu-ref batch=1 cycles=2 seed=0 digest=15`。未带跟踪选项时，显式传入 `--backend`（含 `auto` 或 `cpu-ref`）即进入默认两态的确定性批量模式，按种子生成激励并输出末拍校验摘要。
 
-## 选择单轨迹跟踪或批量激励
+`--stimulus`、`--vcd`、`--reference-model`、`--extern-model` 属于四态跟踪选项，与 `--seed`、`--threads`、`--replay-vcd`、`--batch`（含 `--batch 1`）等批量选项严格互斥，详见 [CLI 参考](/zh/docs/reference/cli)。
 
-在同一目录中运行 `sylc sim example.syl --top Sample --cycles 2 --backend auto`，结果变为 `Sample backend=cpu-ref batch=1 cycles=2 seed=0 digest=15`。没有指定单轨迹跟踪选项时，只要显式指定后端，即使选择 `auto` 或 `cpu-ref`，也会进入确定性批量模式。仿真器根据种子生成数据，并给出末拍输出的校验和。批量模式默认使用两态语义。
+## 提取断言失败沿的采样现场
 
-指定 `--stimulus`、`--vcd`、`--reference-model` 或 `--extern-model` 可跟踪一条四态轨迹。此时可以省略后端，也可以选用 `auto` 或 `cpu-ref`。这些跟踪选项与批量设置互斥，包括 `--seed`、`--threads`、`--replay-vcd`，即使是 `--batch 1` 也会冲突。参数详情见 [CLI 参考](/zh/docs/reference/cli)。
-
-## 查看断言失败时的输入
-
-第二个目录中的 `Edge` 在复位后允许采样一个字节。`seen` 变为真后，再采样一次就会打印日志并触发断言失败。
+第二个目录中的 `Edge` 在复位后仅允许采样一字节，第二次采样即打印日志并触发断言失败：
 
 ```syl
 cell Edge(clk: in Clock, rst: in Reset, data: in UInt<8>) -> q: UInt<8> {
@@ -67,25 +65,21 @@ cell Edge(clk: in Clock, rst: in Reset, data: in UInt<8>) -> q: UInt<8> {
 }
 ```
 
-把下面的数组保存为 `edges.json`。
+保存 `edges.json`：
 
 `[{"drive":{"rst":1},"clocks":["clk"]},{"drive":{"rst":0,"data":42},"clocks":["clk"],"expect":{"q":42}},{"drive":{"data":171},"clocks":["clk"]}]`
 
-运行 `sylc sim example.syl --top Edge --stimulus edges.json --diagnostics-format json`。标准输出中会出现 `[cycle 3] Edge: old=0x2a input=0xab`。标准错误中只有一份 JSON 文档，指向 `example.syl:7:5`，诊断消息为 `cycle 3, Edge.assert[0]: unexpected second sample: 0x2a -> 0xab`。
+运行 `sylc sim example.syl --top Edge --stimulus edges.json --diagnostics-format json`。时序 `log` 与 `assert` 在上升沿寄存器更新前采样：第 1 拍清零；第 2 拍存入 `42`（`0x2a`）并将 `seen` 置 `1`；第 3 拍采样瞬间读到旧值 `42` 与新输入 `171`（`0xab`）。标准输出打印 `[cycle 3] Edge: old=0x2a input=0xab`，标准错误单独输出指向 `example.syl:7:5` 的 JSON 诊断 `cycle 3, Edge.assert[0]: unexpected second sample: 0x2a -> 0xab`。
 
-第一个上升沿将两个寄存器清零。第二个上升沿存入 42，并将 `seen` 置一。第三个上升沿到来时，寄存器还没有更新，日志和断言读到的是旧值 42 和当前输入 171。若要把 JSON 交给其他工具处理，只需重定向标准错误。
+## 自动回放批量仿真中的断言违例
 
-## 回放批量仿真中的断言失败
+运行 `sylc sim example.syl --top Edge --backend cpu-simd --batch 7 --cycles 8 --seed 0 --replay-vcd edge.vcd`。7 条轨迹均在第 `3` 拍失败；仿真器按“最小轨迹号优先、同轨迹最小断言号优先”的确定性规则选出 `batch 0` 的 `Edge.assert[0]`，自动在参考后端重建第 `0` 条轨迹，打印 `[cycle 3] Edge: old=0x2f input=0x01` 并写出 `edge.vcd`。
 
-运行 `sylc sim example.syl --top Edge --backend cpu-simd --batch 7 --cycles 8 --seed 0 --replay-vcd edge.vcd`。无论输入字节取何值，七条轨迹都会在第 `3` 周期失败。若多条断言在同一周期失败，仿真器先选轨迹编号最小的一条，再选其中编号最小的断言。参考后端会重新生成第 `0` 条轨迹，在记录的周期核实断言失败。
+执行 `sylc trace example.syl --top Edge --vcd edge.vcd --signal Edge.prev --signal Edge.data --changes`：回放波形在首步前含一次初始稳态采样，因此违例上升沿位于 `#8`（`prev = 00101111`、`data = 00000001`）。省略 `--replay-vcd` 仍会输出回放日志与诊断；改为 `--cycles 2` 则全部通过并输出 `digest=8189`（不改动既有回放文件）。更多波形排查方法见[硬件调试](/zh/docs/how-to/hardware-debugging)。
 
-回放日志为 `[cycle 3] Edge: old=0x2f input=0x01`，诊断在同一源码位置标出 `batch 0, cycle 3, Edge.assert[0]`。用 `sylc trace example.syl --top Edge --vcd edge.vcd --signal Edge.prev --signal Edge.data --changes` 查看这两个字节。回放会在第一步生成激励之前先记录一次稳定的初始状态。因此，断言失败的上升沿对应 `#8`，此时 `prev` 为 `00101111`，`data` 为 `00000001`。
+## 绑定外部 IP 与参考模型联合仿真
 
-省略 `--replay-vcd edge.vcd` 仍能看到回放日志和诊断。把 `--cycles 8` 改为 `--cycles 2`，所有轨迹都能通过，结果包含 `digest=8189`。通过的批次不会改动回放路径，之前失败时写出的文件可能仍留在原处。更多波形查看方法见[硬件调试](/zh/docs/how-to/hardware-debugging)。
-
-## 绑定外部寄存器并核对整个电路
-
-第三个目录中的 `MixedSwap` 交换一个字节的高四位和低四位。外部实例 `MixedSwap.ip` 接收交换后的字节，实现带使能的寄存器。
+第三个目录中的 `MixedSwap` 交换双半字节 `[2] UInt<4>` 的高低位后送入外部单元 `MixedSwap.ip`：
 
 ```syl
 extern cell VendorRegister(clk: in Clock, rst: in Reset<Sync, ActiveHigh>,
@@ -100,26 +94,16 @@ cell MixedSwap(clk: in Clock, rst: in Reset<Sync, ActiveHigh>,
 }
 ```
 
-从 Syl 仓库复制 `examples/models` 目录到第三个目录，保留相对路径 `examples/models`。模型将以当前用户的权限作为本地子进程运行，执行前请先检查文件，只运行可信的代码。确保能从命令行调用 Python 3，然后运行以下命令。
+将仓库中的 `examples/models` 复制到该目录（保持 `examples/models` 相对路径；模型以本地用户权限运行，仅执行可信代码），调用 Python 3 运行：
 
 `sylc sim example.syl --top MixedSwap --stimulus examples/models/stimulus.json --reference-model examples/models/register.py --extern-model MixedSwap.ip=examples/models/register.py`
 
-两个绑定分别启动独立进程。外部模型接收 `swapped`，参考模型则从顶层输入自行完成高低位交换，预测每个顶层输出。输入驱动、上升沿和下降沿三个阶段各自稳定后，仿真器都会比较预测值和实际值。六个脉冲加上一个只驱动输入的步骤，共得到 `reference samples=19`、`MixedSwap cycles=6` 和 `q=10100101`。
+外部模型接收 `swapped`，参考模型从顶层输入独立预测并在驱动、上升沿、下降沿各相位核对，输出 `reference samples=19`、`MixedSwap cycles=6` 与 `q=10100101`。装有 Icarus Verilog（`iverilog`/`vvp`）时，可将外部绑定换为 `--extern-model MixedSwap.ip=examples/models/icarus.py` 交叉验证 Verilog 实现；漏绑外部实例会在 `example.syl:9:14` 报 `missing --extern-model for MixedSwap.ip`。
 
-两个角色使用同一份 Python 实现便于检查接线，但两者共有的错误可能不会暴露。若已安装 Icarus Verilog，且能从命令行调用 `iverilog` 和 `vvp`，请只将外部绑定改为 `--extern-model MixedSwap.ip=examples/models/icarus.py`。这样可以用 Python 参考模型核对 SystemVerilog 寄存器，预期结果相同。若保留参考模型却完全删除外部绑定，仿真器会在 `example.syl:9:14` 报告 `missing --extern-model for MixedSwap.ip`。每个外部实例都需要按完整路径分别绑定。
+外部进程遵循 JSON Lines v1 协议（`init`、`eval`、`finish`），返回定宽小写 `01xz` 字符串，并依据 `clock_changes` 识别有效边沿；默认单次超时 `5,000 ms`（`--model-timeout-ms`），详见[参考模型](/zh/docs/how-to/reference-models)。
 
-Python 脚本和已编译的可执行文件都使用 JSON Lines v1 协议。一次成功的会话由 `init` 开始，随后交换 `eval` 消息，最后用 `finish` 结束。每次求值都要按端口位宽返回由 `01xz` 组成的输出字符串，其中字母必须小写。首次求值确定时钟初始电平。两次时钟沿之间也可能多次求值，时序模型应根据 `clock_changes` 判断是否更新状态。每次请求默认超时为 5,000 毫秒，可用 `--model-timeout-ms` 调整。Rust 示例 `crates/sylc/examples/model_register.rs` 的用法和协议细节见[参考模型](/zh/docs/how-to/reference-models)。
+## 多后端对比与全系统 AOT 加速
 
-## 用仓库示例比较后端
+在仓库根目录运行 `sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 --backend cpu-simd --threads 4 --batch 256 --cycles 100 --seed 42`，得到 `digest=14271358684969178033`；换用 `--backend auto` 或在私有缓存目录下换用 `--backend gpu-cuda --gpu-mode family --gpu-cache-dir cache` 摘要完全一致。单条长轨迹 `sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 --backend cpu-jit --batch 1 --cycles 100000 --seed 42` 输出 `digest=7316102472147384853`（`cpu-simd` 同值）。运行 `sylc sim examples/benchmarks/fault_hunt_pipeline.syl --top FaultHuntPipeline --backend cpu-simd --threads 4 --batch 7 --cycles 12 --seed 2691343690239311708 --replay-vcd fault.vcd` 可在 `fault.vcd` 中复现第 `5` 拍触发 `assert(not trip)` 的子模块信号 `FaultHuntPipeline.guard.third` 与 `FaultHuntPipeline.guard.trip`。
 
-下面的命令在 Syl 仓库根目录运行。`WideAluArray` 的 `N=4` 表示每份设计内部有四个处理单元。批量大小决定有多少份设计分别接收各自的输入。
-
-`sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 --backend cpu-simd --threads 4 --batch 256 --cycles 100 --seed 42`
-
-结果包含 `digest=14271358684969178033`。保持设计、种子、批量和周期数不变，把 `--backend cpu-simd --threads 4` 改成 `--backend auto`。在配有 `nvcc` 的 CUDA 主机上，还可换用 `--backend gpu-cuda --gpu-mode family --gpu-cache-dir cache`，并确保缓存目录属于自己且只供自己使用。两者的校验和相同。要运行一条长轨迹，请执行 `sylc sim examples/benchmarks/wide_alu_array.syl --top WideAluArray --param N=4 --backend cpu-jit --batch 1 --cycles 100000 --seed 42`。摘要为 `7316102472147384853`，使用 `cpu-simd` 也能得到相同结果。
-
-要观察子实例中的断言失败，请运行 `sylc sim examples/benchmarks/fault_hunt_pipeline.syl --top FaultHuntPipeline --backend cpu-simd --threads 4 --batch 7 --cycles 12 --seed 2691343690239311708 --replay-vcd fault.vcd`。命令以退出码 `1` 结束，指向 `examples/benchmarks/fault_hunt_pipeline.syl:21:5`。在第 `0` 条轨迹中查看截至第 `5` 周期的 `FaultHuntPipeline.guard.third` 和 `FaultHuntPipeline.guard.trip`，其中后者使 `assert(not trip)` 失败。
-
-面向 64 位 Linux 上的全系统两态仿真，`syl_sim` 还提供编译至宿主机原生代码的 AOT C 后端（`--features aot`）与多周期融合批内核（`syl_run_v1`）。在 Ryzen 9 7950X 独占核心（`CPU 11`）上，64 位 RISC-V `SystemCore` 完整 Linux 启动实测为：`CACHE=true` 下 `104,366,159` 周期耗时 `14.213 s`，对比两阶段 PGO Verilator 5.052 的 `35.679 s`（**`2.51×`**）；`CACHE=false` 下 `85,931,043` 周期耗时 `11.481 s`，对比 `29.280 s`（**`2.56×`**）；独立留出 Linux 负载复现 `2.49×` 与 `2.56×`，且事件、异常、分块与 UART 产物逐字节一致。详见 [Linux 完整启动 AOT 报告](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot_verilator.md)、[原始测量数据](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot.json) 与[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)。
-
-摘要适合快速检查回归。要更细致地核对结果，请在各个采样点逐项比较输出。后端选择规则见[原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu)，生成 RTL 后的检查方法见[用 Verilator 和 Yosys 验证 SystemVerilog](/zh/docs/how-to/verilator-and-yosys)。
+面向 64 位 Linux 全系统两态仿真，`syl_sim` 还提供 AOT C 后端（`--features aot`）与多周期融合批内核（`syl_run_v1`）。在 Ryzen 9 7950X 独占核心（`CPU 11`）上，64 位 RISC-V `SystemCore` 完整启动 Linux 实测：`CACHE=true` 下 `104,366,159` 拍耗时 `14.213 s`，较两阶段 PGO Verilator 5.052（`35.679 s`）快 **`2.51×`**；`CACHE=false` 下 `85,931,043` 拍耗时 `11.481 s`，较 `29.280 s` 快 **`2.56×`**（留出负载复现 `2.49×` 与 `2.56×`，全部事件与 UART 产物逐字节一致）。详见 [Linux 完整启动 AOT 报告](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot_verilator.md)、[原始测量数据](https://github.com/syllang/syl/blob/58b6424427bea00e438ca958ffbf2d086656d3f4/docs/benchmarks/linux_full_boot_aot.json)、[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)、[原生仿真与 GPU 加速](/zh/docs/explanation/simulation-and-gpu)及[用 Verilator 和 Yosys 验证 SystemVerilog](/zh/docs/how-to/verilator-and-yosys)。

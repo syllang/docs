@@ -5,37 +5,58 @@ description: 在 Syl 中检查、生成并验证支持突发拆分、像素缩�
 
 # 应对通道停顿的 AXI DMA
 
-实际存储互连会独立停顿读通道和写通道。如果 DMA 引擎假定握手立即完成，可能在 `AWREADY` 等待 `WVALID` 时死锁，可能在突发跨越 4 KiB 边界时违反协议，也可能在非对齐尾字处覆盖相邻字节。软件同样需要响应及时的控制寄存器、明确的故障报告，以及在完成事件与新命令同拍到达时防止意外重启的保护机制。
+## 构建抗互连停顿且无死锁的双平面 AXI DMA
 
-本指南围绕 `syllang/syl` 仓库修订版本 `58b6424` 中的 `AxiDma` 示例展开。你将梳理控制平面与传输平面，推演一个合法的多突发描述符与带符号偏置像素变换，运行不依赖外部硬件工具的轻量级编译器检查，并按需运行 Linux 完整硬件验证门禁。所有命令均在仓库根目录执行，并确保 `PATH` 上存在匹配的 `sylc` 可执行文件。实验输出会写入新建的 `target/syl-lab` 目录，请将原有构建产物保留在其他位置。
+实际片上存储互连会独立停顿 AXI 的五个通道：存储控制器可能推迟 `AWREADY`、先于 `AW` 接收完 `W` 数据拍，或在读突发中途暂停 `RVALID`。若 DMA 引擎把读数据拍直接连向写通道，或让 `WVALID` 依赖 `AWREADY`，不仅容易在非对齐尾字处破坏相邻字节、非法跨越 4 KiB 页边界，更会在交叉反压下发生协议死锁。同时，驱动软件需要响应及时的控制寄存器、精确的故障地址锁存，以及在完成边沿恰逢新命令写入时防止误重启的硬件互锁。
 
-## 分离控制平面与传输平面
+本指南剖析 `syllang/syl` 仓库修订 `58b6424` 中的 `AxiDma` 子系统（`examples/dma/axi_dma.syl`）。你将梳理控制与突发数据双平面架构，推演跨 4 KiB 边界的多突发描述符与 Q1.7 带符号偏置像素流水线，使用 `sylc` 完成静态检查、CSR 校验与四态冒烟仿真，并运行包含 ABC PDR 无界形式化证明的 Linux `dma` 硬件门禁。所有命令均在仓库根目录执行，请确保匹配的 `sylc` 位于 `PATH` 中，并将产物输出至新建的 `target/syl-lab` 目录。
 
-控制端口 `ctrl` 采用 `Axi4Lite<8, 32>.slave`，按字节寻址，地址宽 8 位、数据宽 32 位。仿真时，`CheckedAxi4Lite` 透传全部通道，内部由 `Axi4LiteContract` 通过只读 `.tap` 视图监测上游连接的主从行为，单项通道跟踪器溢出时会触发断言。`AxiLiteTarget` 通过 READY 信号限制容量，读写各有一个独立槽位。`AW` 与 `W` 可以按任意顺序到达。就绪的写请求比排队的读请求优先，等待接收的 `B` 响应会阻止新的写请求插队。目标端通过 `SimpleBus<8, 32>.master` 向 `DmaCsr` 原样转发字节地址与 `wstrb`，忽略 `AxPROT`，将 `bus.err` 映射为 `SLVERR`，并保持响应直到被接收。
+## 双平面架构：控制通路与突发数据通路解耦
 
-传输平面将 `bus` 暴露为由 `DmaEngine` 驱动的 32 位单 ID `Axi4<32, 32>.master` 接口。每次传输均发起字对齐、每拍 4 字节（`arsize` 与 `awsize` 均为 `2`）、递增突发（`arburst` 与 `awburst` 均为 `1`）、非特权非安全数据访问（`arprot` 与 `awprot` 均为 `2`），可选边带信号交由外围互连处理。`DmaEngine` 会先将最多 16 个字的完整读突发缓存在 `BurstStore` 中，再拉高 `AWVALID` 或 `WVALID`。本地备齐整笔突发消除了从 `AWREADY` 到 `WVALID` 以及从 `WREADY` 到 `AWVALID` 的依赖关系，同时 `DmaEngine` 分别记录 `aw_sent` 与 `w_sent`，允许两个写通道以任意顺序完成。
+`AxiDma<D: Domain>` 与控制主机及存储系统共享同步时钟 `clk`（`Clock<D>`）和同步复位 `rst`（`Reset<D>`），将寄存器配置与大块内存搬运分离在两个独立接口上。
 
-## 控制寄存器、驱动流程与错误恢复
+### `AXI4-Lite` 控制平面与在线协议检查
 
-`examples/dma/registers.toml` 定义了 `DmaCsr`（其中 `bias` 声明为 `signed = true` 并生成带类型编解码函数），同时生成 `examples/dma/driver.rs` 引入的 Rust 寄存器常量与编解码辅助函数。八个 32 位寄存器按 4 字节间隔分布在 `0x00` 至 `0x1c` 偏移处，依次对应 `command`（`start` 脉冲位）、`status`（只读 `busy` 与 3 位 `code` 字段，以及写一清零 `w1c` 粘滞标志位 `done`、`error` 和 `rejected`）、`source`、`destination`、`length`、`transform`（`gain`、`bias` 与 `irq_enable`）、`completed` 和 `fault`。
+主机通过 8 位字节地址、32 位数据的 `ctrl: in Axi4Lite<8, 32>.slave` 访问寄存器，路径依次串联两级标准库单元：
 
-Rust 驱动假定由单一软件所有者通过 `RegisterIo` 执行保序 MMIO，其中 `read32` 和 `write32` 均会等待对应的 `AXI4-Lite` 响应。软件需在提交前完成设备侧缓冲区同步，并在传输结束后完成 CPU 侧同步。调用 `submit` 时会先检查 `status.busy`，若引擎正忙则在不修改寄存器的前提下返回 `false`，否则调用 `acknowledge` 写入 `SYL_DMACSR_STATUS_W1C_BITS` 清除全部三个粘滞标志位，依次写入描述符寄存器并触发 `command.start`。调用 `status` 会读取并保留标志位。只有 `Done` 和 `Failed` 会读取 `completed`，只有 `Failed` 会读取 `fault`。
+- **协议契约监测（`CheckedAxi4Lite<8, 32, 1, D>`）**：透传全部信号的同时通过只读 `.tap` 视图挂载 `Axi4LiteContract`，在仿真与形式化验证中实时核查主从握手规则（`Axi4LiteMasterRules`、`Axi4LiteSlaveRules`）及单槽在途容量。
+- **读写独立桥接（`AxiLiteTarget<8, 32, D>`）**：将 `AXI4-Lite` 转换为驱动 `DmaCsr` 的 `SimpleBus<8, 32>.master`。内部设独立的单槽读、写缓冲，支持 `AW` 与 `W` 按任意顺序或同拍到达；就绪写请求优先于排队读请求，但未取走的 `B` 响应会阻止后续写请求插队饿死读请求。字节地址与 `wstrb` 原样转发，`AxPROT` 忽略，`bus.err` 映射为 `SLVERR`，响应保持稳定直至握手完成。
 
-在 `SimpleBus` 请求握手时，`AxiDma` 将 `occupied`（`start or busy or done or error`）采样到 `was_busy`。响应与 CSR 脉冲在下一拍可见。启动条件 `command and not was_busy` 会拒绝重叠命令，即使引擎恰好在该边沿完成传输。`status.busy` 保持有效直到完成事件进入粘滞位。重叠命令会置位 `status.rejected`。使能 `irq_enable` 后，任一粘滞位置位都会拉高 `irq`。在传输接口上，`DmaEngine` 将无效的 `bus.wdata` 字节通道清零，避免暴露相邻源字节。目标设备需要遵守 `bus.wstrb` 才能保留相邻的目标字节。
+### `AXI4` 突发传输平面与 `BurstStore` 通道解耦
 
-`completed` 仅累加收到 `BRESP` 等于 `0` 的突发字节数，尽管返回错误的写突发（`DmaCode.Write`，错误码 `7`）在报错前仍可能已修改内存。发生读响应错误（`DmaCode.Read`，错误码 `5`）或 `RLAST` 不匹配（`DmaCode.Last`，错误码 `6`）时，`DmaEngine` 会锁存首个出错字的地址，停止写入 `BurstStore`，持续排空剩余读拍直至收到 `RLAST`，然后返回 `DmaPhase.Idle`。若从设备永久不返回 `RLAST` 或 `BVALID`，则必须对 `AxiDma`、控制主机与存储系统执行协同同步复位 `rst` 才能恢复，复位会丢弃未完成任务且无法撤销已被内存接受的写入。
+数据平面暴露单 ID 主接口 `bus: out Axi4<32, 32>.master`，由 `DmaEngine` 发起 4 字节对齐（`arsize = 2`、`awsize = 2`）、递增突发（`arburst = 1`、`awburst = 1`）、非特权非安全数据访问（`arprot = 2`、`awprot = 2`）。
 
-## 合法描述符推演与像素算术
+为彻底消除跨通道握手死锁，`DmaEngine` 先将最多 `16` 个字（`64` 字节）的完整读突发存入片上 `BurstStore`，随后才拉高 `AWVALID` 与 `WVALID`。由于整笔突发数据已在本地备齐，`WVALID` 完全不依赖 `AWREADY`，`AWVALID` 也完全不依赖 `WREADY`；引擎分别用 `aw_sent` 与 `w_sent` 独立追踪写地址与 `WLAST` 写数据拍，允许两路以任意先后顺序完成后汇合等待 `BVALID`。
 
-在发出 `ARVALID` 之前，`ValidateTransfer` 会使用 33 位无符号开区间结束地址校验描述符，因此恰好结束于 `0x1_0000_0000` 依然合法。长度为零返回 `DmaCode.Empty`（`1`），`source` 或 `destination` 未按字对齐返回 `DmaCode.Alignment`（`2`），任一结束地址超过 `0x1_0000_0000` 返回 `DmaCode.Wrap`（`3`），`source` 与 `destination` 不同但区间存在重叠返回 `DmaCode.Overlap`（`4`）。由于 `DmaEngine` 会先将整笔突发完整读入本地再回写，完全原地变换（`source` 等于 `destination`）合法。软件还必须保证最后一个 32 位源字完整可读。
+## 自动生成的 CSR、Rust 驱动协议与防竞争互锁
 
-以一个合法描述符为例，设 `source` 为 `0x0000_0FD0`，`destination` 为 `0x0000_2000`，`length` 为 `114` 字节。两个基址均已 4 字节对齐，结束地址 `0x0000_1042` 与 `0x0000_2072` 均在 32 位地址空间内且互不重叠。`PlanBurst` 将每笔突发长度限制在源和目标各自距下一个 4 KiB 边界的距离、`BurstStore` 的 64 字节容量以及剩余字节数三者的最小值。第一笔突发在 `0x0000_1000` 处按 4 KiB 边界拆分（`4096 - 4048 = 48` 字节，12 拍，`arlen` 和 `awlen` 均为 `11`，`tail` 为 `15`）。第二笔突发从 `0x0000_1000` 和 `0x0000_2030` 开始，剩余 `66` 字节，受 16 字缓存上限约束拆为 `64` 字节（16 拍，`arlen` 和 `awlen` 均为 `15`，`tail` 为 `15`）。第三笔突发搬运最后 `2` 字节，从 `0x0000_1040` 写往 `0x0000_2070`（`arlen` 和 `awlen` 均为 `0`，`tail` 为 `3` 即 `0b0011`），读取 `0x0000_1040` 处的完整 32 位字，仅使能低两位 `bus.wstrb` 并将高两字节 `bus.wdata` 清零。
+`examples/dma/registers.toml` 同时生成硬件寄存器 `DmaCsr.syl` 与驱动编解码层 `DmaCsr.rs`（其中 `bias` 声明 `signed = true`，自动生成硬件有符号解码函数 `syl_dmacsr_transform_bias_decode` 及 `examples/dma/driver.rs` 调用的强类型 Rust `i8` 编解码器）。八个 32 位寄存器按 4 字节间隔分布在 `0x00` 至 `0x1c`：`command`（`start` 脉冲）、`status`（只读 `busy` 与 3 位 `code`，以及写一清零 `w1c` 粘滞位 `done`、`error`、`rejected`）、`source`、`destination`、`length`、`transform`（`gain`、`bias`、`irq_enable`）、`completed` 与 `fault`。
 
-在 `BurstStore` 与写通道之间，`AdjustPixels` 串联两级 `std.pipeline.RegisteredMap`，在无背压时每拍接收 4 个 `UInt<8>` 像素，并在停顿期间保持 `keep` 与 `last` 随数据流转。第一级 `RegisteredMap` 将每个像素与无符号 Q1.7 `gain`（`128` 代表 1 倍增益）相乘得到 `UInt<16>` 乘积，并与 `syl_dmacsr_transform_bias_decode` 解码后的 `bias` 一同寄存。第二级 `RegisteredMap` 接入四个 `AdjustPixel` 通道，先加 `64` 实现半值向上舍入，取 `rounded[15:7]` 扩展为 `SInt<11>`，加上符号扩展后的 `SInt<8>` `bias`，最后饱和裁剪至 `0` 到 `255`。当 `gain` 为 `192`（`1.5`）且 `bias` 为 `-40`（`0xD8`）时，像素 `101` 的乘积为 `19392`，加偏置舍入值为 `19456`，缩放后得到 `152`（`151.5` 向上舍入），最终输出 `112`。像素 `20` 缩放为 `30`，相加后得 `-10` 并饱和到 `0`。像素 `200` 缩放为 `300`，相加后得 `260` 并饱和到 `255`。
+`driver.rs` 面向单一软件所有者通过 `RegisterIo` 执行等待 `AXI4-Lite` 响应的保序 32 位读写（提交前同步设备缓冲区，完成后同步 CPU 视图）。`submit` 先读 `status.busy`，正忙则不动寄存器直接返回 `false`；空闲则调用 `acknowledge` 写入 `SYL_DMACSR_STATUS_W1C_BITS` 清除三个粘滞位，依次写入描述符参数并触发 `command.start`。`status` 读取但不清除标志位，在 `Done` 和 `Failed` 时读取 `completed`，仅在 `Failed` 时读取 `fault`。
 
-## 运行轻量级编译器检查
+由于 `SimpleBus` 写握手比 `DmaCsr` 输出 `command` 脉冲早一拍，`AxiDma` 将 `occupied := start or busy or done or error`（直连 `ro_status_busy`）打拍存入 `was_busy`，并用 `start := command and not was_busy` 门控启动：即便新命令恰好与传输完成边沿重合，也会被安全拦截并置位 `status.rejected`。开启 `irq_enable` 后，任一粘滞位置位均拉高 `irq`。
 
-先在仓库根目录运行以下轻量级流程，仅需 `PATH` 上具备 `sylc`，无需外部硬件工具。请将已有产物保留在 `target/syl-lab` 之外。
+`completed` 仅在写突发收到 `BRESP = 0` 后累加字节数（报 `DmaCode.Write` 即代码 `7` 的写突发在此前可能已修改部分内存）。遇到读响应错误（`DmaCode.Read`，代码 `5`）或 `RLAST` 失配（`DmaCode.Last`，代码 `6`）时，`DmaEngine` 锁存首个出错字地址，停止写入 `BurstStore`，按协议排空剩余读拍至 `RLAST` 后返回 `DmaPhase.Idle`。若故障从机永久不返回 `RLAST` 或 `BVALID`，需对 `AxiDma`、主机与存储器施加共享同步复位 `rst` 恢复。
+
+## 实例推演：多突发拆分与 Q1.7 定点像素流水线
+
+### 描述符预检与三段突发拆分
+
+发出 `ARVALID` 前，`ValidateTransfer` 用 33 位无符号开区间结束地址校验参数，使恰好结束于 `0x1_0000_0000` 的传输保持合法：`length == 0` 报 `DmaCode.Empty`（`1`），基址未按 4 字节对齐报 `DmaCode.Alignment`（`2`），越过 `0x1_0000_0000` 报 `DmaCode.Wrap`（`3`），`source != destination` 且区间重叠报 `DmaCode.Overlap`（`4`）；因整笔突发先读入 `BurstStore` 再写回，完全原地变换（`source == destination`）完全合法。
+
+以 `source = 0x0000_0FD0`、`destination = 0x0000_2000`、`length = 114` 字节为例，`PlanBurst` 每轮取“源/目标距下一个 4 KiB 边界距离”、“`BurstStore` 64 字节上限”与“剩余字节数”的最小值：
+
+1. **突发 1（4 KiB 页边界拆分）**：源距 `0x0000_1000` 剩 `48` 字节（12 拍，`arlen = 11`、`awlen = 11`、`tail = 15`），完成后推进至 `0x0000_1000` 与 `0x0000_2030`，剩 `66` 字节。
+2. **突发 2（16 字缓存上限）**：受 `BurstStore` 容量限制拆出 `64` 字节（16 拍，`arlen = 15`、`awlen = 15`、`tail = 15`），剩末尾 `2` 字节。
+3. **突发 3（掩码尾拍）**：从 `0x0000_1040` 向 `0x0000_2070` 搬运最后 `2` 字节（`arlen = 0`、`awlen = 0`、`tail = 3` 即 `0b0011`）。读通道读取 `0x0000_1040` 完整 32 位字（软件需确保该源字可读），写通道仅使能低两位 `bus.wstrb` 并将高两字节 `bus.wdata` 清零，防止泄露相邻源字节并保护目标高半字。
+
+### `AdjustPixels` 两级弹性像素算术
+
+`BurstStore` 与写通道之间串联两级 `std.pipeline.RegisteredMap`，无反压时每拍处理 4 个 `UInt<8>` 像素，停顿时同步保持 `keep` 与 `last`。第一级乘以无符号 Q1.7 `gain`（`128` 为单位增益）得 `UInt<16>` 并寄存有符号 `bias`；第二级四个 `AdjustPixel` 通道加 `64` 实现半值向上舍入，取 `rounded[15:7]` 扩展为 `SInt<11>`，加符号扩展的 `SInt<8>` `bias` 后饱和裁剪至 `0..255`。当 `gain = 192`（`1.5`）、`bias = -40`（`0xD8`）时：像素 `101` 乘积 `19392`，加 `64` 得 `19456`，右移 7 位将 `151.5` 进位为 `152`，减 `40` 输出 `112`；像素 `20` 缩放为 `30`、减 `40` 得 `-10` 并饱和至 `0`；像素 `200` 缩放为 `300`、减 `40` 得 `260` 并饱和至 `255`。
+
+## 运行轻量级编译器检查与冒烟仿真
+
+在仓库根目录执行以下仅需 `sylc` 的五步检查：
 
 ```bash
 mkdir -p target/syl-lab
@@ -46,26 +67,23 @@ sylc csr examples/dma/registers.toml --check
 sylc sim --top AxiDma examples/dma/axi_dma.syl --cycles 4 --fail-on-x
 ```
 
-`sylc check` 会对 `examples/dma/axi_dma.syl` 执行静态类型、位宽、视图与复位检查。随后 `sylc inspect` 生成 `target/syl-lab/dma.json`。在该仓库修订版本下，JSON 中 `schema_version` 为 `1`，`top` 为 `AxiDma`，`selected` 为 `null`，`truncated` 为 `false`，且三个数组长度分别为 `hierarchy` `29`、`signals` `669` 和 `cdc_edges` `0`。JSON 内的文件路径与 URI 会随本地机器环境变化。三个数组分别对应不同维度的展平信息（`hierarchy` 记录实例，`signals` 记录展平信号，`cdc_edges` 记录检测到的跨时钟域边），而 `cdc_edges` 长度为零本身并不构成跨时钟域正确性的担保。
+1. **`sylc check`**：静态校验全部模块的类型、位宽、AXI 端口视图与复位域。
+2. **`sylc inspect`**：生成 `target/syl-lab/dma.json`（`schema_version: 1`、`top: "AxiDma"`、`selected: null`、`truncated: false`）；在修订 `58b6424` 下，`hierarchy` 为 `29`、`signals` 为 `669`、`cdc_edges` 为 `0`（文件 URI 随本机路径变化）。
+3. **`sylc emit`**：生成含 `20` 个 SystemVerilog `module` 的 `target/syl-lab/dma.sv`，覆盖控制层（`CheckedAxi4Lite`、`Axi4LiteContract`、`AxiLiteTarget`、`DmaCsr` 及规则模块）、像素流水线（`AdjustPixels`、`AdjustPixel`、`RegisteredMap`、`RegisteredStageMap`、`ElasticDelay` 及适配器）和搬运引擎（`ValidateTransfer`、`PlanBurst`、`BurstStore`、`DmaEngine`、`AxiDma`）。
+4. **`sylc csr --check`** 与 **`sylc sim --fail-on-x`**：校验 TOML 寄存器定义（测试 `dma_register_artifacts_match_generator` 另行验证生成代码与入库文件一致），并通过 4 拍复位空闲仿真确认 `ctrl_awready=1`、`bus_awvalid=0`、`bus_wvalid=0`、`bus_arvalid=0`、`irq=0` 且无 `X` 态输出。
 
-`sylc emit` 会写出包含 `20` 个 SystemVerilog `module` 声明的 `target/syl-lab/dma.sv`，涵盖控制协议检查与寄存器模块（`CheckedAxi4Lite`、`Axi4LiteContract`、`AxiLiteTarget` 与 `DmaCsr`）、传输规划与缓存模块（`ValidateTransfer`、`PlanBurst` 与 `BurstStore`）、像素运算与寄存流阶段模块（`AdjustPixels`、`AdjustPixel`、`RegisteredMap`、`RegisteredStageMap`、`ElasticDelay` 及流水级适配器）以及顶层协调模块（`DmaEngine` 与 `AxiDma`）。`sylc csr --check` 会校验 TOML 描述。硬件测试 `dma_register_artifacts_match_generator` 另行比较重新生成的 Syl 和 Rust 文件与仓库中的版本。`sylc sim` 的四拍冒烟测试包含一拍复位，在未提交描述符的情况下检查输出是否有未知值。
+## 运行 Linux 完整硬件与形式化验证门禁
 
-## 可选的 Linux 完整硬件验证
-
-完整的仿真、综合与形式化证明需在 Linux 上运行，并安装 `.github/workflows/hardware.yml` 指定且由 `scripts/hardware_gate.py` 探测的工具链。`dma` 分组需要 `cargo`、`rustc`、`python3`、`bash`、`verilator`、`iverilog`、`vvp`、`yosys`、`make`、`g++` 以及 `abc`（`yosys-abc`、`berkeley-abc` 或 `abc`）。
+在装齐 `.github/workflows/hardware.yml` 指定工具（`cargo`、`rustc`、`python3`、`bash`、`verilator`、`iverilog`、`vvp`、`yosys`、`make`、`g++` 及 `abc` / `yosys-abc` / `berkeley-abc`）的 Linux 环境中运行：
 
 ```bash
 python3 scripts/hardware_gate.py --group dma
 ```
 
-该脚本会在 `target/hardware-*` 下创建临时工作区，探测所有必需工具，通过 Cargo 构建 `sylc`，拒绝任何被跳过的测试或空输出，并依次执行 `sim_workloads_test`（`axi::`）以及 `tests/formal/axi_lite_test.py` 和 `tests/formal/axi_dma_test.py`。两个形式化脚本会生成 SystemVerilog，利用 Yosys SAT 检验可达性见证（涵盖 `AxiLiteTarget` 同步退休、带 `W` 先于 `AW` 与延迟 `B` 的停顿尾部突发，以及 `R` 错误排空），接着降级为包含单个坏状态且零约束的 AIGER 模型，并要求 ABC PDR 输出 `Property proved.`。
+脚本在 `target/hardware-*` 隔离工作区中构建 `sylc`，先运行 `sim_workloads_test`（`axi::` 多通道独立随机背压测试），再执行 `tests/formal/axi_lite_test.py` 与 `tests/formal/axi_dma_test.py`：先用 Yosys SAT 证明关键可达性见证（`AxiLiteTarget` 同拍退休、`W` 先于 `AW` 且 `B` 延迟的停顿尾突发、读错误排空），再降级为单坏状态零约束 AIGER 模型，交由 ABC PDR 完成无界安全性证明（要求输出 `Property proved.`）。
 
-上述验证在测试平台与模型显式假设下成立，用于检验工作负载与通道安全性。这些结果不构成面向无响应从设备的无条件活性承诺，不构成吞吐量或延迟性能保证，也不代表完整的 `AXI4` 协议合规声明。
+## 停顿与故障排查要点
 
-## 系统排查停顿与故障
-
-描述符错误会使 `completed` 保持为零。代码 `1` 表示长度为零，报告地址零。未对齐（`2`）和回绕（`3`）报告出错的基地址，部分重叠（`4`）报告目标地址。传输中出现读响应错误（`5`）或 `RLAST` 错误（`6`）时，`fault` 给出出错字的地址。写响应错误（`7`）则给出目标突发的基地址。
-
-若启动命令被忽略，请检查 `status.rejected`，确认调用 `submit` 前已通过 `acknowledge` 清除粘滞位且没有启动命令与 `was_busy` 重叠。如果 `status.busy` 持续拉高且 `status.code` 为 `0`，应查看 `DmaEngine` 的 `phase`、`aw_sent`、`w_sent`、`BurstStore` 状态以及各 AXI 通道的 `VALID` 与 `READY` 信号，以区分正常背压与缺失 `RLAST` 或 `BVALID`。
-
-先修复 `sylc csr --check` 报告的描述错误，再重新生成文件。若硬件门禁在预检阶段失败，请检查 `PATH` 与自定义 `ABC` 环境变量。关于波形调试与工具链配置，请参阅 [硬件调试](/zh/docs/how-to/hardware-debugging) 与 [Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。
+- **解读 `status.code` 与 `fault`**：描述符预检错误保持 `completed = 0`（代码 `1` 报地址 `0`；`2`、`3` 报违规基址；`4` 报目标基址）；传输错误中，代码 `5`（读错误）与 `6`（`RLAST` 失配）锁存出错字地址，代码 `7`（写响应错误）锁存该写突发的目标基址。
+- **命令被拒或 `busy` 长高**：若 `status.rejected = 1`，检查提交前是否已通过 `acknowledge` 清除粘滞位且未在 `was_busy` 期间重复写 `start`；若 `status.busy = 1` 且 `code = 0`，联看 `DmaEngine` 的 `phase`、`aw_sent`、`w_sent`、`BurstStore` 与 AXI `VALID`/`READY` 以区分正常背压与缺失 `RLAST`/`BVALID`。
+- **工具链排错**：重生成 CSR 前先修复 `sylc csr --check` 报错；自定义 ABC 名称可通过环境变量 `ABC` 指定。波形与综合调试详见[硬件调试](/zh/docs/how-to/hardware-debugging)与[Verilator 与 Yosys](/zh/docs/how-to/verilator-and-yosys)。

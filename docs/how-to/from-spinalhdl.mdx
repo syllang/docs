@@ -1,23 +1,37 @@
 ---
 title: From SpinalHDL
-description: Port a SpinalHDL register, clock-domain crossing, saturating byte adder, and buffered Stream to Syl. Check reset polarity and transfer timing.
+description: Port a SpinalHDL register, clock-domain crossing, saturating byte adder, and buffered Stream to Syl while preserving reset polarity, domain safety, and handshake timing.
 ---
 
 # From SpinalHDL
 
-## Run the examples
+Porting a SpinalHDL `Component` to Syl replaces Scala-driven runtime graph construction and implicit `ClockDomain` scoping with static domain typing and single-assignment hardware equations. Two modules that look structurally similar at first glance can diverge by a clock cycle if an implicit asynchronous reset becomes synchronous, an arithmetic sum truncates its carry bit before saturation, or a buffered handshake changes how downstream readiness propagates upstream.
 
-Before porting a SpinalHDL `Component`, record which clock updates each register, what resets it, and when a consumer may accept data. These details determine whether an apparently similar Syl circuit will produce the same results at the same edges. The examples cover a capture register, a clock-domain crossing, a byte ALU and a buffered stream.
+This guide walks through migrating four representative SpinalHDL idioms—an asynchronously reset capture register, a single-bit clock-domain crossing, a saturating byte ALU, and a backpressure-buffered `Stream` stage—and verifying their cycle-by-cycle behavior in Syl. Every example targets Syl preview `58b6424` and relies solely on the bundled standard library without requiring a `syl.toml` manifest.
 
-The examples use Syl preview `58b6424`. Save each of the five blocks as `example.syl` in a separate empty directory. Two examples define `LevelCross`. Run `sylc check example.syl` in each directory, or `sylc --diagnostics-format json check example.syl` for structured diagnostics. Only the second example intentionally fails. For the other four, use `sylc emit example.syl --out probe.sv` to inspect the generated SystemVerilog. These commands use the bundled standard library and need no `syl.toml`.
+## Setting Up the Migration Workspace
 
-## Preserve the clock and reset behavior
+Because each snippet below represents an independent top-level file—and two snippets iterate on `LevelCross`—place each of the five `syl` blocks into its own clean directory as `example.syl`. Run `sylc check example.syl` inside each directory for human-readable terminal output, or pass `sylc --diagnostics-format json check example.syl` when feeding compiler diagnostics into automated migration scripts.
 
-A SpinalHDL `ClockDomain` can supply the timing context for a `Component` or the logic inside a `ClockingArea`. Check which context applies to each `Reg(...) init(0)`. For a register with reset, the initial value tells you what to load and the domain configuration tells you when it happens.
+The second snippet intentionally triggers a clock-domain crossing error so you can inspect how Syl pinpoints unsynchronized domain boundaries. All other four designs compile cleanly; running `sylc emit example.syl --out probe.sv` lets you compare the generated SystemVerilog directly against your existing SpinalHDL RTL output.
 
-Translate the component to a Syl `cell` and list the clock and reset alongside its data ports. Here `D: Domain` relates `Clock<D>` and `Reset<D, Async, ActiveLow>`. The latter captures the reset settings in `ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = LOW)`. The register declaration needs only `reset(rst_n, 0)`.
+| SpinalHDL Construct | Syl Counterpart | Architectural Shift |
+| --- | --- | --- |
+| `Component` | `cell` | Explicit clock, reset, and data ports replace ambient scope inheritance |
+| `ClockDomain` / `ClockingArea` | `D: Domain`, `Clock<D>`, `Reset<D, ...>` | Domain association, reset synchronicity, and polarity live in port types |
+| `Reg(...) init(0)` + `when` | `reg ... reset(rst, 0)` + `next ... := select priority` | One complete `next` equation replaces mutable last-assignment-wins blocks |
+| `BufferCC` | `TwoStageBitSync<B>` (`std.cdc`) | Standard-library synchronizer cells satisfy static CDC verification |
+| `Area` / combinational helper | `map` or child `cell` (`place` / `inplace`) | Pure combinational transforms use `map`; structural hierarchy uses `cell` |
+| `switch` / `is` over `SpinalEnum` | Exhaustive `match` over `enum` | Compiler enforces complete variant coverage without silent latch/default fallthrough |
+| `master(Stream(T))` / `slave(Stream(T))` | `out Stream<T>.source` / `in Stream<T>.sink` | Complementary `interface` views encode directional `valid`, `payload`, and `ready` wires |
 
-Check `Capture` in the first directory. The enable condition from a SpinalHDL `when` becomes a guard in `select priority`. With reset inactive and enable low, `default => held` retains the previous sample.
+## Making Implicit Clock and Reset Domains Explicit
+
+In SpinalHDL, a `Reg(SInt(8 bits)) init(0)` inherits its clock edge, reset kind (`ASYNC` vs `SYNC`), and active level (`LOW` vs `HIGH`) from whichever `ClockDomain` governs the enclosing `Component` or `ClockingArea`. Before translating sequential logic, audit the effective `ClockDomainConfig` of every register: the `init(...)` expression specifies the reset value, while the domain configuration dictates whether reset takes effect on a clock edge or immediately upon reset assertion.
+
+In Syl, every clock and reset wire enters the `cell` explicitly and binds to a shared domain parameter `D: Domain`. When porting a register governed by `ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = LOW)`, type the reset port as `Reset<D, Async, ActiveLow>`. Because synchronicity and polarity are already encoded in `rst_n`, the register declaration `reg held: SInt<8> reset(rst_n, 0)` stays concise and cannot accidentally drift out of sync with the port contract.
+
+Instead of mutating a register conditionally inside a SpinalHDL `when(enable)` block, Syl drives `next held` through a single `select priority` expression. When `rst_n` is deasserted and `enable` is low, the `default => held` arm explicitly recirculates the stored sample:
 
 ```syl
 cell Capture<D: Domain>(
@@ -33,19 +47,21 @@ cell Capture<D: Domain>(
 }
 ```
 
-Run `sylc emit example.syl --out probe.sv` and find `always @(posedge clk or negedge rst_n)`. To test the asynchronous part, capture a nonzero byte and then assert reset without another clock edge. Save this array as `trace.json` beside the first `example.syl`.
+Save this first block as `example.syl` and run `sylc emit example.syl --out probe.sv`. Inspecting `probe.sv` confirms that Syl lowers the typed asynchronous active-low reset directly to `always @(posedge clk or negedge rst_n)`.
+
+To verify that `rst_n` clears `held` asynchronously without waiting for a rising edge of `clk`, clock a nonzero byte into the register on step 1 and pull `rst_n` low on step 2 while omitting `"clocks"`. Save the following stimulus array as `trace.json` alongside `example.syl`:
 
 `[{"drive": {"rst_n": 1, "enable": 1, "raw": 250}, "clocks": ["clk"], "expect": {"sample": 250}}, {"drive": {"rst_n": 0}, "expect": {"sample": 0}}]`
 
-Run `sylc sim example.syl --top Capture --stimulus trace.json --fail-on-x`. The first step clocks in 250. The second drives `rst_n` low and omits `clocks`. The output clears to zero, and `Capture cycles=1` confirms that the test used just one clock edge.
+Execute `sylc sim example.syl --top Capture --stimulus trace.json --fail-on-x`. Step 1 clocks `250` (`0xfa`) into `held` on the rising edge of `clk`. Step 2 asserts `rst_n = 0` with no clock edge, and `sample` drops immediately to `0`. The summary line `Capture cycles=1` confirms that the entire run pulsed `clk` only once.
 
-SpinalHDL `Bool`, `Bits`, `UInt` and `SInt` correspond here to Syl `Bit`, `Bits<W>`, `UInt<W>` and `SInt<W>`. The input `raw` has type `Bits<8>`, an eight-bit pattern. The call `as_sint(raw)` preserves its width and encoding. The trace uses the unsigned encoding 250, or `0xfa`, which represents −6 in `SInt<8>`. See [sequential logic](/docs/reference/sequential-logic) for the register and reset rules.
+Notice how SpinalHDL's base bit-vector types map cleanly onto Syl's word types: SpinalHDL `Bool`, `Bits`, `UInt`, and `SInt` correspond to Syl `Bit`, `Bits<W>`, `UInt<W>`, and `SInt<W>`. Unlike SpinalHDL's `.asSInt` method call, Syl uses the explicit conversion builtin `as_sint(raw)` to reinterpret the eight-bit pattern `Bits<8>` as two's-complement `SInt<8>` without altering width or bit encoding. In JSON stimulus files, word vectors are driven and checked using their unsigned integer bit-pattern encoding—so `250` (`0xfa`) represents `-6` in `SInt<8>`. For the complete rules governing synchronous and asynchronous resets, see [Sequential Logic](/docs/reference/sequential-logic).
 
-## Identify an unsynchronized crossing
+## Catching Unsynchronized Clock-Domain Crossings Statically
 
-In `LevelCross`, the source and destination clocks have different domain parameters, `A` and `B`. Both `src_rst` and `dst_rst` use the synchronous active-high default. The source register `sent` takes its reset from domain `A`. The destination register `seen` takes its reset from domain `B`.
+SpinalHDL requires explicit `.addTag(crossClockDomain)` annotations (or `BufferCC` wrappers) so its elaboration checker does not flag cross-domain paths, which means ad-hoc tags placed during rapid prototyping can mask genuinely unsafe crossings. Syl tracks clock domains directly in the type system: whenever a cell introduces two distinct domain parameters `A: Domain` and `B: Domain`, the compiler verifies every register-to-register path across `A` and `B` without relying on suppressive user tags.
 
-Check the second file. Follow the path from `level` through `sent` to `seen`. The destination samples the source register directly.
+Consider `LevelCross` below, where `src_clk` and `src_rst` belong to domain `A` while `dst_clk` and `dst_rst` belong to domain `B` (both resets use Syl's synchronous active-high default `Reset<D>`). Because `next seen := sent` samples a domain-`A` register directly on a domain-`B` clock edge, save this second snippet in a fresh directory and run `sylc check example.syl`:
 
 ```syl
 cell LevelCross<A: Domain, B: Domain>(
@@ -61,11 +77,11 @@ cell LevelCross<A: Domain, B: Domain>(
 }
 ```
 
-The checker reports `E_MIDDLE_CDC_VIOLATION` at line 9, column 5, on `next seen := sent`. A related note at line 8, column 5 points to the launch on `src_clk`. With JSON diagnostics, the sampling site is in `location` and the launch site is in `related`. Use both to locate the endpoints of this crossing. See [CDC and reset domains](/docs/explanation/cdc-and-reset-domains).
+The compiler rejects the design with `E_MIDDLE_CDC_VIOLATION` at line 9, column 5 (`next seen := sent`), accompanied by a related diagnostic note at line 8, column 5 identifying `sent` as launched by `src_clk`. When you run `sylc --diagnostics-format json check example.syl`, the destination capture statement appears in `location` and the source launch register appears in `related`, giving automated tooling both endpoints of the illegal crossing. For the domain type rules behind this check, see [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains).
 
-## Synchronize a single-bit level
+## Synchronizing a Single-Bit Level Across Domains
 
-In the third file, keep the source register and replace the destination register with `TwoStageBitSync<B>` from `std.cdc`. Both synchronization stages run on `dst_clk`. The only signal entering the synchronizer from the source domain is `sent`, connected to `async_in`.
+Where SpinalHDL designs reach for `BufferCC(sent, init = False)`, Syl provides `TwoStageBitSync<B>` in `std.cdc`. Keep the clean launch flop `sent` in domain `A`—registering the signal before crossing prevents combinational glitches from entering the synchronizer—and instantiate `TwoStageBitSync<B>` in domain `B` so both synchronizer flops clock on `dst_clk`:
 
 ```syl
 use std.cdc.TwoStageBitSync
@@ -84,19 +100,29 @@ cell LevelCross<A: Domain, B: Domain>(
 }
 ```
 
-Run `sylc inspect example.syl --top LevelCross --json`. The two records in `cdc_edges` describe one crossing. The `sample` entry ends at `stage1`. The `two_flop_sync` entry describes the full path to `sync_out`.
+Save this third snippet in its own directory, verify it with `sylc check example.syl`, and inspect the elaborated crossing graph with `sylc inspect example.syl --top LevelCross --json`. Inside the JSON output, `cdc_edges` contains two structured entries describing this single synchronized path: a `sample` record terminating at `stage1`, and a `two_flop_sync` record tracing the full synchronized chain through to `sync_out`.
 
-To check digital latency, assert each reset for one rising edge of its clock, then release both. Set `level` to 1 before a source edge. After that source edge, clock the destination twice with `sent` held high. The first edge captures the new value in `stage1` while `synced` remains 0. The second propagates it to the output.
+Understanding the exact digital latency of `TwoStageBitSync<B>` ensures cycle-accurate testbench migration:
+1. Assert `src_rst` across one rising edge of `src_clk` and `dst_rst` across one rising edge of `dst_clk`, then deassert both resets.
+2. Drive `level = 1` and pulse `src_clk` once so `sent` transitions high.
+3. Pulse `dst_clk` once while `sent` remains high: `stage1` captures `1`, while `synced` (`stage2`) still outputs `0`.
+4. Pulse `dst_clk` a second time: `synced` transitions to `1`.
 
-The input to this level synchronizer must remain stable across two destination edges. A short pulse can fall entirely between samples. For isolated events, see `PulseSynchronizer` in `examples/std/cdc.syl`, which requires events spaced by at least three destination edges and coordinated resets. For a multi-bit word, separate bit synchronizers can produce a mixture of old and new bits. See `StreamAsyncFifo` in `examples/std/fifo.syl` for a stream crossing and its reset requirements.
+Match the synchronizer topology to the protocol semantics of the crossing signal:
+- **Slow level signals (`TwoStageBitSync`)**: The launched level in domain `A` must remain stable across at least two consecutive rising edges of `dst_clk` so the transition is guaranteed to be sampled.
+- **Single-cycle event pulses (`PulseSynchronizer` in `examples/std/cdc.syl`)**: Toggle-based pulse synchronization captures isolated single-cycle pulses when events are spaced by at least three `dst_clk` edges and resets are coordinated across both domains.
+- **Multi-bit data words and streams (`StreamAsyncFifo` in `examples/std/fifo.syl`)**: Synchronizing parallel bits independently risks skewing old and new bits across a clock boundary; use Gray-coded pointers inside `StreamAsyncFifo` to transfer multi-bit payloads safely.
 
-The simulated sequence describes digital state updates. Physical metastability margins, placement and timing constraints still need review for the target device. See [CDC and asynchronous reset](/docs/how-to/cdc-and-async-reset).
+In downstream FPGA and ASIC flows, pair `TwoStageBitSync` with target physical constraints—such as `ASYNC_REG` placement attributes to keep `stage1` and `stage2` in adjacent slice flip-flops and `set_max_delay -datapath_only` or `set_false_path` timing exceptions—as covered in [CDC and Asynchronous Reset](/docs/how-to/cdc-and-async-reset).
 
-## Preserve the carry in a saturating byte adder
+## Preserving Carry Width in Combinational Maps and Enum Matches
 
-A SpinalHDL `Area` groups logic within a component. Decide what needs a hardware boundary when porting it. A pure combinational helper can become a `map`. Use `cell` with `place` for a child instance or `inplace` to expand the cell body explicitly. See [structural design](/docs/how-to/structural-design).
+SpinalHDL `Area` blocks group related signals and helper expressions inside a `Component` without introducing a Verilog module boundary. When porting an `Area` to Syl, choose the construct that reflects the hardware intent:
+- Use a pure `map` function for reusable combinational data transformations.
+- Use `cell` with `place` when you want a preserved module instance boundary in hierarchy inspection and emitted SystemVerilog.
+- Use `cell` with `inplace` when you want reusable stateful or structural logic expanded directly into the parent scope. See [Structural Design](/docs/how-to/structural-design) for placement trade-offs.
 
-The fourth example uses a `map` for saturation and an exhaustive `match` over `Op` for the original `switch` / `is` branches. Check `ByteAlu`, then trace how the carry reaches `clamp`.
+Similarly, SpinalHDL `SpinalEnum` definitions and `switch` / `is` statements translate directly to Syl `enum` types and exhaustive `match` expressions. In `ByteAlu` below, `ByteAlu` either forwards operand `a` unchanged or computes an unsigned saturating byte sum `a + b` clamped at `255`:
 
 ```syl
 enum Op {
@@ -120,23 +146,24 @@ cell ByteAlu(
 }
 ```
 
-Two unsigned bytes can sum to 510. An eight-bit addition would wrap 250 + 10 to 4, losing the carry before `clamp` could see it. Widen both inputs with `zext<9>` before adding. Then `x[8]` is high precisely when the sum exceeds 255. In that case `clamp` returns 255. Otherwise `truncate<8>(x)` keeps the low byte.
+Pay close attention to arithmetic width rules when translating SpinalHDL `UInt` expressions. In SpinalHDL, `a +^ b` widens an 8-bit sum to 9 bits automatically, whereas plain `a + b` wraps modulo 256. In Syl, `+` always preserves the exact width of its operands. Adding two `UInt<8>` values directly would wrap `250 + 10` (`260`) down to `4` before `clamp` ever ran, discarding the overflow carry. Explicitly promoting both inputs with `zext<9>(a) + zext<9>(b)` produces a `UInt<9>` sum capable of representing the full `0..=510` range. Inside `clamp`, bit `x[8]` is `1` whenever the sum exceeds `255`, saturating the output to `255`; otherwise `truncate<8>(x)` extracts the exact low byte.
 
-Remove the `.Add` arm and run `sylc check example.syl`. The diagnostic `E_MIDDLE_INVALID_MATCH` identifies the missing case. Restore that arm before simulating.
-
-Save this array as `trace.json` in the fourth directory.
+Syl also verifies enum `match` exhaustiveness at compile time. Temporarily deleting the `.Add => clamp(x: sum)` arm and running `sylc check example.syl` produces `E_MIDDLE_INVALID_MATCH`, naming the unhandled variant immediately. Restore the `.Add` arm, then save this stimulus file as `trace.json` in the fourth directory:
 
 `[{"drive": {"a": 250, "b": 10, "op": 1}, "expect": {"result": 255}}, {"drive": {"op": 0}, "expect": {"result": 250}}]`
 
-Run `sylc sim example.syl --top ByteAlu --stimulus trace.json --fail-on-x`. With the enum order shown, `op` equal to 1 selects `.Add` and the first result saturates to 255. The second step selects `.Forward` with 0. The operands retain their previous values, so the result is 250. The output includes `ByteAlu cycles=0` and `result=11111010`. Both combinational expectations ran without a clock edge. If a port connects to an existing opcode bus, check its encoding against the original design.
+Run `sylc sim example.syl --top ByteAlu --stimulus trace.json --fail-on-x`. Variants in a bare `enum` encode sequentially in declaration order (`Forward = 0`, `Add = 1`). Step 1 selects `.Add` (`op = 1`) and verifies that `250 + 10` saturates to `255`. Step 2 switches `op` to `0` (`.Forward`) while leaving `a` and `b` at their driven values, producing `250` (`result=11111010`) with `ByteAlu cycles=0` because purely combinational networks settle in zero clock cycles. When interfacing `Op` with an external binary opcode bus from legacy RTL, verify that variant declaration order matches the bus encoding.
 
-## Check stream timing under backpressure
+## Matching Ready/Valid Timing Across Buffered Streams
 
-For a SpinalHDL `Stream` using `IMasterSlave`, the `master` drives payload and valid while the `slave` returns ready. Those roles map to `Stream<T>.source` and `Stream<T>.sink`. A `Flow` has no ready wire. If the consumer can stall, decide whether drops are permitted, how much buffering the longest stall needs, or whether the producer can adopt a handshake. A finite buffer alone cannot absorb unbounded stalls.
+SpinalHDL `Stream(T)` bundles `valid`, `payload`, and `ready` wires using `IMasterSlave`: `master(Stream(T))` drives `valid` and `payload` forward while reading `ready`, and `slave(Stream(T))` reverses all three directions. Syl models this exact contract with the standard-library `Stream<T>` interface and its complementary views `Stream<T>.source` (producer side) and `Stream<T>.sink` (consumer side). By contrast, a SpinalHDL `Flow(T)` omits `ready` entirely; when porting a `Flow` interface into a pipeline where downstream consumers can stall, either provision an elastic FIFO sized for the maximum burst window or upgrade the boundary to `Stream<T>` so upstream producers respect backpressure.
 
-Before replacing `m2sPipe` or `s2mPipe`, compare latency, capacity and the path from downstream ready to upstream ready. Syl’s `stage_link` uses a `Stage` interface with an extra `cancel` signal. The fifth example uses a two-entry `SkidBuffer` with ordinary `Stream<UInt<16>>` ports.
+When replacing SpinalHDL stream pipeline helpers such as `.m2sPipe()`, `.s2mPipe()`, or `.stage()`, check both storage capacity and the combinational vs registered path on `ready`:
+- `std.skid.SkidBuffer` provides a two-slot decoupled stage over `Stream<T>` that registers both downstream `valid`/`payload` and upstream `ready`, breaking timing paths in both directions without losing throughput.
+- `std.pipeline.stage_link` operates over the `Stage` interface (which adds a `cancel` flush wire alongside ready/valid).
+- `std.fifo.StreamSyncFifo` (backed by `SyncFifo` in `examples/std/fifo.syl`) replaces deeper `StreamFifo` queues.
 
-Check `StreamPipe`. The buffer registers its output and derives `up.ready` from its stored full flag. In particular, downstream readiness cannot immediately free an input slot when the buffer is full.
+Examine `StreamPipe` in the fifth directory, which places a two-entry `SkidBuffer<UInt<16>, D>` between `up` and `down`:
 
 ```syl
 use std.stream.Stream
@@ -156,18 +183,25 @@ cell StreamPipe<D: Domain>(
 }
 ```
 
-Apply synchronous reset for an edge with traffic idle. Then hold `down.ready` low and present 11 and 22 on successive edges with `up.valid` high. Both are accepted. The full buffer presents 11 on `down.payload` and drives `up.ready` low.
+Because `SkidBuffer` derives `up.ready` strictly from its registered full state (`not full_reg`), there is zero combinational feedthrough from `down.ready` to `up.ready`. Tracing a stall-and-release sequence illustrates why testbenches must sample `valid && ready` immediately *before* each rising clock edge:
 
-Present 33 and keep it valid. Raise `down.ready` and leave it high. On the first rising clock edge, the receiver takes 11. The sender still sees `up.ready` low at that edge, so it must retain 33. On the following edge the receiver takes 22 and the buffer accepts 33. Count transfers from `valid` and `ready` immediately before each edge. Reading the updated ready signal after the first pop would count 33 one edge too early.
+1. **Reset**: Pulse `clk` once with `rst = 1` and bus traffic idle (`up.valid = 0`, `down.ready = 0`), then deassert `rst`. Both slots are empty and `up.ready` is `1`.
+2. **Fill under downstream stall**: Hold `down.ready = 0` while driving `up.valid = 1` with `11` on the next rising edge and `22` on the following rising edge. Both beats transfer into `SkidBuffer` (slot 1 holds `11` at `down.payload`, slot 2 holds `22` in the skid register), and `up.ready` drops to `0` because both entries are now occupied.
+3. **Release backpressure while offering beat `33`**: Present `up.payload = 33` with `up.valid = 1` and raise `down.ready = 1`. At the *first* rising edge after `down.ready` goes high, the downstream receiver consumes `11` (`down.valid && down.ready` is `1`), freeing a slot for the *next* cycle—but upstream still observes `up.ready == 0` at that clock edge, so the sender must keep `33` stable on `up.payload`.
+4. **Resume steady flow**: On the *second* rising edge, downstream consumes `22` while `up.ready == 1` accepts `33` simultaneously. Evaluating handshake completion from pre-edge `valid` and `ready` states prevents off-by-one cycle accounting when `up.ready` rises after the first pop.
 
-Compare `examples/std/stream.syl`, `examples/std/skid.syl`, `examples/std/stage.syl` and `examples/std/pipeline.syl`. If the original uses a deeper `StreamFifo`, inspect `StreamSyncFifo` and its underlying `SyncFifo` in `examples/std/fifo.syl`.
+You can study the complete implementations of these handshake building blocks in `examples/std/stream.syl`, `examples/std/skid.syl`, `examples/std/stage.syl`, and `examples/std/pipeline.syl`.
 
-At a SpinalHDL `BlackBox` boundary, declare an `extern cell` as in `examples/std/vendor.syl` and [extern cells and IP](/docs/how-to/extern-and-ip). If you supply opaque metadata, each summary under `schema_version` 1 can describe `domain_behavior`. The file parser in `crates/syl_session/src/manifest/opaque.rs` rejects unknown fields, including `cdc_crossings`. Supply the corresponding external implementation or model separately.
+### Wrapping SpinalHDL `BlackBox` Modules
 
-## Check the port against the original
+To migrate a SpinalHDL `BlackBox` wrapping vendor SRAM, PLLs, or hard SERDES macros, declare an `extern cell` specifying its typed ports and clock/reset domains, following `examples/std/vendor.syl` and [Extern Cells and IP](/docs/how-to/extern-and-ip). When attaching an opaque analysis summary (`schema_version` set to `1`), declare cross-domain port relationships using `domain_behavior`. Note that the manifest parser in `crates/syl_session/src/manifest/opaque.rs` enforces strict schema validation and rejects unrecognized keys such as `cdc_crossings`. Pair the `extern cell` declaration with the underlying vendor SystemVerilog module or behavioral simulation model when linking your downstream EDA build.
 
-- Replay a reset between clock edges and verify the expected sample. See [native simulation](/docs/how-to/native-simulation).
-- Check the minimum pulse spacing and reset coordination for each crossing using [CDC and asynchronous reset](/docs/how-to/cdc-and-async-reset).
-- Test sums of 255 and 256 as well as forwarding. See [numeric word types](/docs/reference/numeric-word-types).
-- Compare accepted beats and latency under backpressure using [streams](/docs/how-to/stream) and [pipelining](/docs/how-to/pipeline).
-- Validate external metadata against the [manifest and opaque summary schema](/docs/reference/manifest-and-opaque-schema).
+## Migration Verification Checklist
+
+Before signing off on a ported SpinalHDL subsystem, run through five targeted checks:
+
+- **Asynchronous vs synchronous reset edges**: Drive reset transitions between clock edges in `sylc sim` (`trace.json` steps without `"clocks"`) to confirm asynchronous resets clear outputs immediately while synchronous resets wait for the active clock edge. See [Native Simulation](/docs/how-to/native-simulation).
+- **CDC topology and pulse spacing**: Inspect `cdc_edges` via `sylc inspect --json` and confirm minimum pulse spacing and coordinated reset sequencing against [CDC and Asynchronous Reset](/docs/how-to/cdc-and-async-reset).
+- **Arithmetic carry and saturation boundaries**: Test boundary sums (`255` vs `256` for bytes) and signed reinterpretation (`as_sint` / `as_uint`) using [Numeric Word Types](/docs/reference/numeric-word-types).
+- **Registered backpressure timing**: Replay multi-cycle downstream stalls (`down.ready = 0` until full, then release) and compare accepted beat edges and latency against [Stream Pipelines](/docs/how-to/stream) and [Pipelining](/docs/how-to/pipeline).
+- **External IP summaries**: Validate any `extern cell` metadata files against the [Manifest and Opaque Summary Schema](/docs/reference/manifest-and-opaque-schema).

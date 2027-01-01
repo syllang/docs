@@ -1,15 +1,27 @@
 ---
 title: 接口与数据束
-description: 打包写地址，确定握手信号由谁驱动，分别测试各写通道的停顿，并监听 AXI4-Lite 总线。
+description: 用紧凑打包的数据束组织多字段负载，通过接口视图约束双向握手的驱动归属，验证多通道独立反压，并以只读探针监听 AXI4-Lite 总线。
 ---
 
 # 接口与数据束
 
-写操作的数据可能比地址先到。如何检查地址等待期间，数据通道仍能独立传输？先用 `bundle` 定义一起传输的各个字段，再用 `interface` 视图规定每一端负责驱动哪些字段。最后让两条通道分别给出不同的就绪信号，并沿反方向追踪写响应。
+在 AXI4-Lite 等解耦片上总线协议中，写数据往往比写地址更早到达互连模块或从设备，或者在地址通道停顿等待时先行完成传输。清晰建模并验证这种行为，需要将两层硬件关注点解耦：**数据布局**（哪些字段作为一个负载整体传输及如何按位拼接）与**连线驱动归属**（哪个端点驱动前向信号，哪个端点驱动反向反压）。
 
-每个代码块都在单独的空目录里保存为 `example.syl`，然后运行 `sylc check example.syl`。在预览版本 `58b6424` 上，名为 `Broken` 的示例会报方向错误。其余四个文件使用随编译器提供的标准库即可通过检查。下面的电路都是组合电路。每次仿真前，将对应的数组保存为源码旁的 `stimulus.json`。仿真器会在每组输入生效、输出稳定后核对 `expect`，无需时钟脉冲。
+Syl 分别用两种机制表达这两层结构。数据束（`bundle`）定义纯复合值类型——如字节地址配保护属性、数据字配字节选通掩码——不附带握手动作或端口方向。接口（`interface`）组织一组双向连线，并通过具名视图（`view`，如 `master`、`slave`、`source`、`sink` 或 `tap`）从各端视角规定每根连线的 `in` / `out` 读写权限。结合两者，既能通过单次绑定完成多通道互连，又能在生成 RTL 前的静态检查阶段拦截反向驱动、输出回读与位宽失配。
 
-## 打包写地址
+本指南基于 `sylc` 预览版 `58b6424`，逐步构建并仿真五个组合逻辑电路：
+
+1. **紧凑数据束编解码**：定义参数化 `WriteAddr<W>`，验证 `pack` 与 `unpack` 从高位（MSB）到低位（LSB）的位段排布。
+2. **视图驱动权限校验**：声明 `Channel<T>` 接口，观察 `sylc` 如何拦截接收端越权驱动发送端信号。
+3. **单通道反压停顿**：通过接口返回值互连发送与接收单元，对比总线电平变化与实际握手成交的区别。
+4. **多通道独立反压**：用 `std.stream.Stream` 构建 AXI4-Lite 写地址（`AW`）、写数据（`W`）和写响应（`B`）三通道桥接器，验证地址停顿时数据先行传输。
+5. **非侵入式总线监听**：通过 `std.bus.Axi4Lite` 的 `tap` 视图挂载只读探针，追踪各写通道的握手完成脉冲。
+
+请为每节准备独立空目录，将代码存为 `example.syl` 并运行 `sylc check example.syl`。在修订版 `58b6424` 下，第二个示例（`Broken`）会按预期报权限错误，其余四个配合内置标准库均可直接通过。五个电路均为纯组合逻辑，无需时钟脉冲：将激励数组存为同目录下的 `stimulus.json`，`sylc sim` 会在每步输入稳定后自动核对 `expect`。
+
+## 打包与解包结构化写地址
+
+当通道每拍传输多个逻辑字段时，拆成散落端口会使模块签名迅速膨胀。使用 `@layout(packed)` 数据束可将相关字段收敛为位布局完全确定的单一类型。
 
 ```syl
 @layout(packed)
@@ -30,17 +42,22 @@ cell Decode(bits: in Bits<35>, addr: out UInt<32>, prot: out UInt<3>) {
 }
 ```
 
-`WriteAddr<W: nat>` 将字节地址和保护字段放在一起。地址位宽由参数 `W` 控制，参数类型 `nat` 用小写。数据束本身没有握手行为。这里用 `@layout(packed)` 显式标明紧凑打包的布局。当 `W=32` 时，两个字段一共占 `32 + 3 = 35` 位。
+`WriteAddr<W: nat>` 接收编译期自然数参数 `W`（小写 `nat` 表示编译期数值种类），组合 `UInt<W>` 地址与 `UInt<3>` 保护属性。`@layout(packed)` 声明按字段声明顺序从 MSB 向 LSB 紧凑拼接。当 `W=32` 时总宽为 `32 + 3 = 35` 位，`addr` 占 `[34:3]`，`prot` 占 `[2:0]`。
 
-运行 `sylc emit --top Encode example.syl`。生成的拼接表达式 `{addr, prot}` 遵循字段声明顺序，第一个字段占据高位。再运行 `sylc emit --top Decode example.syl` 检查切片。地址占第 34 位到第 3 位，保护字段占第 2 位到第 0 位。测试时给两个字段都填入非零值，便于发现字段顺序颠倒的问题。
+运行 `sylc emit --top Encode example.syl`，可见 `pack(beat)` 展开为 `{addr, prot}`，首字段居高位；再运行 `sylc emit --top Decode example.syl`，可见 `unpack<WriteAddr<32>>(bits)` 将 `[34:3]` 赋给 `addr`、`[2:0]` 赋给 `prot`。
 
-保存 `[{"drive":{"addr":5,"prot":3},"expect":{"bits":43}}]`，运行 `sylc sim example.syl --top Encode --stimulus stimulus.json`。将 `5` 左移三位再加上 `3`，得到 `43`。随后将文件内容替换为 `[{"drive":{"bits":43},"expect":{"addr":5,"prot":3}}]`，运行 `sylc sim example.syl --top Decode --stimulus stimulus.json`，检查同一个向量解码后能否恢复两个原始字段。
+仿真往返编解码时，应为两个字段填入不同非零值以防位序颠倒。将 `[{"drive":{"addr":5,"prot":3},"expect":{"bits":43}}]` 写入 `stimulus.json`，运行 `sylc sim example.syl --top Encode --stimulus stimulus.json`：`5` 左移 3 位加 `3` 得 `43`。随后替换为 `[{"drive":{"bits":43},"expect":{"addr":5,"prot":3}}]` 并运行 `sylc sim example.syl --top Decode --stimulus stimulus.json`，验证解包完整还原两个原始字段。
 
-`pack`、`unpack<T>` 和 `bits_of<T>()` 都是语言内置操作。用 `Bits<bits_of<WriteAddr<32>>()>` 代替 `Bits<35>`，就能从类型计算位宽。`unpack<T>` 的输入必须是与打包位宽完全一致的 `Bits`。把 `Decode` 的输入改成 `Bits<34>` 会触发 `E_MIDDLE_TYPE_MISMATCH`，即使换成同宽的 `UInt<35>` 也会得到这个错误。若端口类型为位宽正确的无符号整数，可用 `unpack<WriteAddr<32>>(as_bits(bits))` 保留原始位模式并解包。
+内置原语 `pack`、`unpack<T>` 与 `bits_of<T>()` 遵循严格的位宽与类型约束：
 
-`examples/std/bundle.syl` 提供了几种常用的数据封装。`ReadyValid<T>` 把负载和两个控制位放在一起。`Maybe<T>` 包含一个值和一个有效位，可用 `some` 和 `none` 构造。数据束能把这些信号的值组合起来。若连接中还要传递反向信号，就需要在视图中规定各字段的方向。
+- **自动推导位宽**：可用 `Bits<bits_of<WriteAddr<32>>()` 替代手写的 `Bits<35>`，使端口宽度随字段或参数自动同步。
+- **精确匹配 `Bits` 类型**：`unpack<T>` 仅接受位宽恰好等于 `bits_of<T>()` 的 `Bits` 向量。将 `Decode` 输入改为 `Bits<34>` 或算术类型 `UInt<35>` 均会触发 `E_MIDDLE_TYPE_MISMATCH`。若上游端口为同宽无符号整数，应通过 `unpack<WriteAddr<32>>(as_bits(bits))` 显式保留位模式转换。
 
-## 判断每个字段由谁驱动
+标准库 `examples/std/bundle.syl` 同样用数据束组织单向复合值：`Maybe<T>` 组合数值与有效位（由 `some` 和 `none` 构造），`ReadyValid<T>` 封装负载与两个控制位快照。一旦连接两端需要**反向**传递就绪信号，就应升级为带视图的 `interface`。
+
+## 用接口视图约束字段驱动归属
+
+`interface` 声明一组共享连线，并通过 `view` 从各端点视角规定每个字段的 `in` / `out` 方向。
 
 ```syl
 interface Channel<T> {
@@ -57,15 +74,13 @@ cell Broken(aw: in Channel<UInt<8>>.slave) {
 }
 ```
 
-`master` 和 `slave` 都是 `Channel<T>` 的作者选定的名称。判断信号方向要看视图里的字段声明。使用 `master` 的发送端驱动 `payload` 和 `valid`，读取 `ready`。使用 `slave` 的接收端读取负载和有效位，向发送端返回 `ready`。
+`master` 与 `slave` 是 `Channel<T>` 定义的两端角色名：使用 `master` 的发送端驱动 `payload` 与 `valid` 并读取 `ready`；使用 `slave` 的接收端读取负载与有效位，反向驱动 `ready`。
 
-在 `Broken` 中，虽然 `aw: in Channel<UInt<8>>.slave` 的外层写着 `in`，单元仍能驱动视图中声明为 `out ready` 的字段。第一条赋值合法。第二条赋值却试图从接收端驱动 `aw.valid`。运行 `sylc --diagnostics-format json check example.syl`，可以在第 11 行第 5 列定位到 `E_MIDDLE_NOT_DRIVABLE`。
+在 `Broken` 中，`aw: in Channel<UInt<8>>.slave` 直接采纳 `slave` 视图的字段方向（`in payload`、`in valid`、`out ready`）。因此 `aw.ready := 1` 完全合法；而下一行 `aw.valid := 1` 试图从接收端驱动只读输入。运行 `sylc --diagnostics-format json check example.syl`，编译器会在第 11 行第 5 列报出 `E_MIDDLE_NOT_DRIVABLE`。删去 `aw.valid := 1` 后检查即可通过，表示接收端常驻就绪。端口方向与视图权限的合成规则详见[读写权限错误](/zh/docs/explanation/capability-violations)。
 
-删除 `aw.valid := 1` 后重新检查。此时接收端可以表示自己始终就绪。下一个示例让发送端负责驱动 `valid`，接收端则根据可用空间决定是否就绪。更多说明见[读写权限错误](/zh/docs/explanation/capability-violations)。
+## 互连发送与接收单元并验证反压停顿
 
-## 测试接收端停顿
-
-为便于检查连线，这次只用一个八位地址作为负载。
+各端遵守视图边界后，单次绑定即可接通整组双向握手线。下面 `Offer` 返回 `Channel<UInt<8>>.master`，`Receive` 接入 `Channel<UInt<8>>.slave`，由 `AddressPath` 完成对接。
 
 ```syl
 interface Channel<T> {
@@ -98,21 +113,25 @@ cell AddressPath(
 }
 ```
 
-父单元将 `Offer` 返回的接口值命名为 `channel`。通过 `aw: channel` 将它传给 `Receive`，就能一次接好两条正向信号和一条反向信号。运行 `sylc emit --top AddressPath example.syl`，找到 `channel_payload`、`channel_valid` 和 `channel_ready`。沿着 `channel_ready` 可以从 `Receive` 的输出追踪到 `Offer` 的输入。
+`AddressPath` 将 `Offer` 返回的接口实例命名为 `channel` 并传给 `Receive(aw: channel, ...)`，一次接好两条正向线与一条反向线。运行 `sylc emit --top AddressPath example.syl`，可在输出 RTL 中追踪 `channel_payload`、`channel_valid` 以及从 `Receive` 流向 `Offer` 的 `channel_ready`。
 
-`Receive` 为什么写成 `fire := aw.valid and space`？驱动 `aw.ready` 的正是 `space`。如果在 `Receive` 内部读回输出字段 `aw.ready`，就会触发 `E_MIDDLE_NOT_READABLE`。两处直接使用同一个本地信号即可。在 `Offer` 内，这个字段是输入，因此 `ready := aw.ready` 合法。
+注意 `Receive` 内部写作 `fire := aw.valid and space` 而非读取 `aw.ready`。在 `slave` 视图下 `aw.ready` 是只写输出，回读会触发 `E_MIDDLE_NOT_READABLE`；直接复用本地驱动源 `space` 保持了清晰的单向数据流。而在 `Offer` 内，`aw.ready` 属于输入字段，`ready := aw.ready` 合法。
 
-用以下数组运行 `sylc sim example.syl --top AddressPath --stimulus stimulus.json`。
+将以下激励存入 `stimulus.json` 并运行 `sylc sim example.syl --top AddressPath --stimulus stimulus.json`：
 
 `[{"drive":{"addr":42,"valid":1,"space":0},"expect":{"ready":0,"accepted":0,"observed":42}},{"drive":{"space":1},"expect":{"ready":1,"accepted":1,"observed":42}},{"drive":{"valid":0,"addr":17},"expect":{"ready":1,"accepted":0,"observed":17}}]`
 
-第一步送出 `42`，同时置 `space=0`。即使 `ready=0` 且 `accepted=0`，`observed` 上也能看到地址。第二步只改变 `space`，此时 `ready=1` 且 `accepted=1`，地址保持不变。第三步即使 `valid=0`，`observed` 也会跟着输入变成 `17`。仅凭地址线上的数值无法判断接收端是否接受了地址。
+三步波形清晰区分了连线数值与有效握手：
 
-在时钟驱动的系统中，只有 `valid` 和 `ready` 在上升沿同时为高时，才计为一次传输。若某个上升沿数据有效而接收端尚未就绪，发送端就要保持 `valid` 为高、负载稳定，直到接收端接受数据的上升沿为止。这个适配器没有存储电路，无法替发送端保持数据。仅带 `valid` 的通道无法让接收端施加背压。由请求触发的接口还需要约定响应何时可用。
+1. **反压停顿（`valid=1, space=0`）**：虽然 `observed` 上已能看到地址 `42`，但因无空间（`ready=0`），`accepted=0` 表明传输尚未成交。
+2. **握手完成（`valid=1, space=1`）**：空间释放后 `ready=1` 回传，`accepted=1` 确认地址 `42` 完成交接。
+3. **空闲翻转（`valid=0, space=1`）**：`valid` 拉低后即使 `observed` 跟随输入变为 `17` 且 `ready=1`，`accepted` 仍为 `0`。
 
-## 让地址通道单独停顿
+在同步时钟系统中，仅当时钟上升沿采样到 `valid` 与 `ready` 同时为高才计为一次传输。按照标准 ready/valid 协议，遇到停顿拍时发送端必须保持 `valid` 为高且负载稳定，直至后续上升沿完成握手；纯组合适配器本身不含寄存器，停顿保持由上游寄存级承担。
 
-在这条采用 AXI4-Lite 写通道划分方式的通路中，每条通道都使用一个 `std.stream.Stream`。
+## 独立控制写地址与写数据通道的反压
+
+AXI4-Lite 写通路包含三条独立握手的通道：写地址 `AW`（35 位负载，向下游）、写数据 `W`（32 位数据 + 4 位字节选通 = 36 位负载，向下游）与写响应 `B`（2 位状态码，向上游）。直接用自定义数据束参数化 `std.stream.Stream<T>` 即可组装整条桥接通路。
 
 ```syl
 use std.stream.Stream
@@ -146,19 +165,15 @@ cell WriteBridge(
 }
 ```
 
-写地址通道 `AW` 携带 35 位负载。写数据通道 `W` 包含 32 位数据和四个字节选通位，共 36 位负载。这两条通道都向下游传输。`B` 通道则把两位响应送回上游。每条通道中，`ready` 都与 `payload` 和 `valid` 反向传输。上面的负载位宽均不计握手信号。
-
-运行 `sylc emit --top WriteBridge example.syl`，查看 `down_aw.ready` 等字段如何变为 `down_aw_ready` 这样的端口名。在 `stimulus.json` 中使用这些端口名，然后运行 `sylc sim example.syl --top WriteBridge --stimulus stimulus.json`。
+运行 `sylc emit --top WriteBridge example.syl`，查看接口字段如何展开为 `up_aw_payload`、`down_aw_ready` 等扁平端口名。以此编写四步 `stimulus.json`，运行 `sylc sim example.syl --top WriteBridge --stimulus stimulus.json`：
 
 `[{"drive":{"up_aw_payload":67,"up_aw_valid":1,"down_aw_ready":0,"up_w_payload":175,"up_w_valid":1,"down_w_ready":1,"down_b_payload":0,"down_b_valid":0,"up_b_ready":0},"expect":{"up_aw_ready":0,"up_w_ready":1,"down_aw_payload":67,"down_w_payload":175,"down_aw_valid":1,"down_w_valid":1}},{"drive":{"up_w_valid":0,"down_aw_ready":1},"expect":{"up_aw_ready":1,"down_aw_valid":1,"down_aw_payload":67,"down_w_valid":0}},{"drive":{"up_aw_valid":0,"down_b_valid":1,"down_b_payload":2},"expect":{"up_b_valid":1,"up_b_payload":2,"down_b_ready":0}},{"drive":{"up_b_ready":1},"expect":{"down_b_ready":1,"up_b_valid":1,"up_b_payload":2}}]`
 
-打包后的地址负载 `67` 包含地址 `8` 和保护字段 `3`。打包后的数据负载 `175` 包含数据 `10` 和占低四位的字节选通信号 `1111`。第一步置 `down_aw_ready=0`、`down_w_ready=1`，上游看到 `up_aw_ready=0` 和 `up_w_ready=1`。此时只有数据通道具备传输条件。下一步撤下写数据的有效信号，让地址通道完成握手。最后两步测试反向的背压。响应保持为 `2`，直到 `up_b_ready` 拉高。
+打包地址 `67` 编码地址 `8` 与保护码 `3`；打包数据 `175` 编码数据 `10` 与低四位选通 `1111`。第 1 步 `down_aw_ready=0` 而 `down_w_ready=1`，写数据先行通过而写地址等待；第 2 步撤下数据有效位并放行写地址；第 3、4 步演示反向 `B` 通道响应 `2` 在 `up_b_ready` 拉高前保持等待。纯组合桥本身不缓存请求，允许分拍接收 `AW` 与 `W` 的下游从设备需在内部各自锁存配对。单通道缓冲插入方法见[流式流水线](/zh/docs/how-to/stream)。
 
-桥接单元只负责连线，没有存储请求的电路。若下游在不同的时钟沿接收地址和数据，就必须分别记录两者。字段方向正确，并不能保证地址和数据配对无误、系统不会死锁或协议得到完整实现。为各通道独立添加缓冲的方法见[流式流水线](/zh/docs/how-to/stream)。
+## 用只读 Tap 视图监听五通道总线
 
-## 监听五通道总线
-
-标准库的 `std.bus.Axi4Lite` 同时包含写通道和读通道。两个端点分别使用 `master` 和 `slave` 视图。`tap` 视图将所有字段都作为输入，供监听逻辑读取。
+`std.bus.Axi4Lite` 除 `master` 与 `slave` 视图外还提供 `tap` 视图，将五条通道的全部信号暴露为只读输入，供监测逻辑安全读取。
 
 ```syl
 use std.bus.Axi4Lite
@@ -173,14 +188,17 @@ cell WriteProbe(
 }
 ```
 
-`WriteProbe` 读取三条写通道的握手信号，不使用读地址通道 `AR` 和读数据通道 `R`。如果在这里驱动 `bus.awready`，就会触发 `E_MIDDLE_NOT_DRIVABLE`。探针只观察就绪状态，驱动权仍在原来的端点。
+`WriteProbe` 监听三条写通道握手并忽略 `AR`、`R` 读通道。若在探针内误写 `bus.awready := 1`，编译器会立即报 `E_MIDDLE_NOT_DRIVABLE`，保证探针绝不干扰总线驱动。
 
-用以下序列运行 `sylc sim example.syl --top WriteProbe --stimulus stimulus.json`。
+将以下序列存入 `stimulus.json`，运行 `sylc sim example.syl --top WriteProbe --stimulus stimulus.json`：
 
 `[{"drive":{"bus_awvalid":1,"bus_awready":0,"bus_wvalid":1,"bus_wready":1,"bus_bvalid":0,"bus_bready":0},"expect":{"aw_fire":0,"w_fire":1,"b_fire":0}},{"drive":{"bus_wvalid":0,"bus_awready":1},"expect":{"aw_fire":1,"w_fire":0,"b_fire":0}},{"drive":{"bus_awvalid":0,"bus_bvalid":1},"expect":{"aw_fire":0,"w_fire":0,"b_fire":0}},{"drive":{"bus_bready":1},"expect":{"aw_fire":0,"w_fire":0,"b_fire":1}}]`
 
-按 `(aw_fire, w_fire, b_fire)` 的顺序看输出，四步依次得到 `(0, 1, 0)`、`(1, 0, 0)`、`(0, 0, 0)` 和 `(0, 0, 1)`。第 3 步响应已经有效，但接收端尚未就绪。只要一对握手输入持续为高，对应的输出也会持续为高。要统计已接收的写响应，可在时钟监视器的每个上升沿采样 `b_fire`。若要统计已接收的地址或数据，则分别统计 `aw_fire` 或 `w_fire`。若等待三者同时为高，就会漏掉这整个序列。
+四步 `(aw_fire, w_fire, b_fire)` 依次输出 `(0, 1, 0)`、`(1, 0, 0)`、`(0, 0, 0)` 与 `(0, 0, 1)`（第 3 步响应有效但受反压阻塞）。因此，同步监视器应在时钟上升沿用独立计数器分别统计 `aw_fire`、`w_fire` 和 `b_fire`；若等待三者同拍为高，就会漏掉全部解耦写事务。
 
-需要能按任意顺序接收 `AW` 和 `W` 的目标端时，可参考 `examples/std/axi.syl` 中的 `AxiLiteTarget`。该文件还定义了另一种带突发字段的接口 `Axi4`。`examples/std/bus.syl` 中的 `Axi4Lite` 使用 `[DATA_W / 8] Bit` 表示字节选通，第零位选择最低字节。
+支持按任意顺序接收 `AW` 与 `W` 的完整从设备实现见 `examples/std/axi.syl` 中的 `AxiLiteTarget`（同文件还定义了支持突发的 `Axi4`）；`examples/std/bus.syl` 中的 `Axi4Lite` 以 `[DATA_W / 8] Bit` 定义字节选通，第 0 位对应最低字节。
 
-连接缓冲级的方法见[结构化设计](/zh/docs/how-to/structural-design)，视图语法见[接口与视图](/zh/docs/reference/interfaces-and-views)。更多总线类型和数据传输示例见[标准库协议](/zh/docs/reference/standard-library-protocols)和 [AXI DMA](/zh/docs/how-to/axi-dma)。
+## 后续阅读
+
+- 在[结构化设计](/zh/docs/how-to/structural-design)中学习跨单元缓冲级联方法，在[接口与视图](/zh/docs/reference/interfaces-and-views)中查阅完整视图语法。
+- 在[标准库协议](/zh/docs/reference/standard-library-protocols)与 [AXI DMA](/zh/docs/how-to/axi-dma) 中了解内置总线类型与完整数据搬运设计。

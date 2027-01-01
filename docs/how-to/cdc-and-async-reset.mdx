@@ -1,19 +1,21 @@
 ---
 title: CDC and Async Reset
-description: Synchronize a single-bit level between two clocks, resolve a reset polarity conflict and trace reset release in simulation.
+description: Synchronize single-bit control levels across clock domains, enforce type-checked reset polarity, and verify synchronized reset release in Syl.
 ---
 
 # CDC and Async Reset
 
-A controller in one clock domain tells a second domain whether a feature is enabled. The receiver needs the current level. A two-stage synchronizer can carry that level if it stays stable long enough to sample. If every change must arrive exactly once, use a protocol that tracks events or transfers instead.
+Multi-clock hardware designs routinely forward control flags—such as subsystem enable bits, power-state indicators, or configuration locks—from a management clock domain into an independent datapath domain. When the receiving logic only needs to observe the current steady-state level rather than count discrete transitions, a two-stage flip-flop synchronizer provides the standard, low-overhead crossing primitive, provided the source domain holds each transition stable long enough for the destination clock to sample it cleanly. Conversely, when every pulse or data word must arrive intact without loss or duplication, the crossing requires an event-tracking handshake or a Gray-coded FIFO.
 
-This guide uses Syl preview revision `58b6424`. It builds a clock-domain crossing (CDC) with different reset types at the two ends, then shows how to trace a separate reset synchronizer. All edge counts below describe digital simulation under the specified inputs. Read outputs after the registers have updated at each edge.
+Rather than leaving clock-domain crossings (CDC) and reset polarities to late-stage lint waivers or naming conventions, Syl encodes clock domains, reset synchronization modes, and active polarities directly in port types. In this guide, you will progress from single-domain synchronous resets to diagnosing a compile-time reset polarity conflict, authoring a verified `@cdc_sync` two-stage synchronizer, bridging two clock domains with mismatched reset topologies, and tracing synchronized reset deassertion in waveform simulation.
 
-Save each block as `example.syl` in its own empty directory. Run `sylc check example.syl` there, or `sylc --diagnostics-format json check example.syl` for structured diagnostics. Only the second example intentionally fails. Run `sylc emit example.syl` on the passing examples to inspect the SystemVerilog. The compiler includes `std.cdc` in its bundled standard library.
+All examples and CLI commands target Syl preview revision `58b6424`, where `sylc` bundles the `std.cdc` standard library module automatically. To run each step locally, place each `syl` snippet in its own empty directory as `example.syl` and run `sylc check example.syl` (or `sylc --diagnostics-format json check example.syl` for machine-readable JSON diagnostics). Only the second snippet intentionally triggers a compiler error; for every passing cell, run `sylc emit example.syl` to inspect the generated SystemVerilog RTL. All cycle counts below reflect digital simulation where outputs are observed after sequential state updates complete at each active clock edge.
 
-## Start with synchronous reset
+## Baseline Synchronous Reset Semantics
 
-In `CounterSyncHigh`, `Reset<D>` means `Reset<D, Sync, ActiveHigh>`. The domain `D` matches the `Clock<D>` input `clk`. On a rising edge, an asserted `rst` clears `q` even when `en` is high.
+Every sequential register in Syl binds to an explicit clock domain `D: Domain`. When you declare a reset input with the shorthand type `Reset<D>`, the type system expands it to `Reset<D, Sync, ActiveHigh>`—an active-high reset sampled synchronously on the rising edge of the matching `Clock<D>`.
+
+In `CounterSyncHigh`, both `clk` and `rst` share domain `D`. The `reg q: UInt<8> reset(rst, 0)` declaration instructs the compiler to clear `q` to `0` whenever `rst` is high at a rising edge of `clk`, overriding the `next q` priority multiplexer even when the count enable `en` is asserted.
 
 ```syl
 cell CounterSyncHigh<D: Domain>(
@@ -29,13 +31,20 @@ cell CounterSyncHigh<D: Domain>(
 }
 ```
 
-Find `always @(posedge clk)` in the emitted RTL. The block tests `rst` at that edge. With reset inactive, a high enable increments the eight-bit count modulo 256 and a low enable holds it.
+Running `sylc emit example.syl` reveals an `always @(posedge clk)` procedural block whose sensitivity list includes only the clock edge. Inside that block, `if (rst)` takes precedence over the enable branch; when `rst` is deasserted (`0`), asserting `en` increments `q` modulo 256 while deasserting `en` holds the current count.
 
-Try a reset between clock edges. Hold `rst` and `en` high for a rising edge to clear the counter. Lower `rst` for the next edge and observe `count` rise to `1`. Lower `en` for another edge, then assert `rst` without advancing the clock. The count remains `1` until the next rising edge clears it to `0`. If the clock stops, a synchronous reset needs another edge to take effect.
+Because synchronous resets evaluate strictly on active clock edges, reset assertion between edges has no immediate effect on `count`. You can observe this directly in simulation:
+1. Drive both `rst` and `en` to `1` across a rising `clk` edge to initialize `count` to `0`.
+2. Deassert `rst` (`0`) while keeping `en` at `1` for the next rising edge; `count` advances to `1`.
+3. Deassert `en` (`0`) for one edge so `count` holds `1`, then raise `rst` back to `1` without pulsing `clk`.
 
-## Fix a polarity conflict
+Until the next rising `clk` edge arrives, `count` continues reading `1`. In systems that gate or stop domain clocks to save power, any block requiring immediate reset assertion while its clock is halted must use an asynchronous reset port instead.
 
-The type `Reset<D, Async, ActiveLow>` describes a reset that asserts low without waiting for a rising clock edge. Compare the type of `rst_n` with the qualifiers on `q`.
+## Diagnosing and Resolving Reset Polarity Conflicts
+
+Asynchronous resets take effect immediately upon assertion without waiting for a clock edge, and board-level or SoC reset trees frequently distribute them as active-low signals. Syl captures both properties in the explicit port type `Reset<D, Async, ActiveLow>`.
+
+Because the port type already carries synchronization mode and polarity, repeating contradictory qualifiers on a `reg` declaration triggers a compile-time error rather than silently generating inverted reset logic. Consider `WrongPolarity`, which pairs an `ActiveLow` port `rst_n` with an explicit `active_high` register clause:
 
 ```syl
 cell WrongPolarity<D: Domain>(
@@ -48,13 +57,19 @@ cell WrongPolarity<D: Domain>(
 }
 ```
 
-`WrongPolarity` produces `E_MIDDLE_RESET_CONFIG_CONFLICT` at line 5, column 16, on the reset clause. The explicit mode `async` agrees with the port type. The explicit polarity `active_high` conflicts with `ActiveLow`. The suffix `_n` is a naming convention. Renaming the port leaves the conflict in place.
+Checking `WrongPolarity` fails with `E_MIDDLE_RESET_CONFIG_CONFLICT` at line 5, column 16, highlighting `reset(rst_n, 0, async, active_high)`. Here, the `async` mode matches `Async` on `rst_n`, whereas `active_high` contradicts `ActiveLow`. Notice that the `_n` suffix on `rst_n` is purely an identifier convention for human readers—the compiler validates the structural type `Reset<D, Async, ActiveLow>`, so renaming the port will not suppress the mismatch.
 
-Either repair passes. To spell out both settings, use `reset(rst_n, 0, async, active_low)`. To inherit both from the reset port, use `reset(rst_n, 0)`. The zero in both forms is the value loaded into the register. It says nothing about which level asserts the reset.
+You can resolve `E_MIDDLE_RESET_CONFIG_CONFLICT` in either of two ways:
+- **Inherit from the port type (recommended):** Write `reg q: Bit reset(rst_n, 0)`. Omitting the optional mode and polarity qualifiers delegates both settings directly to `rst_n`'s declared type, keeping port signatures as the single source of truth.
+- **Match explicit qualifiers:** Write `reg q: Bit reset(rst_n, 0, async, active_low)` when local self-documentation requires spelling out every attribute.
 
-## Build a two-stage synchronizer
+In both forms, the second argument (`0`) specifies the data value loaded into `q` during reset, which is completely independent of whether the reset wire itself asserts at `0` (`ActiveLow`) or `1` (`ActiveHigh`).
 
-`CustomSyncLow` uses the two equivalent reset clauses on successive registers. Both registers use the destination clock. Keep `first` internal and let it drive only `second`. Use the second stage for downstream logic.
+## Building a Verified Two-Stage Level Synchronizer
+
+Crossing an asynchronous or cross-domain single-bit signal into destination domain `D` requires isolating the metastable sampling stage from downstream combinational fanout. In Syl, you mark a dedicated synchronizer cell with `@cdc_sync(din, dout, clk_dst)`, naming the asynchronous input port, the synchronized output result, and the destination clock port.
+
+`CustomSyncLow` constructs a two-flip-flop active-low asynchronous-reset synchronizer and demonstrates that inherited (`reset(rst_n, 0)`) and explicit (`reset(rst_n, 0, async, active_low)`) reset clauses produce identical hardware:
 
 ```syl
 @cdc_sync(din, dout, clk_dst)
@@ -70,15 +85,22 @@ cell CustomSyncLow<D: Domain>(
 }
 ```
 
-The three arguments of `@cdc_sync(din, dout, clk_dst)` identify the asynchronous input, the named result and the destination input clock. The two `reg` declarations and their `next` assignments implement the synchronizer. The compiler checks the path through the body. A direct connection from `din` to `dout` would bypass that path and fail the check.
+The `@cdc_sync` attribute is an audited contract rather than a blind lint waiver: during elaboration, Syl inspects the cell body to verify that `din` feeds a sequential chain of registers clocked by `clk_dst` before reaching `dout`, with `first` remaining strictly internal and driving only `second`. Wiring `din` directly to `dout`—or tapping `first` into combinational logic—violates the structural check and fails compilation.
 
-Both register blocks in the emitted SystemVerilog use `always @(posedge clk_dst or negedge rst_n)` with `if (!rst_n)`. Start with `rst_n` low and `din` high. Release reset before a rising edge of `clk_dst` and keep the input high. After the first edge, `first` is high while `second` still holds its reset value. After the second edge, `dout` is high. Pulling `rst_n` low again clears the output in simulation without a clock edge.
+Inspecting `sylc emit example.syl` shows both `first` and `second` lowered to `always @(posedge clk_dst or negedge rst_n)` blocks guarded by `if (!rst_n)`. Stepping through the waveform timeline illustrates both asynchronous clearing and two-cycle synchronization latency:
+- Pull `rst_n` low (`0`) while holding `din` high (`1`): both stages asynchronously clear to `0`, driving `dout` to `0`.
+- Release `rst_n` high (`1`) ahead of a rising `clk_dst` edge while maintaining `din = 1`: after the first rising edge, `first` captures `1` while `second` (and `dout`) remains `0`. After the second rising edge, `second` captures `1` and `dout` transitions high.
+- Pull `rst_n` low again between clock edges: `dout` drops to `0` immediately without waiting for `clk_dst`.
 
-For the same reset configuration, the library provides `std.cdc.Sync2FFAsyncLow<D>`. Connect `dst_clk`, `dst_rst_n` and `async_in`. Plan the release of the asynchronous reset relative to that destination clock. The two data registers synchronize the input level. Their own reset release needs separate attention.
+For production designs using active-low asynchronous resets, `std.cdc` provides the pre-built `std.cdc.Sync2FFAsyncLow<D>` cell with ports `dst_clk`, `dst_rst_n`, and `async_in`. Note that while the two flip-flops synchronize `async_in` against `dst_clk`, `dst_rst_n` itself must still deassert synchronously with respect to `dst_clk` so `first` and `second` exit reset cleanly.
 
-## Connect two domains with different resets
+## Bridging Two Domains with Heterogeneous Resets
 
-`LevelBridge` registers `level_a` on `clk_a` under the asynchronous active-low reset `rst_a_n`. Domain `B` uses the synchronous active-high reset `rst_b`. Choose the synchronizer for the destination reset type.
+Real SoCs frequently pair an always-on or external interface domain using an asynchronous active-low reset (`Reset<A, Async, ActiveLow>`) with a core processing domain using a synchronous active-high reset (`Reset<B>`). Two structural rules govern this crossing:
+1. **Register the source signal cleanly in the launch domain** (`A`) before crossing, ensuring combinational glitches from upstream logic never reach the synchronizer's `async_in` pin.
+2. **Select the synchronizer cell that matches the destination domain's reset type** (`B`), since both synchronizing flip-flops reside solely in domain `B`.
+
+`LevelBridge` latches `level_a` into `held` on `clk_a` under `rst_a_n`, then hands `held` across the domain boundary into `std.cdc.TwoStageBitSync<B>`:
 
 ```syl
 use std.cdc.TwoStageBitSync
@@ -97,15 +119,19 @@ cell LevelBridge<A: Domain, B: Domain>(
 }
 ```
 
-Import `std.cdc.TwoStageBitSync` and instantiate `TwoStageBitSync<B>` with `place`. Its input ports are `dst_clk`, `dst_rst` and `async_in`. The named result `sync_out: Bit` is bound to `synced`. The shorter name `std.cdc.Sync2FF` fails to resolve in this revision. Check both the import and the name after `place`. The explicit instance preserves the port boundary the checker needs.
+Notice two syntactic details in `LevelBridge`:
+- In revision `58b6424`, the canonical synchronous-reset two-stage bit synchronizer is `std.cdc.TwoStageBitSync` (an older alias `std.cdc.Sync2FF` is absent and will fail name resolution), exposing inputs `dst_clk`, `dst_rst`, and `async_in` and returning `sync_out: Bit`.
+- Instantiating the synchronizer with `place` (rather than flattening with `inplace`) preserves the cell hierarchy and `@cdc_sync` port boundary required by Syl's domain checker and downstream physical synthesis constraints (such as `ASYNC_REG` placement attributes).
 
-To test a stable level, begin with `level_a` low. Hold `rst_a_n` low and `rst_b` high across an edge in each domain. Release both resets locally. Raise `level_a` and clock domain `A` once before advancing `clk_b`. Leave the new value in `held`. In this simulation, `level_b` reads `0` and then `1` after the next two rising edges of `clk_b`.
+To trace a valid level crossing in simulation, initialize `level_a = 0`, assert both `rst_a_n = 0` and `rst_b = 1` across one clock edge in each domain, and release both resets in their respective domains. Next, drive `level_a = 1` and pulse `clk_a` once so `held` latches `1`. As you advance `clk_b` while `held` stays steady, `level_b` reads `0` after the first `clk_b` rising edge and rises to `1` after the second `clk_b` rising edge.
 
-Now return the source to zero and let that zero propagate through both stages. Between two rising edges of `clk_b`, clock a one and then a zero into `held` on separate rising edges of `clk_a`. The receiver sees no high level. The source register samples on every rising edge outside reset, and there is no acknowledgment path. Keep each level at the synchronizer input stable across at least two destination rising edges. A transition near a sampling edge can change when physical hardware observes it.
+By contrast, consider what happens if domain `A` runs faster than domain `B` and pulses `level_a` only briefly. After letting `0` flush through the bridge, pulse `clk_a` twice between two adjacent rising edges of `clk_b`—writing `1` and then `0` back into `held`. Because `LevelBridge` is an open-loop level sampler with no return acknowledgment, `clk_b` never observes the transient high state. Whenever you use `TwoStageBitSync`, ensure the source controller holds every level transition stable across at least two rising destination clock edges.
 
-## Trace reset release
+## Synchronizing Asynchronous Reset Deassertion
 
-An external reset can change while the destination clock is stopped. Releasing it close to an active clock edge can let different registers resume on different cycles. `ReleaseCounter` uses `std.cdc.ResetSynchronizer<D>` to turn `ext_rst` of type `Reset<D, Async, ActiveHigh>` into a local `Reset<D>` for the counter.
+Driving an asynchronous external reset straight into an array of state registers risks a classic hardware failure: even if the reset asserts cleanly while clocks are stopped, releasing that reset near an active clock edge violates flip-flop reset recovery or removal timing, causing some registers in a state machine or counter to exit reset one cycle earlier than others.
+
+The standard architectural solution—asynchronous assertion, synchronous deassertion—is encapsulated by `std.cdc.ResetSynchronizer<D>`. Internally, `ResetSynchronizer<D>` wraps `ResetRequestSync` (tying its synchronous request input low) so that asserting `ext_rst` (`Reset<D, Async, ActiveHigh>`) asynchronously presets two cascaded stages high (`1`), while releasing `ext_rst` shifts `0` through those two stages on successive rising edges of `dst_clk`. The output has type `Reset<D>` (`Sync, ActiveHigh`), feeding downstream synchronous-reset logic cleanly:
 
 ```syl
 use std.cdc.ResetSynchronizer
@@ -122,24 +148,30 @@ cell ReleaseCounter<D: Domain>(
 }
 ```
 
-Inside `ResetSynchronizer<D>`, the wrapper ties the request input of `ResetRequestSync` low. Asserting `ext_rst` asynchronously presets both stages high. The second stage drives `local_rst`. The counter itself uses a synchronous reset, so it still needs a rising edge to clear.
-
-To reproduce the release sequence, save this JSON array as `steps.json` alongside the fifth example.
+You can trace the exact deassertion pipeline with `sylc sim`. Save the following four-step stimulus vector as `steps.json` alongside `example.syl`:
 
 `[{"drive":{"ext_rst":1},"clocks":["clk"]},{"drive":{"ext_rst":0},"clocks":["clk"]},{"clocks":["clk"]},{"clocks":["clk"]}]`
 
-Run `sylc sim example.syl --top ReleaseCounter --stimulus steps.json --vcd trace.vcd`. The first step supplies a rising edge in reset. The next three steps clock the design with reset released. The final output includes `count=00000001`.
+Execute the simulation and dump a VCD waveform:
 
-In `trace.vcd`, follow `local_rst` and `count`. On the first edge after release, the first stage loads zero. On the second, the second stage loads zero and `local_rst` falls after the update. The counter still sampled the previous high value at that edge. On the third edge it increments. The three counts are `0`, `0` and `1`. If you assert `ext_rst` again between edges, the local reset rises without a clock edge and the counter clears at the next rising edge.
+`sylc sim example.syl --top ReleaseCounter --stimulus steps.json --vcd trace.vcd`
 
-## Choose the right crossing
+The run finishes after four rising edges and prints `count=00000001`. Inspecting `local_rst` and `count` across the four steps in `trace.vcd` explains why the counter increments once rather than three times after `ext_rst` drops:
+1. **Edge 1 (`ext_rst = 1`):** Both stages inside `ResetSynchronizer` are held high (`local_rst = 1`), and `q` synchronously clears to `0`.
+2. **Edge 2 (`ext_rst = 0`, release edge 1):** Stage 1 of `ResetSynchronizer` captures `0`, while stage 2 still outputs `1` (`local_rst = 1`), keeping `q` at `0`.
+3. **Edge 3 (`ext_rst = 0`, release edge 2):** Stage 2 captures `0` from stage 1, so `local_rst` transitions from `1` to `0` *after* this clock edge. At the moment edge 3 sampled `q`'s inputs, `local_rst` was still `1`, so `q` clears to `0` one final time.
+4. **Edge 4 (`ext_rst = 0`, active run edge):** With `local_rst` settled at `0`, `q` executes `q + 1` and `count` advances to `1` (`00000001`).
 
-For isolated one-cycle source events, `std.cdc.PulseSynchronizer` toggles a bit at the source and detects a change after synchronization. Space events at least three destination edges apart. Reset both domains together to discard pending events. An independent reset can look like a new event.
+If `ext_rst` asserts high again mid-cycle, both synchronizer stages jump immediately to `1` without a clock edge, raising `local_rst` so `q` clears cleanly on the next available `clk` edge.
 
-A raw `UInt<8>` on the `async_in` port of `TwoStageBitSync` produces `E_MIDDLE_TYPE_MISMATCH`. Synchronizing the bits independently can give the receiver parts of different words. For a stream of words consider `std.fifo.AsyncFifo`. Reset both sides together for at least two rising edges in each domain and flush both sides on restart. Reserve `GraySync` for registered Gray codes and constrain bus skew to less than one source clock period.
+## Choosing Multi-Bit and Event-Driven CDC Primitives
 
-Check the target device's reset timing, synchronizer placement and clock-domain constraints in the implementation tools. The digital traces show register updates for particular clock schedules. They cannot establish metastability margins or a guaranteed arrival time for an asynchronous transition.
+Syl's type checker prevents the most dangerous CDC antipattern—wiring a multi-bit bus such as `UInt<8>` into `TwoStageBitSync.async_in`—by rejecting it immediately with `E_MIDDLE_TYPE_MISMATCH`. Synchronizing parallel binary bits through independent two-flop lanes allows slight routing or sampling skew to reassemble bits from before and after a transition into a corrupted intermediate word (for example, sampling `0000_1111 -> 0001_0000` as `0001_1111`). Match your standard-library primitive to the exact semantics of the crossing:
 
-See `examples/std/cdc.syl`, `examples/std/fifo.syl` and `examples/std/README.md` for library details. Reset selection and emission are implemented in `crates/syl_elab/src/eir/build/statements/reset.rs` and `crates/syl_emit/src/sv_ir/printer.rs`.
+- **Single-cycle isolated events (`std.cdc.PulseSynchronizer`):** Converts a one-cycle pulse in the source domain into a toggle transition, synchronizes the toggle level across domains, and reconstructs a one-cycle pulse via XOR edge detection at the destination. Space consecutive input pulses at least three destination clock edges apart, and coordinate resets across both domains simultaneously so a unilateral reset is not misinterpreted as a toggle event.
+- **Multi-bit words and data streams (`std.fifo.AsyncFifo` / `StreamAsyncFifo`):** Stores payload words in dual-clock RAM while passing only registered Gray-coded read and write pointers across domains. Hold both domain resets asserted together across at least two active edges in each clock domain before deasserting locally.
+- **Custom registered Gray counters (`std.cdc.GraySync`):** Restrict `GraySync` inputs strictly to registered Gray-coded buses where adjacent states differ in at most one bit, and constrain inter-bit routing skew below one source clock period during physical implementation.
 
-[CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) explains the structural checks. For data buffering, see [CDC and FIFO Tutorial](/docs/tutorials/cdc-and-fifo) and [Synthesizable RAM and FIFO](/docs/how-to/synthesizable-ram-fifo). The [Sequential Logic Reference](/docs/reference/sequential-logic) covers register and reset syntax.
+Digital simulation validates cycle latency, protocol ordering, and reset deassertion pipelines under discrete clock schedules. Pair simulation verification with physical signoff in your FPGA or ASIC implementation toolchain: attach `ASYNC_REG` / synchronizer placement constraints to keep two-stage flip-flops in adjacent slice sites, verify reset recovery and removal timing in static timing analysis (STA), and apply `set_max_delay -datapath_only` or `set_bus_skew` constraints across every multi-bit Gray crossing.
+
+For implementation source code, inspect `examples/std/cdc.syl`, `examples/std/fifo.syl`, and `examples/std/README.md` in the Syl repository, along with compiler reset elaboration and SystemVerilog emission in `crates/syl_elab/src/eir/build/statements/reset.rs` and `crates/syl_emit/src/sv_ir/printer.rs`. Continue with [CDC and Reset Domains](/docs/explanation/cdc-and-reset-domains) for the compiler's domain-graph rules, [CDC and FIFO Tutorial](/docs/tutorials/cdc-and-fifo) and [Synthesizable RAM and FIFO](/docs/how-to/synthesizable-ram-fifo) for multi-bit data buffering, and [Sequential Logic Reference](/docs/reference/sequential-logic) for complete `reg` and `reset` grammar.

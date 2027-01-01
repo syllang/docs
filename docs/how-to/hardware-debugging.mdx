@@ -5,19 +5,19 @@ description: Run a reproducible CounterPair lab with sylc inspect, emit, native 
 
 # Hardware Debugging with Inspect, Sim, and Trace
 
-When a multi-instance hardware block produces the wrong sum on a single clock edge, raw waveforms rarely tell you which instance missed an input or which source declaration owns the failing register. Syl connects elaboration metadata, native four-state simulation, source maps, and waveform comparison through one compiler toolchain.
+When a multi-instance hardware block produces an unexpected output on a single clock edge, scrolling through raw VCD waveforms only shows *that* a bus diverged—it rarely tells you which specialized child instance missed an input transition or which line of source code owns the offending register. Syl eliminates manual cross-referencing by uniting structural elaboration queries (`sylc inspect`), source-mapped RTL emission (`sylc emit`), native four-state simulation (`sylc sim`), and clock-aligned waveform comparison (`sylc trace`) in a single compiler binary.
 
-This guide walks through a standalone debugging lab for `CounterPair` using `sylc` built from `syllang/syl` revision `58b6424`. You start in an empty directory with `sylc` on `PATH`, inspect the specialized hierarchy, emit SystemVerilog with a source map, run two native simulations, compare the resulting VCD files, and verify a fix.
+In this hands-on lab—built against `syllang/syl` revision `58b6424`—you will create a dual-instance `CounterPair` design, inspect its elaborated hierarchy and combinational feedback paths, emit SystemVerilog paired with a cryptographic source map, simulate both a reference stimulus and a faulty one-cycle-late stimulus natively, pinpoint the exact diverging clock edge and `reg` declaration with `sylc trace`, and verify the repaired run.
 
-## Create the Workspace and Design
+## Set Up the Lab Workspace and Design
 
-Create an empty working directory for the lab artifacts.
+Start in an empty directory with `sylc` on `PATH`:
 
 ```bash
 mkdir counter-lab && cd counter-lab
 ```
 
-Save the following design as `counter.syl`. It defines a parameterized `Counter` cell with synchronous priority control and a `CounterPair` cell that instantiates two `Counter` blocks (`left` and `right`) and adds their outputs into `sum`.
+Save the following two-cell design as `counter.syl`. The parameterized `Counter` cell implements a `W`-bit synchronous counter whose next-state priority logic clears on `clear`, increments on `enable`, and holds its current state otherwise. Above it, `CounterPair` places two independent `Counter` instances (`left` and `right`) on a shared clock and reset domain and drives `sum` with their combinational addition.
 
 ```syl
 cell Counter<W: nat, D: Domain>(
@@ -66,37 +66,46 @@ cell CounterPair<W: nat = 16, D: Domain>(
 }
 ```
 
-## Inspect Exact Paths, Latency, and Untagged Inputs
+## Inspect Instance Paths, Structural Latency, and Clock Provenance
 
-Before simulating, run `sylc inspect` on `counter.syl` with `--top CounterPair` and `--param W=4` to discover canonical signal IDs and inspect `CounterPair.right.count`.
+Before running any simulation, specialize `CounterPair` to 4 bits (`--param W=4`) with `sylc inspect`—first across the whole design to catalog canonical signal IDs, and then scoped to the right-hand counter register `CounterPair.right.count`:
 
 ```bash
 sylc inspect counter.syl --top CounterPair --param W=4
 sylc inspect counter.syl --top CounterPair --param W=4 --signal CounterPair.right.count
 ```
 
-Omitting `--signal` lists every specialized instance, signal ID, and clock domain crossing edge for `CounterPair` with `W` bound to `4`, without enumerating combinational paths. Passing `--signal CounterPair.right.count` restricts the `signals` list to that register and adds bounded upstream and downstream combinational paths controlled by `--max-depth` (1 through 256) and `--max-paths` (1 through 1024).
+Running `sylc inspect` without `--signal` elaborates the specialized instance tree (`CounterPair`, `CounterPair.left`, and `CounterPair.right`, each bound to `W = "4"`), lists every signal's canonical path and clock metadata, and reports any clock-domain-crossing (`cdc_edges`) channels without enumerating combinational paths. Supplying `--signal CounterPair.right.count` narrows `signals` to that single 4-bit register and computes bounded upstream and downstream combinational paths governed by `--max-depth` (`1` through `256`) and `--max-paths` (`1` through `1024`).
 
-The terminal displays a summary. Append `--json` to either inspection command to see the following fields.
+Appending `--json` to either command exposes the structured inspection model used throughout the toolchain and editor integration:
 
-- **Paths** distinguish two instances of the same declaration. Use `CounterPair.right.count` or its top-relative form `right.count` with `sylc inspect`. A returned field keeps its external name when it collides with an internal register. A segment such as `$local` distinguishes the latter.
-- **Structural latency** counts register boundaries when all contributing data paths have a known common depth. The feedback from `count` through `count_next` prevents that here. On this register, `latency.cycles` is `null` and `latency.reason` is `feedback`. Use a timing report for propagation delay and a transaction trace for handshake latency.
-- **Clock information** follows each path up to its next register. In the unfiltered report, the `Bit` inputs `enable_left`, `enable_right` and `clear` have no declared launch clock. They and the combinational `count_next` signals have `unknown_clock` set to `true`. Both registers have the known clock `CounterPair.clk`. This example has an empty `cdc_edges` array.
-- **Traversal uncertainty** is surfaced explicitly. A `truncated` value of `true` indicates that `--max-depth`, `--max-paths`, or internal work limits stopped path enumeration, and `dynamic` set to `true` on a bit interval indicates a conservative enclosing range from a runtime selector.
+- **Canonical instance paths**: Because `Counter` is placed twice, a single `reg count` declaration in `counter.syl` elaborates into `CounterPair.left.count` and `CounterPair.right.count`. `sylc inspect` accepts either the full root-qualified path `CounterPair.right.count` or the top-relative shorthand `right.count`. Whenever an internal register shares its name with a cell's returned output field, the output retains the external port name while internal locals are disambiguated with a `$local` path segment.
+- **Structural cycle latency**: `sylc inspect` reports an integer `latency.cycles` count when all feeding data paths traverse a uniform number of register stages without loops. Because `count` feeds back into `count_next` (`enable => count + 1` and `default => count`), `CounterPair.right.count` reports `latency.cycles: null` with `latency.reason: "feedback"`. Upstream paths stop at sequential register boundaries (`stop: "sequential"`), while downstream paths trace through `right` into `CounterPair.sum`.
+- **Clock provenance on data pins vs. registers**: Both `left.count` and `right.count` are clocked by `CounterPair.clk` (`unknown_clock: false`) with active-high synchronous reset on `CounterPair.rst`. By contrast, the primary `Bit` inputs `enable_left`, `enable_right`, and `clear` carry no launch-clock type annotation at the top boundary, so those inputs—and the combinational `count_next` cones driven by them—report `unknown_clock: true`. Because every sequential element shares `CounterPair.clk`, `cdc_edges` is empty (`[]`).
+- **Explicit traversal bounds**: If path enumeration reaches `--max-depth`, `--max-paths`, or internal traversal budgets, the JSON report sets `truncated: true` rather than silently omitting fan-in/fan-out cones. Similarly, runtime bit-slice selectors set `dynamic: true` on the enclosing bit interval.
 
-## Emit SystemVerilog and a Source Map
+## Emit SystemVerilog and a Cryptographic Source Map
 
-Emit SystemVerilog to `counter.sv` and write a source map to `map.json`. Keep this command scoped to `--top CounterPair` with `--out` and `--source-map`.
+Next, emit a combined SystemVerilog file `counter.sv` alongside a JSON source map `map.json` linking every generated RTL symbol back to `counter.syl`:
 
 ```bash
 sylc emit counter.syl --top CounterPair --out counter.sv --source-map map.json
 ```
 
-You now have `counter.sv` and `map.json` ready for later RTL-linked trace reporting. The native simulations in the next step run directly inside `sylc` with no external RTL simulator required.
+Notice that `sylc emit` exports the parameterized RTL template (`Counter` and `CounterPair` inside `counter.sv`) and records exact byte spans, line/column ranges, and SHA-256 file digests for both `counter.syl` and `counter.sv` inside `map.json`. While `sylc sim` executes natively on the Syl IR without invoking an external Verilog simulator, generating `map.json` now lets `sylc trace` attach verified RTL coordinates (`CounterPair.right_inst.count`) directly to waveform mismatch reports.
 
-## Prepare Stimuli and Run Native Simulations
+## Author Reference and Faulty Stimuli and Run Native Simulations
 
-Create `good.json` with six clock steps. Step index `0` asserts `rst`, step index `1` deasserts `rst` and raises `enable_left`, step index `2` raises `enable_right`, step index `3` holds both enables high, step index `4` drops `enable_left`, and step index `5` drops `enable_right` while asserting `clear`.
+`sylc sim` reads a JSON array of clock steps. On each step, `drive` updates specified input ports (holding unspecified inputs at their previous values) before pulsing the listed `clocks`.
+
+Save the six-cycle reference stimulus as `good.json`:
+
+- **Step `0`**: Assert synchronous `rst = 1` with all control inputs at `0`.
+- **Step `1`**: Deassert `rst = 0` and assert `enable_left = 1` (`left` advances to `1`, `right` stays `0`).
+- **Step `2`**: Assert `enable_right = 1` while `enable_left` stays `1` (`left` reaches `2`, `right` advances to `1`).
+- **Step `3`**: Hold both enables high (`left` reaches `3`, `right` reaches `2`).
+- **Step `4`**: Drop `enable_left = 0` while `enable_right` remains `1` (`left` holds `3`, `right` reaches `3`).
+- **Step `5`**: Drop `enable_right = 0` and pulse `clear = 1` (both counters synchronously clear back to `0`).
 
 ```json
 [
@@ -109,7 +118,7 @@ Create `good.json` with six clock steps. Step index `0` asserts `rst`, step inde
 ]
 ```
 
-Create `missed.json` to model a one-cycle late enable on the right counter. Keep `enable_right` at `0` on step index `2`, set `enable_right` to `1` on step index `3`, and hold every other input identically to `good.json`.
+Now create `missed.json` to model a classic off-by-one control bug where `enable_right` arrives one clock cycle late—remaining `0` during step `2` and asserting on step `3` instead, while every other cycle including the final synchronous `clear` stays identical:
 
 ```json
 [
@@ -122,28 +131,31 @@ Create `missed.json` to model a one-cycle late enable on the right counter. Keep
 ]
 ```
 
-Run both native simulations with `--top CounterPair` and `--param W=4` to produce `good.vcd` and `missed.vcd`.
+Notice why end-of-test checks alone miss this class of bug: because step `5` asserts `clear = 1`, both runs finish cycle `6` with `sum = 0000`! Run both 4-bit native simulations to capture full four-state VCD waveforms (`good.vcd` and `missed.vcd`):
 
 ```bash
 sylc sim counter.syl --top CounterPair --param W=4 --vcd good.vcd --stimulus good.json
 sylc sim counter.syl --top CounterPair --param W=4 --vcd missed.vcd --stimulus missed.json
 ```
 
-Native `sylc sim` writes four-state VCD recordings (`0`, `1`, `x`, and `z`, most significant bit first) and embeds a source digest linking each VCD to `counter.syl`, `CounterPair`, and `W=4`.
+Both runs print `CounterPair cycles=6` and `sum=0000` at the end of simulation, while writing four-state VCD files (`0`, `1`, `x`, `z`, MSB first) stamped with a provenance digest binding the VCD to `counter.syl`, `CounterPair`, and `W=4`.
 
-## Query Settled Values and Change History
+## Query Settled Signal Values and Transition History
 
-Inspect `CounterPair.right.count` in `good.vcd` at tick `7` with `--changes` to print the settled value and every prior settled transition through tick `7`.
+Before comparing two files, use `sylc trace` with `--at 7 --changes` to sample `CounterPair.right.count` at VCD tick `7` (which corresponds to rising clock edge `3`, right after step index `2` clocks the design) and list every settled value transition up to that tick:
 
 ```bash
 sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --signal CounterPair.right.count --at 7 --changes
 ```
 
-At tick `7` (rising edge `3`), `CounterPair.right.count` reports `0001`. Linked `sylc trace` requires `--signal` to match the exact Syl inspection ID starting with `--top` and counts any unmatched VCD declarations in `unmapped`. Even when `--at` selects an early tick, `sylc trace` streams and validates the rest of the VCD within `--max-value-bytes` (default 64 MiB). When querying a raw VCD without `--top`, `--signal` takes the exact VCD path after `--scope` stripping, escaping literal dots and backslashes with a backslash, and `provenance.status` becomes `unverified`.
+At tick `7`, `good.vcd` reports `CounterPair.right.count = 0001`. Understanding how `sylc trace` validates VCD inputs helps when working across native and third-party simulators:
 
-## Compare Waveforms and Interpret the Report
+- **Design-linked vs. raw VCD queries**: Passing `counter.syl --top CounterPair --param W=4` runs `sylc trace` in design-linked mode, where `--signal` must match a canonical inspection ID rooted at `CounterPair` and any extra VCD variables outside the Syl model are tallied under `unmapped`. If you query an external VCD without `--top`, `--signal` instead takes the raw VCD hierarchy path (after any `--scope` prefix stripping, escaping literal `.` and `\` characters with `\`), and `provenance.status` reports `"unverified"`.
+- **Full-stream validation**: Even when `--at 7` samples an early timestamp, `sylc trace` streams and validates the entire VCD file within its `--max-value-bytes` memory budget (64 MiB by default) so truncated or corrupt waveform tails never pass unnoticed.
 
-Compare `good.vcd` against `missed.vcd` on `CounterPair.right.count`, aligned on rising edges of `CounterPair.clk` and linked to `map.json`. Capture the JSON report in `mismatch.json` and structured diagnostics in `diagnostic.json`.
+## Compare Waveforms on Clock Edges and Read the Mismatch Report
+
+Now run a clock-aligned comparison between `good.vcd` and `missed.vcd` on `CounterPair.right.count`, sampling on rising edges of `CounterPair.clk` and linking `map.json` so the report includes both Syl declaration spans and generated SystemVerilog coordinates. Redirect the structured JSON trace payload to `mismatch.json` and the compiler diagnostics stream to `diagnostic.json`:
 
 ```bash
 sylc trace counter.syl \
@@ -160,7 +172,7 @@ sylc trace counter.syl \
 echo $?
 ```
 
-This command intentionally exits with status `1` because the two recordings diverge. Check the key fields in `mismatch.json` and `diagnostic.json`.
+Because `good.vcd` and `missed.vcd` diverge at rising edge `3`, `sylc trace` exits with status `1`. Inspecting `mismatch.json` and `diagnostic.json` reveals the complete failure signature:
 
 | File and field | Expected value or role |
 | --- | --- |
@@ -173,19 +185,19 @@ This command intentionally exits with status `1` because the two recordings dive
 | `mismatch.json` `vcd.provenance.status` and `comparison.vcd.provenance.status` | `"verified"` for each recording |
 | `diagnostic.json` `diagnostics[0].code` | `"E_TRACE_MISMATCH"` with `location` matching `signals[0].source` on `reg count` |
 
-Three rules govern trust and completeness in every trace report.
+Three architectural mechanisms make `sylc trace` reports dependable in automated regression scripts and editor tooling:
 
-- **Coverage** describes how much of both runs was compared. For a pass, every aligned sample must agree and coverage must be complete. When a mismatch precedes a missing tail, the report preserves the mismatch and adds a coverage warning. If all paired samples agree but edge counts differ, the command reports `E_TRACE` and produces no comparison JSON.
-- **RTL mapping trust** relies on digest verification. When `--source-map map.json` is passed, `sylc trace` regenerates RTL in memory and validates `map.json` against that output without opening files named inside the map. Before jumping to `signals[0].rtl.byte_start` or `signals[0].rtl.range` in `counter.sv`, compare `sha256sum counter.sv` against `signals[0].rtl.sha256`.
-- **Provenance and four-state uncertainty** distinguish native runs from external data. Both `good.vcd` and `missed.vcd` report `provenance.status` as `"verified"` because their embedded digests match `counter.syl`, `CounterPair`, and `W=4`. External simulator VCDs report `"unverified"`. A `null` signal `value` means no assignment occurred at or before the sampled tick, and `x` or `z` bits remain explicit in the binary string.
+- **Edge-count coverage semantics**: A comparison passes (`exit 0`, `comparison.equal: true`) only when every aligned clock sample matches **and** both waveforms contain the exact same number of sampling edges (`comparison.coverage.complete: true`). If a value mismatch occurs *before* one recording ends early, `sylc trace` preserves the `E_TRACE_MISMATCH` JSON report so you can debug the fault immediately, while setting `comparison.coverage.complete` to `false` and populating `comparison.coverage.warning`. Conversely, if all paired edges agree up to the end of a shorter VCD, `sylc trace` rejects the run with `E_TRACE` (`unequal clock edge counts`) and emits no comparison report.
+- **In-memory source-map verification**: When `--source-map map.json` is supplied, `sylc trace` re-emits the RTL in memory from `counter.syl` and checks `map.json` against that fresh digest (`E_TRACE_MAP` on drift) without trusting stale `.sv` files on disk. Before jumping to `signals[0].rtl.byte_start` or `signals[0].rtl.range` inside `counter.sv`, tools compare `sha256sum counter.sv` against `signals[0].rtl.sha256`.
+- **Provenance digests and four-state fidelity**: Both native recordings carry `"verified"` provenance because their embedded VCD digests match `counter.syl`, `CounterPair`, and `W=4` (modifying `counter.syl` afterward triggers `E_TRACE_STALE`). Uninitialized signals prior to any VCD assignment serialize as `value: null`, while four-state `x` and `z` bits appear verbatim in the binary value strings.
 
-## Debug, Fix, and Verify
+## Trace Backward to the Root Cause, Repair, and Verify
 
-Use a repeatable four-step loop to close the fault.
+With the first mismatch isolated to `CounterPair.right.count` at rising edge `3` (tick `7`), follow a tight four-step hardware root-cause loop:
 
-1. Read `mismatch.json` and `diagnostic.json` to identify the failing signal (`CounterPair.right.count`), the first diverging clock edge (rising edge `3` at tick `7`), and the source declaration (`reg count` in `counter.syl`).
-2. Inspect `CounterPair.right.count`. Its direct inputs are the clock, reset and `CounterPair.right.count_next`. Follow `count_next` with another `--signal` query to find the enable, clear and feedback dependencies.
-3. Trace the driving input `CounterPair.enable_right` at tick `7` across both VCD files and verify the digest of `counter.sv`.
+1. **Anchor on the failing register**: `mismatch.json` and `diagnostic.json` tell you that `CounterPair.right.count` expected `"0001"` at tick `7` (`rising_edge` `"3"`), got `"0000"`, and maps to `reg count: UInt<W> reset(rst, 0)` in `counter.syl` (`CounterPair.right_inst.count` in `counter.sv`).
+2. **Walk the structural fan-in cone**: From your earlier `sylc inspect --signal CounterPair.right.count` output, `right.count` is driven by `right.clk`, `right.rst`, and `CounterPair.right.count_next`, whose upstream combinational drivers are `right.clear`, `right.enable` (wired to top-level `CounterPair.enable_right`), and `right.count`.
+3. **Sample the suspect input at the failing tick**: Query `CounterPair.enable_right` at tick `7` with `--changes` across both VCDs, and check the on-disk SHA-256 digest of `counter.sv`:
 
 ```bash
 sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --signal CounterPair.enable_right --at 7 --changes
@@ -193,9 +205,9 @@ sylc trace counter.syl --top CounterPair --param W=4 --vcd missed.vcd --signal C
 sha256sum counter.sv
 ```
 
-The first trace shows `CounterPair.enable_right` transitioning to `1` before rising edge `3`, while the second trace still shows `0` at tick `7`.
+The transition history makes the fault unmistakable: in `good.vcd`, `CounterPair.enable_right` rises to `1` at tick `6` (right before rising edge `3` at tick `7`), whereas in `missed.vcd` it is still `0` at tick `7`. Meanwhile, `sha256sum counter.sv` matches `signals[0].rtl.sha256` in `mismatch.json`.
 
-4. Save a copy of `missed.json` as `repaired-stimulus.json`. In the copy, move the `enable_right` assertion from step index `3` to index `2`. The fourth step now reads `{"clocks":["clk"]}`. Keep the original failure artifacts for the editor exercise.
+4. **Repair the stimulus and confirm clean convergence**: Copy `missed.json` to `repaired-stimulus.json` (keeping `missed.json` and `mismatch.json` intact for the upcoming VS Code guide) and move `"drive":{"enable_right":1}` from step index `3` back to step index `2`, leaving step index `3` as `{"clocks":["clk"]}`. Simulate `repaired-stimulus.json` into `fixed.vcd` and re-run the comparison:
 
 ```bash
 sylc sim counter.syl --top CounterPair --param W=4 --vcd fixed.vcd --stimulus repaired-stimulus.json
@@ -213,11 +225,11 @@ sylc trace counter.syl \
 echo $?
 ```
 
-The exit status is now `0`. In `fixed.json`, `comparison.equal` and `comparison.coverage.complete` are both `true`, `comparison.samples` is `"6"` and `mismatch` is `null`. The diagnostic file `fixed-diagnostic.json` contains `{"schema_version":1,"diagnostics":[]}`.
+`sylc trace` now exits with `0`. Inside `fixed.json`, `comparison.equal` is `true`, `comparison.coverage.complete` is `true`, `comparison.samples` is `"6"`, and `mismatch` is `null`; `fixed-diagnostic.json` contains an empty diagnostics list (`{"schema_version":1,"diagnostics":[]}`).
 
-## Practical Exercises
+## Follow Fault Propagation to Top-Level Outputs
 
-Use the original `good.vcd` and `missed.vcd` recordings to check propagation into the top-level sum.
+To see how a single-instance register slip propagates downstream across clock cycles, run three final queries against the original `good.vcd` and `missed.vcd` files:
 
 ```bash
 sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --signal CounterPair.right.count --at 10 --changes
@@ -225,10 +237,10 @@ sylc trace counter.syl --top CounterPair --param W=4 --vcd missed.vcd --signal C
 sylc trace counter.syl --top CounterPair --param W=4 --vcd good.vcd --compare missed.vcd --signal CounterPair.sum --clock CounterPair.clk --json
 ```
 
-Expected results confirm three behaviors.
+These three checks connect the internal state trajectory to the top-level port:
 
-- At tick `10` (rising edge `4`), `good.vcd` reports `0010` for `CounterPair.right.count` while the unfixed `missed.vcd` reports `0001`.
-- Comparing `CounterPair.sum` exits with status `1` and reports the first mismatch at rising edge `3` (tick `7`) with `left` equal to `"0011"` and `right` equal to `"0010"`.
-- Remove the sixth step from another copy of `missed.json` and simulate it again. Comparing that shorter capture to `good.vcd` still finds the fault at edge 3. With `good.vcd` on the left, `comparison.coverage.complete` is `false`, `left_edges` is `"6"` and `right_edges` is `"5"`. Compare a shortened copy of the good run to the original to observe the distinct `E_TRACE` case.
+- **Persistent one-count lag at tick `10` (rising edge `4`)**: Once `missed.vcd` finally raises `enable_right` on step `3`, `CounterPair.right.count` increments to `0001` at tick `10`, trailing `good.vcd` (`0010`) by one count until synchronous `clear` resets both counters on the final edge.
+- **Combinational propagation into `CounterPair.sum`**: Comparing `CounterPair.sum` exits with status `1` and pinpoints the exact same onset—rising edge `"3"` at tick `"7"`—where `left` (`good.vcd`) outputs `"0011"` (`2 + 1`) while `right` (`missed.vcd`) outputs `"0010"` (`2 + 0`).
+- **Truncated-capture behavior**: If you drop step `5` from a copy of `missed.json` and compare that 5-cycle VCD against the 6-cycle `good.vcd`, `sylc trace` still catches and reports the edge `3` mismatch while marking `comparison.coverage.complete: false` (`left_edges: "6"`, `right_edges: "5"`). Doing the same 5-cycle truncation on `repaired-stimulus.json` demonstrates the pure length-mismatch failure (`E_TRACE`) when all five overlapping edges match.
 
-Keep `counter.syl`, `counter.sv`, `map.json`, and the failing `mismatch.json` in `counter-lab`, then continue to [LSP and Editors](/docs/how-to/lsp-and-editors) to explore this design and report inside VS Code.
+Leave `counter.syl`, `counter.sv`, `map.json`, and `mismatch.json` in `counter-lab`—you will load them directly into VS Code in [LSP and Editors](/docs/how-to/lsp-and-editors).

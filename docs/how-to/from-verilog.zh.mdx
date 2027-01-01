@@ -5,15 +5,29 @@ description: 将时序计数器迁移到 Syl，保留加法进位，检查状态
 
 # 从 Verilog / SystemVerilog 迁移
 
-如果 `clear` 和 `en` 在同一个上升沿都为高，计数器应该清零还是自增？两个 8 位数相加，进位存在哪一位？先在原有 RTL 中确认这些行为，就能为 Syl 版本准备具体的测试。下面从计数器开始，再用同样的方法迁移加法器、控制器和一组并行门电路。
+资深 Verilog 与 SystemVerilog 工程师审阅 RTL 时总要反复核查几类隐式风险：`always_comb` 是否漏写分支导致推断出锁存器？算术表达式是否因上下文位宽规则悄悄丢掉进位？状态机 `case` 是否遗漏了状态编码？同步高有效触发器上是否误接了异步复位？
 
-示例使用预览版本 `58b6424`。请为每个代码块单独准备一个空目录，将代码保存为 `example.syl`，在该目录中运行 `sylc check example.syl`。这些示例无需项目清单或库导入。两个 `AddCarry` 是同一个单元的两种写法。第 1、3、4、5 个示例检查成功，无输出，退出码为 `0`。第 2 个示例故意保留了一个错误，退出码为 `1`。
+Syl 将这些传统上依赖代码审查与后期 lint 的准则，直接提升为 `sylc check` 静态强制的语言级不变量。Syl 不使用过程块反复改写语义重载的 `reg` 或 `logic`，而是明确区分状态存储（`reg` 配合唯一完整次态驱动 `next`）、单次驱动的组合节点（`signal` 与端口连线）以及展开期结构生成（`const`、`for`、`if` 与 `place`）。
 
-## 保留时钟和复位行为
+本文将四个典型 RTL 模块迁移到 Syl：带同步优先级的计数器、保留进位的无符号加法器、枚举发送控制状态机以及参数化并行门阵列。所有示例基于 `syllang/syl` 预览版 `58b6424`。请为五个代码块分别新建空目录，存为 `example.syl` 后直接执行 `sylc check example.syl`（无需 `syl.toml` 或外部库导入）。第 2、3 个代码块定义同名 `AddCarry` 以对照错误与修正写法：第 1、3、4、5 个示例静默通过（退出码 `0`），第 2 个示例按预期触发类型不匹配错误（退出码 `1`）。
 
-原来的 Verilog 模块 `LegacyCounter` 有一个参数 `parameter W=3`，输入为 `clk`、`rst`、`clear` 和 `en`，输出为 `output reg [W-1:0] count`。它在 `always @(posedge clk)` 中执行 `if (rst) count <= 0; else if (clear) count <= 0; else if (en) count <= count + 1'b1;`。三个控制信号都为低时，寄存器保持原值。在 SystemVerilog 中也可以用 `always_ff` 表达这段时序逻辑。
+## 心智模型映射：从 IEEE 1364/1800 到 Syl
 
-Verilog 的 `reg` 也能用作组合过程的赋值目标。迁移时要看每个值在哪里写入、是否需要跨时钟沿保存。这里用 Syl 的 `reg q` 保存计数值，用 `signal d` 计算下一拍要写入的值，后者相当于在 `always_comb` 中计算的组合中间量。
+| Verilog / SystemVerilog 惯用法 | Syl 对应写法 | 核心架构差异 |
+| :--- | :--- | :--- |
+| `module M #(parameter int W = 3) (...)` | `cell M<W: nat = 3, D: Domain>(...)` | 位宽使用展开期 `nat`；时钟与复位通过域参数 `D: Domain` 静态绑定 |
+| `input logic clk, rst` | `clk: in Clock<D>, rst: in Reset<D, Sync, ActiveHigh>` | 时钟域、同步/异步方式与有效极性直接编码在端口类型中 |
+| `always_ff @(posedge clk)` 中的 `reg` / `logic` | `reg q: UInt<W> reset(rst, 0)` + `next q := ...` | 寄存器显式绑定复位与初值，且仅接受唯一一条完整的 `next` 驱动 |
+| `assign` 或 `always_comb` 中的 `wire` / `logic` | `signal d: UInt<W> := ...` | 单驱动组合节点；优先级分支使用必填 `default` 的 `select priority` |
+| 上下文拓宽的 `assign sum = a + b` | `zext<9>(a) + zext<9>(b)` | 算术位宽仅由操作数自身决定（`UInt<W> + UInt<W> -> UInt<W>`） |
+| `typedef enum` + `unique case (state)` | `enum Tx { ... }` + `match state { ... }` | 编译期强制穷尽状态分支，消除锁存器与 X 态乐观传播 |
+| `genvar i; generate for (...)` | `for i in 0..N { place ... }` | 基于 `nat` 与 `bool` 的统一编译期 `for`、`if` 与具名 `place` |
+
+## 迁移时序 `always_ff` 块与控制优先级
+
+原 Verilog 模块 `LegacyCounter` 定义 `parameter W=3`，输入为 `clk`、`rst`、`clear` 与 `en`，输出为 `output reg [W-1:0] count`。其 `always @(posedge clk)`（或 `always_ff`）依次判断 `if (rst) count <= 0; else if (clear) count <= 0; else if (en) count <= count + 1'b1;`。当三个控制信号全低时寄存器保持原值；当 `clear` 与 `en` 同时为高时，`clear` 优先清零。
+
+传统 Verilog 的 `reg` 既可能是触发器也可能是组合变量。迁移到 Syl 时，只需判断该值是否跨时钟沿留存：跨拍保存的状态声明为 `reg q`，当拍计算下一状态的多路逻辑写成组合 `signal d`，再接入 `next q`：
 
 ```syl
 cell Counter<W: nat = 3, D: Domain>(
@@ -31,27 +45,30 @@ cell Counter<W: nat = 3, D: Domain>(
 }
 ```
 
-`cell` 在每个端口名之后标明方向。位宽参数写作 `W: nat = 3`。`clk` 和 `rst` 共用域参数 `D: Domain`。`Reset<D, Sync, ActiveHigh>` 表示高电平有效的同步复位。只要上升沿采到 `rst` 为高，寄存器 `q` 就会清零，此时 `d` 的值不影响结果。
+这段定义将 `LegacyCounter` 的行为固化为三项显式契约：
 
-复位无效时，`next q := d` 将根据输入和旧值 `q` 算出的结果写回寄存器。`select priority` 选取第一个条件成立的分支。若 `clear` 和 `en` 同时为高，清零分支胜出，这一拍不会自增。`default => q` 将旧值反馈给寄存器，起到保持作用。`count := q` 相当于一条连续赋值 `assign`。
+- **强类型时钟与复位**：方向紧跟端口名之后；`D: Domain` 关联 `clk` 与 `Reset<D, Sync, ActiveHigh>`，上升沿采到 `rst` 为高时无视 `d` 直接将 `q` 清零。
+- **集中优先级与显式保持**：复位无效时，`select priority` 自上而下选取首个成立分支——`clear` 与 `en` 同高时命中 `clear => 0`，全低时由 `default => q` 显式反馈旧值实现保持。
+- **连续驱动输出**：`count := q` 等价于连续赋值 `assign`，将内部存储与模块端口解耦。
 
-可以分别试两处修改，每次检查后恢复原代码。删掉默认分支，`sylc check example.syl` 会在 `6:26` 报告 `E_MIDDLE_SELECT_REQUIRES_DEFAULT`。紧跟在 `next q := d` 后面重复写一行相同的赋值，第二处驱动会在 `12:5` 触发 `E_MIDDLE_DUPLICATE_NEXT_DRIVER`。把清零、自增和保持放在同一个选择表达式里，就能直接看出各条件的优先级。
+可以动手试两处改动（验证后恢复）：删掉 `default => q,` 分支，`sylc check example.syl` 会在 `6:26` 报 `E_MIDDLE_SELECT_REQUIRES_DEFAULT`；在 `next q := d` 下方重复写一行相同语句，第二处驱动会在 `12:5` 触发 `E_MIDDLE_DUPLICATE_NEXT_DRIVER`。所有竞争更新集中在一处，优先级一目了然。
 
-### 逐拍对照计数值
+### 逐拍激励回放与协同仿真对照
 
-在原版计数器的目录中创建 `trace.json`。文件内容是一个 JSON 数组，每个对象对应一个时钟沿。第一个对象为 `{"drive":{"rst":1,"clear":0,"en":1},"clocks":["clk"],"expect":{"count":0}}`。用 `drive` 设置输入，用 `clocks` 指定要触发的时钟，用 `expect` 检查电路稳定后的输出。
+在 `Counter` 目录创建包含 12 个周期对象的 JSON 数组文件 `trace.json`，首拍形如 `{"drive":{"rst":1,"clear":0,"en":1},"clocks":["clk"],"expect":{"count":0}}`：
 
-前四个对象的 `(rst, clear, en)` 依次取 `(1, 0, 1)`、`(0, 0, 1)`、`(0, 0, 0)` 和 `(0, 1, 1)`，预期计数值依次为 `0, 1, 1, 0`。这四步分别检查使能时复位、递增、保持以及清零与使能同时有效。再追加八个对象，输入均为 `(0, 0, 1)`，预期计数值为 `1, 2, 3, 4, 5, 6, 7, 0`。最后一步可以检查计数器是否按 3 位宽度回绕。
+- **第 1–4 拍（控制优先级覆盖）**：`(rst, clear, en)` 依次取 `(1, 0, 1)`、`(0, 0, 1)`、`(0, 0, 0)` 与 `(0, 1, 1)`，预期 `count` 为 `0, 1, 1, 0`，依次验证使能下同步复位、自增、保持以及清零压过使能。
+- **第 5–12 拍（3 位满量程回绕）**：追加 8 拍 `(0, 0, 1)`，预期 `count` 依次为 `1, 2, 3, 4, 5, 6, 7, 0`。逐拍检查中间值能避免恒输出零的故障计数器在末拍蒙混过关。
 
-运行 `sylc sim example.syl --top Counter --stimulus trace.json --fail-on-x`。最后两行是 `Counter cycles=12` 和 `count=000`。逐拍填写预期值很重要，因为输出始终为零的故障计数器也会在最后一拍输出零。
+执行 `sylc sim example.syl --top Counter --stimulus trace.json --fail-on-x`，末尾输出 `Counter cycles=12` 与 `count=000`。若另建 `before.json` 写入不含时钟脉冲的 `[{"drive":{"rst":0,"clear":0,"en":1}}]` 并运行 `sylc sim example.syl --top Counter --stimulus before.json`，未复位寄存器会打印 `count=xxx`；加上 `--fail-on-x` 则立即报 `E_SIM`。
 
-还可以单独检查初始状态。将 `[{"drive":{"rst":0,"clear":0,"en":1}}]` 存入 `before.json`，运行 `sylc sim example.syl --top Counter --stimulus before.json`。这次没有触发时钟，寄存器的值仍然未知，仿真器显示 `count=xxx`。在命令末尾加上 `--fail-on-x` 会报告 `E_SIM`。
+最后执行 `sylc emit --top Counter --out dut.sv example.syl` 导出 RTL，在同一测试平台中并行驱动 `LegacyCounter` 与生成的 `Counter`，于上升沿前给激励、非阻塞赋值稳定后采样：在 Icarus Verilog `13.0` 中 12 拍采样结果完全一致。
 
-使用 `sylc emit --top Counter --out dut.sv example.syl` 生成 RTL。在同一个测试平台中驱动 `LegacyCounter` 和生成的 `Counter`，每次在上升沿之前设置输入，等非阻塞赋值生效、输出稳定后再采样。用 Icarus Verilog `13.0` 对照这两个计数器，12 次采样结果全部一致。
+## 消除上下文位宽陷阱：相加前显式保留进位
 
-## 在相加前保留进位
+在 Verilog 的 `assign sum = a + b` 中，左端 9 位目标会隐式把两个 8 位输入拓宽到 9 位再相加（Icarus Verilog 借此保留了进位）；但一旦将 `a + b` 移入拼接或子表达式，它又会退化为 8 位自决定位宽而截断进位。
 
-在 Verilog 表达式 `assign sum = a + b` 中，赋值目标的位宽可以影响加法的运算位宽。两个输入为 8 位无符号数、目标为 9 位时，Icarus 保留了进位。下面的 Syl 代码对两个 `UInt<8>` 操作数求和，结果类型仍是 `UInt<8>`。
+Syl 规定算术运算位宽严格由操作数自身决定：两个 `UInt<8>` 相加恒产出 `UInt<8>`。直接将其赋给 `UInt<9>` 会被编译器拦截：
 
 ```syl
 cell AddCarry(a: in UInt<8>, b: in UInt<8>, sum: out UInt<9>) {
@@ -59,7 +76,7 @@ cell AddCarry(a: in UInt<8>, b: in UInt<8>, sum: out UInt<9>) {
 }
 ```
 
-检查会在 `example.syl:2:12` 报告 `E_MIDDLE_TYPE_MISMATCH`。高亮的 `a + b` 类型为 `UInt<8>`，输出要求 `UInt<9>`。8 位加法一旦发生回绕，再扩展结果的位宽也无法恢复进位。可以先把两个操作数都零扩展到 9 位。
+`sylc check example.syl` 在 `example.syl:2:12` 报告 `E_MIDDLE_TYPE_MISMATCH`（`a + b` 为 `UInt<8>`，而 `sum` 要求 `UInt<9>`）。8 位加法一旦发生回绕，事后再扩展结果也无法找回丢失的进位；必须在相加**之前**用 `zext<9>` 将两个操作数零扩展为 9 位：
 
 ```syl
 cell AddCarry(a: in UInt<8>, b: in UInt<8>, sum: out UInt<9>) {
@@ -67,11 +84,11 @@ cell AddCarry(a: in UInt<8>, b: in UInt<8>, sum: out UInt<9>) {
 }
 ```
 
-修正后，`255 + 1` 得到 `256`，`255 + 255` 得到 `510`。计数器要求按位宽回绕，加法器则要保留进位。用边界输入测试，能区分这两种需求。其他转换方式见[位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)。
+修正后，边界输入 `255 + 1` 得 `256`、`255 + 255` 得 `510`，与按模回绕的计数器清晰区分。更多位宽与符号转换规则见[位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)。
 
-## 迁移状态名称和转移逻辑
+## 将状态机 `localparam` / `case` 迁移为枚举与 `match`
 
-Verilog 控制器常用 `localparam` 定义状态编码，用 `case` 选择转移分支。`TxControl` 用枚举 `Tx` 为四个阶段命名。这个示例只处理控制信号。完整的发送器还需要数据移位和位定时逻辑。
+Verilog 状态机常靠 `localparam` 常量与 `case` 分支实现。在 Syl 中，我们使用代数枚举 `enum` 与穷尽 `match` 构建串行发送控制状态机 `TxControl`（仅建模四个握手阶段，不含数据移位与波特率定时）：
 
 ```syl
 enum Tx { Idle, Start, Data, Stop }
@@ -91,13 +108,13 @@ cell TxControl<D: Domain>(
 }
 ```
 
-复位后将 `start` 拉高一拍，进入 `Start`。下一个上升沿进入 `Data`。让 `done` 先保持低电平一拍，再拉高一拍，进入 `Stop`。再过一个上升沿回到 `Idle`。包含复位在内，六次 `busy` 采样依次为 `0, 1, 1, 1, 1, 0`。注意检查 `Stop` 期间 `busy` 仍然为高。
+复位后拉高一拍 `start` 进入 `Start`，下一沿进入 `Data`；令 `done` 先低一拍再高一拍进入 `Stop`，再过一沿回到 `Idle`。含复位在内的 6 次 `busy` 采样依次为 `0, 1, 1, 1, 1, 0`——重点核实 `Stop` 阶段 `busy` 仍保持为高。
 
-从状态转移的 `match` 中删去 `.Stop` 分支，会在 `8:25` 看到 `E_MIDDLE_INVALID_MATCH`。输出端的 `match` 用 `_` 把 `.Idle` 以外的状态归为一组。以后新增状态时，即使这条输出表达式仍能通过检查，也要确认新状态下 `busy` 应该取什么值。更多示例见[状态机设计](/zh/docs/how-to/state-machines)。
+若从 `next state` 中删去 `.Stop` 分支，检查器会在 `8:25` 报 `E_MIDDLE_INVALID_MATCH`。输出端 `busy` 用 `_` 将非 `.Idle` 状态归为一组，日后新增枚举阶段时即便输出表达式仍能通过编译，也应复核新状态下的 `busy` 取值。详见[状态机设计](/zh/docs/how-to/state-machines)。
 
-## 改写生成循环和参数
+## 改写 `generate` 循环、编译期参数与打包结构
 
-`genvar` 循环可以改写为在展开阶段执行的 `for`。半开区间 `0..N` 覆盖从零到 `N - 1` 的索引，每个索引对应一个 `Gate` 实例。`place` 按端口名将每个实例连接到对应的数组元素。
+Verilog 的 `genvar` 生成循环对应 Syl 的结构化 `for i in 0..N`，编译期条件生成对应基于 `bool` 参数的 `if`：
 
 ```syl
 cell Gate<Masked: bool>(x: in Bit, mask: in Bit, y: out Bit) {
@@ -117,14 +134,14 @@ cell MaskBank<N: nat = 4, Masked: bool = true>(
 }
 ```
 
-参数 `Masked: bool` 在展开时决定电路结构。每个 `mask[i]` 都是一个 `Bit` 硬件输入，可以在电路运行时变化。若需要像 `localparam` 一样固定局部常量，可以写成 `const LANES: nat = 4`。
+`Masked: bool` 在展开期直接裁剪门电路结构，而 `mask[i]` 则是运行时可变的硬件 `Bit` 输入；固定局部常量（对标 `localparam`）可写为 `const LANES: nat = 4`。
 
-在这个示例的目录中，将 `[{"drive":{"x":10,"mask":12},"expect":{"y":8}}]` 保存为 `trace.json`，运行 `sylc sim example.syl --top MaskBank --stimulus trace.json --fail-on-x`。默认配置把 `1010` 与 `1100` 按位相与，得到 `y=1000`。把预期值改为 `10`，并在命令末尾加上 `--param Masked=false`。此时各通道直接传递输入，结果为 `y=1010`。
+将该目录下的 `trace.json` 写为 `[{"drive":{"x":10,"mask":12},"expect":{"y":8}}]`，运行 `sylc sim example.syl --top MaskBank --stimulus trace.json --fail-on-x`：默认配置计算 `1010` AND `1100` 得到 `y=1000`。把预期值改为 `10` 并追加 `--param Masked=false`，各通道切换为直通，输出 `y=1010`。
 
-迁移 SystemVerilog 的 `struct packed` 时，在为 `bundle` 选用 `@layout(packed)` 前，要对照外部总线核实字段顺序和比特位置。将接口的 `modport` 改写为 Syl 的 `view` 时，逐一核实发送端与接收端的信号方向。参阅 [Bool 与 Bit](/zh/docs/how-to/bool-vs-bit) 和[接口设计](/zh/docs/how-to/interfaces)。
+迁移 SystemVerilog `struct packed` 时，选用 `@layout(packed)` 前先对照外部总线核实字段高低位顺序；迁移 `interface` 的 `modport` 时，在定义 Syl `view` 时逐一核对收发端信号方向。参阅 [Bool 与 Bit](/zh/docs/how-to/bool-vs-bit) 与[接口设计](/zh/docs/how-to/interfaces)。
 
-## 迁移期间保留已有 RTL
+## 渐进迁移与复用现有 RTL
 
-已有模块若满足接口和时序要求，可以按[外部单元与 IP 集成](/zh/docs/how-to/extern-and-ip)中的方法，用 `sylc import-sv` 生成 Syl 声明、适配器和绑定清单。构建时保留原始 RTL，提供模块的实现。
+对于已满足契约的存量 `.v` / `.sv` 模块，可按[外部单元与 IP 集成](/zh/docs/how-to/extern-and-ip)使用 `sylc import-sv` 生成 Syl `extern cell` 声明、适配层与绑定清单，构建时继续保留原始 RTL 实现。
 
-仓库中还有更完整的计数器 `examples/mvp/counter.syl`、控制器 `examples/mvp/job_controller.syl`，以及演示打包结构和接口视图的 `examples/minimal_features.syl`。需要回放测试向量时可参阅[原生仿真](/zh/docs/how-to/native-simulation)，要将新单元接入已有测试平台时可参阅 [SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)。
+仓库中还提供了完整计数器 `examples/mvp/counter.syl`、控制器 `examples/mvp/job_controller.syl`，以及演示打包结构与接口视图的 `examples/minimal_features.syl`。结合[原生仿真](/zh/docs/how-to/native-simulation)回放测试向量与 [SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)对接现有测试平台，即可稳步完成增量迁移。

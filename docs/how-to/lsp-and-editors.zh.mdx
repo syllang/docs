@@ -5,36 +5,36 @@ description: 从源码构建 syl_lsp，在本地运行 Syl 的 VS Code 扩展，
 
 # LSP 与编辑器
 
-当同一个模块在设计中被多次实例化后，仅靠手动翻阅命令行表格和 JSON 字节偏移来排查问题会大幅拖慢调试进度。Syl 语言服务器（`syl_lsp`）与位于 `editors/vscode` 的 VS Code 扩展将同一套展开索引、信号图导航和源码映射校验直接带入编辑器。
+当参数化硬件模块在设计层次中被多次例化后，靠人工对照命令行表格、JSON 字节偏移与代码行号排障既繁琐又容易出错。Syl 语言服务器（`syl_lsp`）与位于 `editors/vscode` 的官方 VS Code 扩展，把编译器的参数展开索引、组合路径分析器与带加密哈希校验的源码映射直接带入编辑器，让你在源码内一键跳转子实例驱动源、追踪结构延迟，并在 `.syl` 与生成的 SystemVerilog 之间双向切换。
 
-本指南使用 `syllang/syl` 的 `58b6424` 版本，并沿用[硬件调试实验](/zh/docs/how-to/hardware-debugging)中的文件。请把 `counter.syl`、`counter.sv`、`map.json` 和保留故障的 `mismatch.json` 放在一起。准备环境时，Cargo 和 npm 可能需要下载依赖。启动后，编辑器与本地语言服务器通信。
+本指南基于 `syllang/syl` 修订版本 `58b6424`，直接沿用 [使用 Inspect、Sim 和 Trace 调试硬件](/zh/docs/how-to/hardware-debugging) 中生成的 `counter-lab` 目录（内含 `counter.syl`、`counter.sv`、`map.json` 以及记录了分歧故障的 `mismatch.json`）。
 
-## 构建语言服务器并启动 VS Code
+## 构建 `syl_lsp` 并启动 VS Code 扩展
 
-在 Syl 仓库根目录中将匹配的 `syl_lsp` 可执行文件安装到 `PATH`，或在本地构建 `target/debug/syl_lsp`。
+在 `syllang/syl` 仓库根目录下通过 Cargo 将匹配的 `syl_lsp` 安装到 `PATH`，或在本地构建调试版 `target/debug/syl_lsp`：
 
 ```bash
 cargo install --path crates/syl_lsp
 cargo build -p syl_lsp
 ```
 
-进入 `editors/vscode` 安装扩展运行时依赖，随后通过 `--extensionDevelopmentPath` 指向 `editors/vscode` 启动 VS Code 并打开 `counter-lab` 目录。
+接着进入 `editors/vscode` 安装扩展依赖（仅在 Cargo 与 `npm ci` 拉取依赖包时可能联网，运行期编辑器与本地 `syl_lsp` 完全通过 stdio 通信），再用 `--extensionDevelopmentPath` 启动加载了本地扩展的 VS Code 并打开 `counter-lab`：
 
 ```bash
 cd editors/vscode && npm ci
 code --extensionDevelopmentPath="$PWD" /path/to/counter-lab
 ```
 
-在 VS Code（`^1.82.0`）中启动时需注意两条信任规则。
+在 VS Code（`^1.82.0`）中启动时遵循两条安全边界：
 
-- **工作区信任**是必需前提，因为扩展将 `capabilities.untrustedWorkspaces.supported` 设为 `false`。打开 `counter-lab` 时请确认将其标记为受信任文件夹。
-- **语言服务器二进制路径**由机器级配置 `syl.lsp.path` 控制，默认查找 `PATH` 中的 `"syl_lsp"`。若要使用 `cargo build -p syl_lsp` 生成的本地可执行文件，请在用户设置中将 `syl.lsp.path` 设为该受信任二进制文件的绝对路径，然后重新加载 VS Code 窗口以启动新的服务器进程。工作区设置无法覆盖机器级路径。
+- **强制工作区信任**：扩展将 `capabilities.untrustedWorkspaces.supported` 设为 `false`，打开 `counter-lab` 时必须确认信任该文件夹，扩展才会激活。
+- **机器级服务器路径（`syl.lsp.path`）**：默认从 `PATH` 查找 `"syl_lsp"`。若要指向 `cargo build -p syl_lsp` 构建的本地二进制文件，请在 **用户设置（User Settings）** 中把 `syl.lsp.path` 设为该可执行文件的绝对路径并重载窗口；工作区设置无法覆盖机器级路径。
 
-## 配置顶层参数
+## 配置顶层模块与特化参数
 
-打开 `counter.syl` 会触发 `onLanguage:syl` 激活。语法高亮（`source.syl`）、注释切换和括号配对由扩展内置提供，补全、导航、悬停、诊断、重命名和文档格式化则通过标准输入输出由 `syl_lsp` 提供。
+打开 `counter.syl` 会触发 `onLanguage:syl` 激活：语法高亮（`source.syl`）、注释切换与括号配对立即生效，代码补全、定义跳转、悬停提示、实时诊断、重命名与文档格式化（`Format Document`）则由 `syl_lsp` 通过 stdio 提供。
 
-由于 `counter.syl` 同时定义了 `Counter` 和 `CounterPair`，且 `CounterPair` 的默认位宽 `W` 为 `16`，请在 `counter-lab` 中创建 `.vscode/settings.json`，配置与 4 位实验特化一致的资源级硬件参数。
+由于 `counter.syl` 同时定义了 `Counter` 与 `CounterPair`，且 `CounterPair` 默认位宽 `W` 为 `16`，请在 `counter-lab` 下创建 `.vscode/settings.json`，对齐 4 位调试实验的特化参数：
 
 ```json
 {
@@ -47,39 +47,38 @@ code --extensionDevelopmentPath="$PWD" /path/to/counter-lab
 }
 ```
 
-这些配置遵循四条规则。
+四项资源级设置分别控制 `syl_lsp` 的展开参数：
 
-- `syl.hardware.top` 指定查询的顶层。本例只有一个根节点，留空也能选中 `CounterPair`。存在多个候选项时才会弹出选择列表。
-- `syl.hardware.parameters` 用十进制字符串（`"4"`）表示自然数，用 `true` 或 `false` 表示布尔值。采用字符串编码可以在原生数字仅有 53 位精度的 JSON 客户端中完整保留 64 位自然数。
-- `syl.hardware.maxDepth` 限制组合路径的最大深度，有效范围为 `1` 到 `256`（默认 `32`）。
-- `syl.hardware.maxPaths` 限制单次信号检查返回的最大路径数，有效范围为 `1` 到 `1024`（默认 `64`）。
+- `syl.hardware.top`：指定硬件检查根节点；留空时若包内只有一个未例化根单元（如 `CounterPair`）会自动选中，仅在存在多个候选根时弹出选择列表。
+- `syl.hardware.parameters`：自然数用无符号十进制字符串（`"4"`）编码，布尔值用 `true` / `false`。字符串编码可在原生数字仅有 53 位精度的 JSON 客户端中无损保留完整 64 位自然数位宽。
+- `syl.hardware.maxDepth` 与 `syl.hardware.maxPaths`：分别限制单次检查的组合路径深度（`1..256`，默认 `32`）与返回路径总数（`1..1024`，默认 `64`）。
 
-## 悬停、诊断与 LSP 协议能力
+## 悬停类型、实例展开与 `syl/inspect` 协议
 
-扩展通过标准输入输出与语言服务器交换 JSON-RPC 消息。将鼠标悬停在 `enable => count + 1` 中使用的 `count` 上，可以看到 `Hardware UInt<W> (reg count)`。悬停信息保留声明中的符号宽度 `W`，硬件查询则按本次参数将位宽确定为四位。编辑器会在源码中显示语法、类型和展开诊断。
+将鼠标悬停在 `enable => count + 1` 中的 `count` 上会显示 `Hardware UInt<W> (reg count)`，保留单元声明中的符号宽度 `W`；而触发硬件检查命令时，`syl_lsp` 则按配置将位宽特化为 4 位。
 
-硬件导航使用名为 `syl/inspect` 的自定义 LSP 请求。任何连接到 `syl_lsp` 的 LSP 客户端只需检查 `initializeResult.capabilities.experimental.sylInspect` 中 `method` 是否为 `"syl/inspect"` 且 `version` 是否为 `1` 即可启用该能力。若服务器缺少该能力或版本不匹配，VS Code 扩展会中止硬件导航并提示你核对 `syl.lsp.path` 后重载窗口。
+硬件导航底层使用自定义 LSP 请求 `syl/inspect`。任何 LSP 客户端只需确认 `initializeResult.capabilities.experimental.sylInspect` 包含 `method: "syl/inspect"` 且 `version: 1` 即可接入；若能力缺失或版本不匹配，VS Code 扩展会中止硬件导航并提示核对 `syl.lsp.path` 后重载窗口。
 
-请求 `syl/inspect` 时需要传入 `textDocument`，可附带缓冲区的 `version`。用 UTF-16 `position` 或 `signal` 路径选择信号，两者互斥。省略两项可获取整个层次。其余选项为 `top`、`parameters`、`maxDepth` 和 `maxPaths`。服务端会拒绝未知的顶层请求字段。返回结果由以下四种 `kind` 值之一标识。
+`syl/inspect` 请求携带 `textDocument`（含可选缓冲区 `version`），可选传入 `top`、`parameters`、`maxDepth` 与 `maxPaths`，并在 UTF-16 `position` 与 `signal` 路径之间二选一（两者互斥；同时省略则返回完整实例层次）。服务端拒绝未知顶层字段，响应以四种 `kind` 之一标识：
 
-- `inspection` 返回版本号为 `1` 的 `Inspection` 数据，结构与 `sylc inspect --json` 一致。
-- `chooseTop` 在多个顶层模块匹配时返回 `candidates`，VS Code 会弹出 `Select a top cell` 列表框。
-- `chooseSignal` 在光标处声明对应多个展开实例时返回 `candidates`，VS Code 会弹出 `Select a signal instance` 列表框，并在选定后去掉 `position`、改用 `signal` 重新请求。服务器绝不会静默套用第一个实例。
-- `noSignal` 表示光标未落在任何已展开的硬件信号上，客户端不会借机返回整份设计。
+- `inspection`：返回与 `sylc inspect --json` 同构的第 `1` 版 `Inspection` 数据。
+- `chooseTop`：多个候选根模块匹配时返回 `candidates`，触发 VS Code 的 `Select a top cell` 选择框。
+- `chooseSignal`：光标处声明对应多个展开实例时返回 `candidates`，触发 `Select a signal instance`，选定后去掉 `position` 改用 `signal` 重新请求（服务器绝不静默套用首个实例）。
+- `noSignal`：光标未落在已展开的硬件信号上，客户端保持当前视图不变。
 
-接入 `syl/inspect` 的客户端需要妥善处理 `syl_lsp` 返回的 JSON-RPC 与 LSP 错误码。
+接入 `syl/inspect` 的客户端需处理以下 JSON-RPC / LSP 错误码：
 
 | 错误码 | 在 `syl_lsp` 中的含义 |
 | --- | --- |
-| `-32602` | 参数无效，例如同时传入 `position` 和 `signal`、请求的文件不在 Syl 项目内、UTF-16 光标位置非法、自然数参数不符合无符号十进制字符串格式，或顶层名、信号名与限制值非法 |
-| `-32801` | 文档内容已变更，`textDocument.version` 与服务器当前打开的叠加层修订版本不一致 |
-| `-32800` | 请求已取消，例如被更新的硬件请求抢占或客户端取消令牌触发 |
-| `-32803` | 无法完成硬件分析。若查询成功但路径搜索达到上限，仍会返回查询结果，并将 `truncated` 设为 `true`。 |
-| `-32603` | 查询源码映射元数据时发生内部错误 |
+| `-32602` | 参数无效：同时传入 `position` 与 `signal`、文档不在当前 Syl 工程内、UTF-16 光标越界、自然数非十进制字符串，或 `top`、`signal` 及搜索上限非法 |
+| `-32801` | 文档已修改：`textDocument.version` 与服务器内存叠加层的当前版本不一致 |
+| `-32800` | 请求已取消：被更新的硬件请求抢占或收到客户端取消令牌 |
+| `-32803` | 无法完成硬件分析（若分析成功但路径搜索触及上限，仍正常返回结果并将 `truncated` 设为 `true`） |
+| `-32603` | 解析源码映射或标准库元数据时发生内部错误 |
 
 ## 导航硬件图、结构延迟与时钟域
 
-在 Syl 编辑器里打开 `Syl Hardware` 子菜单，或使用命令面板。查找驱动或使用者时，若只有一个位置，编辑器会直接跳转。多个位置会显示在速览窗口。其他命令可以在资源管理器里展示报告或当前设计。
+在编辑器右键 `Syl Hardware` 子菜单或命令面板中可调用全部 12 项硬件命令（单一定位点直接跳转，多定位点展开速览窗口，结构与报告命令展示在 `Syl Hardware` 侧边栏）：
 
 | 命令 ID | 命令面板标题 | 用途 |
 | --- | --- | --- |
@@ -96,35 +95,31 @@ code --extensionDevelopmentPath="$PWD" /path/to/counter-lab
 | `syl.hardware.refresh` | `Syl: Refresh Hardware View` | 重新查询当前设计，或从磁盘重新加载打开的报告 |
 | `syl.hardware.close` | `Syl: Close Hardware View` | 关闭 `Syl Hardware` 视图 |
 
-在 `counter.syl` 上依次验证以下操作。
+在 `counter.syl` 上依次验证四类查询：
 
-- 将光标停在 `Counter` 内的 `count` 上并执行 `Syl: Inspect Signal`。由于 `CounterPair` 两次实例化了 `Counter`，VS Code 会打开 `Select a signal instance` 列表，列出 `CounterPair.left.count` 与 `CounterPair.right.count`。选择 `CounterPair.right.count` 即可在 `Syl Hardware` 中查看位宽、复位配置、驱动和消费方。
-- 在 Syl 编辑器中选中 `count`，运行 `Syl: Explore Signal Paths and Latency`，再次选择右侧实例。路径在寄存器边界停止。这里有反馈，结构延迟无法确定。若搜索达到上限，结果会带有 `truncated` 标记。
-- 运行 `Syl: Show Instance Hierarchy`，确认根节点为 `W` 绑定为 `4` 的 `CounterPair`，下挂 `CounterPair.left` 与 `CounterPair.right`。当你跟随定义跳转到其他文件中的被导入模块而 `syl.hardware.top` 仍指向父包模块时，`syl_lsp` 会自动在该顶层声明处重新定位索引。
-- 运行 `Syl: Show Clock Domains` 和 `Syl: Show Clock Domain Crossings`。两个计数器共用 `CounterPair.clk`。使能和清零引脚未声明发起时钟，相关组合路径带有 `unknown_clock` 标记，本设计没有报告跨域边。
+- **多实例信号消歧**：将光标放在 `Counter` 内的 `count` 上运行 `Syl: Inspect Signal`，在弹出的 `Select a signal instance` 中选择 `CounterPair.right.count`，查看其 4 位宽度、复位配置、驱动端与消费方。
+- **组合路径与反馈延迟**：在 `count` 上运行 `Syl: Explore Signal Paths and Latency` 并选择右侧实例；组合路径止步于寄存器边界，因 `count` 经 `count_next` 自反馈，结构延迟标为 `feedback`（触及搜索上限时会标记 `truncated`）。
+- **跨文件顶层保持**：运行 `Syl: Show Instance Hierarchy` 确认 `W=4` 的 `CounterPair` 下辖 `CounterPair.left` 与 `CounterPair.right`。在多文件工程中跳转到被导入子模块时，只要 `syl.hardware.top` 指向父包顶层，`syl_lsp` 仍会自动锚定该顶层上下文。
+- **时钟域分组**：运行 `Syl: Show Clock Domains` 与 `Syl: Show Clock Domain Crossings`，两侧寄存器均归入 `CounterPair.clk`，未声明发起时钟的使能与清零引脚及其组合支路标记为 `unknown_clock`，跨域边数为零。
 
-## 打开不可变报告与跨 RTL 跳转
+## 打开离线报告与跨 RTL 双向切换
 
-在资源管理器或命令面板中，通过 `Syl: Open RTL Map or Trace Report…`（`syl.openHardwareReport`）打开 `map.json` 或 `mismatch.json`。请选择不超过 64 MiB 的本地普通 JSON 文件。扩展会在 `Syl Hardware` 中显示保存的结果，无需重新运行编译器。
+通过 `Syl: Open RTL Map or Trace Report…`（`syl.openHardwareReport`）可加载不超过 64 MiB 的本地 `.json` 源码映射（`map.json`）或波形报告（`mismatch.json`），无需重新调用编译器。加载后将光标置于 `reg count` 的标识符上，执行 `Syl: Switch Between Syl and Generated RTL`（`syl.goToMappedSource`）即可跳到 `counter.sv` 中对应的 `count`，再次执行则跳回 `counter.syl`（区间嵌套时优先匹配最内层映射，多个并列最内层目标时弹出选择框）。
 
-把光标放到 `reg count` 的标识符上，执行 `Syl: Switch Between Syl and Generated RTL`（`syl.goToMappedSource`），就会打开 `counter.sv` 中对应的 `count`。再次运行即可返回 Syl。范围嵌套时选用最内层的映射。若最内层仍有多个不同的匹配项，再从列表中选择目标。
+根据报告内容还会自动启用两项附加能力：
 
-当加载的 JSON 报告包含特定数据时，两项附加能力会自动启用。
+- 报告引用的内置标准库文件会在报告打开期间通过 `syl-std` URI 协议以只读标签页展示。
+- 打开带 `--changes --json` 的单波形报告文件后，可使用 `Syl: Sample Trace at Tick…`（`syl.sampleTrace`）在 `vcd.start` 至报告 `at` 的闭区间内按 tick 采样全部信号（例如 `--at 7` 可采样 `0..7`，即便原始 VCD 记录到 tick `17`）；`mismatch.json` 等对比报告则聚焦首次分歧沿及上下文。
 
-- 报告引用的内置标准库源码会在该报告驻留 `Syl Hardware` 期间通过 `syl-std` URI 协议以只读方式打开。
-- 将单份波形的 `--changes --json` 查询结果保存到文件，再打开报告，即可使用 `Syl: Sample Trace at Tick…`（`syl.sampleTrace`）。可采样范围从 `vcd.start` 到报告的 `at`，两端都包含在内。本例指定 `--at 7` 时可以查看 0 到 7，即使原始 VCD 一直记录到了 17。`mismatch.json` 这类比较报告则包含首次分歧附近的样本。
+## 实时缓冲区与哈希防漂移校验
 
-## 处理未保存缓冲区与版本漂移
+- **实时视图跟随当前缓冲区**：实时查询携带 `textDocument.version`，编辑源码会取消在途请求或使旧视图过期，编辑完成后刷新即可查看最新设计。
+- **离线映射强制核验 SHA-256**：跨报告或源码映射跳转前，扩展会校验源缓冲区与目标文件的实时哈希（包含未保存的内存修改及通过符号链接打开的文件别名）。源码变动后哈希不符会立即阻断跳转，防止跳到错位行号；重新生成产物并重新打开报告即可恢复。
 
-实时视图使用当前缓冲区。保存的报告对应某一次构建，之后可能过期。
+## 实践自检清单
 
-- **实时查询**携带文档版本。一次编辑可能使当前视图失效，也可能取消正在执行的任务。修改完成后，刷新视图以查询当前设计。
-- **已保存的映射**要求光标落在报告记录的范围内。找到映射后，扩展会核对当前缓冲区和目标内容的哈希，包括通过符号链接打开的未保存更改。源码变更后，请重新生成受影响的产物并再次打开报告。
+在 `counter-lab` 中依次完成以下三步，验证完整编辑器闭环：
 
-## 实践练习
-
-在 `counter-lab` 目录中完成以下三个步骤以验证完整的编辑器工作流。
-
-1. 在 `counter.syl` 中将光标放在 `count` 上并运行 `Syl: Go to Driver`，选择 `CounterPair.right.count`。编辑器会选中整条赋值语句 `next count := count_next`。
-2. 通过 `Syl: Open RTL Map or Trace Report…` 打开 `mismatch.json`，确认 `Syl Hardware` 展示了 `CounterPair.right.count` 在第 `3` 个上升沿上的分歧（`0001` 对比 `0000`），跳转到 `counter.syl` 中的 `reg count`，再执行 `Syl: Switch Between Syl and Generated RTL` 验证能在 `counter.syl` 与 `counter.sv` 之间双向切换。
-3. 在 `counter.syl` 末尾添加一个空行，先不要保存。把光标放回原来的 `count` 声明处并尝试切换到 RTL。内容摘要不一致会阻止跳转。撤销这次修改，再次验证跳转。
+1. 在 `counter.syl` 中把光标放在 `count` 上运行 `Syl: Go to Driver`，选择 `CounterPair.right.count`，确认编辑器选中整条赋值语句 `next count := count_next`。
+2. 用 `Syl: Open RTL Map or Trace Report…` 打开 `mismatch.json`，确认 `Syl Hardware` 展示 `CounterPair.right.count` 在第 `3` 个上升沿的分歧（`0001` 对比 `0000`），跳转到 `counter.syl` 的 `reg count`，再执行 `Syl: Switch Between Syl and Generated RTL` 验证能在 `counter.syl` 与 `counter.sv` 之间双向往返。
+3. 在 `counter.syl` 末尾新增一个空行且不保存，把光标放回 `count` 声明处尝试切换到 RTL，确认摘要不一致会阻止跳转；撤销该空行后再次验证双向跳转恢复正常。

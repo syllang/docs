@@ -1,19 +1,19 @@
 ---
 title: 基于编译器证据的 AI 辅助工作流
-description: 使用 sylc JSON 诊断、能力清单、测试计划与人工审查来引导 AI 完成 Syl 硬件修改。
+description: 基于 sylc 运行时能力发现、结构化 JSON 诊断、行为级测试计划与人工审查，构建高可靠的 AI 硬件代码修改闭环。
 ---
 
 # 基于编译器证据的 AI 辅助工作流
 
-协助修改 Syl 硬件代码的 AI 助手经常猜测参数、误算源码偏移，或通过破坏电路逻辑来消除静态错误。当编译器接口发生变化时，静态提示词很快会过时。可靠的工作流将每一项建议建立在本地 `sylc` 输出的机器可读证据之上，通过可执行测试计划验证功能行为，并在修改源码前经过人工审查。
+缺乏编译器约束的大模型（LLM）在修改硬件描述代码时，常会臆造旧版工具的命令行参数、在含多字节字符的 UTF-8 源码中算错偏移，或通过误删有效电路逻辑来消除静态报错。单纯依赖静态提示词无法跟上工具链演进；稳健的 AI 工作流直接以本地 `sylc` 为运行时事实来源：先通过 `sylc capabilities --json` 动态发现 CLI 契约，采集精确到 UTF-8 字节偏移的 JSON 诊断，要求候选修改同时通过静态检查（`sylc check`）与行为测试计划（`sylc test --plan`），最终经人工审查后再落盘。
 
-如果你有对应版本的工具链压缩包和 Python 3.11 或更高版本，解压后将包内的 `bin` 目录放在 `PATH` 最前面，在解压目录中运行 `python3 -I -B examples/agent/diagnose.py`（Windows 上为 `python -I -B examples/agent/diagnose.py`）。脚本可离线运行，无需模型、Cargo 或源码仓库，也不会改动你的文件。它会在隔离的临时示例中诊断并移除一个重复驱动，分别用 0 和 1 测试反相器，并将仿真、源码与生成的 RTL 关联起来。如果只想试用随工具链提供的示例，到这一步即可。
+如果你已有对应版本的 Syl 工具链发行包及 Python 3.11+，解压后将其 `bin` 目录置于 `PATH` 最前面，运行 `python3 -I -B examples/agent/diagnose.py`（Windows 运行 `python -I -B examples/agent/diagnose.py`）即可离线体验完整闭环。脚本在隔离的临时目录中运行，无需模型密钥或源码仓库，也不会改动现有文件：它自动诊断重复输出驱动，利用编译器内存覆盖层验证反相器的两种输入取值，原子替换临时样例后串联核验仿真与生成的 SystemVerilog RTL。
 
-本指南基于 `syllang/syl` 公开源码修订 `58b6424` 演示该工作流。请保持同一个交互式 Shell，从 Syl 仓库根目录按顺序运行全部四个代码块，并假设使用默认的 Cargo 目标目录 `target/debug`。
+下文基于 `syllang/syl` 公开源码修订 `58b6424` 手动拆解这一证据闭环。请保持同一个交互式 Shell，从 Syl 仓库根目录（使用默认 `target/debug` 目录）按顺序执行全部四个代码块。
 
-## 构建编译器并检查能力清单
+## 构建编译器并动态发现能力契约
 
-先构建 `sylc`，运行仓库自带的离线示例，再进入独立的临时目录进行手动实验。
+首先按锁定依赖图构建 `sylc`，运行离线参考脚本 `examples/agent/diagnose.py`，再切入全新临时目录导出机器可读能力清单：
 
 ```bash
 cargo build --locked -p sylc
@@ -27,17 +27,17 @@ sylc capabilities --json > capabilities.json
 python3 -c 'import json; d=json.load(open("capabilities.json")); print(d["schema_version"], len(d["commands"]), d["diagnostics"]["stream"], len(d["diagnostics"]["explainable_codes"]))'
 ```
 
-前几条命令使用 `--locked` 编译 `sylc`，启用 `set -eu`，并将 `target/debug` 加入当前 Shell 会话的 `PATH`。执行 `sylc --version` 可记录当前二进制版本号，便于与 `capabilities.json` 中的 `version` 字段核对。
+这组命令覆盖了智能体接入编译器的三项启动自检：
 
-随后，`python3` 使用 `target/debug/sylc` 运行 `examples/agent/diagnose.py`。该示例完全离线运行，不需要任何 API 密钥或外部模型。脚本在临时目录中写入 `syl.toml`、`src/invert.syl` 与 `plan.json`，读取 `sylc capabilities --json`，通过 `sylc check` 在第 `4` 行触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，查询 `sylc explain`，核对 `sylc fix` 候选提案的 UTF-8 字节偏移与摘要，先通过 `sylc fix --verify - --plan plan.json` 在编译器内存覆盖层上验证两种输入取值，再原子替换源文件，并依次使用 `sylc check`、`sylc test`、`sylc sim`、`sylc emit`、`sylc inspect` 与 `sylc trace` 完成验证。预期输出会依次打印 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER on line 4`、修复建议、`Verified both inputs on the compiler overlay before replacing the fixture`、`TestInvert passed in 5 cycles`、`Invert.y` 在 Syl 与 RTL 中的核对结果以及生成的 SystemVerilog 字节数。请将 `diagnose.py` 视为针对特定样例的演示脚本。它在临时目录中检查符号链接、硬链接数与精确字节，而主机隔离与执行审批策略仍由使用者负责。
+1. **版本锚定（`sylc --version`）：** 将 `$PWD/target/debug` 置于 `PATH` 首位并打印版本号，用于同 `capabilities.json` 顶层的 `"version"` 字段交叉比对。
+2. **内存覆盖层闭环演练（`diagnose.py`）：** 脚本在临时目录生成 `syl.toml`、`src/invert.syl` 与 `plan.json`，读取能力清单，在第 `4` 行触发 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`，查询 `sylc explain`，核对 `sylc fix` 提案的字节偏移与摘要，并先通过 `sylc fix --verify - --plan plan.json` 在内存覆盖层验证 `0` 和 `1` 两种输入，通过后才原子替换样例并串联执行 `check`、`test`、`sim`、`emit`、`inspect` 与 `trace`。终端依次输出 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER on line 4`、修复建议、`Verified both inputs on the compiler overlay before replacing the fixture`、`TestInvert passed in 5 cycles`、`Invert.y` 跨层核对结果与 SystemVerilog 字节数。
+3. **无状态能力自省（`sylc capabilities --json`）：** 在 `mktemp -d` 创建的干净目录中，`capabilities --json` 直接导出 Clap 命令定义而不探测外部工程文件。在修订 `58b6424` 上，Python 校验行输出 `1 22 stderr 94`，对应 `schema_version` 为 `1`、`22` 个子命令、`stderr` 诊断流以及 `94` 个内置可解释诊断码。
 
-通过 `mktemp -d` 与 `cd "$work"` 进入独立工作目录后，`sylc capabilities --json` 直接导出 Clap 命令清单到 `capabilities.json`，不会探测项目文件或环境变量。紧接着的 `python3` 命令预期输出 `1 22 stderr 94`。在当前修订中，清单声明 `schema_version` 为 `1`、包含 `22` 个命令、诊断流为 `stderr`，并提供 `94` 个可解释诊断码。这 `94` 个代码仅覆盖内置说明条目，其他编译器错误并未全部列入其中。
+自动化调用前应先校验 `capabilities.json` 顶层与 `diagnostics` 的 `schema_version` 均为 `1`，再按各命令的 `when_present` / `when_absent` 匹配输出契约（如 `sylc explain --json` 的 `schema_version` 为 `1`，而默认 `sylc test --json` 为 `null`，开启 `--machine` 后升级为版本 `1` 机器报告）；遇到未知版本立即中止。
 
-自动化调用前必须执行显式版本检查。请确认 `capabilities.json` 的 `schema_version` 为 `1`、`diagnostics.schema_version` 为 `1`，并依据 `when_present` 与 `when_absent` 匹配各命令的输出契约。例如 `sylc explain --json` 返回 `schema_version` 为 `1`，而默认模式下的 `sylc test --json` 在契约中将 `schema_version` 标为 `null`（启用 `--machine` 时则切换为带版本号 `1` 的原生测试报告）。一旦版本或必需字段不匹配，应立即中止。
+## 采集结构化诊断并保持原始字节不变
 
-## 采集诊断并保留原始证据
-
-创建一个最小化的错误 `Invert` 单元，查看结构化诊断与 `sylc explain` 输出，并确认诊断过程未修改源码。
+创建含重复驱动的 1 位反相器 `invert.syl`，备份至 `original.txt`，并采集 `sylc check` 与 `sylc explain` 的 JSON 输出：
 
 ```bash
 cat > invert.syl <<'SYL'
@@ -53,21 +53,27 @@ sylc explain E_UNKNOWN --json --diagnostics-format json || test "$?" -eq 1
 cmp original.txt invert.syl
 ```
 
-`cat` 命令生成 `invert.syl`，定义包含 `Bit` 端口 `x` 和 `y` 以及两条 `y := not x` 赋值的 `cell` `Invert`，随后 `cp` 备份为 `original.txt`。
+四次调用展示了诊断接口的核心不变量：
 
-执行 `sylc check invert.syl --no-std --diagnostics-format json` 会以退出码 `1` 结束，并由 `test "$?" -eq 1` 校验。此时 `stdout` 保持为空，`stderr` 输出单个 JSON 诊断文档，其中 `schema_version` 为 `1`，错误码为 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER`。在该手动样例中，`location` 指出重复硬件驱动位于第 `3` 行，`related` 指向第 `2` 行的冲突驱动。
+- **主位置与关联驱动（`sylc check`）：** 两条 `y := not x` 导致命令以退出码 `1` 结束（由 `test "$?" -eq 1` 核验），`stdout` 为空，`stderr` 输出含 `E_MIDDLE_DUPLICATE_HARDWARE_DRIVER` 的 JSON 文档：主 `location` 指向第 `3` 行，而 `related` 指回第 `2` 行的首个驱动。
+- **语义说明指引（`sylc explain`）：** 查询已知错误码返回退出码 `0`，在 `stdout` 输出 `schema_version`（`1`）、`code`、`summary`、`suggestion` 与教学 `example`，`stderr` 输出空 `diagnostics` 数组。智能体利用说明理解语言规则，具体补丁则严格依据当前工程的真实诊断跨度生成。
+- **未收录代码的确定性报错（`E_EXPLAIN`）：** 查询不在 `explainable_codes` 中的 `E_UNKNOWN` 返回退出码 `1`、`stdout` 为空，`stderr` 报告 `E_EXPLAIN`（与 `diagnostics.unsupported_explanation` 一致）。末尾 `cmp` 返回 `0`，确认源文件完好如初。
 
-接着，`sylc explain E_MIDDLE_DUPLICATE_HARDWARE_DRIVER --json --diagnostics-format json` 以退出码 `0` 结束，向 `stdout` 输出包含 `schema_version` 为 `1`、`code`、`summary`、`suggestion` 与 `example` 的 JSON 对象，同时向 `stderr` 输出 `diagnostics` 为空数组的信封。请仅将 `example` 作为参考说明。切勿在未经人工审查的情况下自动执行 `example.args` 或直接套用 `example.after` 补丁。
+### 标准流分离、退出码与 UTF-8 字节切片
 
-查询 `sylc explain E_UNKNOWN --json --diagnostics-format json` 会以退出码 `1` 结束，`stdout` 为空，`stderr` 返回错误码 `E_EXPLAIN`，与 `capabilities.json` 中的 `diagnostics.unsupported_explanation` 一致。最后，`cmp original.txt invert.syl` 以退出码 `0` 结束，证明原始字节证据完好保留。
+解析 `sylc` 输出时须严格区分退出码与坐标编码：
 
-解析 `sylc` 输出时必须严格区分 `stdout` 与 `stderr`。命令的结构化结果写入 `stdout`，而 `--diagnostics-format json` 会在命令行参数解析完成后向 `stderr` 写入单个 JSON 诊断文档。需要注意 `stdout_may_accompany_failure`，因为像 `sylc test` 这样失败的命令可以在返回退出码 `1` 的同时，向 `stdout` 输出 JSON 报告并向 `stderr` 输出诊断。在未启用 `--machine` 的默认模式下，非法命令行参数会在参数解析阶段直接失败，返回退出码 `2` 并向 `stderr` 输出纯文本提示（`usage_error_format` 为 `text`）；显式传入 `--machine` 时则会在 `stderr` 输出带 `E_USAGE` 的版本 `1` 状态 JSON。源码语法错误则返回退出码 `1`，并在 `stderr` 输出 `E_SYNTAX_PARSE` 等 JSON 诊断。
+| 退出码规则 | 默认命令行模式 | 启用 `--machine` 模式 | 智能体解析动作 |
+| --- | --- | --- | --- |
+| 退出码 `0` | 结果写入 `stdout`；`--diagnostics-format json` 下 `stderr` 输出空 `diagnostics` JSON | `stdout` 输出版本化 JSON；`stderr` 输出空 `diagnostics` JSON | 解析 `stdout` 负载并确认 `stderr` 无错误 |
+| 退出码 `1` | 语法（`E_SYNTAX_PARSE`）、语义或测试失败；`stderr` 输出诊断 JSON，`stdout` 可能同时携带 JSON 报告（`stdout_may_accompany_failure: true`） | `stdout` 输出版本化失败报告（若适用），`stderr` 输出诊断 JSON | 先读 `stderr` 诊断；若 `stdout` 非空则一并解析测试报告 |
+| 退出码 `2` | 非法命令行标志在参数解析期失败，`stderr` 输出纯文本用法提示（`usage_error_format: "text"`） | `stderr` 输出带 `E_USAGE` 的 schema v1 状态 JSON | 修正 CLI 参数，切勿当作 Syl 源码错误 |
 
-修改文件前必须核对 UTF-8 字节偏移。每个 `location` 使用从零开始且右开区间的 UTF-8 `byte_start` 与 `byte_end`，并配合从一开始的 `unicode_scalar` 行列号。当文件包含多字节 UTF-8 字符（例如 `examples/agent/diagnose.py` 中的破折号注释或中文注释）时，字节偏移与字符索引会不一致。应始终按原始 UTF-8 字节切片，并先核对 `file`、`uri`、行号与 `related` 范围。
+每个 `location` 同时携带从 `1` 开始的 `unicode_scalar` 行列号，以及从 `0` 开始、右开区间的 UTF-8 字节偏移（`byte_start` 与 `byte_end`）。当源码包含破折号或中文等多字节 UTF-8 字符时，字节偏移与字符下标不同；构造补丁前必须直接对原始 UTF-8 字节数组切片，并核对 `file`、`uri`、行号与 `related` 区间。
 
-## 捕获通过静态检查的逻辑错误
+## 用行为测试计划拦截通过静态检查的逻辑错误
 
-静态检查负责验证结构规则与类型，而电路逻辑正确性需要行为测试把关。下面引入一个能通过 `sylc check` 的错误直通修改，观察测试计划如何捕获故障并恢复基线文件。
+静态检查验证语法、类型与单一驱动，电路逻辑正确性则需行为测试把关。假设智能体将两条取反赋值误改为直通连线 `y := x`，观察静态检查与测试计划的分工：
 
 ```bash
 cat > plan.json <<'JSON'
@@ -84,17 +90,11 @@ cp original.txt invert.syl
 cmp original.txt invert.syl
 ```
 
-首先，`plan.json` 为 `top` 单元 `Invert` 定义了 `schema_version` 为 `1` 的两步测试。驱动 `x` 为 `0` 时预期 `y` 为 `1`，驱动 `x` 为 `1` 时预期 `y` 为 `0`。将 `invert.syl` 改写为 `y := x` 后，`y` 只剩下一个驱动源。
+`plan.json` 穷尽了 `Invert` 的 1 位真值表（`x=0` 期望 `y=1`，`x=1` 期望 `y=0`）。由于 `y := x` 类型合法且仅有单一驱动，`sylc check` 以退出码 `0` 放行；紧随其后的 `sylc test --plan` 则以退出码 `1` 精准拦截逻辑翻转缺失——`stdout` 报告第 `0` 步在 `Invert.y` 上期望 `"1"` 却实测 `"0"`，`stderr` 输出 `E_TEST_EXPECT`。一旦候选修改测试失败或存在歧义，应立即从 `original.txt` 还原逐字节一致的基线（`cmp` 校验），保留 `stdout`/`stderr` 证据交由人工审查。
 
-运行 `sylc check invert.syl --no-std --diagnostics-format json` 返回退出码 `0`，`stderr` 输出空 `diagnostics` 数组，因为端口类型匹配且满足单一驱动约束。
+## 应用经审查的修复并验证 RTL 生成
 
-随后运行 `sylc test invert.syl --no-std --plan plan.json --json --diagnostics-format json` 会返回退出码 `1`，由 `test "$?" -eq 1` 确认。此时 `stdout` 收到 JSON 计划测试报告，`stderr` 收到 `E_TEST_EXPECT` 诊断。该测试捕获了缺失逻辑取反的错误。由于 `y := x` 将输入 `x` 原样直通，`x` 为 `0` 时 `y` 输出 `0` 而计划预期为 `1`，`x` 为 `1` 时 `y` 输出 `1` 而计划预期为 `0`。
-
-最后两条命令将 `original.txt` 还原到 `invert.syl` 并用 `cmp` 校验字节完全一致。任何候选修改在验证失败或遇到歧义时都应遵循明确的恢复准则。立即放弃候选补丁，恢复原始字节，完整保留 `stdout` 与 `stderr` 的原始 JSON 报告，并在再次修改前交由人工审查。遇到测试失败、过时字节范围或多条诊断时，严禁自动应用生成的补丁。
-
-## 应用人工批准的修复并验证 RTL
-
-经过人工审查诊断证据并批准删除本样例中的重复行后，再应用精准修改并完成直到 SystemVerilog 生成的全链路验证。
+在当前两行逐字节重复的样例中（真实控制模块中的多驱动通常对应互斥分支，审查后需改写为 `select` 表达式），经人工确认删除第 `3` 行冗余赋值，并贯通验证至 SystemVerilog 生成：
 
 ```bash
 sed '3d' original.txt > invert.syl
@@ -104,22 +104,18 @@ sylc emit invert.syl --no-std --top Invert --out invert.sv --diagnostics-format 
 test -s invert.sv
 ```
 
-此处的 `sed '3d' original.txt > invert.syl` 仅用于删除这个固定样例中第 `3` 行已知的重复赋值。该删行操作仅限当前固定样例使用。在通用硬件模块中，同一信号上的重复赋值往往对应不同控制分支，经人工审查后通常需要合并为 `select` 表达式或拆分为独立信号。
+五条命令全部以状态码 `0` 通过：`sylc check` 确认单一驱动，`sylc test` 在 `stdout` 报告两步真值表 `"PASS"`，`sylc emit` 生成非空的 `invert.sv`（`assign y = $unsigned((~x));`），且 `original.txt` 保持不变。
 
-这五条命令均以状态码 `0` 退出。其中三条 `sylc` 命令各在 `stderr` 写入一份 JSON 文档，`diagnostics` 数组为空。静态检查确认信号只有一个驱动源。测试在 `stdout` 输出报告，表明两步计划已通过。生成命令为 `Invert` 写出 `invert.sv`，最后的 `test -s` 确认文件非空。
+## 智能体提示词模板与动手练习
 
-## 面向编译器证据的提示词模式
+向 AI 助手委派 Syl 修改任务时，可复用以下提示词规范：
 
-向 AI 助手布置 Syl 任务时，应要求每项建议引用真实编译器产物并等待人工审查。
+> 提出任何 `.syl` 修改建议前，先读取 `capabilities.json` 以及 `sylc check` 和 `sylc test --plan` 的真实 JSON 输出，引用精确退出码、诊断 `code`、`uri`、UTF-8 `byte_start`/`byte_end` 与 `related` 位置。仅将 `sylc explain` 用于理解语义规则，切勿直接运行其教学示例。每次只提交一个最小化差异补丁与验证命令；若诊断存在歧义或测试未通过，立即恢复原始字节并交由人工审查。
 
-> 在提出任何修改建议前，请先读取 `capabilities.json` 以及 `sylc check` 和 `sylc test --plan` 的原始 JSON 输出。引用真实产物中的退出码、诊断 `code`、`file`、UTF-8 `byte_start` 与 `byte_end` 以及 `related` 位置。将 `sylc explain` 仅视为参考说明，未经明确人工审查切勿运行示例命令或应用补丁。请只提出一个最小化差异补丁并列出必须通过的验证命令，若诊断存在歧义或测试失败，则保留原始字节并立即停止。
+排查异常时按固定顺序推进：先看退出码（`0`、`1`、`2`），再对照 `capabilities.json` 校验 `schema_version`，核对 UTF-8 原始字节切片，按 `explainable_codes` 调用说明接口，并要求静态检查与行为计划双双通过。如需利用 `sylc fix --verify` 在内存中验证编译器候选修改，请参阅[验证 AI 建议的重复驱动修复](/zh/docs/how-to/verify-ai-edits)；多周期规约与波形追踪详见[原生测试计划](/zh/docs/how-to/test-plans)与[硬件调试](/zh/docs/how-to/hardware-debugging)。
 
-## 调试策略与实践练习
+在开启了 `set -e` 的 `$work` 目录中可继续完成三项练习（保持 `original.txt` 不变）：
 
-当 AI 辅助流程失败时，可按固定顺序排查。第一，先检查退出码。退出码 `0` 表示成功，退出码 `1` 表示编译或测试失败并在 `stderr` 输出 JSON 诊断且可能在 `stdout` 输出 JSON 报告，退出码 `2` 表示命令行参数错误（默认模式下为纯文本，启用 `--machine` 时为结构化 JSON）。第二，在读取嵌套字段前先对照 `capabilities.json` 校验 `schema_version`。第三，起草补丁前先核对文件 URI、UTF-8 原始字节切片与 `related` 范围。第四，仅对 `explainable_codes` 中列出的代码调用 `sylc explain`，对其余情况妥善处理 `E_EXPLAIN`。第五，要求 `sylc check` 与行为测试同时通过。如需使用 `sylc fix --verify` 预览并校验编译器生成的候选修改，请参阅[验证 AI 建议的重复驱动修复](/zh/docs/how-to/verify-ai-edits)。如需编写多周期规约，或结合 `sylc sim`、`sylc inspect` 与 `sylc trace` 分析波形，请参阅[测试计划](/zh/docs/how-to/test-plans)与[硬件调试](/zh/docs/how-to/hardware-debugging)。
-
-在同一个临时目录里完成以下练习。前面的 shell 启用了 `set -e`。预期退出码为 `1` 时，请在命令末尾加上 `|| test "$?" -eq 1`。预期为 `2` 时加上 `|| test "$?" -eq 2`。始终保留 `original.txt` 原件。
-
-1. 删除 `invert.syl` 的右花括号，执行 `sylc check invert.syl --no-std --diagnostics-format json`。预期退出码为 `1`，`stderr` 出现 `E_SYNTAX_PARSE`。用 `cp original.txt invert.syl` 恢复重复驱动，再用 `cmp original.txt invert.syl` 核对。
-2. 执行 `sylc check --no-such-flag --diagnostics-format json invert.syl`。在默认模式下预期退出码为 `2`，`stderr` 显示纯文本用法错误（若在 `check` 前加上 `--machine`，则会收到 JSON `usage_error` 状态文档）。
-3. 先执行 `cp original.txt invert.syl`，再在文件开头另起一行写入含多字节字符的 UTF-8 注释，重复第一项检查。预期退出码为 `1`，重复驱动出现在第 `4` 行。文件内的 `byte_start` 比之前多出注释行的字节数，包含换行符。驱动所在行从一开始计数的 `start_column` 保持不变。
+1. 删去 `invert.syl` 的右花括号，运行 `sylc check invert.syl --no-std --diagnostics-format json || test "$?" -eq 1`，确认退出码 `1` 与 `stderr` 中的 `E_SYNTAX_PARSE`，随后用 `cp original.txt invert.syl && cmp original.txt invert.syl` 还原。
+2. 运行 `sylc check --no-such-flag --diagnostics-format json invert.syl || test "$?" -eq 2`，观察默认退出码 `2` 与纯文本用法错误（在 `check` 前加 `--machine` 则输出 JSON `E_USAGE` 信封）。
+3. 还原 `cp original.txt invert.syl` 后在首行前插入含多字节字符的 UTF-8 注释行并重跑检查：重复驱动移至第 `4` 行，`byte_start` 增加新增注释行（含换行符）的 UTF-8 字节数，行内从 `1` 开始的 `start_column` 保持不变。

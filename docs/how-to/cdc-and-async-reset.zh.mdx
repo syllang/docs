@@ -1,19 +1,21 @@
 ---
 title: CDC 与异步复位
-description: 在两个时钟域之间同步单比特电平，排查复位极性冲突，并通过仿真追踪复位释放过程。
+description: 在 Syl 中跨时钟域同步单比特控制电平，通过类型系统校验复位极性，并在仿真波形中追踪同步复位释放时序。
 ---
 
 # CDC 与异步复位
 
-一个时钟域里的控制器要通知另一个时钟域，某项功能是否已启用。接收方关心当前电平。只要电平保持足够长，接收方就可以用两级同步器采样。若每次变化都必须送达且只能送达一次，则需要能跟踪事件或传输的协议。
+在多时钟域数字系统中，控制面时钟域经常需要向独立的数据通路时钟域下发功能使能、低功耗状态或配置锁定等单比特控制标志。当接收端只需观测当前稳态电平、且发送端能将该电平保持足够长的采样窗口时，两级触发器（2-FF）电平同步器是开销最低的标准跨时钟域（CDC）方案。反之，若每次单拍脉冲或每个多比特数据字都必须不重不漏地送达，则应采用带翻转握手的脉冲同步器或基于格雷码指针的异步 FIFO。
 
-本指南使用 Syl 预览修订版 `58b6424`。先用两种不同的复位类型连接两个时钟域，实现一次跨时钟域（CDC）传输，再单独观察复位同步器。下文的时钟沿计数均来自指定输入下的数字仿真。读取输出时，要等该时钟沿的寄存器更新完成。
+不同于依赖信号后缀命名（如 `_n`）和后端 Lint 豁免的传统流程，Syl 直接将时钟域、复位同步模式与有效极性编码进端口类型系统，在编译期静态拦截违例连接。本指南从单时钟域同步复位出发，依次演示复位极性冲突排查、带 `@cdc_sync` 结构审计的两级同步器、异构复位双时钟域桥接，以及“异步置位、同步释放”复位同步器的波形追踪。
 
-为每段代码各建一个空目录，保存为 `example.syl`。在对应目录运行 `sylc check example.syl`，或用 `sylc --diagnostics-format json check example.syl` 查看结构化诊断。只有第二个示例刻意引入了错误。对通过检查的示例，运行 `sylc emit example.syl` 查看生成的 SystemVerilog。编译器内置的标准库包含 `std.cdc`。
+文中示例与命令对应 Syl 预览修订版 `58b6424`（内置 `std.cdc` 标准库）。本地实操时，为每段代码单独建空目录并保存为 `example.syl`，执行 `sylc check example.syl`（或 `sylc --diagnostics-format json check example.syl` 查看结构化 JSON 诊断）。仅第二个示例刻意触发编译错误；其余通过检查的单元均可执行 `sylc emit example.syl` 检视生成的 SystemVerilog RTL。下文的拍数与读数均对应数字仿真中有效时钟沿完成寄存器更新后的稳态输出。
 
-## 从同步复位开始
+## 同步复位基线语义
 
-在 `CounterSyncHigh` 中，`Reset<D>` 等价于 `Reset<D, Sync, ActiveHigh>`。域参数 `D` 与 `Clock<D>` 类型的输入 `clk` 匹配。上升沿到来时，只要 `rst` 有效，即使 `en` 为高，寄存器 `q` 也会清零。
+Syl 中的时序寄存器严格绑定时钟域参数 `D: Domain`。端口类型简写 `Reset<D>` 会自动展开为 `Reset<D, Sync, ActiveHigh>`，即随同域 `Clock<D>` 上升沿同步采样的高电平有效复位。
+
+在 `CounterSyncHigh` 中，`clk` 与 `rst` 同属域 `D`。`reg q: UInt<8> reset(rst, 0)` 规定：每当 `clk` 上升沿到来且 `rst` 为高时，`q` 优先清零为 `0`，覆盖 `next q` 中的 `en` 递增分支。
 
 ```syl
 cell CounterSyncHigh<D: Domain>(
@@ -29,13 +31,15 @@ cell CounterSyncHigh<D: Domain>(
 }
 ```
 
-在生成的 RTL 中找到 `always @(posedge clk)`。这个时序块在上升沿检查 `rst`。复位无效时，使能为高则八位计数值加一并对 256 取模，使能为低则保持原值。
+运行 `sylc emit example.syl` 可见生成的时序块仅敏感于 `always @(posedge clk)`：块内 `if (rst)` 占据最高优先级；复位无效时，`en` 为高使八位计数值按模 256 加一，`en` 为低则保持原值。
 
-试着在两个时钟沿之间复位。先让 `rst` 和 `en` 同时为高，经过一个上升沿清零计数器。下个上升沿前拉低 `rst`，观察 `count` 变为 `1`。拉低 `en` 并再给一个上升沿，然后拉高 `rst`，暂时不推进时钟。计数值保持为 `1`，直到下一个上升沿才清零为 `0`。时钟停止时，同步复位需要等到时钟恢复并出现新的上升沿才能生效。
+由于同步复位仅在有效时钟沿采样，边沿之间的复位跳变不会立即改变 `count`。可在仿真中按三步验证：先令 `rst = 1`、`en = 1` 走一个上升沿清零为 `0`；拉低 `rst = 0` 再走一个上升沿使 `count` 变为 `1`；接着拉低 `en = 0` 走一拍保持 `1`，随后在不推进时钟的情况下拉高 `rst = 1`。此时 `count` 仍维持 `1`，直至下一个 `clk` 上升沿到来才清零。若子系统时钟可能门控关断且要求停钟期间立即复位，则应改用异步复位端口。
 
-## 修复复位极性冲突
+## 排查并修复复位极性冲突
 
-类型 `Reset<D, Async, ActiveLow>` 表示低电平有效的异步复位，复位生效无需等待时钟上升沿。比较 `rst_n` 的端口类型和寄存器 `q` 的复位限定符。
+异步复位无需等待时钟沿即可生效，在板级复位树与 SoC 中常以低电平有效分发，Syl 用 `Reset<D, Async, ActiveLow>` 表达这一契约。
+
+由于端口类型已指明同步模式与有效极性，寄存器 `reset(...)` 子句若写出相悖的限定符会直接触发编译错误。观察 `WrongPolarity` 中 `ActiveLow` 端口 `rst_n` 与显式 `active_high` 子句的冲突：
 
 ```syl
 cell WrongPolarity<D: Domain>(
@@ -48,13 +52,15 @@ cell WrongPolarity<D: Domain>(
 }
 ```
 
-`WrongPolarity` 在第 5 行第 16 列的复位子句处报告 `E_MIDDLE_RESET_CONFIG_CONFLICT`。显式声明的模式 `async` 与端口类型一致，极性 `active_high` 却与 `ActiveLow` 冲突。后缀 `_n` 只是命名习惯，修改端口名无法解决冲突。
+检查该单元会在第 5 行第 16 列报告 `E_MIDDLE_RESET_CONFIG_CONFLICT`，指向 `reset(rst_n, 0, async, active_high)`：其中 `async` 与端口一致，而 `active_high` 与 `ActiveLow` 冲突。后缀 `_n` 只是命名习惯，编译器校验的是类型签名，改名不会消除错误。
 
-两种改法都能通过检查。需要写明两项配置时，用 `reset(rst_n, 0, async, active_low)`。要从复位端口继承两项配置，则用 `reset(rst_n, 0)`。两种写法中的零都是复位时装入寄存器的值，复位的有效电平由端口类型决定。
+修复方式有两种：推荐直接省略末尾限定符写成 `reset(rst_n, 0)`，由寄存器自动继承 `rst_n` 端口类型；或在需要显式注记时写成 `reset(rst_n, 0, async, active_low)`。两种写法中的 `0` 均为复位时装入 `q` 的数据初值，与复位线本身哪一电平有效无关。
 
-## 构建两级同步器
+## 编写经过结构校验的两级同步器
 
-`CustomSyncLow` 在前后两级寄存器上分别使用了上述两种等效写法。两级都使用目标域时钟。让 `first` 留在单元内部，只驱动 `second`，下游逻辑使用第二级的输出。
+将异步或跨域单比特信号引入目标域 `D` 时，首级采样寄存器必须封闭在同步器内部、严禁组合扇出，仅由第二级驱动下游逻辑。自定义同步器需标注 `@cdc_sync(din, dout, clk_dst)`，依次指明异步输入、同步输出与目标域采样时钟。
+
+`CustomSyncLow` 在前后两级寄存器上分别演示了自动继承与显式指定两种等效复位写法：
 
 ```syl
 @cdc_sync(din, dout, clk_dst)
@@ -70,15 +76,15 @@ cell CustomSyncLow<D: Domain>(
 }
 ```
 
-`@cdc_sync(din, dout, clk_dst)` 的三个参数依次指明异步输入、具名结果和目标域的输入时钟。两条 `reg` 声明和对应的 `next` 赋值实现了同步器。编译器会检查单元内部的数据路径。若把 `din` 直接连到 `dout`，就会绕过这条路径，导致检查失败。
+`@cdc_sync` 是受编译器审计的结构契约：展开阶段会核实 `din` 必须经过 `clk_dst` 驱动的连续寄存器级联才到达 `dout`，且 `first` 仅驱动 `second`；若将 `din` 直连 `dout` 绕过寄存器链，编译会直接失败。
 
-生成的 SystemVerilog 中，两个寄存器都使用 `always @(posedge clk_dst or negedge rst_n)` 和复位条件 `if (!rst_n)`。先将 `rst_n` 拉低、`din` 拉高。在 `clk_dst` 的一个上升沿前释放复位，并保持输入为高。第一个上升沿后，`first` 为高，`second` 仍为复位值。第二个上升沿后，`dout` 为高。仿真中再次拉低 `rst_n`，无需时钟沿即可观察到输出清零。
+生成的 SystemVerilog 中，两级寄存器均对应 `always @(posedge clk_dst or negedge rst_n)` 与 `if (!rst_n)`。初始令 `rst_n = 0`、`din = 1`，输出为 `0`；在 `clk_dst` 上升沿前释放 `rst_n = 1` 并保持 `din = 1`，首个上升沿后 `first = 1`、`second = 0`，第二个上升沿后 `dout` 升为 `1`；若在时钟沿之间再次拉低 `rst_n`，输出无需时钟沿即刻清零。工程中相同复位配置可直接复用标准库 `std.cdc.Sync2FFAsyncLow<D>`（连接 `dst_clk`、`dst_rst_n`、`async_in`），并单独妥善安排 `dst_rst_n` 相对于 `dst_clk` 的释放时序。
 
-若要复用相同复位配置的同步器，可选用标准库的 `std.cdc.Sync2FFAsyncLow<D>`，连接 `dst_clk`、`dst_rst_n` 和 `async_in`。异步复位的释放时序要根据目标域时钟单独安排。这两级数据寄存器同步的是输入电平，自身复位的释放仍需另外处理。
+## 桥接复位拓扑不同的两个时钟域
 
-## 连接复位类型不同的两个时钟域
+连接异步低有效复位的源域 `A`（`Reset<A, Async, ActiveLow>`）与同步高有效复位的目标域 `B`（`Reset<B>`）时，应遵循两条硬件准则：先在源域 `clk_a` 下寄存一次信号以滤除上游组合毛刺，再按目标域 `B` 的复位类型选用同步器。
 
-`LevelBridge` 在 `clk_a` 上升沿寄存 `level_a`，使用异步低有效复位 `rst_a_n`。域 `B` 则使用同步高有效复位 `rst_b`。选择同步器时应看目标域的复位类型。
+`LevelBridge` 先将 `level_a` 寄存入 `held`，再通过 `place` 实例化适配同步复位的 `std.cdc.TwoStageBitSync<B>`：
 
 ```syl
 use std.cdc.TwoStageBitSync
@@ -97,15 +103,13 @@ cell LevelBridge<A: Domain, B: Domain>(
 }
 ```
 
-导入 `std.cdc.TwoStageBitSync`，用 `place` 实例化 `TwoStageBitSync<B>`。输入端口为 `dst_clk`、`dst_rst` 和 `async_in`，具名结果 `sync_out: Bit` 绑定到 `synced`。这个版本无法解析简写 `std.cdc.Sync2FF`。请同时核对导入路径和 `place` 后的单元名。显式实例保留了检查器所需的端口边界。
+在修订版 `58b6424` 中，同步复位两级位同步器标准名称为 `std.cdc.TwoStageBitSync`（旧简写 `std.cdc.Sync2FF` 不存在），输入为 `dst_clk`、`dst_rst`、`async_in`，结果绑定至 `synced`。使用 `place` 可完整保留模块端口边界，供 CDC 检查器与后端物理约束识别。
 
-测试稳定电平时，先将 `level_a` 拉低。保持 `rst_a_n` 为低、`rst_b` 为高，让两个时钟域各经历一个上升沿。各域分别释放复位。拉高 `level_a`，先让域 `A` 走一个上升沿，再推进 `clk_b`。让 `held` 保持新值。仿真中，接下来两个 `clk_b` 上升沿后，`level_b` 的读数依次为 `0` 和 `1`。
+验证稳态传递时，先置 `level_a = 0`，保持 `rst_a_n = 0`、`rst_b = 1` 让两域各走一拍后分别释放复位；随后拉高 `level_a = 1` 打一拍 `clk_a` 使 `held = 1`，再连续推进 `clk_b`，接下来两个 `clk_b` 上升沿后 `level_b` 依次读到 `0` 和 `1`。反之，待 `0` 传透后若在相邻两个 `clk_b` 上升沿之间连续打两拍 `clk_a` 先后写入 `1` 和 `0`，由于开环同步器无反向应答，接收端将漏采该窄脉冲。因此同步器输入端的每次电平跳变都应至少稳定跨越两个目标时钟上升沿。
 
-再让源端回到零，等零传过两级寄存器。在相邻两个 `clk_b` 上升沿之间，用两个 `clk_a` 上升沿先后把一和零写入 `held`。接收方观测不到这次高电平。复位无效时，源寄存器在每个上升沿采样，电路中没有应答路径。同步器输入的每个电平都应稳定跨越至少两个目标时钟上升沿。若信号恰在采样沿附近变化，实际硬件观测到变化的时刻可能不同。
+## 仿真追踪异步复位的同步释放
 
-## 追踪复位释放过程
-
-目标域时钟停止时，外部复位也可能变化。若在有效时钟沿附近释放复位，不同寄存器可能在不同周期恢复工作。`ReleaseCounter` 用 `std.cdc.ResetSynchronizer<D>` 把类型为 `Reset<D, Async, ActiveHigh>` 的 `ext_rst` 转换为计数器使用的本地 `Reset<D>`。
+外部异步复位可在停钟时随时置位，但若在有效时钟沿附近直接异步释放，不同触发器的恢复/移除时间差异会导致状态机各寄存器在不同周期退出复位。`ReleaseCounter` 使用 `std.cdc.ResetSynchronizer<D>` 将异步高有效 `ext_rst` 转换为同步释放的本地 `Reset<D>`：
 
 ```syl
 use std.cdc.ResetSynchronizer
@@ -122,24 +126,19 @@ cell ReleaseCounter<D: Domain>(
 }
 ```
 
-`ResetSynchronizer<D>` 将内部单元 `ResetRequestSync` 的请求输入固定为低电平。拉高 `ext_rst` 会异步预置两级寄存器为高电平，第二级驱动 `local_rst`。计数器本身使用同步复位，仍需等到上升沿才能清零。
+`ResetSynchronizer<D>` 内部将 `ResetRequestSync` 的请求端固定拉低：`ext_rst` 拉高时异步预置两级触发器为 `1`；释放后 `0` 随 `clk` 依次移过两级驱动 `local_rst`，而采用同步复位的计数器 `q` 仍需上升沿清零。
 
-要复现释放过程，请把下面的 JSON 数组保存为第五个示例同目录下的 `steps.json`。
+在第五个示例同目录将以下数组保存为 `steps.json`：
 
 `[{"drive":{"ext_rst":1},"clocks":["clk"]},{"drive":{"ext_rst":0},"clocks":["clk"]},{"clocks":["clk"]},{"clocks":["clk"]}]`
 
-运行 `sylc sim example.syl --top ReleaseCounter --stimulus steps.json --vcd trace.vcd`。第一步在复位有效时提供一个上升沿，后面三步在复位释放后继续推进时钟。最终输出包含 `count=00000001`。
+执行 `sylc sim example.syl --top ReleaseCounter --stimulus steps.json --vcd trace.vcd`，最终输出包含 `count=00000001`。在 `trace.vcd` 中追踪释放后的三个上升沿：第 1 沿首级装入 `0`；第 2 沿次级装入 `0` 使 `local_rst` 在边沿更新后拉低，但计数器在该沿采到的仍是更新前的高电平 `1`；到第 3 沿才正式递增，三次计数值依次为 `0`、`0`、`1`。若在边沿之间再次拉高 `ext_rst`，`local_rst` 立即异步拉高，计数器在下一上升沿清零。
 
-在 `trace.vcd` 中观察 `local_rst` 和 `count`。释放复位后的第一个上升沿，第一级装入零。第二个上升沿，第二级装入零，`local_rst` 在更新后拉低。计数器在这个沿采到的仍是更新前的高电平。到第三个上升沿才开始递增。三次计数值依次为 `0`、`0`、`1`。若在两个时钟沿之间再次拉高 `ext_rst`，本地复位会无需时钟沿即可拉高，计数器则在下一个上升沿清零。
+## 多比特与事件型跨时钟域方案选型
 
-## 按传输内容选择同步方案
+将 `UInt<8>` 直接接入 `TwoStageBitSync` 的 `async_in` 会立即触发 `E_MIDDLE_TYPE_MISMATCH`，避免多比特逐位独立同步拼出过渡态错字。请按传输语义选型：
+- **孤立单拍脉冲（`std.cdc.PulseSynchronizer`）：** 源端翻转电平、同步后异或检测边沿；相邻事件至少间隔三个目标时钟沿，丢弃待处理事件时需双域协同复位（单侧复位会被误判为新翻转）。
+- **多比特字流（`std.fifo.AsyncFifo`）：** 双域同时拉高复位并在各自域保持至少两个上升沿，重启时双侧同步清空。
+- **已寄存格雷码（`std.cdc.GraySync`）：** 仅接收源时钟直接寄存的格雷码，后端物理约束须将总线位间偏斜限制在小于一个源时钟周期以内。
 
-对于源端持续一个周期的孤立事件，`std.cdc.PulseSynchronizer` 在源端翻转一位，同步后再检测变化。相邻事件至少间隔三个目标时钟沿。需要丢弃待处理事件时，两端一起复位。单独复位一端可能被误认为新事件。
-
-把 `UInt<8>` 直接接到 `TwoStageBitSync` 的 `async_in` 会触发 `E_MIDDLE_TYPE_MISMATCH`。若逐位独立同步，接收端可能把不同数据字中的位拼在一起。连续传输数据字时可考虑 `std.fifo.AsyncFifo`。两端一起复位，在每个域中至少保持两个上升沿，重新启动时两端一起清空。`GraySync` 适用于已寄存的格雷码，总线偏斜必须严格小于一个源时钟周期。
-
-用目标器件的实现工具检查复位时序、同步器布局和跨时钟域约束。数字波形反映特定时钟安排下的寄存器更新，无法据此确定亚稳态裕量，也无法保证异步变化在某个固定时刻送达。
-
-标准库实现见 `examples/std/cdc.syl`、`examples/std/fifo.syl` 和 `examples/std/README.md`。复位选择和代码生成逻辑见 `crates/syl_elab/src/eir/build/statements/reset.rs` 与 `crates/syl_emit/src/sv_ir/printer.rs`。
-
-[跨时钟域与复位域分析](/zh/docs/explanation/cdc-and-reset-domains)介绍结构检查。数据缓冲可参阅 [CDC 与 FIFO 教程](/zh/docs/tutorials/cdc-and-fifo)和[可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)。[时序逻辑参考](/zh/docs/reference/sequential-logic)介绍寄存器和复位语法。
+数字波形验证指定时钟调度下的周期延迟与协议顺序；进入 FPGA/ASIC 后端实现时，需配合静态时序分析与布局工具签核复位 Recovery/Removal 裕量、同步器紧邻布局（`ASYNC_REG`）及跨域延迟约束。标准库与复位生成实现见 `examples/std/cdc.syl`、`examples/std/fifo.syl`、`examples/std/README.md` 以及 `crates/syl_elab/src/eir/build/statements/reset.rs`、`crates/syl_emit/src/sv_ir/printer.rs`。延伸阅读见[跨时钟域与复位域分析](/zh/docs/explanation/cdc-and-reset-domains)、[CDC 与 FIFO 教程](/zh/docs/tutorials/cdc-and-fifo)、[可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)与[时序逻辑参考](/zh/docs/reference/sequential-logic)。

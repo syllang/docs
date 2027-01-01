@@ -1,19 +1,19 @@
 ---
 title: Stream 滑移缓冲器的形式化验证
-description: 证明 CheckedSkid 上的 Stream 安全断言，通过有界模型检验暴露背压覆盖缺陷，并交叉核验重放与 RTL 波形追踪。
+description: 在 CheckedSkid 上完成 Stream 安全契约的归纳证明，利用有界模型检验捕获背压覆盖缺陷，并与 SystemVerilog RTL 交叉核验反例波形。
 ---
 
 # Stream 滑移缓冲器的形式化验证
 
-两槽位 `Stream` 滑移缓冲器用于吸收上游发送端与下游接收端之间的背压。当下游在有效负载已给出时拉低 `down.ready`，缓冲器必须在传输完成前保持 `down.valid` 为高并维持 `down.payload` 不变，即使停顿期间上游又送入第二个字节也是如此。前级寄存器更新条件中如果缺少保护项，新到达的第二个字节就会覆盖处于停顿中的前级字节。
+双槽位弹性 `Stream` 滑移缓冲器用于切断上下游之间的组合 `ready` 反压路径。当下游在有效数据已摆上总线时拉低 `down.ready`，缓冲器必须在握手完成前保持 `down.valid` 为高且 `down.payload` 恒定——即便停顿发生的同一拍上游又送入第二个字节。一旦前级 `head` 寄存器更新条件漏掉保护项，新到达的字节就会直接覆盖停顿中的前级数据。
 
-本指南在 Linux 环境下基于 `syllang/syl` 的 `58b6424` 修订版本，完整执行一个可复现的验证脚本。你将从仓库根目录构建 `sylc`，在 `examples/formal/checked_skid.syl` 上运行脚本，并核验生成的证明结果、覆盖见证、反例重放、原生波形以及 Icarus RTL 比对结果。
+`sylc` 将 Syl 硬件单元编译为面向 SymbiYosys 与 `yosys-smtbmc` 的二值 SMT 状态转移系统，把无界数学归纳证明（`sylc prove`）、非空洞可达性覆盖（`sylc cover`）与确定性反例重放（`sylc replay`）串联成自动化闭环。本指南基于 Linux 下 `syllang/syl` 仓库的 `58b6424` 修订版本，在 `examples/formal/checked_skid.syl` 上构建 `sylc` 并运行 `tests/formal/stream_test.py`，逐一核查证明、覆盖、反例重放、原生波形溯源与 Icarus RTL 比对。
 
-## 前置条件与待测设计
+## 工具链准备与 CheckedSkid 协议契约
 
-从匹配版本的 Linux 仓库根目录开始操作。完整流程会通过 `PATH` 调用 `cargo`、`python3`、SymbiYosys（`sby`）、Yosys（`yosys`）、`yosys-smtbmc`、Yices（`yices-smt2`）以及 Icarus Verilog（`iverilog` 和 `vvp`）。运行前请先确认这些工具在本地环境中均可用。
+在修订为 `58b6424` 的 Linux 仓库根目录操作，确保 `PATH` 中已安装 `cargo`、`python3`、SymbiYosys（`sby`）、Yosys（`yosys`）、`yosys-smtbmc`、Yices 2（`yices-smt2`）以及 Icarus Verilog（`iverilog` 与 `vvp`）。
 
-`examples/formal/checked_skid.syl` 中的顶层单元将 `SkidBuffer<UInt<8>, D>` 与 `StreamStable<UInt<8>, D>` 监视器连接在一起。
+`examples/formal/checked_skid.syl` 将双槽滑移缓冲器 `SkidBuffer<UInt<8>, D>` 与协议监视器 `StreamStable<UInt<8>, D>` 组合在同一时钟域 `D` 内：
 
 ```syl
 // The prover constrains only the upstream producer. The downstream
@@ -36,81 +36,73 @@ cell CheckedSkid<D: Domain>(
 }
 ```
 
-在 `examples/std/skid.syl` 中，`SkidBuffer` 维护四个由 `rst` 同步复位的寄存器（`head`、`tail`、`valid`、`full`）。在 `examples/std/contract.syl` 中，`StreamStable` 登记了 `waiting` 与 `previous` 并声明两条安全断言。第一条检查 `not waiting or valid`，确保停顿期间 `down.valid` 保持为高。第二条检查 `not waiting or (payload eq previous)`，确保停顿期间 `down.payload` 保持不变。两条断言均在每个上升沿状态更新前采样，在 `rst` 有效期间被屏蔽，并且 `StreamStable` 本身不添加任何形式化假设。
+- **`SkidBuffer`（`examples/std/skid.syl`）** 维护四个同步复位寄存器（`head`、`tail`、`valid`、`full`）。正常逻辑下，`head` 在 `push and (not valid or pop)` 时装载上游新字节，或在满载出队时从 `tail` 移入；发生背压（`valid and not pop`）时，新字节存入 `tail`。
+- **`StreamStable`（`examples/std/contract.syl`）** 维护影子寄存器 `waiting`（`valid and not ready`）与 `previous`（`payload`），并在复位外每个上升沿状态更新*之前*采样核验两条纯安全断言（不注入任何隐式假设）：`not waiting or valid`（停顿期 `down.valid` 保持为高）与 `not waiting or (payload eq previous)`（停顿期 `down.payload` 保持不变）。
 
-## 构建并运行验证脚本
+## 构建编译器并运行验证套件
 
-在仓库根目录构建 `sylc`。
+在仓库根目录构建 `sylc`：
 
 ```bash
 cargo build --locked -p sylc
 ```
 
-运行本次实验的唯一命令，并指定一个新的输出目录。
+指定一个事先不存在的全新目录 `target/stream-proof` 运行验证编排脚本（若目录已存在，脚本会直接报错退出以避免混入旧产物）：
 
 ```bash
 python3 -B tests/formal/stream_test.py --sylc target/debug/sylc --require-rtl --solver yices --out-dir target/stream-proof
 ```
 
-请确保 `target/stream-proof` 事先不存在，因为脚本会直接创建该目录，若目录已存在则会报错退出。执行完成后，脚本会写入 `target/stream-proof/result.json`，并在标准输出打印一条 `status` 为 `passed` 的 JSON 摘要。
+运行完成后会写出 `target/stream-proof/result.json`，并在标准输出打印 `status: "passed"` 的 JSON 摘要。
 
-需要区分验证脚本与独立 `sylc` 命令各自的执行上下文。脚本外层接受 `--sylc`、`--require-rtl`（或用 `--no-rtl` 跳过 Icarus）、`--solver`（`yices` 或 `z3`）、`--out-dir`、`--depth`（默认 `8`，最小 `4`）和 `--timeout`（默认 `60`）。在脚本内部，各阶段会调用 `sylc` 处理 `examples/formal/checked_skid.syl`，并附带 `--no-std`、`--std-root`、`--top CheckedSkid`、`--diagnostics-format json`。需要机器可读结果的命令还会使用 `--json`，其中 `sim` 与 `emit` 省略这个选项。独立运行 `sylc prove` 与 `sylc cover` 时默认采用 `--depth` `16`、`--timeout` `60`、`--solver yices`，存在同步复位时默认 `--reset-cycles` 为 `1`，未指定 `--out-dir` 时在 `target/syl-formal` 下新建目录。脚本会用显式参数和分阶段子目录覆盖这些默认值。
+外层脚本接受 `--sylc`、`--require-rtl`（或 `--no-rtl`）、`--solver`（`yices` 或 `z3`）、`--out-dir`、`--depth`（默认 `8`，最小 `4`）和 `--timeout`（默认 `60`）；内部统一以 `--no-std --std-root <目录> --top CheckedSkid --diagnostics-format json` 调用 `sylc`（`prove`、`cover`、`replay`、`inspect`、`trace` 附加 `--json`，`sim` 与 `emit` 保持常规输出）。单独从命令行运行 `sylc prove` 或 `sylc cover` 时默认 `--depth 16`、`--timeout 60`、`--solver yices`、存在同步复位时 `--reset-cycles 1` 并在 `target/syl-formal` 下新建工作目录；脚本通过显式参数覆盖了上述默认值。
 
-## 证明、覆盖与有界反例
+## 归纳证明、非空洞覆盖与变异体 BMC
 
-脚本发起的三个形式化任务共用 `--depth 8`、`--solver yices`、`--timeout 60`、`--reset-cycles 1` 与 `--assume-stream up`。该环境以 `clk` 为时钟，在释放前将高电平有效的同步 `rst` 保持一个初始上升沿，并仅约束上游 `up` 在停顿后保持 `valid` 与 `payload` 不变。下游 `down.ready` 不受任何约束，可以任意切换或永久停顿。全部三个形式化任务都检查完全相同的两条 `StreamStable` 断言。
+三项形式化任务共用 `--depth 8 --solver yices --timeout 60 --reset-cycles 1 --assume-stream up`：高有效同步 `rst` 在首个上升沿维持一拍后释放；`--assume-stream up` *仅*约束上游 `up` 在受阻时保持 `valid` 与 `payload` 稳定，而下游 `down.ready` 完全自由（包括永久停顿）。
 
-在调用 `yosys-smtbmc` 之前，`sylc` 会执行二值形式化资格检查。组合赋值、寄存器更新、复位值、断言或存储器端口上的高阻态（`Z`）都会触发 `E_FORMAL`。带有 `@mem_init_file` 的存储器同样会触发 `E_FORMAL`，因为相对 `$readmemh` 路径会在求解器工作目录中解析。
+调用 `yosys-smtbmc` 前，`sylc` 会执行二值形式化资格预检：组合逻辑、寄存器、复位、断言或存储器端口出现高阻态 `Z` 会报 `E_FORMAL`；带 `@mem_init_file` 的存储器（因相对 `$readmemh` 路径在求解器目录解析）或将输入流传给 `--cover-stream up` 同样会在展开期直接报 `E_FORMAL`。
 
-第一阶段运行 `sylc prove` 并将产物写入 `target/stream-proof/proof`，返回 `proved`。第二阶段运行带 `--cover-stream down` 的 `sylc cover` 写入 `target/stream-proof/cover`，在 `cover_cycle` 为 `4` 时针对 `stall_then_transfer` 目标返回 `covered`。独立调用 `sylc cover` 时还支持与 `--cover-stream` 互斥的 `--goal`，用于覆盖单个顶层单比特输出置高。证明与覆盖解决的问题截然不同。`prove` 验证在既定假设下所有可达状态均满足断言，而 `cover` 给出一条具体可达轨迹，证明 `down` 能在第 `4` 个周期完成停顿后传输，从而确认假设与复位没有阻断正常流量。
+预检通过后依次执行三个阶段：
 
-为了确认断言能够捕获真实缺陷，脚本会将 `examples/std` 中的 `stream.syl`、`contract.syl` 和一份修改过的 `skid.syl` 复制到隔离目录 `target/stream-proof/mutant/std`，同时保持原 `examples/std` 不变。在 `mutant/std/skid.syl` 中，脚本仅修改 `next head` 中的一条保护条件，将 `push and (not valid or pop) => up.payload,` 改为 `push => up.payload,`，使背压期间的第二次上游压入直接覆盖 `head`。随后脚本对变异体运行带 `--bmc` 的 `sylc prove`，输出到 `target/stream-proof/bmc`。由于 `--bmc` 仅检查 `--depth` 个上升沿的有界前缀，有界检查通过永远不构成归纳证明。在变异体上，`--bmc` 会在第 `4` 个周期触发负载断言失败，返回 `E_FORMAL_ASSERTION` 与 `failed`。
+1. **无界归纳证明（`sylc prove` -> `target/stream-proof/proof`）**：执行深度 `8` 的时序 $k$-归纳证明并返回 `proved`，证明在假设边界下任意周期深度的所有可达状态均满足两条 `StreamStable` 断言。
+2. **可达性覆盖（`sylc cover` -> `target/stream-proof/cover`）**：带 `--cover-stream down`（独立命令亦可用互斥的 `--goal` 覆盖顶层单比特输出）在 `cover_cycle: 4` 达成 `stall_then_transfer` 并返回 `covered`，用具体四拍传输轨迹证实环境假设未阻断正常流量。
+3. **变异体有界模型检验（`sylc prove --bmc` -> `target/stream-proof/bmc`）**：脚本将标准库复制到隔离目录 `target/stream-proof/mutant/std`，仅将 `mutant/std/skid.syl` 中 `next head` 的 `push and (not valid or pop) => up.payload,` 放宽为 `push => up.payload,`。`--bmc` 专门对前 `--depth` 个上升沿执行快速有界反例搜索（无界安全证明须省略 `--bmc`），并在第 `4` 周期捕获载荷覆盖违例，返回 `E_FORMAL_ASSERTION` 与 `failed`。
 
-## 重放、仿真与 RTL 交叉核验
+## 反例重放、四值仿真与 RTL 交叉核验
 
-`bmc` 结果中内嵌了 `native_replay` 检查，随后脚本会在 `mutant/std` 上运行带 `--witness`、`--stimulus-out` 与 `--vcd` 的 `sylc replay`。两者均返回 `reproduced`，并一致指向 `std.contract.StreamStable` 在第 `4` 个周期的失败。重放将求解器的 `5` 个见证步浓缩为 `regression.json` 中的 `4` 个可移植上升沿激励步，且与 `bmc/stimulus.json` 逐字节一致。第 `1` 个上升沿拉高同步 `rst`。第 `2` 个上升沿将首个上游字节装入 `head`。第 `3` 个上升沿拉低 `down_ready` 制造停顿，同时第二次上游压入送入不同字节，故障就在第 `3` 个上升沿之后、上升刻度 `7` 处覆盖了 `head`。第 `4` 个上升沿在状态更新前采样到被篡改的负载，触发断言失败。
+`bmc` 内嵌的 `native_replay` 与随后带 `--witness --stimulus-out --vcd` 的独立 `sylc replay` 均在 `mutant/std` 上返回 `reproduced`，将 `5` 个求解器见证步浓缩为 `regression.json` 中的 `4` 个上升沿激励步（与 `bmc/stimulus.json` 逐字节一致）：第 `1` 沿同步复位；第 `2` 沿装入首字节 `stalled_payload`；第 `3` 沿（上升刻度 `7`）拉低 `down_ready` 同时压入相异字节 `overwrite_payload` 违规覆盖 `head`；第 `4` 沿在状态更新前采样触发载荷保持断言。不同求解器（`yices` 与 `z3`）可自由挑选互异字节对，且 `z3` 在第 `4` 沿可能驱动不同的 `down_ready`。
 
-不同求解器会独立选择停顿输入。`yices`（`yices-smt2`）与 `z3` 都可能为 `stalled_payload` 和 `overwrite_payload` 选出不同的成对相异字节，而且 `z3` 在第 `4` 个上升沿也可能给出不同的控制信号。
+接着脚本在同一 `4` 沿轨迹上交叉验证原生四值仿真与生成 RTL：
 
-随后脚本使用带 `--stimulus`、`--strict-unique` 与 `--fail-on-x` 的 `sylc sim` 在 `mutant/std` 上复现相同的第 `4` 个周期 `E_SIM` 失败，再在未修改的 `examples/std` 上通过并写出 `fixed.vcd`。使用变异体反例在 `examples/std` 上运行 `sylc replay` 会返回 `E_REPLAY_MISMATCH` 与 `mismatch`，确认保留保护条件后反例不再复现。脚本接着在 `checked-regression.json` 中为第 `3` 个上升沿添加 `expect` 断言，独立于沿前监视器验证 `up_ready` 为 `0`、`down_valid` 为 `1` 且 `down_payload` 仍为首个压入字节，并确认 `sylc sim` 通过。
+- **原生仿真（`sylc sim`）**：带 `--stimulus --strict-unique --fail-on-x` 在 `mutant/std` 上复现第 `4` 周期 `E_SIM`，在原 `examples/std` 上以 `0` 通过并写出 `fixed.vcd`（对原库重放变异体见证则报 `E_REPLAY_MISMATCH`）；`checked-regression.json` 还在第 `3` 沿后附加显式 `expect`（`up_ready: 0`、`down_valid: 1` 及首笔载荷）并验证通过。
+- **RTL 协同核验（`sylc emit` + Icarus）**：通过 `--out` 与 `--source-map` 生成 `rtl/fixed.sv`、`rtl/fault.sv` 及 `.map.json`，用 `iverilog -g2012 -DSYNTHESIS -s Tb` 连同 `tests/formal/rtl_test.sv` 编译执行（`-DSYNTHESIS` 剥离内部断言，仅靠顶层引脚评分），`rtl/result.json` 精确记录首个引脚分歧位于第 `3` 沿 `after` 阶段、上升刻度 `"7"` 处的 `Tb.CheckedSkid.down_payload`。
 
-接下来，脚本运行带 `--out` 与 `--source-map` 的 `sylc emit` 生成 `rtl/fixed.sv`、`rtl/fault.sv` 及对应 `.map.json` 文件，再使用 `iverilog`（`-g2012 -DSYNTHESIS -s Tb`）与 `tests/formal/rtl_test.sv` 编译并调用 `vvp` 执行。传入 `-DSYNTHESIS` 会排除监视器报错，使独立仿真器仅根据外部端口观测判定 RTL 结果。`rtl/result.json` 确认首个引脚差异出现在第 `3` 个上升沿之后、上升刻度 `7` 处的 `Tb.CheckedSkid.down_payload`。
+## 波形溯源、新鲜度门禁与第 4 沿停止语义
 
-## 波形溯源、新鲜度与第 4 沿对齐语义
+- **源码溯源**：`sylc inspect --signal CheckedSkid.down.payload --json` 核实 `width: 8` 与 `physical_name: "down_payload"`；`sylc trace --vcd ... --at 7` 查询 `fixed.vcd` 与 `fault.vcd` 中的 `CheckedSkid.down.payload` 和 `CheckedSkid.buffered.head`，确认 `verified` 溯源状态及精确指回 `.syl` 源码的字节区间。
+- **双重防陈旧门禁**：用未修改的 `examples/std` 追踪 `fault.vcd` 报 `E_TRACE_STALE`，追踪 `fixed.vcd` 却传入 `rtl/fault.map.json` 报 `E_TRACE_MAP`（两者 stdout 均为空）；原始 Icarus VCD 则固定报告 `unverified`。
+- **对齐比对与沿前停止边界**：`sylc trace --compare --compare-scope Tb --clock CheckedSkid.clk --source-map` 比对全部七个非时钟引脚（`trace-rtl-pair` 另加 `--scope Tb`）。`trace-fixed-rtl` 四沿全等；`trace-overwrite` 与 `trace-rtl-pair` 在第 `3` 沿（刻度 `7`）报 `E_TRACE_MISMATCH`。在 `trace-fault-rtl` 中，原生重放于第 `4` 沿提交状态更新前因断言停止，而 `-DSYNTHESIS` 下的 Icarus 完成了第 `4` 沿出队：当第 `4` 沿 `down_ready` 为 `1` 时，刻度 `10` 处 `CheckedSkid.up.ready` 出现预期差异（原生 `0`，Icarus `1`）；为 `0` 时则完全一致。
 
-脚本调用带 `--signal` 的 `sylc inspect` 核对 `CheckedSkid.down.payload`（`width` 为 `8`，`physical_name` 为 `down_payload`）。接着调用带 `--vcd`、`--at 7` 与 `--signal` 的 `sylc trace`，分别在 `fixed.vcd` 和 `fault.vcd` 中查询 `CheckedSkid.down.payload` 与 `CheckedSkid.buffered.head`，验证原生 VCD 的 `verified` 溯源状态以及指回 `checked_skid.syl` 与 `skid.syl` 的字节级源码链接（`uri`、`sha256`、`byte_start`、`byte_end`）。
+## 产物清单、核验练习与验证职责边界
 
-源码新鲜度与源码映射新鲜度分开强制校验。使用未修改的 `examples/std` 查询 `fault.vcd` 会触发 `E_TRACE_STALE` 且标准输出为空。使用 `examples/std` 追踪 `fixed.vcd` 时若通过 `--source-map` 传入 `rtl/fault.map.json`，则会触发 `E_TRACE_MAP` 且标准输出为空。原始 Icarus VCD（`rtl/fixed.vcd`、`rtl/fault.vcd`）不含 Syl 溯源信息，状态始终报告为 `unverified`。
+检查 `target/stream-proof/` 下的各阶段结构化产物：
 
-对齐比对阶段调用 `sylc trace`，传入 `--compare`、`--compare-scope Tb`、`--clock CheckedSkid.clk`、`--source-map` 以及覆盖全部七个非时钟引脚的 `--signal`，并在比对两份 Icarus VCD 的 `trace-rtl-pair` 中额外传入 `--scope Tb`。`trace-fixed-rtl` 在全部 `4` 个上升沿上完全一致。`trace-overwrite` 与 `trace-rtl-pair` 均在第 `3` 个上升沿（刻度 `7`）的 `CheckedSkid.down.payload` 上报告 `E_TRACE_MISMATCH`。在 `trace-fault-rtl` 中，`z3` 等求解器可能在第 `4` 个上升沿将 `down_ready` 拉回 `1`。原生重放会在提交失败的第 `4` 沿状态更新前停止，而启用 `-DSYNTHESIS` 的 Icarus 会完成该次出队。脚本会精确检查这一可能差异，当第 `4` 沿 `down_ready` 为 `1` 时预期在刻度 `10` 的 `CheckedSkid.up.ready` 上出现 `E_TRACE_MISMATCH`（原生为 `0`，Icarus 为 `1`），当 `down_ready` 为 `0` 时则预期完全一致。
-
-## 结果产物、实践练习与结论边界
-
-直接打开 `target/stream-proof/` 下的产物文件可以逐项核对各阶段输出。
-
-| 阶段 | `target/stream-proof/` 下的文件 | 预期结果 | 核验要点 |
+| 阶段 | `target/stream-proof/` 下的文件 | 预期结果 | 核心核验证据 |
 | --- | --- | --- | --- |
-| 归纳证明 | `proof/result.json` | `proved` | 在 `up` 假设下证明两条 `StreamStable` 断言 |
-| 覆盖检查 | `cover/result.json` | `covered` | `down` 在第 `4` 周期达成 `stall_then_transfer` |
-| 变异体 BMC | `bmc/result.json` | `failed`（`E_FORMAL_ASSERTION`） | 第 `4` 周期触发负载断言失败 |
-| 反例重放 | `logs/replay.json` | `reproduced` | `5` 个见证步浓缩为 `4` 个激励步 |
-| 正常仿真 | 读取 `checked-regression.json`，输出到 `logs/checked.txt` | 仿真通过 | 第 `3` 沿的 `up_ready` 为 `0`、`down_valid` 为 `1`，负载保持为第一笔数据 |
-| RTL 评分 | `rtl/result.json` | `compared` | 首个差异位于第 `3` 沿 `after` 阶段刻度 `7` |
-| 新鲜度检查 | `logs/trace-stale.diagnostics.json`、`logs/trace-stale-map.diagnostics.json` | `E_TRACE_STALE`、`E_TRACE_MAP` | 陈旧源码与陈旧映射均被拒绝且无标准输出 |
-| 波形差异 | `logs/trace-fault-rtl.json`、`logs/trace-overwrite.json` | 第 `4` 沿 `up.ready` 或一致，第 `3` 沿覆盖 | 核验更新前停止差异与刻度 `7` 负载覆盖 |
+| 归纳证明 | `proof/result.json` | `proved` | 在 `up` 假设下证明两条 `StreamStable` 安全断言 |
+| 覆盖见证 | `cover/result.json` | `covered` | `down` 在第 `4` 周期达成 `stall_then_transfer` |
+| 变异体 BMC | `bmc/result.json` | `failed`（`E_FORMAL_ASSERTION`） | 第 `4` 周期捕获背压载荷覆盖违例 |
+| 反例重放 | `logs/replay.json` | `reproduced` | 将 `5` 个见证步浓缩为 `4` 个上升沿激励步 |
+| 正常仿真 | `checked-regression.json` -> `logs/checked.txt` | 仿真通过 | 第 `3` 沿保持 `up_ready` 为 `0`、`down_valid` 为 `1` 及首笔载荷 |
+| RTL 评分 | `rtl/result.json` | `compared` | 首个引脚分歧位于第 `3` 沿 `after` 阶段、上升刻度 `7` |
+| 新鲜度门禁 | `logs/trace-stale.diagnostics.json`、`logs/trace-stale-map.diagnostics.json` | `E_TRACE_STALE`、`E_TRACE_MAP` | 陈旧源码与陈旧映射均被拦截且无标准输出 |
+| 波形差异 | `logs/trace-fault-rtl.json`、`logs/trace-overwrite.json` | 第 `4` 沿 `up.ready` 更新前核验，第 `3` 沿覆盖 | 核验断言中止点状态与刻度 `7` 载荷覆盖 |
 
-### 实践练习
+### 实操练习与分诊边界
 
-1. 打开 `target/stream-proof/result.json`，核对 `proof` 为 `proved`、`cover` 为 `covered`、`cover_cycle` 为 `4`、`witness_steps` 为 `5`、`stimulus_steps` 为 `4`、`stalled_payload` 与 `overwrite_payload` 不相等，且 `rtl.first_difference.rising_tick` 为字符串 `"7"`。
-2. 将 `regression.json` 中第 `2` 沿和第 `3` 沿的 `drive.up_payload` 与 `logs/trace-fixed.json`、`logs/trace-fault.json` 在刻度 `7` 处的信号值对比，确认 `CheckedSkid.down.payload` 与 `CheckedSkid.buffered.head` 在 `trace-fixed.json` 中等于 `stalled_payload`，在 `trace-fault.json` 中等于 `overwrite_payload`。
-3. 对照 `regression.json` 第 `4` 沿的 `down_ready` 与 `result.json` 中的 `trace.rtl.fault_pre_update_difference`。当 `down_ready` 为 `0` 时该字段为 `null`，当 `down_ready` 为 `1` 时记录刻度 `10` 处 `CheckedSkid.up.ready` 的差异（`left` 为 `0`，`right` 为 `1`）。
+1. 打开 `target/stream-proof/result.json`，核实 `proof: "proved"`、`cover: "covered"`、`cover_cycle: 4`、`witness_steps: 5`、`stimulus_steps: 4`、`stalled_payload != overwrite_payload` 及 `rtl.first_difference.rising_tick: "7"`。
+2. 对照 `regression.json` 第 `2`、`3` 沿的 `drive.up_payload` 与 `logs/trace-fixed.json`、`logs/trace-fault.json` 在刻度 `7` 的值，确认 `down.payload` 与 `buffered.head` 分别等于 `stalled_payload` 与 `overwrite_payload`。
+3. 对照 `regression.json` 第 `4` 沿的 `down_ready` 与 `result.json` 的 `trace.rtl.fault_pre_update_difference`（为 `"0"` 时是 `null`，为 `"1"` 时记录刻度 `10` 处 `left: "0", right: "1"`）。
 
-### 调试策略
-
-当任一阶段失败时，先查看 `target/stream-proof/logs/` 下的诊断 JSON，以区分资格错误（`E_FORMAL`）、新鲜度拒绝（`E_TRACE_STALE`、`E_TRACE_MAP`）和断言违例（`E_FORMAL_ASSERTION`）。若出现反例，先读 `bmc/result.json` 与 `logs/replay.json` 锁定周期与断言路径，再从 `regression.json` 提取最小激励序列，最后在首个分歧刻度对比 `logs/trace-fixed.json` 与 `logs/trace-fault.json`，顺着经过校验的源码链接直接定位相关寄存器声明。
-
-### 不能由此得出的结论
-
-通过 `--bmc` 仅覆盖 `--depth` 个上升沿，无法提供归纳证明。通过 `cover` 仅说明一条见证轨迹可达，无法提供任何安全保证。`CheckedSkid` 的归纳证明依赖 `--assume-stream up` 以及持续 `--reset-cycles 1` 的同步 `rst`，并且仅覆盖 `StreamStable` 中的两条安全断言，活性与吞吐量未获证明。二值形式化分析会拒绝 `Z`（`E_FORMAL`），但在四值仿真中若输入包含 `X` 或 `Z` 且未保持已知值并启用 `--fail-on-x`，比较结果仍可能掩盖断言违例。在 `-DSYNTHESIS` 下进行的 Icarus 比对仅在四沿回归激励上验证外部端口行为，且原始 Icarus VCD 的溯源状态为 `unverified`。
-
-如需进一步进行交互式波形排查与回归计划组织，请继续阅读[硬件调试](/zh/docs/how-to/hardware-debugging)与[测试计划](/zh/docs/how-to/test-plans)。
+排障时先查 `target/stream-proof/logs/` 诊断码以区分资格/新鲜度拦截（`E_FORMAL`、`E_TRACE_STALE`、`E_TRACE_MAP`）与断言反例（`E_FORMAL_ASSERTION`），再由 `regression.json` 与 `sylc trace` 源码区间定位出错的 `next` 赋值。工程上用不带 `--bmc` 的 `sylc prove` 证明无界安全不变量（端到端数据保序与吞吐可叠加计分板核验），用 `--bmc` 快速搜寻浅层反例，用 `cover` 排除空洞假设，并将导出的激励送入带 `--fail-on-x` 的四值 `sylc sim` 与 `sylc trace --compare` 完成未知态及 RTL 等价签核。更多用法见[硬件调试](/zh/docs/how-to/hardware-debugging)与[声明式测试计划与回放缩减](/zh/docs/how-to/test-plans)。

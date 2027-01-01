@@ -5,17 +5,29 @@ description: 将 VHDL 时钟进程迁移到 Syl，保留有符号数的数值，
 
 # 从 VHDL 迁移
 
-同一个 VHDL 进程可以在一个上升沿给一个变量和两个信号赋值。等电路稳定下来，输出端会看到哪些值？第一个示例会跟踪一组采样值在进程中的传递过程，其中有一拍使能为低。后面的示例分别处理有符号数转换、组合多路选择器和一组保存记录的寄存器。
+熟悉 VHDL-2008 的硬件工程师在接触 Syl 时会倍感亲切：VHDL 早就通过 `ieee.numeric_std` 区分原始比特向量（`std_logic_vector`）、无符号数（`unsigned`）与补码有符号数（`signed`），并广泛运用 `record` 记录与 `for ... generate` 并行阵列。
 
-这些示例使用预览版本 `58b6424`。请为每个代码块单独准备一个空目录，将代码保存为 `example.syl`，在该目录中运行 `sylc check example.syl`。示例无需项目清单、库参数或导入语句。两个版本的 `Widen` 声明了同名的单元，请分开保存。第 1、3、4、5 个示例检查成功，无输出，退出码为 `0`。第 2 个示例故意保留了一个错误，退出码为 `1`。
+Syl 完整延续了这种强类型严谨性，同时省去了将模块拆分为 `entity`、`architecture` 与 `component` 原型的繁琐样板，并用显式的组合节点（`signal`）与单驱动时序状态（`reg` + `next`）消除了 VHDL `process` 内立即变量赋值（`:=`）与 delta 周期延迟信号赋值（`<=`）混写的心智负担。
 
-## 保留时钟进程的行为
+本文基于 `syllang/syl` 预览版 `58b6424`，迁移四类典型 VHDL 结构：混用变量与两级寄存器的时钟进程、有符号补码位宽扩展、VHDL-2008 组合 `process(all)` 译码器以及 `record` 记录延迟线阵列。请为五个代码块分别新建空目录并存为 `example.syl`，直接执行 `sylc check example.syl`（无需清单、库映射参数或导入语句；两段同名 `Widen` 请分目录保存）。第 1、3、4、5 个示例静默通过（退出码 `0`），第 2 个示例按预期拦截隐式符号转换（退出码 `1`）。
 
-参考设计的实体声明了 `generic (W : positive := 8)`。控制端口 `clk`、`rst` 和 `en` 使用 `std_logic`，输入 `d` 以及输出 `sample`、`previous` 使用 IEEE `numeric_std` 中的 `unsigned(W-1 downto 0)`。在 Syl 中，可以将实体（`entity`）的端口声明和一个 `architecture` 中的电路实现写进同一个 `cell`。
+## 心智模型映射：从 VHDL-2008 到 Syl
 
-先确认原电路的采样边沿和复位优先级。参考设计在 `process(clk)` 中先检查 `rising_edge(clk)`，再判断 `rst = '1'`。上升沿采到复位为高时，即便 `en` 也为高，两个寄存器仍会清零。使能分支先给变量赋值 `bumped := d + 1`，再执行两条信号赋值 `current <= bumped` 和 `prior <= current`。
+| VHDL-2008 结构 | Syl 对应写法 | 架构迁移要点 |
+| :--- | :--- | :--- |
+| `entity E` + `architecture rtl of E` | `cell E<...>(...) { ... }` | 接口与实现合一；通过 `place E<...>(...)` 具名例化，无需 `component` 原型 |
+| `generic (W : positive := 8)` | `<W: nat = 8, D: Domain>` | 展开期自然数使用小写 `nat`；`D: Domain` 静态绑定同一域的时钟与复位 |
+| `std_logic` 时钟、复位与控制线 | `Clock<D>`、`Reset<D, Sync, ActiveHigh>`、`Bit` | 专用时钟/复位类型防止误连逻辑门；单驱动控制与数据位使用 `Bit` |
+| `unsigned(W-1 downto 0)` / `signed(W-1 downto 0)` | `UInt<W>` / `SInt<W>` | 原生精确位宽与符号类型，无需额外导入 `numeric_std` |
+| `process(clk)` 中的 `variable`（`:=`）与 `signal`（`<=`） | `signal v := ...` 与 `reg s ...` + `next s := ...` | 先写后读的进程内变量映射为组合 `signal`；跨沿保持的值映射为 `reg` |
+| `process(all)` 组合 `if / elsif / else` | `select priority { ... default => ... }` | 自上而下求值的有序组合多路器，强制要求 `default` 分支 |
+| `type T is record ...` + `array (0 to N-1) of T` | `bundle T { ... }` + `[N] T` | 原生聚合端口与整块寄存器，支持 `zero<T>()` 生成全零复位初值 |
 
-变量赋值在进程内立即生效，因此 `current <= bumped` 使用刚算出的值。对信号 `current` 的赋值要等到后续的信号更新阶段才生效，所以 `prior <= current` 此时仍会读到上升沿之前的旧值。理解这个差异，就能判断迁移到 Syl 时哪些值需要保存。
+## 拆解时钟进程 `process(clk)`：变量（`:=`）与信号（`<=`）
+
+参考 VHDL 实体声明 `generic (W : positive := 8)`，控制输入 `clk`、`rst`、`en` 为 `std_logic`，输入 `d` 及输出 `sample`、`previous` 为 `numeric_std` 的 `unsigned(W-1 downto 0)`。其 `process(clk)` 在 `rising_edge(clk)` 内先判断 `rst = '1'`（即使 `en = '1'` 也同步清零两级寄存器）；在 `en = '1'` 分支内依次执行变量赋值 `bumped := d + 1` 以及两条信号赋值 `current <= bumped`、`prior <= current`。
+
+在 VHDL 同一拍内，变量赋值 `:=` 立即生效，故 `current <= bumped` 读取刚算出的加一值；而信号赋值 `<=` 推迟到进程挂起后更新，故 `prior <= current` 读取的仍是上升沿**之前**的旧 `current`。由此可得清晰的迁移准则：只要进程变量在每条读取路径上都是“先写后读”，它就是纯组合中间量，应译为 `signal`（若误加 `reg` 反而多延迟一拍）；只有跨时钟沿保持的状态才声明为 `reg`：
 
 ```syl
 cell SamplePair<W: nat = 8, D: Domain>(
@@ -33,27 +45,24 @@ cell SamplePair<W: nat = 8, D: Domain>(
 }
 ```
 
-`signal bumped: UInt<W> := d + 1` 描述组合逻辑。即使 `en` 为低，`bumped` 也可以跟随输入变化。复位无效时，如果上升沿采到使能为高，`current` 接收输入加一的结果，`prior` 接收旧的 `current`。如果使能为低，两个默认分支让寄存器各自保持原值。因此，`previous` 保存的是上一次使能采样的结果。即使连续多拍关闭使能，这对输出也不会向前推进。
+`signal bumped` 描述纯组合加一逻辑：当 `en = 0` 时，即使 `bumped` 随 `d` 变化，两个 `default` 分支也让寄存器保持原值；当非复位上升沿采到 `en = 1` 时，`current` 锁存 `bumped`，`prior` 并发锁存边沿前的旧 `current`，因此 `previous` 始终代表“上一次使能有效时的采样结果”。
 
-迁移自己的设计时，可以逐一检查进程中的变量，看看每条读取路径是否都先对变量进行了赋值。如果后续时钟沿还需要用到先前留下的值，就要用寄存器保存这个值。这里每次进入使能分支都会先计算 `bumped`，如果再给它加一级寄存器，结果就会晚一拍。
+注意位宽参数写作小写 `W: nat = 8`；若误写为大写 `Nat`，`sylc check` 会在 `1:20` 报 `E_MIDDLE_UNKNOWN_TYPE`。迁移 VHDL 的 `integer` 硬件信号时，应按取值范围换算为 `UInt<W>` 或 `SInt<W>`，将 `nat` 留给编译展开期数值。
 
-VHDL 中可以用 `generic map` 指定位宽。这里 Syl 的第一个参数 `W: nat = 8` 决定位宽，第二个参数 `D: Domain` 将 `Clock<D>` 与 `Reset<D, Sync, ActiveHigh>` 关联到同一个时钟域。此处应使用正位宽。若把类型写成 `Nat`，会在 `1:20` 看到 `E_MIDDLE_UNKNOWN_TYPE`。迁移 VHDL 的 `integer` 信号时，应根据取值范围选择硬件位宽和有无符号。`nat` 用于展开期的数值。
+### 6 个上升沿的三方仿真交叉核对
 
-### 核对六个上升沿的采样结果
+在 `SamplePair` 目录下创建 JSON 数组 `trace.json`，首拍格式为 `{"drive":{"rst":1,"en":1,"d":6},"clocks":["clk"],"expect":{"sample":0,"previous":0}}`：
 
-在 `SamplePair` 的目录中创建 `trace.json`，文件内容为 JSON 数组。第一个对象写作 `{"drive":{"rst":1,"en":1,"d":6},"clocks":["clk"],"expect":{"sample":0,"previous":0}}`，其余五步沿用同一格式。每一步先施加输入，再触发 `clk`，最后检查稳定下来的输出。
+- **第 1–3 拍**：`(rst, en, d)` 依次取 `(1, 1, 6)`、`(0, 1, 7)`、`(0, 0, 42)`，预期 `(sample, previous)` 为 `(0, 0)`、`(8, 0)`、`(8, 0)`。第 3 拍在 `en = 0` 下输入跳变至 `42`，两级寄存器必须纹丝不动。
+- **第 4–6 拍**：依次驱动 `(0, 1, 255)`、`(0, 1, 2)`、`(1, 1, 1)`，预期 `(0, 8)`、`(3, 0)`、`(0, 0)`。第 4 拍的 8 位输入 `255 + 1` 回绕为 `0` 进入 `current`，同时旧值 `8` 移入 `prior`，能精准拦截把新加一结果同时喂给两级寄存器的误译。
 
-前三步的 `(rst, en, d)` 依次为 `(1, 1, 6)`、`(0, 1, 7)` 和 `(0, 0, 42)`。对应的 `(sample, previous)` 应为 `(0, 0)`、`(8, 0)` 和 `(8, 0)`。第三步输入虽然换成了 `42`，但使能为低，两个寄存器都保持原值。
+运行 `sylc sim example.syl --top SamplePair --stimulus trace.json --fail-on-x`，末尾输出 `SamplePair cycles=6`、`sample=00000000` 与 `previous=00000000`。注意 Syl 单比特线使用 `Bit`；迁移带多驱动解析的 `std_logic` 总线时，需先将内部三态解析改写为显式多路器。
 
-第四到第六步的输入依次为 `(0, 1, 255)`、`(0, 1, 2)` 和 `(1, 1, 1)`，预期输出为 `(0, 8)`、`(3, 0)` 和 `(0, 0)`。尤其要看第四步。8 位数加一后回绕到零，上一次使能采样得到的 `8` 同时进入 `prior`。如果错误地把刚算出的结果送给了两个寄存器，这一步就会失败。
+再运行 `sylc emit --top SamplePair --out dut.sv example.syl` 导出 SystemVerilog：在上升沿前给相同输入、更新稳定后采样，GHDL `5.0.1` 运行的 VHDL-2008 参考实体、Icarus Verilog `13.0` 运行的导出 RTL 与 `sylc sim` 六组输出完全一致。
 
-运行 `sylc sim example.syl --top SamplePair --stimulus trace.json --fail-on-x`。最后三行是 `SamplePair cycles=6`、`sample=00000000` 和 `previous=00000000`。每一步的 `expect` 会核对中间结果，`--fail-on-x` 还会检查该步结束时顶层输出是否含有未知值。Syl 中的单比特控制端口使用 `Bit`。迁移带解析函数的 `std_logic` 信号时，要单独核对各个驱动源，确认原设计是否依赖多驱动解析或未知值的传播。
+## 扩展位宽前先显式声明符号语义
 
-运行 `sylc emit --top SamplePair --out dut.sv example.syl` 生成 SystemVerilog。跨语言比较时，在每个上升沿之前施加相同输入，等信号更新完成、输出稳定后再采样。GHDL `5.0.1` 运行的 VHDL-2008 参考设计、Icarus Verilog `13.0` 运行的生成 RTL 和 Syl 原生仿真，六组输出均一致。
-
-## 扩展位宽前先确定符号含义
-
-假设端口接收来自 VHDL `std_logic_vector` 的 8 个比特。原设计使用 `numeric_std` 计算 `resize(signed(raw), 9)`。下面的直接连接没有写明转换方式。
+假设 8 位端口接收来自 VHDL `std_logic_vector` 的原始比特，原设计通过 `numeric_std` 计算 `resize(signed(raw), 9)`。在 Syl 中若将 `UInt<8>` 直接连给 `SInt<9>`：
 
 ```syl
 cell Widen(raw: in UInt<8>, y: out SInt<9>) {
@@ -61,9 +70,7 @@ cell Widen(raw: in UInt<8>, y: out SInt<9>) {
 }
 ```
 
-检查会在 `example.syl:2:10` 的 `raw` 处报告 `E_MIDDLE_TYPE_MISMATCH`。输出要求 `SInt<9>`，输入类型为 `UInt<8>`。扩展位宽前，先确定如何解释编号为 7 的那一位。位模式 `10000000` 按无符号数解读为 `128`，按有符号补码解读则为 `-128`。
-
-为了复现原 VHDL 表达式，先用 `as_sint` 保留全部 8 个比特并按有符号数解释，再用 `sext<9>` 将编号为 7 的符号位复制到编号为 8 的位置。
+检查会在 `example.syl:2:10` 的 `raw` 处报告 `E_MIDDLE_TYPE_MISMATCH`。面对位模式 `10000000`，无符号解读是 `128`，补码有符号解读则是 `-128`。要复现 `resize(signed(raw), 9)`，先用 `as_sint` 原地将 8 个比特重解释为 `SInt<8>`，再用 `sext<9>` 将第 7 位符号位复制到第 8 位：
 
 ```syl
 cell Widen(raw: in UInt<8>, y: out SInt<9>) {
@@ -71,11 +78,11 @@ cell Widen(raw: in UInt<8>, y: out SInt<9>) {
 }
 ```
 
-输入依次为 `0, 1, 127, 128, 255` 时，将 9 位输出按无符号数显示，得到 `0, 1, 127, 384, 511`。按补码解释，`110000000` 表示 `-128`，`111111111` 表示 `-1`。将 VHDL 有符号数与波形或端口上的原始数值对照时，先统一显示格式。参阅[位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)和[数值字类型](/zh/docs/reference/numeric-word-types)。
+输入依次取 `0, 1, 127, 128, 255` 时，9 位输出按原始无符号整数读出为 `0, 1, 127, 384, 511`（在 9 位补码下 `384` 即 `110000000` 代表 `-128`，`511` 即 `111111111` 代表 `-1`）。跨仿真器比对有符号波形与端口值前，先统一数值显示格式即可。详见[位宽与类型不匹配](/zh/docs/explanation/width-and-type-mismatches)与[数值字类型](/zh/docs/reference/numeric-word-types)。
 
-## 改写组合进程
+## 改写 VHDL-2008 组合进程 `process(all)`
 
-考虑一个 VHDL-2008 的 `process(all)` 进程，内部执行 `if sel = 0 then y <= a; elsif sel = 1 then y <= b; else y <= (others => '0'); end if;`。每条路径都会给 `y` 赋值。Syl 的 `select priority` 按顺序选取第一个条件成立的分支。硬件比较表达式 `sel eq 0` 和 `sel eq 1` 分别产生一个单比特条件。
+对于 VHDL-2008 `process(all)` 中的 `if sel = 0 then y <= a; elsif sel = 1 then y <= b; else y <= (others => '0'); end if;`，Syl 直接用 `select priority` 配合产出单比特条件的硬件比较 `eq` 表达：
 
 ```syl
 cell Decode(sel: in UInt<2>, a: in UInt<8>, b: in UInt<8>, y: out UInt<8>) {
@@ -87,13 +94,11 @@ cell Decode(sel: in UInt<2>, a: in UInt<8>, b: in UInt<8>, y: out UInt<8>) {
 }
 ```
 
-令 `a=45`、`b=27`，将 `sel` 依次设为 `0, 1, 2, 3`，输出依次为 `45, 27, 0, 0`。两个未单独列出的编码都值得测试。这里的默认分支驱动零值，`SamplePair` 中的默认分支则把寄存器旧值反馈给自身以实现保持。将大型进程拆成组合表达式和寄存器更新逻辑时，要区分这两种用途。
+令 `a=45`、`b=27`，将 `sel` 遍历 `0, 1, 2, 3` 得到 `45, 27, 0, 0`（务必覆盖两个未列出的余码）。对比可见：`Decode` 的 `default => 0` 为组合输出提供常量兜底，而 `SamplePair` 的 `default => current` 则为寄存器提供状态保持，拆分大型 VHDL 进程时应将两者明确分开。
 
-## 迁移记录、数组和生成循环
+## 迁移 `record` 记录、数组与 `for ... generate`
 
-包含数据字节和末拍标志的 VHDL 记录可以改写为 `Beat` 这个 `bundle`。索引范围为 `0 to N-1` 的数组对应 `[N] Beat`。如果原数组使用降序索引，先沿着两端元素的连线核对一遍，再确定哪个元素应该接到第零通道。
-
-VHDL 的 `for i in 0 to N-1 generate` 和 Syl 的 `0..N` 都覆盖 `N` 个索引。每条 `place` 通过端口名将一个 `BeatDelay` 实例连接到对应的输入和输出数组元素。
+包含数据字节与尾拍标志的 VHDL `record` 映射为 `bundle Beat`，`0 to N-1` 数组对应 `[N] Beat`（若原数组为 `downto` 降序索引，请先沿两端连线核实哪一端对应第 `0` 通道），`for i in 0 to N-1 generate` 对应 `for i in 0..N` 与 `place`：
 
 ```syl
 bundle Beat {
@@ -122,12 +127,8 @@ cell BeatBank<N: nat = 2, D: Domain>(
 }
 ```
 
-参数 `N` 表示并行通道数。每条通道中的 `first` 和 `second` 构成两级串联寄存器。上升沿采到复位有效时，`zero<Beat>()` 将两个寄存器里的所有字段清零。其余上升沿，`first` 接收一条新记录，`second` 接收前一条记录。将字段保存在同一条记录中，可以让 `data` 和 `last` 经历相同的延迟。
+同步复位时，`zero<Beat>()` 递归清零两个整块寄存器中的所有字段；正常工作时，`data` 与 `last` 作为同一条记录同步穿过 `first` 与 `second` 两级寄存器，严格对齐两拍延迟。当 `N=2` 时双通道共占 18 位：先在 `din=0` 下复位一拍，释放复位后连续三拍输入原始整数 `513, 2049, 37`，含复位拍的四次 `dout` 采样依次为 `0, 0, 513, 2049`（末拍打入的 `37` 暂存在 `first` 中）。参阅[复合类型](/zh/docs/reference/composite-types)与[结构化设计](/zh/docs/how-to/structural-design)。
 
-当 `N=2` 时，两条记录共占 18 位。可以直接用端口的原始数值测试。先在 `din=0` 时复位，随后撤销复位，在连续三个上升沿依次输入 `513, 2049, 37`。含复位在内的四次 `dout` 采样结果为 `0, 0, 513, 2049`。测试结束时，最后一组输入仍保存在 `first` 中。参阅[复合类型](/zh/docs/reference/composite-types)和[结构化设计](/zh/docs/how-to/structural-design)。
+## 与现有多语言工程协同
 
-## 与现有设计配合
-
-手工迁移 VHDL 实体时，保留原仿真作为参考。项目中若还包含 Verilog 或 SystemVerilog 模块，可以按[外部单元与 IP 集成](/zh/docs/how-to/extern-and-ip)中的方法使用 `sylc import-sv`。这个命令接受 `.v` 和 `.sv` 源文件。
-
-仓库中的 `examples/mvp/lane_array.syl` 演示通道复制，`examples/std/bundle.syl` 提供聚合类型的辅助操作，`crates/sylc/tests/hardware_features_test.rs` 包含显式转换的测试。相关工具和类型的用法见[原生仿真](/zh/docs/how-to/native-simulation)、[SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)和 [Bool 与 Bit](/zh/docs/how-to/bool-vs-bit)。
+手工迁移存量 VHDL 实体时，保留原仿真平台作为黄金参考；同工程内若混有 `.v` 或 `.sv` 模块，可按[外部单元与 IP 集成](/zh/docs/how-to/extern-and-ip)运行 `sylc import-sv` 自动生成外部声明与绑定。仓库中的 `examples/mvp/lane_array.syl`、`examples/std/bundle.syl` 与 `crates/sylc/tests/hardware_features_test.rs` 提供了更多通道复制、聚合操作与显式转换范例，可结合[原生仿真](/zh/docs/how-to/native-simulation)、[SystemVerilog 生成](/zh/docs/how-to/systemverilog-emission)与 [Bool 与 Bit](/zh/docs/how-to/bool-vs-bit) 深入实践。

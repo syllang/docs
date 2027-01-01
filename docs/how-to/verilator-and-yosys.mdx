@@ -5,24 +5,24 @@ description: Lint emitted SystemVerilog with Verilator, check netlists with Yosy
 
 # Verilator and Yosys
 
-Emitting syntactically clean SystemVerilog is one checkpoint in a hardware flow. Engineers also need independent linting, netlist elaboration checks, reproducible RTL packages, and quantitative synthesis comparisons across parameter choices while keeping logic-only estimates separate from physical place-and-route results.
+Generating syntactically valid SystemVerilog is only the entry point to a production hardware flow. Once RTL leaves the compiler, downstream engineering teams need independent static linting, structural netlist elaboration checks, portable RTL release bundles, and quantitative resource comparisons across parameterizations—all while maintaining a crisp boundary between technology-mapped logic estimates and physical place-and-route timing.
 
-This guide covers the complete external-tool workflow through `sylc emit`, `sylc build`, `sylc synth`, and `sylc report` at public source revision `58b6424` of `syllang/syl`. Every command runs from an empty working directory. For source maps, naming disambiguation, and `place` hierarchy details, see [SystemVerilog Emission](/docs/how-to/systemverilog-emission). For binding external SystemVerilog modules with `--binding`, see [Extern Cells and IP](/docs/how-to/extern-and-ip).
+This guide walks through Syl's external EDA integration pipeline using `sylc emit`, `sylc build`, `sylc synth`, and `sylc report` against public revision `58b6424` of `syllang/syl`. You will create a parameterized dual-counter design, validate its emitted SystemVerilog directly with Verilator and Yosys, package a reusable RTL bundle, synthesize two bit-width specializations, and diff their mapped resource profiles. Every step runs cleanly from a fresh working directory. For deeper coverage of declaration naming, `--source-map` traceability, and `place` hierarchy emission, see [SystemVerilog Emission](/docs/how-to/systemverilog-emission). To integrate handwritten or vendor SystemVerilog modules via `--binding`, see [Extern Cells and IP](/docs/how-to/extern-and-ip).
 
-## Required Installed Tools
+## Prerequisites and Tool Discovery
 
-Install `sylc`, `verilator`, and `yosys` on your `PATH` before running the commands below. `nextpnr-ice40` is required only when you invoke `sylc synth --place-route` with an `ice40` board manifest. Confirm that `verilator` and `yosys` respond in your shell.
+Before starting, ensure `sylc`, `verilator`, and `yosys` are installed and discoverable on your shell `PATH`. You only need `nextpnr-ice40` when running physical place-and-route (`sylc synth --place-route`) against a Lattice `ice40` board manifest. Verify your local Verilator and Yosys installations first:
 
 ```bash
 verilator --version
 yosys -V
 ```
 
-When `yosys` is absent from `PATH`, `sylc synth` reports a tool error before writing output files, preserving both Syl source files and any prior `build/report.json`.
+`sylc` validates external tool availability before mutating the filesystem. If `yosys` is missing from `PATH`, `sylc synth` aborts during preflight with a tool-discovery error before creating or overwriting output directories, leaving both your Syl sources and any previously generated `build/report.json` untouched.
 
-## Create the Example Design
+## Building a Parameterized Test Design
 
-Start in an empty directory and save the following design as `counter.syl`.
+Create an empty working directory and save the following two-cell hierarchy as `counter.syl`. Designing a parameterized datapath gives us a concrete hardware structure whose flip-flop count and adder carry network scale predictably with word width.
 
 ```syl
 cell Counter<W: nat, D: Domain>(
@@ -71,53 +71,64 @@ cell CounterPair<W: nat = 16, D: Domain>(
 }
 ```
 
-`CounterPair` defaults `W` to `16`, instantiates two `Counter<W, D>` cells that each contain a `W`-bit register, and adds their outputs. Varying `W` makes flip-flop and combinational logic scaling directly measurable during synthesis.
+In this hierarchy, `Counter` requires an explicit natural-number width `W` and clock domain `D`, driving a single `W`-bit synchronous register `count` through a priority multiplexer where `clear` overrides `enable`. `CounterPair` sets a default width of `W: nat = 16`, instantiates two independent `Counter<W, D>` instances (`left` and `right`), and combines their outputs through a `W`-bit combinational adder. Because `CounterPair` contains two `W`-bit registers and three `W`-bit arithmetic datapaths (two incrementers and one final summer), sweeping `W` directly exercises both sequential register allocation and combinational LUT scaling.
 
-## Emit, Read the Filelist, and Run Independent Checks
+## Emitting Split RTL and Running Standalone Verilator and Yosys Checks
 
-First check `counter.syl` and emit split SystemVerilog files into `rtl`.
+When integrating Syl into an existing simulation or ASIC lint flow, you often want raw SystemVerilog files validated directly by standalone tools. First run `sylc check` to verify types, domain consistency, and driver completeness, then emit split per-module SystemVerilog files into `rtl` with inline source origin comments enabled:
 
 ```bash
 sylc check counter.syl
 sylc emit counter.syl --top CounterPair --out-dir rtl --source-comments
 ```
 
-Read `rtl/filelist.f` before passing files to any external tool. It defines the exact dependency order.
+Whenever `sylc emit` writes to a directory via `--out-dir`, it generates `rtl/filelist.f` listing every emitted `.sv` file in bottom-up topological dependency order—leaf cells first, top module last. Always feed external EDA tools from `filelist.f` rather than globbing `*.sv` alphabetically, which breaks whenever package or module names sort out of dependency order:
 
 ```text
 Counter.sv
 CounterPair.sv
 ```
 
-Run Verilator lint inside `rtl` directly from `filelist.f`.
+Invoke Verilator in lint-only SystemVerilog mode from inside `rtl`, pointing `-f` at `filelist.f` and pinning `--top-module CounterPair`:
 
 ```bash
 (cd rtl && verilator --lint-only --sv --top-module CounterPair -f filelist.f)
 ```
 
-Next run a manual Yosys check inside `rtl`, supplying the files in the same order recorded in `rtl/filelist.f`.
+Verilator parses the emitted SystemVerilog, resolves `CounterPair` at its default `W=16` parameter value, checks port widths, signedness, and procedural blocking/nonblocking rules, and exits silently with status `0`.
+
+Next, run an independent structural netlist check in Yosys, passing the modules in the exact topological order listed in `rtl/filelist.f`:
 
 ```bash
 (cd rtl && yosys -p 'read_verilog -sv Counter.sv CounterPair.sv; hierarchy -check -top CounterPair; proc; check -assert')
 ```
 
-Each Yosys step validates a distinct property. `read_verilog -sv Counter.sv CounterPair.sv` parses both modules in dependency order. `hierarchy -check -top CounterPair` resolves `CounterPair` with its default `W=16` parameter and checks module hierarchy, though child port width mismatches may only warn and resize. `proc` lowers procedural blocks into registers and multiplexers. `check -assert` fails on issues such as combinational loops and conflicting drivers. Because `proc; check -assert` allows inferred latches, add `select -assert-none t:$dlatch t:$adlatch t:$dlatchsr` after `proc` when you want to reject them. Both Verilator and Yosys exit with status `0` on clean `counter.syl` output.
+Understanding what each Yosys pass proves helps you tailor standalone scripts for custom CI pipelines:
 
-## Package an RTL Bundle with `sylc build`
+- `read_verilog -sv Counter.sv CounterPair.sv` parses the SystemVerilog ASTs into Yosys's internal RTLIL representation in dependency order.
+- `hierarchy -check -top CounterPair` elaborates `CounterPair` with its default `W=16`, binds child `Counter` instances, and verifies that every referenced module exists. Note that standard Verilog semantics in `hierarchy -check` may coerce mismatched child port widths with a warning rather than a hard failure, which is why running `sylc check` and `verilator --lint-only` ahead of Yosys remains essential.
+- `proc` converts behavioral `always` processes and decision trees into explicit RTLIL multiplexers (`$mux`, `$pmux`) and flip-flop cells (`$dff`, `$sdff`).
+- `check -assert` inspects the lowered netlist and aborts with a non-zero exit code if it detects combinational feedback loops, multi-driver contentions, or undriven wire anomalies. Because `proc; check -assert` permits inferred level-sensitive latches by default, append `select -assert-none t:$dlatch t:$adlatch t:$dlatchsr` immediately after `proc` whenever you write custom Yosys lint scripts that must forbid latches.
 
-When handing RTL to downstream scripts or documentation pipelines, use `sylc build` to publish an ordered bundle together with interface documentation and a schema version `1` report.
+Both Verilator and Yosys complete cleanly with exit status `0` on `counter.syl`.
+
+## Packaging Portable RTL Releases with `sylc build`
+
+While `sylc emit` produces raw `.sv` files and a filelist, downstream IP integration scripts and documentation pipelines usually need self-contained metadata alongside the RTL. `sylc build` packages an ordered RTL bundle together with human-readable interface documentation (`interface.md`) and a machine-readable manifest (`report.json`, schema version `1`):
 
 ```bash
 sylc build counter.syl --top CounterPair --out-dir build
 ```
 
-`sylc build` preflights all artifacts before writing them into `build`, refusing non-regular target paths and protecting input sources. The published directory contains `Counter.sv`, `CounterPair.sv`, `filelist.f`, `interface.md`, and `report.json`. Without a concrete `--instance` binding, `sylc build --top CounterPair` packages a reusable parameterized bundle (`mode` is `"template"` and `parameters` is `{}` in `build/report.json`, keeping `parameter W = 16` in `build/CounterPair.sv`). Pass `--json` to print `report.json` directly to standard output, `--source-map PATH` and `--source-comments` to attach source traceability, and one or more `--binding PATH` flags for reachable `extern cell` modules documented in [Extern Cells and IP](/docs/how-to/extern-and-ip). Because `sylc build` does not invoke Yosys, its text summary explicitly reports `Synthesis and timing unavailable for an RTL-only build.`.
+Before writing to disk, `sylc build` preflights every destination path inside `build`, rejecting non-regular file targets and refusing to overwrite input `.syl` sources. Once preflight succeeds, `build` contains `Counter.sv`, `CounterPair.sv`, `filelist.f`, `interface.md`, and `report.json`.
 
-For designs with file-backed memory initialization images, `sylc build` copies those image files into the output bundle and records them under `memory_images` in `report.json`, omitting `memory_images` when empty. During `sylc synth`, only active specialized memories are canonicalized before Yosys runs. Both `filelist.f` and the generated `synth.ys` use bundle-local relative paths, keeping the output directory portable across working directories and paths containing spaces or punctuation. `CounterPair` has zero RTL memory arrays and zero memory bits.
+Because we invoked `sylc build --top CounterPair` without pinning concrete parameter overrides via `--instance`, `sylc` publishes a reusable parameterized template bundle: `build/CounterPair.sv` retains `parameter W = 16`, while `build/report.json` records `"mode": "template"`, `"parameters": {}`, and `"synthesis": null`. In terminal output, `sylc build` prints `Synthesis and timing unavailable for an RTL-only build.` because Yosys is never invoked during an RTL-only package build. You can pass `--json` to stream `report.json` directly to `stdout`, attach `--source-map PATH` and `--source-comments` for symbol-level traceability, or supply `--binding PATH` flags for any reachable `extern cell` declarations (covered in [Extern Cells and IP](/docs/how-to/extern-and-ip)).
 
-## Synthesize Width Variants and Compare Reports
+`sylc build` also handles memory initialization portability automatically. When a design uses file-backed memory images, `sylc build` copies those image files into the output directory and indexes them under `memory_images` in `report.json` (omitting `memory_images` when none exist, as in `CounterPair`, which has `0` memory arrays and `0` memory bits). During `sylc synth`, only memories belonging to active specialized branches are canonicalized into the bundle before Yosys executes. Every path recorded in `filelist.f` and `synth.ys` is strictly bundle-relative, so archived bundles relocate cleanly across machines and filesystem paths containing spaces or punctuation.
 
-Use `sylc synth` to specialize parameters, run a reproducible Yosys script, verify port widths against Syl's native specializer, and record mapped primitive counts in `report.json`. Synthesize `CounterPair` at `W=8` and `W=16` on the `generic` target.
+## Synthesizing Parameter Variants and Diffing Reports
+
+To measure how architectural parameters translate into hardware gates, `sylc synth` combines Syl's compile-time specializer with a deterministic Yosys synthesis pipeline. Let's synthesize two concrete width variants of `CounterPair`—`W=8` and `W=16`—targeting Yosys's architecture-neutral 4-LUT mapper (`--target generic`), and stream their JSON reports:
 
 ```bash
 sylc synth counter.syl --top CounterPair --param W=8 --target generic --out-dir width8 --json
@@ -127,17 +138,32 @@ sylc synth counter.syl --top CounterPair --param W=8 --target generic --out-dir 
 sylc synth counter.syl --top CounterPair --param W=16 --target generic --out-dir width16 --json
 ```
 
-Compare the `width16` report against `width8` with `sylc report`.
+Once both synthesis runs finish, compare the `width16` specialization against the `width8` baseline using `sylc report`:
 
 ```bash
 sylc report width16 --compare width8 --json
 ```
 
-Inside each output directory (`width8` and `width16`), `sylc synth` writes `Counter.sv`, `CounterPair.sv`, `filelist.f`, `interface.md`, `synth.ys`, `rtl.json`, `rtl-path.txt`, `netlist.json`, `yosys.log`, and `report.json`. Before invoking Yosys, `sylc synth` runs Syl's native specializer so invalid parameter overrides fail cleanly without launching external tools, and emits concrete RTL binding `localparam W = 8` or `localparam W = 16` directly inside `CounterPair.sv`. Because the packaged RTL already binds `W`, the generated `synth.ys` reads each file in dependency order with `read_verilog -sv -defer Counter.sv` and `read_verilog -sv -defer CounterPair.sv` without a separate `chparam` override, runs `hierarchy -check -simcheck -top CounterPair`, lowers logic with `proc`, `flatten`, `tribuf -logic`, and `opt`, asserts zero latches via `select -assert-none t:$dlatch t:$adlatch t:$dlatchsr`, runs `check -assert`, records pre-map `rtl.json` and `rtl-path.txt` (`ltp -noff`), maps the chosen target, re-runs `check -assert`, and writes `netlist.json`. `sylc` then verifies that the pre-map `rtl.json` port widths match the native specializer before publishing `report.json`, where `mode` is `"concrete"`, top-level `parameters.W` is a string (`"8"` or `"16"`), and `synthesis.parameters.W`, `synthesis.port_widths.sum`, and `interface.ports` `sum.effective_width` (`width_expr` `"W"`) are numbers (`8` or `16`).
+### How `sylc synth` Coordinates Specialization and Yosys
 
-`sylc report` treats saved reports as standalone data. Reading `width16` or `width16/report.json` never reloads `counter.syl`, runs external tools, or follows paths inside the JSON file. It validates schema version `1` and checks that `resources` matches the mapped `cells` counts. With `--compare`, `sylc report` computes signed `current` minus `previous` resource deltas for two synthesis reports sharing the same top, canonical path, target, and board mapper, and its JSON output flattens the current report and adds a `delta` object containing those deltas plus the previous report's parameters and version.
+Inside `width8` and `width16`, `sylc synth` emits a complete audit trail: `Counter.sv`, `CounterPair.sv`, `filelist.f`, `interface.md`, `synth.ys`, `rtl.json`, `rtl-path.txt`, `netlist.json`, `yosys.log`, and `report.json`.
 
-The table below shows verified example measurements from one local `Yosys 0.66` run on `--target generic`. Treat these figures strictly as an example only, because exact LUT counts and cell decompositions depend on the installed Yosys version.
+Crucially, `sylc synth` runs Syl's native parameter specializer *before* spawning Yosys. Instead of relying on Yosys's `chparam` pass to mutate Verilog parameters post-parse, `sylc` validates `--param W=8` (or `W=16`) natively and emits concrete RTL where `CounterPair.sv` binds `localparam W = 8` (or `localparam W = 16`). That design eliminates parameter-encoding mismatches between Syl and Yosys and catches illegal parameter values immediately.
+
+The generated `synth.ys` script then executes a multi-stage verification and mapping pipeline:
+
+1. **Deferred SystemVerilog read and elaboration**: Loads each module in dependency order with `read_verilog -sv -defer Counter.sv` and `read_verilog -sv -defer CounterPair.sv`, followed by `hierarchy -check -simcheck -top CounterPair`.
+2. **Behavioral lowering and zero-latch enforcement**: Runs `proc`, `flatten`, `tribuf -logic`, and `opt`, then enforces `select -assert-none t:$dlatch t:$adlatch t:$dlatchsr` and `check -assert` so any unintended latch or structural contention aborts synthesis immediately.
+3. **Pre-map structural capture**: Writes `rtl.json` and records the longest topological logic path (excluding flip-flops) into `rtl-path.txt` via `ltp -noff`.
+4. **Target technology mapping**: Runs the selected target mapper (`synth -flatten -lut 4` for `generic`), re-verifies netlist integrity with `check -assert`, and exports `netlist.json`.
+
+Before writing `report.json`, `sylc` cross-checks the port widths in Yosys's pre-map `rtl.json` against Syl's native specializer. In the published `"mode": "concrete"` report, top-level `parameters.W` stores the string `"8"` or `"16"`, while `synthesis.parameters.W`, `synthesis.port_widths.sum`, and `interface.ports` entry `sum.effective_width` (paired with `width_expr` `"W"`) record integer values `8` or `16`.
+
+### Offline Report Validation and Resource Scaling
+
+`sylc report` operates purely offline on saved report artifacts. Pointing it at `width16` or `width16/report.json` never re-parses `counter.syl`, never invokes Yosys, and never dereferences filesystem paths embedded inside the JSON. Instead, it validates schema version `1` and verifies internal accounting consistency—confirming that the aggregated `resources` summary matches the itemized mapped `cells` histogram. When `--compare` is supplied, `sylc report` verifies that both synthesis reports share the same top cell, canonical source path, synthesis `--target`, and board mapper, then computes signed `current` minus `previous` deltas. In `--json` mode, it outputs the `current` report fields alongside a top-level `delta` object containing signed resource differences and the baseline's `previous_parameters`.
+
+The table below shows concrete measurements captured with `Yosys 0.66` on `--target generic`. Because flip-flop allocation (`2 * W` across the left and right counters) is architectural, `FF` scales deterministically from `16` to `32`, whereas exact `$lut` counts (`37` vs `77`) reflect the ABC mapping and carry-chain decomposition heuristics of the installed Yosys release:
 
 | Metric | `width8` (`W=8`) | `width16` (`W=16`) | `width16` minus `width8` |
 | :--- | :--- | :--- | :--- |
@@ -146,56 +172,57 @@ The table below shows verified example measurements from one local `Yosys 0.66` 
 | `RTL memory bits` | `0` | `0` | `0` |
 | `BRAM` / `DSP` | `n/a` (`null`) | `n/a` (`null`) | `n/a` (`null`) |
 
-## Supported Targets, Logic Estimates, and iCE40 Board Requirements
+## Synthesis Targets, Logic Depth, and iCE40 Physical Place-and-Route
 
-`sylc synth` accepts four `--target` values.
+`sylc synth` supports four `--target` architectures, mapping generic RTLIL primitives onto family-specific FPGA cells:
 
 | `--target` | Yosys Mapper | Reported Resources |
 | :--- | :--- | :--- |
-| `generic` | `synth -flatten -lut 4` | 4-LUTs (`$lut`) and flip-flops, with `bram` and `dsp` reported as `n/a` (`null`) |
-| `xc7` | `synth_xilinx -flatten -family xc7` | Illustrative counts including LUTs, flip-flops, Xilinx 7-series `RAMB18E1` and `RAMB36E1` BRAM, and `DSP48E1` DSP blocks |
-| `ecp5` | `synth_ecp5` | Illustrative counts including LUTs, flip-flops, Lattice ECP5 `DP16KD` and `PDPW16KD` BRAM, and `MULT18X18D` DSP blocks |
-| `ice40` | `synth_ice40` or board mapper | Illustrative counts including LUTs, flip-flops, Lattice iCE40 `SB_RAM40_4K` BRAM variants, and `SB_MAC16` DSP blocks |
+| `generic` | `synth -flatten -lut 4` | Generic 4-input LUTs (`$lut`) and flip-flops; hard macro fields `bram` and `dsp` report `n/a` (`null`) |
+| `xc7` | `synth_xilinx -flatten -family xc7` | Xilinx 7-series LUTs, flip-flops, `RAMB18E1` / `RAMB36E1` block RAM primitives, and `DSP48E1` slices |
+| `ecp5` | `synth_ecp5` | Lattice ECP5 LUT4s, flip-flops, `DP16KD` / `PDPW16KD` EBR blocks, and `MULT18X18D` multipliers |
+| `ice40` | `synth_ice40` (or board mapper) | Lattice iCE40 LUT4s, flip-flops, `SB_RAM40_4K` BRAM variants, and `SB_MAC16` DSP blocks |
 
-Keep logic-only synthesis estimates separate from physical implementation results. `sylc synth` without `--place-route` reports post-synthesis mapped primitive counts and pre-map combinational depth from `ltp -noff` when available, prints `Physical timing unavailable without place and route.` in text output, and outputs `place_route: null` in JSON. Pin constraints are already specified before routing, while routing congestion and estimated post-route clock frequency come from physical place and route, with `Fmax` unavailable if `nextpnr-ice40` returns no clock path.
+Understanding what synthesis alone measures—and where physical implementation takes over—prevents misinterpreting early resource numbers:
 
-Physical place and route is available for `ice40` targets when you supply a complete board manifest via `--board`. Passing `--board` with a `board.toml` file or its containing directory to `sylc build` or `sylc synth` validates the board specification against the specialized port widths of the selected top, requires a single `Clock` input and full PCF pin coverage, requires any `--target` to match the board target (`ice40`) even without routing, and emits `board.pcf` and `board.sdc`. Only `sylc synth` accepts `--place-route`, which requires `--board`, runs `nextpnr-ice40`, and writes `routed.asc`, `route.json`, and `place_route` fields inside `report.json`, reporting an estimated `Fmax` when `nextpnr-ice40` returns a clock path. In this guide, `CounterPair` remains a standalone logic example and is unassigned to physical hardware pins. `sylc` also does not perform automatic bitstream packing or device programming, leaving flashing to external board tools.
+- **Synthesis-only runs (without `--place-route`)** report mapped primitive counts (`LUT`, `FF`, `BRAM`, `DSP`) and pre-map topological logic depth from `ltp -noff`. Because wire delays, switch-box congestion, and physical floorplanning do not exist prior to placement and routing, text summaries state `Physical timing unavailable without place and route.` and `report.json` sets `"place_route": null`.
+- **Board-constrained synthesis and routing (`ice40` with `--board`)**: Passing `--board` (pointing to a `board.toml` manifest or its directory) to either `sylc build` or `sylc synth` validates top-level port widths against the board pinout, requires exactly one `Clock` input and complete PCF pin assignments, enforces `--target ice40`, and generates `board.pcf` and `board.sdc`. Adding `--place-route` (supported exclusively on `sylc synth` alongside `--board`) invokes `nextpnr-ice40` to produce `routed.asc`, `route.json`, and populated `place_route` metrics in `report.json`, including estimated post-route `Fmax` whenever `nextpnr-ice40` extracts an active clock path. Bitstream packing (such as `icepack`) and JTAG/SPI device programming remain external board-tooling steps outside `sylc`.
 
-## Exercise on Signed Comparisons and Guard Checks
+## Verifying Signed Deltas and Guardrails
 
-Run three verification checks from the same directory containing `counter.syl`, `build`, `width8`, and `width16`.
+From the working directory containing `counter.syl`, `build`, `width8`, and `width16`, run three quick experiments to see how `sylc` enforces comparison invariants and parameter constraints.
 
-First, reverse the comparison direction to inspect human-readable signed deltas.
+First, reverse the `--compare` operands without `--json` to inspect human-readable signed deltas when moving from `16` bits down to `8` bits:
 
 ```bash
 sylc report width8 --compare width16
 ```
 
-Expected output prints the `width8` summary followed by `Resource change (current minus previous)`, negative deltas (`FF -16`, and `LUT -40` on the `Yosys 0.66` example), and the notice `Parameter values differ.`.
+`sylc report` prints the `width8` resource summary followed by `Resource change (current minus previous)`, displaying negative deltas (`LUT -40  FF -16` on the `Yosys 0.66` run above) together with `Parameter values differ.`.
 
-Second, compare a synthesis report against the RTL-only bundle created by `sylc build`.
+Second, attempt to compare a concrete synthesis report against the template RTL bundle created by `sylc build`:
 
 ```bash
 sylc report width16 --compare build
 ```
 
-Expected output is a non-zero exit status and an error stating that `--compare` requires two synthesis reports. Comparing two different targets or two different tops fails the same way.
+`sylc report` exits with a non-zero status (`E_REPORT`), rejecting the comparison because `--compare` requires two synthesis reports sharing the same top module and target architecture. Comparing an `xc7` synthesis run against an `ecp5` run—or `Counter` against `CounterPair`—is rejected by the same guard.
 
-Third, pass an invalid zero bit width to `sylc synth`.
+Third, pass an invalid zero bit width to `Counter`, which has no default for `W`:
 
 ```bash
 sylc synth counter.syl --top Counter --param W=0 --out-dir bad_width
 ```
 
-Expected output is a non-zero exit status during specialization before Yosys starts, and `bad_width` remains uncreated.
+Syl's native specializer catches the illegal zero-width hardware vector (`W = 0`) and exits with `E_SYNTH` before creating `bad_width` or launching Yosys.
 
-## Debugging Strategy
+## Practical Troubleshooting Checklist
 
-Use this ordered sequence when linting, synthesis, or report checks fail.
+When a lint check, synthesis pass, or report comparison fails in CI or local development, isolate the layer responsible in order:
 
-1. Run `verilator --version` and `yosys -V` to verify both tools are reachable on `PATH`.
-2. Run `sylc check counter.syl` and independent Verilator lint on `rtl/filelist.f` so Syl semantic errors and SystemVerilog lint issues are resolved before synthesis.
-3. Inspect `width16/synth.ys` to review the Yosys passes and check `width16/yosys.log` for any `Warning:` lines summarized in `report.json`. Because Yosys runs quietly, `yosys.log` is empty on clean runs such as the two examples above.
-4. Run a manual Yosys check inside `rtl` (`read_verilog -sv Counter.sv CounterPair.sv; hierarchy -check -top CounterPair; proc; select -assert-none t:$dlatch t:$adlatch t:$dlatchsr; check -assert`) to separate structural or latch problems from target mapping, since `proc; check -assert` alone allows inferred latches and `hierarchy -check` may only warn when resizing a mismatched child input width.
-5. Check `--param` flags when synthesizing cells without default parameters such as `Counter` (which requires `--param W=8` or another positive integer), and remember that `sylc report` rejects hand-edited `report.json` files whose `resources` disagree with `cells`.
-6. Refer to [SystemVerilog Emission](/docs/how-to/systemverilog-emission) to trace emitted SystemVerilog declaration identifiers through `--source-map`, or [Extern Cells and IP](/docs/how-to/extern-and-ip) when linking external cells with `--binding`. Optimized Yosys netlist names are omitted from `--source-map`.
+1. **Confirm tool discovery**: Run `verilator --version` and `yosys -V` in the active shell environment to ensure `PATH` exposes the expected binaries.
+2. **Separate language diagnostics from netlist mapping**: Run `sylc check counter.syl` followed by standalone Verilator lint against `rtl/filelist.f`. Fixing type, domain, or width errors at the Syl and SystemVerilog front ends is far faster than reading flattened RTLIL logs.
+3. **Inspect `synth.ys` and `yosys.log`**: Open `<out-dir>/synth.ys` to see the exact Yosys command sequence and check `<out-dir>/yosys.log` for `Warning:` diagnostics captured in `report.json`. Because `sylc synth` invokes Yosys in quiet mode, `yosys.log` has zero bytes on clean runs like `width8` and `width16`.
+4. **Isolate structural elaboration vs. technology mapping**: If a custom design fails inside Yosys, run `read_verilog -sv ...; hierarchy -check -top <Top>; proc; select -assert-none t:$dlatch t:$adlatch t:$dlatchsr; check -assert` manually inside `rtl` to separate hierarchy or latch issues from target-specific FPGA mapper passes.
+5. **Check parameter overrides and report integrity**: Supply explicit `--param` flags whenever synthesizing cells without defaults (such as `--top Counter --param W=8`), and treat `report.json` as an immutable build artifact—`sylc report` validates `resources` against `cells` and rejects inconsistent manual edits.
+6. **Trace declarations back to Syl**: Use `--source-map` and `--source-comments` (documented in [SystemVerilog Emission](/docs/how-to/systemverilog-emission)) to map emitted SystemVerilog module and signal identifiers back to `.syl` spans, and review [Extern Cells and IP](/docs/how-to/extern-and-ip) whenever linking external RTL via `--binding`. Note that post-optimization internal Yosys net names inside `netlist.json` are synthesized by Yosys and do not appear in `--source-map`.

@@ -1,23 +1,35 @@
 ---
 title: 从 SpinalHDL 迁移
-description: 将 SpinalHDL 的采样寄存器、跨时钟域通路、字节饱和加法器和带缓冲的 Stream 迁移到 Syl，核对复位极性和握手时序。
+description: 将 SpinalHDL 的采样寄存器、跨时钟域通路、字节饱和加法器与带缓冲的 Stream 迁移到 Syl，对齐复位极性、时钟域安全与握手时序。
 ---
 
 # 从 SpinalHDL 迁移
 
-## 运行示例
+将 SpinalHDL 的 `Component` 迁移到 Syl，核心是从 Scala 运行期构图与隐式 `ClockDomain` 作用域，转向编译期静态时钟域类型与单赋值硬件方程。只要异步复位方式、算术进位位宽或流控 `ready` 路径的寄存方式存在细微差异，电路就会在边界拍出现错拍或数值回绕。
 
-迁移 SpinalHDL 的 `Component` 前，先记录每个寄存器由哪个时钟更新、何时复位，再确认接收端能在哪些时钟沿接收数据。即使电路结构看起来相似，这些细节也会影响输出值和输出时刻。下面依次迁移采样寄存器、跨时钟域通路、字节算术单元和带缓冲的数据流。
+本指南选取四类典型 SpinalHDL 惯用法——异步低有效复位采样寄存器、单比特跨时钟域同步通路、无符号字节饱和算术单元，以及带弹性缓冲的 `Stream` 流水级——展示如何改写为地道的 Syl 设计并逐拍验证。所有示例基于 Syl 预览版 `58b6424`，直接使用内置标准库，无需 `syl.toml`。
 
-示例使用 Syl 预览版 `58b6424`。五段代码各自独立，其中两段都定义了 `LevelCross`。请为每段代码新建一个空目录，保存为 `example.syl`，在各自目录下执行 `sylc check example.syl`。需要结构化诊断时可以运行 `sylc --diagnostics-format json check example.syl`。只有第二段特意保留了一个错误。其余四段通过检查后，可执行 `sylc emit example.syl --out probe.sv` 查看生成的 SystemVerilog。示例使用编译器自带的标准库，无需创建 `syl.toml`。
+## 准备独立验证目录
 
-## 保留原有的时钟和复位行为
+下文包含五段独立的顶层源码（其中两段围绕 `LevelCross` 演示跨域报错与修复），请为每段代码单独新建空目录并保存为 `example.syl`。在各自目录内运行 `sylc check example.syl` 执行静态检查，或运行 `sylc --diagnostics-format json check example.syl` 输出结构化 JSON 诊断。
 
-SpinalHDL 的 `ClockDomain` 可以为整个 `Component` 或 `ClockingArea` 内的逻辑提供时钟与复位配置。先确认每个 `Reg(...) init(0)` 所处的时钟域。对于带复位的寄存器，初值决定复位时写入什么值，时钟域配置决定何时写入。
+第二段代码特意保留了未同步的跨时钟域采样以演示错误定位；其余四段均能通过检查，并可用 `sylc emit example.syl --out probe.sv` 生成 SystemVerilog，直接与原 SpinalHDL 输出的 RTL 网表比对。
 
-将组件改写为 Syl 的 `cell`，把时钟、复位和数据端口一并列出。这里用 `D: Domain` 将 `Clock<D>` 和 `Reset<D, Async, ActiveLow>` 关联到同一时钟域。后者对应 `ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = LOW)` 中的异步低有效复位配置。寄存器声明里只需写 `reset(rst_n, 0)`。
+| SpinalHDL 构造 | Syl 对应机制 | 架构演进要点 |
+| --- | --- | --- |
+| `Component` | `cell` | 时钟、复位与数据端口全部显式声明 |
+| `ClockDomain` / `ClockingArea` | `D: Domain`、`Clock<D>`、`Reset<D, ...>` | 时钟域归属、复位同步性与有效极性直接写入端口类型 |
+| `Reg(...) init(0)` + `when` | `reg ... reset(rst, 0)` + `next ... := select priority` | 单条完整的 `next` 方程取代“最后赋值生效”的可变块 |
+| `BufferCC` | `TwoStageBitSync<B>`（`std.cdc`） | 标准库同步器原语直接满足编译期静态 CDC 检查 |
+| `Area` / 组合辅助逻辑 | `map` 或子 `cell`（`place` / `inplace`） | 纯组合变换用 `map`，保留或内联层次边界用 `cell` |
+| `SpinalEnum` 上的 `switch` / `is` | `enum` 上的穷尽 `match` | 编译期强制覆盖全部分支 |
+| `master(Stream(T))` / `slave(Stream(T))` | `out Stream<T>.source` / `in Stream<T>.sink` | 互补 `interface` 视图约束正向载荷与反向 `ready` 驱动权 |
 
-在第一个目录中检查 `Capture`。将 SpinalHDL 的 `when` 使能条件写成 `select priority` 的一个分支。复位无效且使能为低时，`default => held` 保持上次的采样值。
+## 显式化时钟域与异步复位极性
+
+SpinalHDL 的 `Reg(...) init(0)` 从外层 `Component` 或 `ClockingArea` 绑定的 `ClockDomain` 继承触发沿、复位类型与有效电平：`init(0)` 指定复位初值，域配置决定同步还是异步写入。
+
+迁移到 Syl 时，将时钟与复位声明为 `cell` 的显式端口，并通过域参数 `D: Domain` 关联。对应 `ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = LOW)`，复位端口类型写为 `Reset<D, Async, ActiveLow>`；由于异步与低有效属性已固化在端口类型中，寄存器只需声明 `reg held: SInt<8> reset(rst_n, 0)`。原 `when(enable)` 使能更新改写为 `next held` 的 `select priority` 分支，未使能时由 `default => held` 显式保持原值：
 
 ```syl
 cell Capture<D: Domain>(
@@ -33,19 +45,17 @@ cell Capture<D: Domain>(
 }
 ```
 
-运行 `sylc emit example.syl --out probe.sv`，在输出文件中找到 `always @(posedge clk or negedge rst_n)`。验证异步复位时，先采样一个非零字节，再拉低复位信号，期间不再触发时钟沿。在第一个目录的 `example.syl` 旁创建 `trace.json`，写入下面的数组。
+运行 `sylc emit example.syl --out probe.sv`，可在 `probe.sv` 中确认生成了 `always @(posedge clk or negedge rst_n)`。要验证异步清零无需等待时钟沿，先在第一步上升沿采入非零值，再在第二步拉低 `rst_n` 且省略 `"clocks"`。在 `example.syl` 旁保存如下 `trace.json`：
 
 `[{"drive": {"rst_n": 1, "enable": 1, "raw": 250}, "clocks": ["clk"], "expect": {"sample": 250}}, {"drive": {"rst_n": 0}, "expect": {"sample": 0}}]`
 
-运行 `sylc sim example.syl --top Capture --stimulus trace.json --fail-on-x`。第一步在时钟沿采样 250。第二步拉低 `rst_n`，省略 `clocks`。输出会清零，`Capture cycles=1` 表明整个测试只用了一次时钟沿。
+执行 `sylc sim example.syl --top Capture --stimulus trace.json --fail-on-x`。第一步在时钟沿采入 `250`（`0xfa`），第二步拉低 `rst_n` 后输出立即清零，`Capture cycles=1` 证实全程只触发了一次时钟沿。
 
-这里将 SpinalHDL 的 `Bool`、`Bits`、`UInt` 和 `SInt` 分别映射到 Syl 的 `Bit`、`Bits<W>`、`UInt<W>` 和 `SInt<W>`。`raw` 的类型为 `Bits<8>`，表示一组 8 位数据。`as_sint(raw)` 保持位宽与位模式不变。激励中用无符号数 250 表示位模式 `0xfa`，按 `SInt<8>` 解读就得到 −6。寄存器和复位规则见[时序逻辑](/zh/docs/reference/sequential-logic)。
+基础位类型上，SpinalHDL 的 `Bool`、`Bits`、`UInt`、`SInt` 分别映射为 Syl 的 `Bit`、`Bits<W>`、`UInt<W>`、`SInt<W>`。内置转换 `as_sint(raw)` 在保持位宽与底层比特不变的前提下将 `Bits<8>` 重解释为补码 `SInt<8>`；激励中的无符号编码 `250`（`0xfa`）对应 `SInt<8>` 的 `-6`。复位规则详见[时序逻辑](/zh/docs/reference/sequential-logic)。
 
-## 定位未同步的跨域通路
+## 编译期拦截未同步的跨时钟域采样
 
-`LevelCross` 的源时钟和目标时钟分别使用域参数 `A` 和 `B`。`src_rst` 与 `dst_rst` 都采用默认的同步高有效复位。源寄存器 `sent` 使用域 `A` 的复位，目标寄存器 `seen` 使用域 `B` 的复位。
-
-检查第二个文件。沿着 `level`、`sent`、`seen` 这条路径可以看到，目标域直接采样了源寄存器的值。
+SpinalHDL 常借助 `.addTag(crossClockDomain)` 免除跨域报错，一旦误标便会放行亚稳态隐患。Syl 直接通过类型参数 `A: Domain` 与 `B: Domain` 静态追踪所有跨域寄存器路径。在下方第二段代码中，源寄存器 `sent` 属于域 `A`，目标寄存器 `seen` 属于域 `B`（两者均采用默认同步高有效复位 `Reset<D>`），目标域直接通过 `next seen := sent` 采样源域寄存器：
 
 ```syl
 cell LevelCross<A: Domain, B: Domain>(
@@ -61,11 +71,11 @@ cell LevelCross<A: Domain, B: Domain>(
 }
 ```
 
-检查器在第 9 行第 5 列的 `next seen := sent` 上报出 `E_MIDDLE_CDC_VIOLATION`。第 8 行第 5 列的关联说明指出，数据由 `src_clk` 发出。使用 JSON 诊断时，`location` 指向采样位置，`related` 给出源端位置。结合两者即可定位这条跨域通路的两端。详见[跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains)。
+运行 `sylc check example.syl` 会在第 9 行第 5 列的 `next seen := sent` 处报出 `E_MIDDLE_CDC_VIOLATION`，并在第 8 行第 5 列的关联说明中指出 `sent` 由 `src_clk` 发出。JSON 诊断模式下，`location` 与 `related` 分别给出采样端与发射端位置。底层域检查规则见[跨时钟域与复位域](/zh/docs/explanation/cdc-and-reset-domains)。
 
-## 同步单比特电平
+## 规范同步单比特跨域电平
 
-第三个文件保留源寄存器，用 `std.cdc` 中的 `TwoStageBitSync<B>` 替换目标寄存器。两级同步寄存器都由 `dst_clk` 驱动。进入同步器的源域信号只有 `sent`，连接到 `async_in`。
+对应 SpinalHDL 的 `BufferCC`，第三段代码保留源域发射寄存器 `sent`（滤除组合毛刺），在目标域例化 `std.cdc` 中的两级同步器 `TwoStageBitSync<B>`：
 
 ```syl
 use std.cdc.TwoStageBitSync
@@ -84,19 +94,16 @@ cell LevelCross<A: Domain, B: Domain>(
 }
 ```
 
-执行 `sylc inspect example.syl --top LevelCross --json`。`cdc_edges` 中的两条记录描述的是同一处跨域。`sample` 记录止于 `stage1`，`two_flop_sync` 记录则描述到 `sync_out` 为止的完整同步路径。
+执行 `sylc inspect example.syl --top LevelCross --json`，输出中的 `cdc_edges` 包含两条同源记录：`sample` 止于首级采样寄存器 `stage1`，`two_flop_sync` 完整刻画到达 `sync_out` 的两级同步链。
 
-验证数字仿真中的延迟时，先让每个复位信号在对应时钟的一个上升沿有效，再释放两个复位。在源时钟上升沿之前将 `level` 置为 1。经过这个源时钟沿后，保持 `sent` 为高，让目标时钟走两拍。第一拍将新值采入 `stage1`，此时 `synced` 仍为 0。第二拍才把新值传到输出。
+数字仿真验证时，先让 `src_rst` 与 `dst_rst` 各自经历所属时钟的一个上升沿后释放；随后置 `level = 1` 并打一拍 `src_clk` 使 `sent` 变高；保持 `sent` 为高再连打两拍 `dst_clk`——第一拍采入 `stage1`（`synced` 仍为 `0`），第二拍传递至 `synced` 输出 `1`。按信号特征选用同步器：
+- **慢变电平（`TwoStageBitSync`）**：源端电平须跨越至少两个连续 `dst_clk` 上升沿保持稳定。
+- **离散单拍脉冲（`examples/std/cdc.syl` 中的 `PulseSynchronizer`）**：适用于相邻事件至少间隔三个 `dst_clk` 沿且双域复位协同释放的场景。
+- **多比特字与流（`examples/std/fifo.syl` 中的 `StreamAsyncFifo`）**：避免逐位独立同步造成新旧位拼接，统一采用格雷码异步 FIFO。后端物理布局属性（如 `ASYNC_REG`）与时序例外配置见[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)。
 
-电平同步器的输入要在目标域连续两个时钟沿上保持稳定。短脉冲可能完全落在两个采样点之间。对于间隔足够大的独立事件，可参考 `examples/std/cdc.syl` 的 `PulseSynchronizer`。它要求相邻事件至少间隔三个目标时钟沿，两个域也要协调复位。对于多位数据，分别同步每一位可能让接收端读到新旧数据的组合。流式跨域及其复位要求见 `examples/std/fifo.syl` 中的 `StreamAsyncFifo`。
+## 在组合 `map` 与枚举 `match` 中保留算术进位
 
-上述仿真描述了数字状态的更新过程。实际器件的亚稳态裕量、布局和时序约束仍需单独核查。详见[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)。
-
-## 保留字节饱和加法的进位
-
-SpinalHDL 的 `Area` 用于在组件内部组织相关逻辑。迁移时先判断哪些部分需要独立的硬件层次。纯组合辅助函数可改写为 `map`，子单元实例可用 `cell` 配合 `place` 表达。需要显式展开单元主体时可用 `inplace`。详见[结构化设计](/zh/docs/how-to/structural-design)。
-
-第四个示例用 `map` 实现饱和处理，用对枚举 `Op` 的穷尽 `match` 表达原先的 `switch` / `is` 分支。检查 `ByteAlu`，再沿着加法路径看进位怎样传到 `clamp`。
+迁移 SpinalHDL 的 `Area` 时，纯组合变换可提炼为 `map`；需保留独立模块实例时用 `cell` 配合 `place`，需在父作用域平铺展开时用 `inplace`（详见[结构化设计](/zh/docs/how-to/structural-design)）。第四段代码 `ByteAlu` 用穷尽式 `match` 替代 `switch` / `is`，并用 `map clamp` 实现字节饱和加法：
 
 ```syl
 enum Op {
@@ -120,23 +127,19 @@ cell ByteAlu(
 }
 ```
 
-两个无符号字节相加，最大值为 510。如果只用 8 位相加，250 加 10 会回绕到 4，传给 `clamp` 时就已经丢失了进位。因此要在相加前用 `zext<9>` 把两个操作数都扩展到 9 位。这样就能用 `x[8]` 判断结果是否超过 255。超过时 `clamp` 返回 255，否则通过 `truncate<8>(x)` 保留低 8 位。
+Syl 的 `+` 严格保持操作数原位宽：若直接按 8 位相加，`250 + 10`（真实和 `260`，最大 `510`）会先回绕为 `4` 再进入 `clamp`，丢失进位。先用 `zext<9>` 将两输入零扩展至 9 位后，和一旦超过 `255` 则 `x[8]` 必为 `1`，`clamp` 返回 `255`；否则由 `truncate<8>(x)` 截取低字节。
 
-删去 `.Add` 分支后运行 `sylc check example.syl`。诊断 `E_MIDDLE_INVALID_MATCH` 会指出缺少的分支。仿真前请将它补回。
-
-在第四个目录中创建 `trace.json`，写入下面的数组。
+若删去 `.Add` 分支运行 `sylc check example.syl`，编译器会报 `E_MIDDLE_INVALID_MATCH` 指出遗漏枚举项。补回分支后，在第四个目录保存 `trace.json`：
 
 `[{"drive": {"a": 250, "b": 10, "op": 1}, "expect": {"result": 255}}, {"drive": {"op": 0}, "expect": {"result": 250}}]`
 
-执行 `sylc sim example.syl --top ByteAlu --stimulus trace.json --fail-on-x`。按示例中的枚举顺序，第一步令 `op` 为 1，选择 `.Add`，计算结果饱和到 255。第二步令 `op` 为 0，选择 `.Forward`。操作数保持前值，因此结果为 250。输出包含 `ByteAlu cycles=0` 和 `result=11111010`。两个组合逻辑检查都不需要时钟沿。如果端口要连接原有的操作码总线，请对照原设计核查编码。
+执行 `sylc sim example.syl --top ByteAlu --stimulus trace.json --fail-on-x`。枚举按声明顺序编码（`Forward = 0`、`Add = 1`）：第一步 `op = 1` 饱和输出 `255`，第二步 `op = 0` 直通输出 `250`，终端打印 `ByteAlu cycles=0` 与 `result=11111010`。若 `op` 对接既有二进制操作码总线，请核对枚举顺序与原协议编码一致。
 
-## 检查背压下的握手时序
+## 核对带缓冲 `Stream` 的背压握手时序
 
-通过 `IMasterSlave` 定义方向的 SpinalHDL `Stream` 由 `master` 驱动载荷与有效信号，`slave` 返回就绪信号。两者分别对应 `Stream<T>.source` 与 `Stream<T>.sink`。`Flow` 没有就绪信号。如果接收端可能停顿，就要明确能否丢弃数据、最长的停顿需要多大缓存，或发送端能否改用握手。有限的缓存无法应付无限期的停顿。
+SpinalHDL 的 `master(Stream(T))` 与 `slave(Stream(T))` 对应 Syl 标准库的 `Stream<T>.source` 与 `Stream<T>.sink`。而无 `ready` 线的 `Flow(T)` 在下游可能停顿时，需按最长突发停顿深度配置 FIFO 或升级为 `Stream<T>` 传导背压。
 
-替换 `m2sPipe` 或 `s2mPipe` 前，请比较延迟、容量以及从下游就绪信号到上游就绪信号的路径。Syl 的 `stage_link` 使用带 `cancel` 信号的 `Stage` 接口。第五个示例则在普通的 `Stream<UInt<16>>` 端口间接入能存两项数据的 `SkidBuffer`。
-
-检查 `StreamPipe`。缓冲区将输出和满标志保存在寄存器中，根据满标志生成 `up.ready`。因此缓冲区满时，即使下游拉高就绪信号，上游也无法立即写入新数据。
+替换 `m2sPipe` 或 `s2mPipe` 前，需核对容量及 `ready` 是否寄存。`std.pipeline.stage_link` 使用带 `cancel` 的 `Stage` 接口；第五段代码 `StreamPipe` 则在 `Stream<UInt<16>>` 端口间接入双槽 `SkidBuffer`：
 
 ```syl
 use std.stream.Stream
@@ -156,18 +159,17 @@ cell StreamPipe<D: Domain>(
 }
 ```
 
-先保持通道空闲，让同步复位在一个时钟沿上有效。随后保持 `down.ready` 为低，拉高 `up.valid`，连续两拍依次送入 11 和 22。两项数据都被接收后，缓冲区已满，`down.payload` 保持为 11，`up.ready` 变为低电平。
+`SkidBuffer` 同时寄存输出与满标志，直接由满标志生成 `up.ready`，切断了 `down.ready` 到 `up.ready` 的组合直通：
+1. 空闲状态下完成一拍同步复位后，保持 `down.ready = 0`、拉高 `up.valid = 1`，连续两拍送入 `11` 和 `22`。双槽填满后，`down.payload` 输出 `11`，`up.ready` 拉低为 `0`。
+2. 上游给出 `33` 并维持有效，同时拉高 `down.ready = 1`。在**第一个**上升沿，下游取走 `11`；但沿前上游看到的 `up.ready` 仍为 `0`，发送端必须继续保持 `33`。
+3. 在**第二个**上升沿，下游取走 `22`，缓冲区同时收下 `33`。统计握手传输务必依据每个时钟沿**到来前**的 `valid` 与 `ready` 状态，避免将 `33` 算早一拍。
 
-接着送入 33，保持数据有效。拉高 `down.ready` 并保持为高。第一个时钟上升沿，接收端取走 11。此时发送端看到的 `up.ready` 仍然为低，必须继续保持 33。下一个时钟沿，接收端取走 22，缓冲区同时接收 33。判断传输是否发生，要看时钟沿到来前的 `valid` 和 `ready`。如果读取第一次出队后更新的就绪信号，就会把 33 的接收时间算早一拍。
+相关组件源码见 `examples/std/stream.syl`、`examples/std/skid.syl`、`examples/std/stage.syl`、`examples/std/pipeline.syl`，更深队列可查阅 `examples/std/fifo.syl` 中的 `StreamSyncFifo` 与 `SyncFifo`。迁移 SpinalHDL `BlackBox` 时，参照 `examples/std/vendor.syl` 与[外部单元与 IP](/zh/docs/how-to/extern-and-ip) 声明 `extern cell`；`schema_version` 为 `1` 的不透明摘要通过 `domain_behavior` 描述跨域关系，`crates/syl_session/src/manifest/opaque.rs` 会拒绝 `cdc_crossings` 等未知字段，外部 SystemVerilog 实现或模型在下游构建中一并链接即可。
 
-相关实现见 `examples/std/stream.syl`、`examples/std/skid.syl`、`examples/std/stage.syl` 和 `examples/std/pipeline.syl`。如果原设计使用更深的 `StreamFifo`，可查阅 `examples/std/fifo.syl` 中的 `StreamSyncFifo` 及其底层的 `SyncFifo`。
+## 迁移验收清单
 
-迁移 SpinalHDL 的 `BlackBox` 时，可参考 `examples/std/vendor.syl` 和[外部单元与 IP](/zh/docs/how-to/extern-and-ip)声明 `extern cell`。如果需要提供不透明摘要，`schema_version` 为 1 时可在每条摘要中填写 `domain_behavior`。`crates/syl_session/src/manifest/opaque.rs` 中的文件解析器会拒绝包括 `cdc_crossings` 在内的未知字段。相应的外部实现或模型仍需另行提供。
-
-## 对照原设计验收
-
-- 在两个时钟沿之间触发复位，核对采样值。详见[原生仿真](/zh/docs/how-to/native-simulation)。
-- 参照[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)，逐条核对跨域通路所需的最小脉冲间隔和复位配合方式。
-- 测试加法结果为 255 和 256 的边界情形，也要测试直通分支。详见[数值字类型](/zh/docs/reference/numeric-word-types)。
-- 对照[数据流与背压](/zh/docs/how-to/stream)和[流水线设计](/zh/docs/how-to/pipeline)，比较背压下成功接收的数据序列和延迟。
-- 按[清单与不透明摘要格式](/zh/docs/reference/manifest-and-opaque-schema)检查外部元数据。
+- 在两拍时钟之间翻转复位验证采样行为，见[原生仿真](/zh/docs/how-to/native-simulation)。
+- 核对每条跨域路径的脉冲间隔与双域复位配合，见[跨时钟域与异步复位](/zh/docs/how-to/cdc-and-async-reset)。
+- 覆盖 `255`/`256` 饱和边界与直通分支，见[数值字类型](/zh/docs/reference/numeric-word-types)。
+- 对照[数据流与背压](/zh/docs/how-to/stream)和[流水线设计](/zh/docs/how-to/pipeline)核验背压吞吐序列与延迟。
+- 按[清单与不透明摘要格式](/zh/docs/reference/manifest-and-opaque-schema)校验黑盒元数据。

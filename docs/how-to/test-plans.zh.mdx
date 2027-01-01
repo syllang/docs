@@ -1,40 +1,53 @@
 ---
 title: 声明式测试计划与回放缩减
-description: 在 sylc 中运行有界四值 JSON 测试计划，使用计分板、覆盖率、回放校验与自动失败缩减。
+description: 在 sylc 中运行有界四值 JSON 测试计划，结合计分板、功能覆盖率、回放校验与失败激励自动缩减验证硬件模块。
 ---
 
 # 声明式测试计划与回放缩减
 
-验证流式硬件模块需要确定性激励、协议握手、有序载荷检查、覆盖率统计以及断言失败时的精简波形。`sylc test` 中的声明式 JSON 测试计划可直接针对原生仿真器编译有界、确定性、四值验证程序，并导出供 `sylc sim` 使用的具体激励序列。
+验证流式硬件模块不仅需要翻转输入引脚，还需要协调同步复位窗口、在下游反压期间由上游突发灌满内部槽位、不依赖硬编码周期偏移按序核对载荷、统计反压状态覆盖率，并在长随机激励触发断言失败时自动提炼紧凑的反例波形。
 
-本指南对应 `syllang/syl` 修订 `58b6424`，直接在代码仓库根目录使用已签入的示例文件。请先构建 `sylc` 并将 `target/debug` 加入 `PATH`，再运行后续练习。
+`sylc test` 中的声明式 JSON 测试计划（`schema_version` `1`）直接面向原生仿真器编译有界、确定性的四值验证程序。每次运行与硬件模型锁步求值协议观察器，导出可供 `sylc sim` 独立回放的四值引脚激励，并在失败时自动输出缩减后的最小复现激励与 VCD 波形。
+
+本指南基于 `syllang/syl` 修订版本 `58b6424`，直接在代码仓库根目录使用已签入示例。请先构建 `sylc` 并将 `target/debug` 加入 `PATH`：
 
 ```bash
 cargo build --locked -p sylc
 export PATH="$PWD/target/debug:$PATH"
 ```
 
-传入 `--plan` 会针对特化后的顶层模块运行版本 `1` 的 JSON 测试计划。`--plan` 标志与 `--cycles`、`--reset-cycles` 和 `--filter` 互斥。`--seed`、`--replay` 和 `--failure-vcd` 均要求指定 `--plan`，`--minimize` 要求指定 `--replay`。
+传入 `--plan` 会针对特化顶层单元执行 JSON 测试计划。由于计划统一接管时钟调度、复位维持与目标特化，`--plan` 与 `--cycles`、`--reset-cycles`、`--filter` 互斥；`--seed`、`--replay`、`--failure-vcd` 须配合 `--plan` 使用，而 `--minimize` 依赖 `--replay` 指定缩减激励输出路径。
 
-## 执行模型、时钟、复位与四值行为
+## Tick 调度相位、时钟复位与四值观察器
 
-每个 tick 按固定顺序执行。运行器同时施加已调度的 `drive` 更新，计算组合逻辑直至稳定，采样上升沿前观察器和握手信号，将本 tick 到期的所有时钟作为一组触发脉冲，随后评估边沿后的 `wait` 条件和步骤 `expect` 检查。所有非时钟输入端口在 tick `0` 必须有驱动值。
+单个调度 tick 内部严格按六个确定性相位推进，所有诊断时间戳与波形采样均由此决定：
 
-`clocks` 中的时钟定义 `period` 与可选的 `phase`（默认 `0`），从 tick `0` 起在 `phase + n * period` 处触发脉冲。同一 tick 到期的多个时钟会先作为一组共同触发上升沿，再共同触发下降沿。`TestReport` 统计已尝试的 `ticks` 以及已提交的上升沿组数 `cycles`（包含生成时钟活动）。
+1. **施加驱动（Drive）**：同时写入当前 `drive` 更新与新抽取的 `random` 端口值。所有非时钟输入端口在 tick `0` 必须有明确驱动。
+2. **组合收敛（Settle）**：在四值逻辑格（`0`、`1`、`x`、`z`）上求值组合逻辑直至稳定。
+3. **沿前采样（Pre-edge）**：绑定到期时钟的 `monitors`、`scoreboards`、`coverage` 仓位及 `handshake` 完成条件采样沿前稳态信号。
+4. **时钟脉冲（Clock pulse）**：到期时钟先作为同一上升沿组共同触发（求值时序断言并提交寄存器更新），再作为同一下降沿组触发。
+5. **无时钟观察（Unclocked）**：未绑定 `clock` 的观察器在脉冲结束后采样端口值。
+6. **沿后推进（Post-edge）**：求值步骤级 `wait`（`until`）与显式 `expect`，决定步骤推进或继续迭代。
 
-`resets` 中的复位按端口极性（高有效为 `1`，低有效为 `0`）在最初的 `ticks` 个 tick 内保持有效，且同步复位必须覆盖每个关联时钟。当某时钟域处于复位状态时，复位屏蔽会阻止 `handshake` 步骤与带时钟的 `scoreboards` 发生传输或捕获数据。显式 `expect` 检查与 `monitors` 在复位期间仍会执行。监视器可以通过 `when` 过滤复位周期。步骤级的期望值没有 `when` 字段，需写在对应的步骤中。
+`clocks` 通过正整数 `period` 与可选 `phase`（默认 `0`）定义节拍，自 tick `0` 起在 `phase + n * period` 触发。JSON `TestReport` 中，`ticks` 统计尝试执行的 tick 总数，`cycles` 统计已提交的上升沿组数（含生成时钟）。若时序断言在上升沿提交寄存器更新前中止仿真，`failure.cycle` 记录该次从 `1` 计数的尝试上升沿序号，而 `cycles` 反映此前已提交的周期数。
 
-带 `clock` 的 `monitors`、`scoreboards` 和 `coverage` 仓位会在对应时钟上升沿前采样已稳定信号，无时钟观察器则在每个 tick 结束后采样。`monitor` 在 `when` 合取条件全部满足时检查 `expect`，且必须至少触发一次以避免 `E_TEST_EMPTY`。`scoreboard` 在每次匹配采样时捕获指定 `port` 并按顺序与 `expected` 比对，输出 `expected`、`observed` 和 `matched` 计数。错误或多余的捕获仅增加 `observed`，且测试结束时计分板必须全部排空。
+`resets` 按端口极性（高有效 `1`，低有效 `0`）在起始 `ticks` 个 tick 内维持有效，同步复位须至少覆盖每个关联时钟的一个上升沿。复位有效期间，复位屏蔽会自动抑制 `handshake` 与带时钟的 `scoreboards`，避免初始化态混入有效传输；步骤级 `expect` 与 `monitors` 在复位期仍保持激活，只需在 `monitors` 的 `when` 合取条件中加入复位释放键值即可过滤复位周期。
 
-`coverage` 仓位在可选 `clock` 上统计满足 `when` 的采样次数并要求达到 `min_hits`（默认 `1`，设为 `0` 表示仅记录信息），低于 `min_hits` 时以 `E_TEST_COVERAGE` 失败。每个步骤施加一次 `drive`，每个 tick 从包含端点的 `min` 与 `max` 区间抽取 `random` 值（当 `hold` 为 `true` 时每次 `repeat` 迭代抽取一次），并在固定 `ticks`（默认 `1`）、`wait` 或 `handshake` 中选择一种时长模式。
+### 观察器职责与有界超时
 
-`wait`（匹配 `until`）与 `handshake`（匹配 `clock` 上的一比特 `valid` 和 `ready`）均要求设置正整数 `timeout`，按 tick 计数且计入无时钟边沿的 tick。编译器将每次迭代的完整超时累加，对照 `1_000_000` 个 tick 的静态上限进行校验，确保阻塞握手在有界资源内以 `E_TEST_TIMEOUT` 终止。
+- **监视器（`monitors`）**：`when` 合取条件全部匹配时核对 `expect`，整次运行必须至少命中一次，否则报 `E_TEST_EMPTY` 拦截空洞谓词。
+- **计分板（`scoreboards`）**：复位外每当 `when` 命中便按 FIFO 顺序捕获 `port` 并对照 `expected`，汇总 `expected`、`observed`、`matched`。错序、多余捕获或结束时未排空均以 `E_TEST_SCOREBOARD` 失败。
+- **覆盖率仓位（`coverage`）**：在可选 `clock` 上统计 `when` 命中次数并核对 `min_hits`（默认 `1`，设为 `0` 仅统计），未达标时报 `E_TEST_COVERAGE`。
 
-测试计划基于包含 `0`、`1`、`x` 与 `z` 的原生四值逻辑求值。字面量支持符合端口位宽的无符号整数、单比特布尔值以及精确位宽且最高有效位在前的 `01xz` 字符串。导出的 `--replay` 文件统一将 `drive` 与 `expect` 写成精确位宽 `01xz` 字符串，在 `sylc sim` 中完整保留四值向量。测试计划还会以 `E_TEST_UNKNOWN` 拒绝未知态断言条件，独立 `sylc sim` 则提供 `--fail-on-x` 检查输出、断言与复位。
+`steps` 中每步进入时施加一次 `drive`，每 tick 在闭区间 `[min, max]` 内抽取 `random` 值（设 `"hold": true` 时每次 `repeat` 抽取一次），并按固定 `ticks`（默认 `1`）、`wait`（`until`）或 `handshake`（`clock`、`valid`、`ready`）推进。`wait` 与 `handshake` 均须设置计入全部流逝 tick 的正整数 `timeout`；编译期会将所有迭代的最坏超时累加并与 `1_000_000` 个 tick 的静态上限比对，确保死锁握手确定性地以 `E_TEST_TIMEOUT` 终止。
 
-## 使用计分板和覆盖率验证滑移缓冲器
+计划原生支持四值字面量（匹配位宽的无符号整数、单比特布尔值及精确位宽高位在前的 `01xz` 字符串），断言条件出现 `x`/`z` 立即报 `E_TEST_UNKNOWN`。`--replay` 导出的文件统一采用精确位宽 `01xz` 字符串，在 `sylc sim` 中可配合 `--fail-on-x` 检查输出、断言与复位。
 
-第一组练习验证 `examples/std/skid.syl`，其中 `SkidBuffer` 拥有 `Stream<T>` 端口 `up` 与 `down`、`head` 与 `tail` 载荷寄存器以及 `valid` 与 `full` 的 `Bit` 寄存器。配套计划 `examples/verification/skid_test.json` 将 `T_WIDTH` 设为 `8`，在反压下填满两个槽位，再通过随机握手排空并校验顺序与覆盖率。
+## 使用计分板与覆盖率验证弹性滑移缓冲器
+
+`examples/std/skid.syl` 实现了双槽位滑移缓冲器 `SkidBuffer`，拥有 `Stream<T>` 接口 `up` 与 `down`、数据寄存器 `head` 与 `tail`，以及标志寄存器 `valid` 与 `full`。下游反压时，在途数据暂存入 `tail`，同时 `head` 在 `down_payload` 上保持稳定，从而切断组合 `ready` 路径。
+
+测试计划 `examples/verification/skid_test.json` 将 `T_WIDTH` 设为 `8`，在下游持续反压下压入 `17` 与 `34` 填满双槽，核验 `up_ready` 拉低且首字节 `17` 稳定输出，再于 `seed` `42` 下通过随机握手排空：
 
 ```json
 {
@@ -94,25 +107,33 @@ export PATH="$PWD/target/debug:$PATH"
 }
 ```
 
-tick `0` 将 `rst` 拉高一个 tick，同时把 `up_valid`、`up_payload` 和 `down_ready` 驱动为 `0`。随后两个 tick 在 `down_ready` 为低电平时依次推入 `17` 和 `34`，填满缓冲器并使 `up_ready` 降为 `0`。步骤 `3` 拉低 `up_valid`、期望 `up_ready` 为 `0`，同时在上升沿前触发 `full_head` 观察器。步骤 `4` 在 `seed` `42` 下完成两次随机握手，步骤 `5` 等待 `down_valid` 排空。
+六个步骤在 `7` 个 tick 内闭环：步骤 `0` 复位并清零输入；步骤 `1`–`2` 在 `down_ready=0` 下压入 `17`（`00010001`）与 `34`（`00100010`）填满双槽；步骤 `3` 拉低 `up_valid`，上升沿前触发 `full_head` 核验 `down_payload` 仍为 `17`，沿后核验 `up_ready=0`；步骤 `4` 在 `seed` `42` 下完成两次随机握手并送入 `received` 计分板；步骤 `5` 等待 `down_valid` 归零。
+
+以 JSON 模式运行计划并导出回放激励 `steps.json`：
 
 ```bash
 sylc test examples/std/skid.syl --std-root examples/std --plan examples/verification/skid_test.json --json --replay steps.json
 ```
 
-该命令以状态码 `0` 退出并向 stdout 输出一份 JSON `TestReport`。确认 `status` 为 `"PASS"`、`seed` 为 `42`，且 `scoreboards.received` 的 `expected`、`observed` 和 `matched` 均为 `2`，验证了 `17` 与 `34` 的有序传输。在 `coverage` 下，`transfer` 达到 `min_hits` `2`，`stall` 报告 `hits` 为 `2`，证明发生了两次传输与两次停顿。同时确认 `monitors.full_head` 为 `1` 且 `replay.kind` 为 `"pass"`。
+命令以退出码 `0` 输出 `TestReport`：`status` 为 `"PASS"`，`seed` 为 `42`，`ticks` 与 `cycles` 均为 `7`；`monitors.full_head` 为 `1`；`scoreboards.received` 的 `expected`、`observed`、`matched` 均为 `2`；`coverage` 下 `stall` 与 `transfer` 均达到 `hits: 2`（`min_hits: 2`）；`replay.kind` 为 `"pass"`。
 
-上升沿前捕获值会写入 `steps.json`，并由 `sylc` 在独立的新仿真器上校验通过后才报告 `"pass"`。若将首个期望载荷改为 `34`，运行将以 `E_TEST_SCOREBOARD` 失败，报告 `phase` `"pre"`、`transaction` `0`、`expected` `"00100010"`、`observed` `"00010001"` 以及 `replay.kind` `"mismatch"`。接下来在 `sylc sim` 上直接回放通过的激励文件。
+报告 `"pass"` 前，`sylc test` 会把沿前捕获编码为 `steps.json` 中的无时钟 `expect` 步骤（共 `10` 步，含 `7` 个时钟步与 `3` 个沿前检查）并在新仿真器上自检。若将副本中首个期望值改为 `34`，运行会在 `phase: "pre"`、`transaction: 0` 报 `E_TEST_SCOREBOARD`（`expected: "00100010"`、`observed: "00010001"`）并导出 `"mismatch"` 回放文件。
+
+在 `sylc sim` 中直接回放 `steps.json`：
 
 ```bash
 sylc sim examples/std/skid.syl --std-root examples/std --top SkidBuffer --param T_WIDTH=8 --stimulus steps.json
 ```
 
-该命令以状态码 `0` 退出，确认 `steps.json` 在 `T_WIDTH=8` 的独立仿真中直接通过。更多独立 `sylc sim` 选项（如 `--fail-on-x` 与批量仿真）请参阅[原生仿真](/zh/docs/how-to/native-simulation)。
+命令以 `0` 退出，打印 `SkidBuffer cycles=7` 及 `up_ready=1`、`down_payload=00100010`、`down_valid=0`。更多仿真选项见[原生仿真](/zh/docs/how-to/native-simulation)。
 
-## 缩减反压断言失败
+## 自动缩减反压断言失败
 
-第二组练习使用 `examples/verification/backpressure_test.syl`，其中 `BackpressureProbe` 包含 `Clock<D>`、`Reset<D>`、`Bit` 端口 `active`、`ready` 和 `valid`、`UInt<8>` 输出 `payload` 以及默认值为 `false` 的 `bool` 参数 `INJECT`。寄存器 `data`、`previous` 和 `stalled` 检查停顿期间 `payload` 是否保持不变。将 `INJECT` 设为 `true` 会令 `advance` 仅依赖 `active`，在反压期间修改 `data` 并触发单元内的断言。
+传入 `--replay <file> --minimize` 可在保持复位初始化与相同失败诊断的前提下，将深层随机反例自动裁剪为最短的几步激励。
+
+`examples/verification/backpressure_test.syl` 中的 `BackpressureProbe` 定义了 `Clock<D>`、`Reset<D>`、`Bit` 端口 `active`、`ready`、`valid`、`UInt<8>` 输出 `payload` 及布尔参数 `INJECT`（默认 `false`）。寄存器 `data`、`previous`、`stalled` 校验停顿期间 `payload` 保持不变；开启 `INJECT=true` 会去掉 `advance` 中的 `and ready` 门控，导致反压下 `data` 违规递增并触发断言。
+
+查看 `examples/verification/backpressure_test.json`：
 
 ```json
 {
@@ -139,36 +160,34 @@ sylc sim examples/std/skid.syl --std-root examples/std --top SkidBuffer --param 
 }
 ```
 
-该计划将 `INJECT` 设为 `true`，先空闲运行 `16` 个 tick，再在 `seed` `7` 下保持 `active` 为高电平并随机驱动 `ready` 运行 `200` 个 tick。启用缩减与失败波形导出运行该计划。
+计划开启 `INJECT: true`，先空闲 `16` 个 tick，再于 `seed` `7` 下保持 `active: true` 并随机驱动 `ready` 运行 `200` 个 tick。启用双流 JSON、自动缩减与失败 VCD 导出执行测试：
 
 ```bash
 sylc test examples/verification/backpressure_test.syl --plan examples/verification/backpressure_test.json --seed 7 --json --diagnostics-format json --replay fail.json --minimize --failure-vcd fail.vcd
 ```
 
-该命令按预期以状态码 `1` 退出。请分别检查 stdout 与 stderr，两个流各自承载独立的 JSON 对象。stdout 接收来自 `--json` 的 `TestReport`，显示 `status` `"FAIL"`、`failure.code` `"E_TEST_ASSERT"`、`failure.phase` `"rising"`、`failure.tick` `18` 以及 `failure.cycle` `19`（失败的上升沿在提交寄存器更新前中止，因此 `failure.cycle` 记录从 `1` 开始的尝试边沿序号）。`replay` 中 `kind` 为 `"assertion"`、`original_steps` 为 `19`、`steps` 为 `4`、`cycle` 为 `4`，失败周期从原始第 `19` 周期缩减至第 `4` 周期。 本次运行完成了 `18` 个周期。最后一次尝试的上升沿没有提交，因此 `cycles` 与 `failure.cycle` 相差一。
+命令以退出码 `1` 结束，两个标准流分别输出独立 JSON：
 
-stderr 接收来自 `--diagnostics-format json` 的诊断 JSON，列出错误码 `"E_TEST_ASSERT"`、`examples/verification/backpressure_test.syl` 中的源码位置、消息 `"payload changed under backpressure"` 和 `diagnostics[0].message` 中的步骤、迭代、tick 与阶段信息。对应的结构化字段在 stdout 的 `failure` 中。磁盘上生成的 `fail.json` 保存四步缩减激励，`fail.vcd` 记录缩减轨迹直至失败上升沿采样。随后在 `sylc sim` 中直接回放 `fail.json`。
+- **stdout（`TestReport`）**：`status: "FAIL"`，已提交 `cycles: 18`，`failure` 记录 `code: "E_TEST_ASSERT"`、`phase: "rising"`、`tick: 18`、尝试边沿 `cycle: 19`；`replay` 记录 `kind: "assertion"`、`original_steps: 19`、`steps: 4`、`cycle: 4`、`budget_exhausted: false`。
+- **stderr（诊断 JSON）**：输出 `E_TEST_ASSERT`，定位 `examples/verification/backpressure_test.syl` 中的断言行，消息含 `"payload changed under backpressure"` 与 `step 1 iteration 0 tick 18 (rising): cycle 19`。
+
+`fail.json` 与 `fail.vcd` 已浓缩为 `4` 步：第 `1` 拍复位，第 `2` 拍解复位，第 `3` 拍 `active=1, ready=0` 触发违规递增，第 `4` 拍上升沿触发断言。用 `sylc sim` 回放 `fail.json`：
 
 ```bash
 sylc sim examples/verification/backpressure_test.syl --top BackpressureProbe --param INJECT=true --stimulus fail.json
 ```
 
-该命令同样按预期以状态码 `1` 退出，并在 `examples/verification/backpressure_test.syl` 的相同源码位置于 `cycle 4` 复现 `"payload changed under backpressure"`。修复 `BackpressureProbe` 需要让 `advance` 受 `active and ready` 门控，即对应 `INJECT=false` 分支。保持 `examples/verification/backpressure_test.json` 不变，准备一份将 `"params"` 下 `"INJECT"` 改为 `false` 的副本并用 `sylc test` 运行该副本，测试将完整执行 `216` 个 tick，输出 `status` `"PASS"` 且跳过写入 `--failure-vcd`。
+`sylc sim` 以 `1` 退出，在 `cycle 4` 复现相同源码位置的 `"payload changed under backpressure"`。若另存 `"INJECT": false` 的临时计划副本运行 `sylc test`，全部 `216` 个 tick 将以 `"PASS"` 通过且不生成失败 VCD；以 `--param INJECT=false` 回放 `fail.json` 也在 `4` 拍后正常通过。
 
-## 调试流程与仅限计划的失败
+## 分诊流程、仅限计划的失败与配额边界
 
-在脚本中请分别解析 stdout 与 stderr。同时传入 `--json` 和 `--diagnostics-format json` 会将 `TestReport` 输出到 stdout，将结构化诊断输出到 stderr。模式错误（`E_TEST_PLAN`）和目标路径冲突（`E_CLI`）会在仿真开始前退出，此时 stdout 为空且既有文件保持原样。排查任何失败时请先检查 `failure.code` 与 `replay.kind`。
+自动化脚本应独立解析 stdout 与 stderr：语法错误（`E_TEST_PLAN`）或路径冲突（`E_CLI`）在仿真启动前退出，stdout 为空且原文件不动；进入仿真后 stdout 输出 `TestReport`，stderr 输出诊断。分诊时优先查看 `failure.code` 与 `replay.kind`：
 
-如果 `replay.kind` 为 `"assertion"` 或 `"mismatch"`，用 `sylc sim --stimulus` 回放并检查 `replay.cycle` 标记的周期。若类型为 `"plan_only"`，该周期为 `null`。激励文件记录了具体输入，单独回放时可能通过，也可能遇到运行时错误。要重现计划的判定，请重跑原测试计划。
+- **`"assertion"` 与 `"mismatch"`**：对应 `replay.cycle` 处的引脚级失败，直接用 `sylc sim --stimulus` 回放，或带匹配特化参数运行 `sylc trace` 探查 `--failure-vcd`（参数失配报 `E_TRACE_STALE`，见[硬件调试](/zh/docs/how-to/hardware-debugging)）。
+- **`"plan_only"`**：无单点引脚错误，`replay.cycle` 为 `null`，涵盖 `E_TEST_EMPTY`、`E_TEST_COVERAGE`、`E_TEST_UNKNOWN`、`E_TEST_UNIQUE`、`E_TEST_RUNTIME` 以及无失配值的 `E_TEST_TIMEOUT` 或未排空 `E_TEST_SCOREBOARD`。例如在滑移缓冲器计划副本中将 `coverage.transfer.min_hits` 从 `2` 改为 `3` 会报 `E_TEST_COVERAGE` 与 `"plan_only"`，导出的 `10` 步 `steps.json` 与通过时逐字节一致。此类失败须带 `--seed` 重跑 `sylc test --plan` 并检查观察器统计。
 
-仅限计划的判定涵盖 `E_TEST_EMPTY`、`E_TEST_COVERAGE`、`E_TEST_UNKNOWN`、`E_TEST_UNIQUE`、`E_TEST_RUNTIME`，以及缺少 `expected` 或 `observed` 值的 `E_TEST_TIMEOUT` 与 `E_TEST_SCOREBOARD`（如计分板未排空或握手超时）。遇到 `"plan_only"` 失败时，请使用记录的 `--seed` 重跑 `sylc test --plan` 并检查 `failure.observer`、`monitors`、`scoreboards` 和 `coverage`。检查 `fail.vcd` 时可结合匹配特化参数的 `sylc trace`（不匹配会触发 `E_TRACE_STALE`），详见[硬件调试](/zh/docs/how-to/hardware-debugging)。
+### 缩减预算、种子归档与资源配额
 
-将滑移缓冲器测试计划复制一份，把 `coverage.transfer.min_hits` 从 `2` 提高到 `3`。相同的两次传输现在会触发 `E_TEST_COVERAGE`，回放类型变为 `"plan_only"`。导出的十步激励与原本通过的版本逐字节相同。
+`--minimize` 执行有界连续块删除，固定 tick `0` 初始化、复位跳变、复位期采样与最终失败步，将被删步骤的 `drive` 前向合并至下一保留步；搜索在无法继续删减或达到 `128` 次尝试 / `500_000` 个候选步时收敛（耗尽预算时置 `replay.budget_exhausted` 为 `true`），而 `E_TEST_TIMEOUT` 与 `"plan_only"` 保持原长。
 
-## 限制与可移植性
-
-通过 `--minimize` 进行的回放缩减采用有界连续删除策略，会固定初始化步骤、复位跳变、复位有效采样与最终失败事件，并将被跳过步骤的 `drive` 值合并到下一个保留步骤。缩减在达到 `128` 次尝试或 `500_000` 个候选仿真步骤时停止，并将 `replay.budget_exhausted` 设为 `true`。有界连续删除不提供全局最小保证，且 `E_TEST_TIMEOUT` 与 `"plan_only"` 失败保持原样以保留时长与判定语义。
-
-`--seed` 的随机序列在测试计划结构与编译器版本保持不变时具有确定性。调整步骤顺序、增删 `random` 字段或更换编译器版本都可能改变随机流，因此随机种子仅在相匹配的计划与构建之间可移植。如需在后续改动或升级中长期稳定复现回归用例，请归档 `--replay` 导出的激励文件。
-
-测试计划文件上限为 `4 MiB`、步骤数上限为 `65_536`（长序列请使用 `repeat` 或 `ticks`）、最坏情况调度上限为 `1_000_000` 个 tick。失败 VCD 捕获的内存缓冲上限为 `64 MiB`。预检机制会阻止 `--replay` 与 `--failure-vcd` 覆盖源文件、清单、不透明摘要、声明的 `@mem_init_file` 镜像、测试计划自身或指向同一目标的别名路径，并在冲突时报告 `E_CLI`。
+固定计划结构与编译器版本时 `--seed` 完全确定；若需跨计划修改或编译器升级固定周期级向量，请归档 `--replay` 激励文件。`sylc test` 预检配额上限为：计划文件 `4 MiB`、步骤对象 `65_536` 个（长序列用 `repeat` 或 `ticks`）、最坏调度 `1_000_000` 个 tick、内存失败 VCD `64 MiB`；输出路径若与源码、清单、不透明摘要、`@mem_init_file` 镜像、计划文件或彼此冲突，预检直接报 `E_CLI`。

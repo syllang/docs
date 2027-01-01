@@ -1,17 +1,17 @@
 ---
 title: 受检有限状态机
-description: 在 Syl 中使用 @fsm(phase) 构建、静态检查并仿真独热码作业控制器。
+description: 在 Syl 中结合 @layout(onehot) 与 @fsm(phase) 设计、静态验证并仿真具备非法编码自恢复能力的独热码作业控制器。
 ---
 
 # 受检有限状态机
 
-硬件有限状态机中的控制逻辑错误常常可以通过普通类型检查。一次重构可能会改写某个分支目标并切断进入已声明状态的所有转移路径，在单元内留下不可达逻辑。独热码状态编码还会带来第二类结构风险。三状态独热码枚举占用三个触发器，在三个合法值之外还存在五个未使用的位模式。如果干扰将状态寄存器置入某个未使用的编码，而恢复分支又保持当前寄存器值不变，控制器就会一直停留在无效状态，直到复位为止。
+硬件有限状态机（FSM）在逻辑重构中极易因改写分支条件而切断某个状态的全部入边，留下不可达死逻辑；而采用独热码（`@layout(onehot)`）的状态寄存器在 `N` 个合法编码之外还存在 `2^N - N` 个未使用物理位模式——一旦单粒子翻转或毛刺使寄存器落入未使用编码，且默认分支保持原值不变，控制器就会永久锁死直至全局复位。
 
-Syl 在 `syllang/syl` 修订版本 `58b6424` 中通过按需启用的 `@fsm(phase)` 属性验证这些结构不变量。将该属性标注在单元上后，`sylc` 会在编译期检查指定状态寄存器是否具备具名枚举复位值、是否为每个已声明状态编写了显式匹配分支，以及所有状态从复位状态出发是否在结构上可达。本指南直接在该仓库检出目录中运行，前提是 `PATH` 上已有对应版本的 `sylc`，所有操作仅使用受控示例文件和新建的本地文件 `controller.json`，无需修改仓库中的已有文件。
+在 `syllang/syl` 提交 `58b6424` 中，按需标注的 `@fsm(phase)` 属性将这些完备性约束转化为零门电路开销的编译期静态证明：自动核查具名枚举复位初值、全变体显式 `match` 分支覆盖、从复位初值出发的结构可达性以及非法位模式的确定性自恢复。本指南基于该版本的公开 Syl 仓库检出目录运行（确保 `sylc` 已加入 `PATH`），全程仅读取受控示例并在本地新建 `controller.json` 激励文件。
 
-## 独热码作业控制器设计
+## 独热码单作业控制器与抢占设计
 
-示例 `examples/mvp/job_controller.syl` 定义了一个单作业控制器，其 `status` 输出端口直接反映 `phase` 寄存器。取消请求始终优先于启动请求和完成请求，任何未使用的独热码位模式都会在下一个时钟沿返回 `Phase.Idle`。
+`examples/mvp/job_controller.syl` 定义了一个三阶段（`Idle`、`Busy`、`Done`）单作业控制器，`cancel` 对 `start` 和 `finish` 享有最高抢占权，且任意未使用独热码均在下一时钟沿恢复至 `Phase.Idle`：
 
 ```syl
 // One job at a time. Cancellation wins over start and completion.
@@ -47,27 +47,22 @@ cell JobController<D: Domain>(
 }
 ```
 
-`enum Phase` 上的 `@layout(onehot)` 属性为每个变体分配了唯一的 3 位独热码编码。`Phase.Idle` 编码为 `001`，`Phase.Busy` 编码为 `010`，`Phase.Done` 编码为 `100`。`cell JobController<D: Domain>` 上的 `@fsm(phase)` 为 `phase` 寄存器启用静态有限状态机检查。该检查严格在编译期执行。仓库测试套件分别在保留和移除 `@fsm(phase)` 的情况下编译 `examples/mvp/job_controller.syl`，并确认两者生成的 SystemVerilog 完全一致。
+`@fsm(phase)` 仅在编译期运行，保留或移除该属性生成的 SystemVerilog 完全一致。单元内的四项结构要素共同落实了控制协议与 `@fsm(phase)` 约束：
 
-`JobController` 中的四个结构要素共同定义了协议并满足 `@fsm(phase)` 的要求。第一，`reg phase: Phase reset(rst, Phase.Idle)` 将域复位输入 `rst` 绑定到具名枚举常量 `Phase.Idle`。拉高 `rst` 总是将 `phase` 和 `status` 初始化为 `001`，为硬件复位和可达性分析建立明确的起始状态。
+1. **显式独热码布局（`@layout(onehot)`）：** `Phase.Idle`、`Phase.Busy`、`Phase.Done` 分别编码为 `001`、`010`、`100`，`status := phase` 直接输出 3 位状态向量而无需译码器。
+2. **具名枚举复位锚点（`E_MIDDLE_INVALID_FSM`）：** `reg phase: Phase reset(rst, Phase.Idle)` 将同步复位 `rst` 绑定至 `Phase.Idle`（`001`），提供确定初态与可达性遍历根节点；漏写复位子句会触发 `E_MIDDLE_INVALID_FSM`。
+3. **穷举具名分支与抢占优先级（`E_MIDDLE_FSM_MISSING_TRANSITION`）：** `match phase` 显式列出 `.Idle`、`.Busy`、`.Done` 三个分支，并由自上而下的 `select priority` 裁决并发输入：`.Idle` 下 `start` 与 `cancel` 同高时保持空闲；`.Busy` 下 `cancel => Phase.Idle` 排在 `finish => Phase.Done` 之前，同拍碰撞时取消无条件胜出；`.Done` 下持续保持 `100` 直至下游拉高 `accept` 或 `cancel`。
+4. **结构可达与非法态恢复（`E_MIDDLE_FSM_UNREACHABLE_STATE`、`E_MIDDLE_FSM_ILLEGAL_STATE`）：** 编译器从 `Phase.Idle` 追踪 `Idle -> Busy -> Done` 确认无孤立状态，并验证通配分支 `_ => Phase.Idle` 将所有未使用编码收敛至具体变体。
 
-第二，`next phase := match phase` 为每个已声明变体都编写了显式具名分支，即 `.Idle`、`.Busy` 和 `.Done`。在 `.Idle` 中，`select priority` 在 `start and not cancel` 为真时转入 `Phase.Busy`（`010`），在 `default` 分支保持 `phase` 不变。当 `.Idle` 状态下同时拉高 `start` 和 `cancel` 时，控制器保持在 `Phase.Idle`。
+## 编译期静态检查与七拍仿真
 
-第三，`.Busy` 分支依靠 `select priority` 自上而下的顺序落实取消优先规则。`cancel` 条件排在第一位，触发时立即转入 `Phase.Idle`（`001`）。`finish` 条件排在第二位，触发时转入 `Phase.Done`（`100`）。当 `phase` 处于 `Phase.Busy` 且 `finish` 与 `cancel` 同时为真时，`cancel` 优先匹配并将下一状态置为 `Phase.Idle`。在 `.Done` 中，`cancel or accept` 将控制器送回 `Phase.Idle`（`001`），`default` 则保持在 `Phase.Done`（`100`），直到下游模块拉高 `accept` 或 `cancel`。
-
-第四，通配恢复分支 `_ => Phase.Idle` 处理三个具名变体之外的所有 3 位编码，使任何未使用的位模式在下一个时钟沿回到 `001`。编译期间，`@fsm(phase)` 从 `Phase.Idle` 出发沿显式分支追踪结构可达性。由于 `.Idle` 可以转移到 `Phase.Busy`，且 `.Busy` 可以转移到 `Phase.Done`，因此 `Phase` 的所有变体都从复位状态结构可达。
-
-## 静态检查与仿真
-
-在运行任何仿真激励之前，先从仓库根目录执行静态检查。
+先从仓库根目录运行静态检查：
 
 ```bash
 sylc check examples/mvp/job_controller.syl
 ```
 
-通过确认 `sylc check` 返回退出码 `0` 且无错误诊断来验证检查成功。退出码 `0` 表明 `Clock<D>`、`Reset<D>`、`Bit` 与 `Phase` 的类型检查、单时钟域一致性、`Phase` 的显式分支覆盖、具名枚举复位值，以及从 `Phase.Idle` 到 `Phase.Busy` 和 `Phase.Done` 的结构可达性均已通过验证。
-
-接下来在仓库根目录创建新的本地文件 `controller.json`，并写入以下七步激励数组。
+退出码 `0` 确认类型、单时钟域绑定、枚举分支覆盖、复位锚点及全状态可达性全部通过。接着在仓库根目录新建本地文件 `controller.json`：
 
 ```json
 [
@@ -81,40 +76,37 @@ sylc check examples/mvp/job_controller.syl
 ]
 ```
 
-`controller.json` 中的每个条目对应一个时钟沿，索引 `0` 表示第一个时钟沿，索引 `6` 表示第七个时钟沿。`drive` 对象在时钟沿之前更新输入引脚，后续条目中未列出的引脚会保持此前驱动的值。`clocks` 数组驱动 `clk` 前进一个上升沿，`expect` 则在时钟沿之后校验 `status` 的 3 位二进制值。在这组激励中，只有索引 `6` 的最后一个时钟沿会在 `JobController` 处于 `Phase.Busy` 时同时拉高 `finish` 和 `cancel`，用于直接验证取消优先行为。
-
-用 `--fail-on-x` 检查采样时顶层输出中是否存在 `X` 或 `Z`。若设计包含断言，它还会在断言采样点检查条件和复位信号。
+每项驱动一个 `clk` 上升沿（索引 `0..6`，未列出的引脚保持前值），并在沿后核对 3 位 `status`。启用 `--fail-on-x` 检查采样输出及断言/复位采样点上的 `X` 或 `Z`：
 
 ```bash
 sylc sim examples/mvp/job_controller.syl --top JobController --stimulus controller.json --fail-on-x
 ```
 
-运行成功时退出码为 `0`，每次采样的 `status` 都与 `expect` 一致。按照下表中的输入变化，可以逐个还原上升沿对应的状态转换。
+仿真以退出码 `0` 通过（`JobController cycles=7`），逐拍转移如下：
 
 | 时钟沿 | 驱动变化 | 期望 `status` | 状态转换 |
 | --- | --- | --- | --- |
-| `0` | `rst=1`, `start=0`, `finish=0`, `accept=0`, `cancel=0` | `001` | 复位初始化为 `Phase.Idle` |
-| `1` | `rst=0`, `start=1` | `010` | `Phase.Idle` 转入 `Phase.Busy` |
-| `2` | `start=0`, `finish=1` | `100` | `Phase.Busy` 转入 `Phase.Done` |
-| `3` | `finish=0` | `100` | 保持在 `Phase.Done` |
-| `4` | `accept=1` | `001` | `Phase.Done` 转回 `Phase.Idle` |
-| `5` | `accept=0`, `start=1` | `010` | `Phase.Idle` 转入 `Phase.Busy` |
-| `6` | `start=0`, `finish=1`, `cancel=1` | `001` | 通过 `cancel` 优先从 `Phase.Busy` 转回 `Phase.Idle` |
+| `0` | `rst=1`, `start=0`, `finish=0`, `accept=0`, `cancel=0` | `001` | 同步复位初始化为 `Phase.Idle` |
+| `1` | `rst=0`, `start=1` | `010` | 启动作业：`Phase.Idle` 转入 `Phase.Busy` |
+| `2` | `start=0`, `finish=1` | `100` | 运算完成：`Phase.Busy` 转入 `Phase.Done` |
+| `3` | `finish=0` | `100` | 下游未接收：保持 `Phase.Done` |
+| `4` | `accept=1` | `001` | 下游确认：`Phase.Done` 返回 `Phase.Idle` |
+| `5` | `accept=0`, `start=1` | `010` | 再次启动：`Phase.Idle` 转入 `Phase.Busy` |
+| `6` | `start=0`, `finish=1`, `cancel=1` | `001` | 并发抢占：`cancel` 压过 `finish`，从 `Phase.Busy` 退回 `Phase.Idle` |
 
-## 非法状态恢复分析
+## 非法独热码恢复与白盒注入验证
 
-3 位独热码寄存器共有 `8` 种位模式，而 `Phase` 只定义了 `3` 种合法编码（`001`、`010` 和 `100`）。其余 `5` 种未使用位模式分别是 `000`、`011`、`101`、`110` 和 `111`（对应十进制 `0`、`3`、`5`、`6` 和 `7`）。仅靠单元的原生外部输入无法直接将私有枚举寄存器 `phase` 强制置入任何未使用编码。一旦 `rst` 将 `phase` 初始化为 `Phase.Idle`，所有合法分支都只会转移到 `Phase.Idle`、`Phase.Busy`、`Phase.Done` 或保持 `phase`。因此，仅通过外部端口施加激励会让 `phase` 在每个周期都停留在合法集合之内。
+3 位寄存器共有 `8` 种位模式，除 `001`、`010`、`100` 外，其余 `5` 种（`000`、`011`、`101`、`110`、`111`，十进制 `0`、`3`、`5`、`6`、`7`）均为非法编码。由于复位后所有合法分支仅在 `{Phase.Idle, Phase.Busy, Phase.Done}` 内流转，**纯外部端口激励无法触达这 5 种未使用编码**：
 
-在临时副本中将恢复分支改成 `_ => Phase.Done`。它指定了合法变体，静态检查和七拍测试都会通过。一旦寄存器出现非法编码，控制器却会进入 `Phase.Done`，客户端可能会以为任务已经完成。下文的故障注入测试可以发现这一区别。若写成 `_ => phase`，则会在仿真开始前触发 `E_MIDDLE_FSM_ILLEGAL_STATE`，因为恢复分支必须指定具体变体。
+- 若将兜底分支写为自锁的 `_ => phase`，编译期直接报 `E_MIDDLE_FSM_ILLEGAL_STATE` 拦截。
+- 若在副本中误写为 `_ => Phase.Done`，因目标为具名变体，静态检查与 7 拍端口仿真仍会通过，但硬件发生位翻转时会向下游谎报作业完成。
+- 仓库测试 `crates/syl_sim/tests/checked_fsm_test.rs` 通过两阶段闭环验证该区别：先在三个合法初态下遍历 5 个输入的全部 `32` 种组合比对 `sylc sim` 与生成的 SystemVerilog；再于 SystemVerilog 测试平台中固定 `rst = 0, cancel = 0` 且 `start = 1, finish = 1, accept = 1`，直接向 `dut.phase` 强制注入 `000`、`011`、`101`、`110`、`111`，打一拍 `clk` 后断言 `status` 全部恢复为 `001`（`Phase.Idle`）。
 
-仓库测试 `crates/syl_sim/tests/checked_fsm_test.rs` 分两个阶段验证合法转移与非法状态恢复。第一阶段在 `Phase.Idle`、`Phase.Busy` 和 `Phase.Done` 三个合法状态下，分别遍历 `start`、`finish`、`accept`、`cancel` 与 `rst` 的全部 `32` 种组合，并确认 Syl 仿真器与生成的 SystemVerilog 输出完全一致。第二阶段在 SystemVerilog 测试平台中将 `rst` 和 `cancel` 置为 `0`，同时将 `accept`、`finish` 与 `start` 置为 `1`，接着直接向内部寄存器 `dut.phase` 注入全部五种未使用编码（`000`、`011`、`101`、`110` 和 `111`），先确认 `status` 反映出注入的非法编码，再触发一次 `clk` 上升沿，最后断言 `status` 立即恢复为 `001`（`Phase.Idle`）。
+## 结构诊断练习与排错工作流
 
-## 实战练习与调试方法
+将 `examples/mvp/job_controller.syl` 复制到临时文件 `scratch.syl` 演练两项编译期拦截（完成后删除 `scratch.syl`）：
 
-为了在不改动仓库受控文件的前提下观察 `@fsm(phase)` 的结构诊断，请先将 `examples/mvp/job_controller.syl` 复制到工作目录中的临时副本，并只编辑该副本。第一项练习用于验证不可达状态检查，可将副本中 `.Idle` 分支里的 `=> Phase.Busy` 改为 `=> Phase.Idle`，然后对该临时副本运行静态检查。由于 `.Busy` 不再拥有从 `Phase.Idle` 出发的入边，检查会失败并报告诊断码 `E_MIDDLE_FSM_UNREACHABLE_STATE`。该诊断在定义文件中标出两处位置，主位置指向 `.Busy`，关联位置指向 `Phase.Idle`。即使由另一个模块实例化 `JobController`，编译器仍然会在定义文件上执行校验并报告这两处位置。
+1. **不可达死状态（`E_MIDDLE_FSM_UNREACHABLE_STATE`）：** 将 `.Idle` 分支中的 `=> Phase.Busy` 改为 `=> Phase.Idle` 并运行 `sylc check scratch.syl`。诊断同时标出两处源码位置：主位置指向断路的 `.Busy`，关联位置回指 `Phase.Idle`。
+2. **遗漏具名变体（`E_MIDDLE_FSM_MISSING_TRANSITION`）：** 恢复 `=> Phase.Busy` 后删去整个 `.Done` 分支（保留 `_ => Phase.Idle`）再运行检查。`@fsm(phase)` 拒绝用通配符代替具名状态分支，直接报出 `E_MIDDLE_FSM_MISSING_TRANSITION`。
 
-接下来在临时副本中恢复 `=> Phase.Busy`，并将 `match phase` 中的整个 `.Done` 分支删除，同时保留 `_ => Phase.Idle`。再次对该临时副本运行静态检查。尽管通配分支在运行时仍可处理未匹配编码，`@fsm(phase)` 依然要求为每个已声明的 `Phase` 变体提供显式具名分支，并在编译期拒绝修改后的单元。完成后删除该临时副本，保持工作区整洁。检查诊断输出中的 `E_MIDDLE_FSM_MISSING_TRANSITION`。
-
-调试受检状态机时，应按先静态结构后周期行为的顺序排查。修改激励前先运行 `sylc check`。遇到 `E_MIDDLE_FSM_UNREACHABLE_STATE` 时，同时查看主位置与关联位置，定位从复位状态出发缺失了哪条转移路径。当 `sylc sim` 返回非零退出码时，以索引 `0` 作为第一个时钟沿对照 `controller.json` 中的失败步骤，排查前一步设为 `1` 的引脚是否因后续 `drive` 对象省略而持续生效。如果并发输入导致进入了错误状态，应检查 `select priority` 中自上而下的分支顺序，靠前的条件具有更高优先级。如果 `--fail-on-x` 在时钟沿 `0` 失败，应核实步骤 `0` 是否在驱动 `clk` 之前拉高了 `rst` 并初始化了所有输入引脚。
-
-如需了解更大规模设计的激励规划与覆盖检查方法，请参阅[测试计划](/zh/docs/how-to/test-plans)。
+日常调试受检状态机时：先跑 `sylc check` 扫清静态结构错误；对照 `controller.json` 排查前步置 `1` 后未显式归零的驻留输入；并发跳变异常时核查 `select priority` 自上而下的分支顺序；并在第 `0` 拍拉高 `rst` 全量初始化输入配合 `--fail-on-x` 杜绝 `X` 态传播。完整验证规划请参阅[测试计划](/zh/docs/how-to/test-plans)。

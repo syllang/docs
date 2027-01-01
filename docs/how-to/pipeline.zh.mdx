@@ -1,17 +1,17 @@
 ---
 title: 流水线
-description: 在 Syl 中使用 @pipeline 静态检查、推进边沿仿真激励以及标准库固定延迟与弹性延迟单元构建并验证对齐多级流水线。
+description: 在 Syl 中借助 @pipeline 静态对齐检查、推进边沿仿真激励以及标准库固定延迟与弹性流水单元构建并验证多级流水线。
 ---
 
 # 流水线
 
-多级硬件流水线常常在主数据总线之外并行传递事务标签等旁路元数据。当这些信号走各自独立的寄存器链时，少写一级寄存器或控制分支不一致都会让数据与错误标签配对。在 `syllang/syl` 修订版本 `58b6424` 中，`sylc` 可以通过 `@pipeline` 注解静态验证直接固定深度路径，并通过 `sylc sim` 对照 JSON 激励检查逐拍寄存行为。
+高吞吐数据通路常在主运算总线旁并行传递事务标签等旁路元数据。当两条信号走各自独立的寄存器链时，任何一级寄存器增删或 `stall`/`flush` 优先级不一致，都会导致输出数据与错误的事务标签错位配对。
 
-本指南以对应的公开 Syl 仓库工作目录运行，并假定该版本的 `sylc` 已位于 `PATH` 中，全程无需修改仓库已跟踪文件。你将查看一个两级对齐流水线示例，运行 `sylc check` 验证静态注解，在本地新建 `pipe.json` 复现七拍复位、暂停与清空激励，并了解标准库中的固定延迟与弹性延迟单元如何扩展这套模型。
+在 `syllang/syl` 提交 `58b6424` 中，`sylc` 通过编译期 `@pipeline` 静态检查与 `sylc sim` 逐拍仿真根除流水级偏移。本指南基于该版本的公开 Syl 仓库工作目录运行（确保 `sylc` 已位于 `PATH`），全程不修改受控文件：你将检查两级锁步流水线、在本地创建 `pipe.json` 验证七拍复位/暂停/冲刷行为，并对比 `std.pipeline` 中固定锁步延迟与抗反压弹性流水级的工程选型。
 
-## 对齐旁路流水线与静态检查
+## 旁路锁步对齐与 `@pipeline` 静态检查
 
-文件 `examples/mvp/aligned_pipeline.syl` 在共享有效位、暂停与清空控制下，将 16 位负载（`data: in UInt<16>`）与 4 位标签（`tag: in UInt<4>`）送入两级寄存器。
+`examples/mvp/aligned_pipeline.syl` 在共享有效链（`v0 -> v1`）及统一 `stall`、`flush` 控制下，将 16 位数据（`data: in UInt<16>`）与 4 位标签（`tag: in UInt<4>`）同步推进两级寄存器：
 
 ```syl
 // Keep a data bus and a tag on separate register paths sharing one valid
@@ -44,23 +44,24 @@ cell AlignedPipeline<D: Domain>(
 }
 ```
 
-`cell AlignedPipeline<D: Domain>` 上方声明了两条 `@pipeline` 注解。第一条将 `data`、`present`、`out_data` 与 `valid` 绑定为字面量深度 `2`，并关联 `stall` 与 `flush`。第二条将 `tag`、`present`、`out_tag` 与 `valid` 绑定为同样的字面量深度 `2`，并关联相同的 `stall` 与 `flush` 端口。由于两条注解共用同一个 `present` 输入与同一个 `valid` 输出，编译器可以确认两条路径共用同一条有效位链（`v0` 到 `v1` 到 `valid`）且经过相同级数。
+单元顶部的两条 `@pipeline` 属性施加了两项编译期结构契约：
 
-全部六个寄存器都通过 `clk: in Clock<D>` 绑定到时钟域 `D`，并通过 `rst: in Reset<D>` 与 `reset(rst, 0)` 同步复位为 `0`。统一成组的控制逻辑以一致方式更新各级寄存器。在 `data0`、`data1`、`tag0` 与 `tag1` 上，`select priority` 会在 `stall` 为 `1` 时保持原值，其余情况向前移位。在 `v0` 与 `v1` 上，`select priority` 将 `flush` 排在 `stall` 之前，即使 `stall` 为 `1` 也会把两个有效位同时清零。
+1. **推进深度一致（`E_MIDDLE_PIPELINE_LATENCY_MISMATCH`）：** 两条注解共享 `present` 输入与 `valid` 输出，并同时声明字面量深度 `2`，静态证明 `data -> data0 -> data1 -> out_data`、`tag -> tag0 -> tag1 -> out_tag` 与 `present -> v0 -> v1 -> valid` 精确跨越两级寄存器同步到达。一旦误写 `out_tag := tag0` 或 `valid := v0`，编译器会直接报出 `E_MIDDLE_PIPELINE_LATENCY_MISMATCH`。
+2. **暂停与冲刷优先级一致（`E_MIDDLE_PIPELINE_FLOW_MISMATCH`）：** 六个寄存器均绑定至时钟域 `D` 并通过 `reset(rst, 0)` 同步清零。`v0`、`v1` 的 `select priority` 将 `flush => 0` 排在 `stall` 保持分支**之前**，而四个宽负载寄存器仅受 `stall` 门控。只清有效位省去了宽数据线上的高扇出冲刷多路选择器，同时保证暂停期间拉高 `flush` 仍能立即作废在途事务；颠倒 `flush` 与 `stall` 顺序会触发 `E_MIDDLE_PIPELINE_FLOW_MISMATCH`。
 
-直接 `@pipeline` 检查要求被注解单元内部具备字面量整数深度与显式寄存器链，多种常见硬件结构位于该直接路径检查之外。带有 `LATENCY: nat` 这类参数化深度的单元会拆分为多个子实例，因此标准库把字面量深度为 `1` 的 `@pipeline` 放在单级叶单元上。包含独立逐级有效位、延迟随背压变化的弹性流水级同样不适用固定深度检查，因为已接收令牌可能在内部槽位等待不定拍数。带有组合直通旁路、两侧级数不一致或复位与控制信号拆分的路径同样无法通过直接锁步检查。
+直接 `@pipeline` 注解面向单单元内具有字面量整数深度的显式寄存器链。对于 `LATENCY: nat` 参数化深度，标准库将深度 `1` 的 `@pipeline` 标注在叶单元 `DelayStage<T, D>` 上再递归拼装；而带逐级反压的弹性流水级驻留拍数随下游 `ready` 动态伸缩，改由 `Stage<T>` / `Stream<T>` 握手契约与周期仿真验证。
 
-在仓库根目录执行 `sylc check`，一次检查类型、时钟域与复位绑定以及两条 `@pipeline` 注解。
+在仓库根目录执行静态检查：
 
 ```bash
 sylc check examples/mvp/aligned_pipeline.syl
 ```
 
-命令以状态码 `0` 退出且无诊断输出，即表明两条寄存器路径在共享的 `valid`、`stall` 与 `flush` 控制下满足深度 `2` 注解。
+退出码 `0` 且无诊断输出，确认两条寄存器支路满足深度 `2` 与控制流契约。
 
-## 验证推进边沿、暂停与清空
+## 逐拍仿真：推进边沿、暂停冻结与冲刷覆盖
 
-静态检查证明了结构深度，仿真则验证复位、暂停与清空边沿上的寄存器状态变化。在仓库检出目录新建本地文件 `pipe.json`，填入下面这份完整的七步激励。
+在仓库根目录新建本地激励文件 `pipe.json`：
 
 ```json
 [
@@ -74,21 +75,20 @@ sylc check examples/mvp/aligned_pipeline.syl
 ]
 ```
 
-使用 `pipe.json` 与 `--fail-on-x` 对 `AlignedPipeline` 运行 `sylc sim`。
+启用 `--fail-on-x` 运行仿真，在校验 `expect` 的同时排查采样输出及断言/复位采样点上的 `X`/`Z` 未知态：
 
 ```bash
 sylc sim examples/mvp/aligned_pipeline.syl --top AlignedPipeline --stimulus pipe.json --fail-on-x
 ```
 
-命令返回状态码 `0` 时，表示每一步的 `expect` 断言都在对应时钟边沿后匹配输出，且 `--fail-on-x` 未在检查信号上发现未知态。
+仿真以退出码 `0` 通过。分析固定流水线时需区分**时钟边沿**与**推进边沿（advancing edge）**：每条 JSON 记录触发一次 `clk` 上升沿（索引 `0..6`，省略的输入保持上一拍值），唯有 `rst`、`stall`、`flush` 均为 `0` 的上升沿才算推进边沿：
 
-数组中的每一项驱动一个 `clk` 上升沿，索引 `0` 对应第一个时钟边沿。某一步的 `drive` 映射中省略的输入信号会保持上一步的驱动值。计算推进边沿时，只统计 `rst`、`stall` 与 `flush` 同时为 `0` 的边沿。暂停边沿会冻结全部寄存器，推进计数保持不变。
-
-在索引 `0`，`rst` 为 `1` 且其余输入均为 `0`，第一个边沿将全部六个寄存器清零，`valid` 为 `0`。在索引 `1`，`rst` 降为 `0`，同时驱动 `data` 为 `42`、`tag` 为 `3`、`present` 为 `1`。这第一个推进边沿把 `42`、`3` 与 `1` 锁存入 `data0`、`tag0` 与 `v0`，此时 `v1` 仍为 `0`。在索引 `2`，输入切换为 `data` 等于 `99`、`tag` 等于 `7`，同时 `stall` 拉高为 `1`。由于 `stall` 冻结了所有寄存器，`42` 与 `3` 停留在 `data0` 与 `tag0`，`99` 与 `7` 停在输入端口等待，`valid` 保持 `0`。
-
-在索引 `3`，`stall` 恢复为 `0`，而 `data`、`tag` 与 `present` 仍保持为 `99`、`7` 与 `1`。这第二个推进边沿把 `42` 与 `3` 送入 `data1` 与 `tag1` 并将 `v1` 置为 `1`，输出呈现 `valid` 为 `1`、`out_data` 为 `42`、`out_tag` 为 `3`。同一边沿上，`99` 与 `7` 进入 `data0` 与 `tag0` 且 `v0` 置为 `1`。在索引 `4`，`stall` 与 `flush` 同时拉高为 `1`。`flush` 在 `v0` 与 `v1` 上优先于 `stall`，将两个有效寄存器同时清零，使 `valid` 降为 `0` 并丢弃排队中的 `99` 与 `7`。四个负载寄存器只受 `stall` 门控，因此内部比特保持不变，在 `valid` 为 `0` 期间 `out_data` 与 `out_tag` 可能保留旧值。
-
-在索引 `5`，`present`、`stall` 与 `flush` 全部恢复为 `0`。因为索引 `4` 已经清空 `v0` 与 `v1`，解除暂停后不会有令牌流出，`valid` 维持 `0`。在索引 `6`，输入保持不变再经过一个推进边沿，确认已清空的流水线继续保持 `valid` 为 `0`。
+- **索引 `0`：** `rst = 1` 清零全部寄存器，`valid = 0`。
+- **索引 `1`（第 1 个推进边沿）：** `(42, 3)` 装入第 0 级（`v0 = 1`），`v1` 仍为 `0`。
+- **索引 `2`（暂停冻结）：** 输入换为 `(99, 7)` 同时 `stall = 1`，所有寄存器冻结，`(42, 3)` 留在第 0 级，不计推进边沿。
+- **索引 `3`（第 2 个推进边沿）：** `stall = 0`，`(42, 3)` 移入第 1 级并同步输出 `valid = 1, out_data = 42, out_tag = 3`；同时 `(99, 7)` 装入第 0 级。
+- **索引 `4`（并发冲刷）：** `stall` 与 `flush` 同为 `1`，`flush` 优先将 `v0`、`v1` 清零使 `valid = 0`，作废第 0 级的 `(99, 7)`；数据寄存器保留旧位，故下游仅在 `valid == 1` 时读取负载。
+- **索引 `5..6`（排空确认）：** 控制归零走过两个推进边沿，残留数据位不会复活，`valid` 恒为 `0`。
 
 | 索引 | 驱动输入 | 寄存级状态 | 预期输出 |
 | --- | --- | --- | --- |
@@ -96,28 +96,27 @@ sylc sim examples/mvp/aligned_pipeline.syl --top AlignedPipeline --stimulus pipe
 | `1` | `rst=0`, `data=42`, `tag=3`, `present=1` | `v0=1` (`42`, `3`), `v1=0` | `valid=0` |
 | `2` | `data=99`, `tag=7`, `stall=1` | `v0=1` (`42`, `3`), `v1=0` | `valid=0` |
 | `3` | `stall=0` | `v0=1` (`99`, `7`), `v1=1` (`42`, `3`) | `valid=1`, `out_data=42`, `out_tag=3` |
-| `4` | `stall=1`, `flush=1` | `v0=0`, `v1=0`（负载为旧值） | `valid=0` |
-| `5` | `present=0`, `stall=0`, `flush=0` | `v0=0`, `v1=0`（已清空） | `valid=0` |
-| `6` | 保持不变 | `v0=0`, `v1=0`（已清空） | `valid=0` |
+| `4` | `stall=1`, `flush=1` | `v0=0`, `v1=0`（数据位保留旧值） | `valid=0` |
+| `5` | `present=0`, `stall=0`, `flush=0` | `v0=0`, `v1=0`（已排空） | `valid=0` |
+| `6` | 保持不变 | `v0=0`, `v1=0`（已排空） | `valid=0` |
 
-## 打包固定延迟与弹性流水级
+## 标准库扩展：固定延迟 `Delay` 与弹性 `ElasticDelay`
 
-规模更大的设计可以直接采用 `examples/std/pipeline.syl` 中的标准延迟单元，并参考 `examples/std_user/` 中的两个封装示例。
+更大规模的设计可直接选用 `examples/std/pipeline.syl` 及 `examples/std_user/` 中的两类参数化单元：
 
-`examples/std_user/fixed_pipeline.syl` 中的 `FixedDelay` 将 `tag: UInt<4>` 与 `data: UInt<16>` 打包进一个带有 `@layout(packed)` 的 `Word` 结构体，再例化 `std.pipeline.Delay<Word, LATENCY, D>`。把相关字段打包到同一结构体，可以在结构上保证它们经过完全相同的推进边沿。`Delay` 接受参数 `LATENCY: nat`（默认值为 `1`，封装单元 `FixedDelay` 默认传入 `3`），当 `LATENCY` 小于 `1` 时通过 `compile_error` 报错，当 `LATENCY` 大于 `1` 时递归拆分为 `LEFT` 与 `RIGHT` 两半，直至底层的 `DelayStage<T, D>`。该叶单元声明了 `@pipeline(payload, present, delayed, valid, 1, stall, flush)`。`Delay` 的时序行为将 `AlignedPipeline` 推广到任意 `LATENCY` 个推进边沿，`flush` 依然优先于 `stall`，负载同样只在 `valid` 为 `1` 时有效。
+- **打包锁步延迟 `std.pipeline.Delay`：** `examples/std_user/fixed_pipeline.syl` 中的 `FixedDelay` 将 `tag: UInt<4>` 与 `data: UInt<16>` 封入同一个 `@layout(packed)` 结构体 `Word`，再例化 `Delay<Word, LATENCY, D>`（`Delay` 默认 `1`，`FixedDelay` 覆写为 `3`，`LATENCY < 1` 触发 `compile_error`）。同结构体天然共享唯一有效链；内部按二叉树递归拆至带深度 `1` `@pipeline` 注解的 `DelayStage<T, D>`，时序语义与 `AlignedPipeline` 完全一致。
+- **逐级反压弹性延迟 `std.pipeline.ElasticDelay`：** 由 `examples/std_user/elastic_pipeline.syl` 中的 `TaggedDelay`（默认深度 `3`）封装演示，对接 `Stage<T>.sink` 与 `Stage<T>.source`。每个递归叶级拥有独立的 `full` 与 `data` 寄存器：下游反压时上游空槽可继续填满压缩气泡，数据至少经 `LATENCY` 个推进边沿后随 `down.ready` 离场。`up.ready` 要求 `rst`/`flush`/`stall` 全为 `0` 且本级为空或出口正在离场（`down.ready` 或 `down.cancel`）。`stall` 冻结准入与内部移位但保持出口 `down.valid`；`down.cancel` 仅精准作废当前出口拍（`up.cancel` 恒为 `0`），而 `rst` 或 `flush` 则屏蔽两端握手并一次清空整条链路。
 
-`examples/std/pipeline.syl` 中的 `ElasticDelay` 在 `examples/std_user/elastic_pipeline.syl` 里被 `TaggedDelay` 封装用于 `bundle TaggedWord`，连接 `up: in Stage<T>.sink` 与 `down: Stage<T>.source`。它同样要求 `LATENCY` 至少为 `1`，并递归拆分为对数深度的两半，同时将准入条件与总延迟解耦。每个叶级拥有独立的 `full` 有效位与 `data` 寄存器，因此在下游反压时上游空槽仍可填满。一笔已接收的数据会在 `LATENCY` 个推进边沿之后或更晚离开，具体取决于下游 `ready`。`up.ready` 准入条件要求 `rst`、`flush` 与 `stall` 均为低，且当前槽位为空或输出正在离开（`down.ready` 或 `down.cancel` 为高）。拉高 `stall` 会停止准入与内部级间移动，同时保持待取走的 `down.valid` 为高，直到被接收或被取消。拉高 `down.cancel` 即使在 `down.ready` 为 `0` 或处于暂停期间也能移除当前待输出数据，而后继数据仍需等待一个推进边沿才能进入空出的槽位。在 `ElasticDelay` 内部，`up.cancel` 恒为 `0`，同步 `rst` 或 `flush` 会屏蔽 `up.ready` 与 `down.valid` 两端握手并清空所有槽位。`ElasticDelay` 默认深度为 `1`，`TaggedDelay` 默认深度为 `3`。
+## 错位注入练习与五步排错清单
 
-## 练习与调试策略
+将本地 `pipe.json` 索引 `3` 中的 `"out_tag":3` 改为 `"out_tag":7` 重跑 `sylc sim`，仿真以 `E_SIM` 报错（期望 `7`、实测 `3`），证明索引 `2` 暂停期间的标签 `7` 未越过冻结中的标签 `3`；改回 `"out_tag":3` 重跑即可恢复退出码 `0`。
 
-可以通过一次纯文本修改验证 `pipe.json` 能否捕获标签错位。打开本地 `pipe.json`，将索引 `3` 中的 `"out_tag":3` 改为 `"out_tag":7`，其余字段保持不变，然后重新执行上面的 `sylc sim` 命令。仿真器会以非零状态码退出，并报告索引 `3` 的 `out_tag` 不匹配，因为实际仿真输出为 `3`，而修改后的预期值为 `7`。这一报错验证了索引 `2` 暂停期间送入的标签 `7` 仍然排在标签 `3` 之后，直到下一个推进边沿才进入第一级。确认后把 `"out_tag":3` 改回原值，再次运行 `sylc sim` 验证返回状态码 `0`。
+排查流水线异常时按顺序执行五步：
 
-当流水线仿真结果与预期不符时，按顺序执行以下五步排查。
+1. 先跑 `sylc check`，在编译期拦截级数失配与 `flush`/`stall` 顺序错误。
+2. 剔除 `rst`、`stall`、`flush` 为 `1` 的拍次，按推进边沿推算输出时刻。
+3. 仅在 `valid == 1` 时断言 `out_data` 与 `out_tag`。
+4. 确认所有有效位寄存器的 `flush => 0` 排在 `stall` 分支之前。
+5. 索引 `0` 全量初始化输入引脚并开启 `--fail-on-x`。
 
-1. 先运行 `sylc check`，让缺失寄存器、时钟域不匹配以及不符合约束的 `@pipeline` 注解在编译阶段暴露。
-2. 将推进边沿与原始时钟边沿分开统计，排除 `rst`、`stall` 或 `flush` 为 `1` 的拍次。
-3. 仅在 `valid` 为 `1` 时核对 `out_data` 与 `out_tag`，因为 `flush` 只清零有效位，负载寄存器可能保留旧值。
-4. 在 `flush` 与 `stall` 可能同时有效的路径上检查 `select priority` 分支顺序，确认有效位寄存器将 `flush => 0` 排在 `stall` 保持分支之前。
-5. 复位时驱动所有输入。用 `--fail-on-x` 检查采样时输出中的 `X` 或 `Z`。这一选项还会在断言的采样点检查条件与复位信号。
-
-如需设计更完整的激励文件与断言计划，请阅读 [测试计划](/zh/docs/how-to/test-plans)。如需在流水线之间缓存突发数据或跨越时钟域，请继续阅读 [可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)。
+系统化激励规划见[测试计划](/zh/docs/how-to/test-plans)；跨模块突发缓冲与异步跨时钟域见[可综合 RAM 与 FIFO](/zh/docs/how-to/synthesizable-ram-fifo)。

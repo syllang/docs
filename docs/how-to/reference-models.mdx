@@ -1,29 +1,38 @@
 ---
 title: Reference and External Models
-description: Cross-check Syl cells against behavioral reference models and external SystemVerilog RTL with the model v1 protocol.
+description: Co-simulate Syl cells against behavioral reference executables and external SystemVerilog RTL over the four-state NDJSON model v1 protocol.
 ---
 
 # Reference and External Models
 
-Verification engineers often need two checks before integrating a Syl block. A pure Syl cell must match an independent behavioral reference on every simulation phase, and a mixed cell that instantiates an `extern cell` backed by SystemVerilog RTL must match a separate reference executable while keeping the Syl combinational wrapper active.
+Integrating a Syl hardware block into an SoC typically raises two complementary verification requirements. First, a native Syl cell often needs phase-by-phase cross-checking against an independent golden reference model written in Python or Rust. Second, a mixed-language hierarchy that wraps a vendor `extern cell`—such as an SRAM macro, register slice, or legacy SystemVerilog IP—needs live co-simulation where Syl evaluates the surrounding combinational and sequential logic while an external simulator evaluates the black-box IP, all scored simultaneously against an end-to-end reference executable.
 
-This guide covers both workflows in the public `syllang/syl` repository at revision `58b6424`. Run every command from the repository root on a Unix host using the default Cargo target directory and unchanged tracked files. You need Rust with Cargo, Python 3, and Icarus Verilog (`iverilog` and `vvp`) on `PATH`. See [Native Simulation](/docs/how-to/native-simulation) for single-trace and batch simulation basics.
+`sylc sim` supports both workflows over a single four-state, newline-delimited JSON (NDJSON) IPC protocol (`version: 1`) via `--reference-model` and `--extern-model`. On every settled sub-step phase (`drive`, `rising`, and `falling`), the native simulator steps the design under test, exchanges four-state pin vectors with any bound external cell peers, and asserts exact `0`/`1`/`x`/`z` output equality against the reference peer.
 
-## Checked-in design and build
+This guide walks through the checked-in co-simulation suite in `syllang/syl` at revision `58b6424`. Execute every command from the repository root on a Unix host using the default Cargo `target/` directory and unmodified tracked files. Ensure Rust with Cargo, Python 3, and Icarus Verilog (`iverilog` and `vvp`) are available on `PATH`. For single-trace and batch native simulation fundamentals, see [Native Simulation](/docs/how-to/native-simulation).
 
-The repository includes a byte-register example in `examples/models/` and a Rust peer in `crates/sylc/examples/model_register.rs`. In `examples/models/register.syl`, `Swap` declares `clk` (`Clock`), `rst` (`Reset<Sync, ActiveHigh>`), `en` (`Bit`), and `d` and `q` (`[2] UInt<4>`). It exchanges the two 4-bit nibbles into `swapped` and captures them in `reg` `state` on rising clock edges when `en` is `1`, resetting `state` to zero when `rst` is `1`.
+## Architecture of the checked-in register models
 
-`MixedSwap` keeps the nibble swap in Syl and instantiates `extern cell` `VendorRegister` as `MixedSwap.ip`. Both `examples/models/register.py` and `crates/sylc/examples/model_register.rs` implement either the `reference` role or the `extern` role, while `examples/models/icarus.py` binds `MixedSwap.ip` to `examples/models/vendor_register.sv` and `examples/models/register_bridge.sv` via Icarus Verilog.
+The repository provides a complete multi-language co-simulation lab across `examples/models/` and `crates/sylc/examples/model_register.rs`. Start by examining how `examples/models/register.syl` defines two top-level cells with identical external ports—`clk: in Clock`, `rst: in Reset<Sync, ActiveHigh>`, `en: in Bit`, `d: in [2] UInt<4>`, and return port `q: [2] UInt<4>` (flattened width `8`):
 
-Build `sylc` and `model_register` from the repository root.
+- **`Swap` (pure native Syl)**: Permutes the upper and lower 4-bit nibbles of `d` into combinational signal `swapped`, latches `swapped` into synchronous `reg state` on rising `clk` edges whenever `en == 1`, and resets `state` to zero when active-high synchronous `rst == 1`.
+- **`MixedSwap` (hybrid Syl + `extern cell`)**: Performs the exact same combinational nibble swap in Syl, then feeds the swapped 8-bit bus into `place VendorRegister(...)` instantiated at path `MixedSwap.ip`. `VendorRegister` is declared as an `extern cell`, delegating its sequential storage to an external process bound at simulation time.
+
+Three interchangeable peer executables speak the model `v1` protocol against these cells:
+
+1. **`examples/models/register.py`**: A Python 3 behavioral peer that runs in *either* role—acting as `--reference-model` for `Swap` or `MixedSwap` (performing both the nibble permutation and register storage) or as `--extern-model` for `VendorRegister` (performing pure 8-bit register storage since `MixedSwap` already swapped the nibbles upstream).
+2. **`crates/sylc/examples/model_register.rs`**: A compiled Rust binary implementing the exact same dual-role four-state behavioral specification without sharing runtime code with Python or `sylc`.
+3. **`examples/models/icarus.py`**: An RTL co-simulation bridge for `--extern-model` that compiles `examples/models/vendor_register.sv` and `examples/models/register_bridge.sv` with Icarus Verilog and steps a persistent `vvp` process on every simulation phase.
+
+Compile both the `sylc` binary and the `model_register` Rust example from the repository root:
 
 ```bash
 cargo build --locked -p sylc --bin sylc --example model_register
 ```
 
-## Stimulus schedule and phase sampling
+## Four-state stimulus schedule and sub-step phase counting
 
-Every run below replays `examples/models/stimulus.json`.
+Every run in this guide replays the seven-step stimulus vector in `examples/models/stimulus.json`:
 
 ```json
 [
@@ -37,68 +46,104 @@ Every run below replays `examples/models/stimulus.json`.
 ]
 ```
 
-Each entry is one zero-indexed step. On every step, `sylc sim` drives all listed input ports simultaneously and runs a `drive` settle phase. When `clocks` is present, it pulses all listed clocks together through a `rising` phase and a `falling` phase, then verifies `expect`.
+Knowing how `sylc sim` expands each stimulus step into protocol evaluation samples makes sample numbers in diagnostics and VCD timestamps effortless to map:
 
-All seven entries run a `drive` phase, including step 4 where `drive` is omitted and inputs retain their previous values. Six entries list `clocks` (steps 0, 1, 2, 4, 5, and 6), adding six `rising` and six `falling` phases. That produces 19 checked samples indexed 0 through 18 across 6 cycles.
+- **Every step runs one `drive` settle phase** (even step `4`, which omits the `"drive"` key and holds previously driven port levels). Across `7` array entries, that accounts for `7` `drive` samples.
+- **Every step listing `"clocks"` adds one `rising` phase and one `falling` phase**, followed by post-step `"expect"` checking. Steps `0`, `1`, `2`, `4`, `5`, and `6` pulse `"clk"` (`6` clock cycles total), whereas step `3` omits `"clocks"` to test combinational input changes without a clock edge.
+- Combining `7` `drive` phases + `6` `rising` phases + `6` `falling` phases yields **`19` checked protocol samples** (zero-indexed `0` through `18`) across **`6` clock cycles**.
 
-Step 0 resets `q` to `00000000`. Step 1 loads `d=18` (`00010010`), latching swapped `00100001` (`33`). Step 2 lowers `en` with `d=255`, holding `33`. Step 3 omits `clocks` and drives `d="01xz0011"` with `en=1`, keeping `q` at `33` until step 4 pulses `clk` and latches `"001101xz"`. Step 5 resets `q`, and step 6 drives `d=90` (`01011010`) with `en` still `1`, ending at `q=10100101` (`165`).
+Walk through the five hardware behaviors exercised across those `19` samples:
 
-## Comparing Swap and MixedSwap
+1. **Synchronous reset (`step 0`, samples `0`–`2`)**: Asserts `rst=1` with `en=0, d=0` and pulses `clk`, driving `q` from power-on `xxxxxxxx` (`sample 0`) to `00000000` on the rising edge (`sample 1`).
+2. **Nibble-swapped load (`step 1`, samples `3`–`5`)**: Releases `rst=0`, raises `en=1`, and drives `d=18` (`0001_0010`). On the rising edge (`cycle 2, sample 4`), the swapped byte `0010_0001` (`33`) latches into `q`.
+3. **Clock-enable hold (`step 2`, samples `6`–`8`)**: Lowers `en=0` while driving all-ones `d=255` (`1111_1111`); `q` holds `33` across the clock pulse.
+4. **Clockless setup + four-state `x`/`z` propagation (`steps 3`–`4`, samples `9`–`12`)**: Step `3` (`sample 9`) raises `en=1` and drives `d="01xz0011"` *without* pulsing `clk`, verifying that `q` remains `33` (`00100001`) while `d` settles. Step `4` (`samples 10`–`12`) then pulses `clk` without changing inputs, latching the nibble-swapped four-state vector `"001101xz"` at `sample 11`.
+5. **Re-reset and sticky-enable reload (`steps 5`–`6`, samples `13`–`18`)**: Step `5` pulses `rst=1` to clear `q` back to `00000000` (`sample 14`). Step `6` releases `rst=0` and drives `d=90` (`0101_1010`) while `en` stays `1` from step `3`, latching swapped `1010_0101` (`165`) on the final rising edge (`sample 17`).
 
-Compare the native Syl cell `Swap` against `examples/models/register.py` first.
+## Running native reference comparison and live SystemVerilog co-simulation
+
+First, cross-check the pure Syl cell `Swap` against the Python behavioral reference model:
 
 ```bash
 target/debug/sylc sim examples/models/register.syl --top Swap --stimulus examples/models/stimulus.json --reference-model examples/models/register.py
 ```
 
-Stdout prints `reference samples=19`, `Swap cycles=6`, and `q=10100101`.
+`sylc sim` exits `0` and prints:
+- `reference samples=19`
+- `Swap cycles=6`
+- `q=10100101`
 
-Next, simulate `MixedSwap` with `examples/models/icarus.py` bound to `MixedSwap.ip`, `target/debug/examples/model_register` as the reference, and VCD output at `target/mixed.vcd`.
+Next, run `MixedSwap` as a three-way mixed-language co-simulation—binding `MixedSwap.ip` (`VendorRegister`) to SystemVerilog RTL via `examples/models/icarus.py`, scoring the top module against the compiled Rust reference `target/debug/examples/model_register`, and recording a boundary VCD waveform to `target/mixed.vcd`:
 
 ```bash
 target/debug/sylc sim examples/models/register.syl --top MixedSwap --stimulus examples/models/stimulus.json --extern-model MixedSwap.ip=examples/models/icarus.py --reference-model target/debug/examples/model_register --vcd target/mixed.vcd
 ```
 
-Stdout prints `reference samples=19`, `MixedSwap cycles=6`, and `q=10100101`. At startup, `examples/models/icarus.py` compiles `examples/models/vendor_register.sv` and `examples/models/register_bridge.sv` with `iverilog -g2012 -s RegisterBridge` inside a temporary directory, starts one persistent `vvp -i -N` process, waits for `ready`, and deletes the temporary image once loaded. Each `eval` sends an 11-bit vector `{clk, rst, en, d}` to `RegisterBridge`, waits `#1` for nonblocking writes in `VendorRegister` to settle, and reads back the 8-bit `q` string.
+Stdout reports `reference samples=19`, `MixedSwap cycles=6`, and `q=10100101`. Under the hood, `examples/models/icarus.py` orchestrates Icarus Verilog cleanly across the session lifecycle:
 
-Passing `--vcd target/mixed.vcd` writes a boundary trace from Syl. Inspect `target/mixed.vcd` only when `--vcd` was supplied and check concrete markers such as `b001101xz `, `#18`, and `$scope module ip $end`. `sylc sim` performs no automatic comparisons from external-simulator VCD files, and `target/mixed.vcd` records only signals visible at the Syl boundary.
+1. **Session startup (`init`)**: Compiles `examples/models/vendor_register.sv` and `examples/models/register_bridge.sv` using `iverilog -g2012 -s RegisterBridge` into a temporary directory, spawns one persistent `vvp -i -N` subprocess connected over stdin/stdout pipes, waits for the `$display("ready")` handshake from `RegisterBridge`, and immediately unlinks the compiled temporary `vvp` binary once loaded in memory.
+2. **Phase evaluation (`eval`)**: Packs `{clk, rst, en, d}` into an 11-character four-state vector line sent to `RegisterBridge`. Inside `register_bridge.sv`, `$fscanf` drives the nets connected to `VendorRegister`, advances `#1` simulation time tick so SystemVerilog nonblocking assignments (`q <= d`) settle, and prints the resulting 8-bit `q` vector (`%b`) back to `icarus.py`.
+3. **Clean teardown (`finish`)**: Closes `vvp` stdin so `$feof` terminates the bridge loop via `$finish(0)`, asserts that no stray bytes remain on stdout, and verifies exit code `0`.
 
-## Protocol, state ownership, and error handling
+### Inspecting the Syl boundary VCD trace
 
-Both `--reference-model` and `--extern-model` peers communicate via version 1 newline-delimited JSON on stdin and stdout. Every request and response includes `version` equal to `1` and consecutive zero-based `seq` integers. Sessions begin with `init` at `seq` `0`, run `eval` requests for positive `seq` values, and conclude with `finish`.
+Passing `--vcd target/mixed.vcd` records a native Syl VCD trace containing every signal visible at the Syl elaboration boundary—including hierarchy scope `$scope module ip $end` for `MixedSwap.ip`, timestamps `#0` through `#18` matching all `19` protocol samples (`0`..`18`), and four-state transitions such as `b001101xz `. Because `target/mixed.vcd` is emitted directly by `sylc sim`, querying `MixedSwap.q` and `MixedSwap.ip.q` with `sylc trace --changes --json` reports `provenance.status: "verified"` and identical transition histories at times `0` (`xxxxxxxx`), `1` (`00000000`), `4` (`00100001`), `11` (`001101xz`), `14` (`00000000`), and `17` (`10100101`).
 
-State ownership depends on the peer role. In `Swap`, native Syl holds `reg` `state`, while the `reference` peer tracks its own 8-bit `q` initialized to eight `x` bits. In `MixedSwap`, Syl performs only the combinational nibble permutation. The `extern` peer bound to `MixedSwap.ip` holds the register state inside `vvp`, `register.py`, or `model_register`, while the `reference` peer independently maintains both the nibble swap and the register state for `MixedSwap`.
+## Inside the NDJSON model `v1` protocol and state ownership
 
-`sylc sim` drives the design under test, any `extern` peer, and the `reference` peer through simultaneous `drive`, `rising`, and `falling` phases, comparing top outputs at every sample using four-state equality over `0`, `1`, `x`, and `z`. Both `register.py` and `model_register.rs` slice the 8-character `d` string directly so `x` and `z` bits survive unchanged, matching four-state `logic [7:0]` storage in `VendorRegister`.
+Both `--reference-model <exe>` and `--extern-model <instance_path>=<exe>` spawn child processes that communicate over stdin and stdout using one UTF-8 JSON object per line. Every request and response carries `"version": 1` and a monotonically increasing zero-based `"seq"` integer:
 
-During `init`, peers validate `version`, `seq`, `role`, the last segment of `module`, and the input width of `d`, where `[2] UInt<4>` has width `8`. Both `register.py` and `model_register.rs` accept `Swap` or `MixedSwap` for `reference` (enabling the swap) and `VendorRegister` for `extern` (disabling it because `MixedSwap` already swaps `d`). `icarus.py` requires `extern`, `VendorRegister`, and widths `1`, `1`, `1`, `8`, and `8` for `clk`, `rst`, `en`, `d`, and `q`.
+1. **`init` (`seq: 0`)**: Sends `"role"` (`"reference"` or `"extern"`), canonical `"module"` name, `"instance"` path, and ordered `"inputs"` / `"outputs"` port descriptors (`name`, `width`). The peer validates port widths and module compatibility before replying `{"version": 1, "seq": 0, "ok": true}`.
+2. **`eval` (`seq: 1..N`)**: Sends `"phase"` (`"drive"`, `"rising"`, or `"falling"`), current MSB-first four-state `"inputs"` strings, and `"clock_changes"` (for example, `clk` transitioning `"0"` -> `"1"` on `"rising"`). The peer updates its internal state and returns `"outputs"` (e.g., `{"q": "00100001"}`).
+3. **`finish` (`seq: N+1`)**: Signals normal end-of-simulation so external simulators flush pipes and shut down cleanly before replying `"ok": true`.
 
-At a rising edge, `clock_changes` shows `clk` moving from `"0"` to `"1"`. Both behavioral peers check `rst` first. With `rst=1`, reset wins even if `en` is unknown. With `rst=0`, the peers require a known enable. An unknown reset or an unknown enable outside reset produces `"drive known controls at the rising edge"`. When loading a new value, `model_register.rs` also requires eight ASCII bytes in `d`. On validation errors, `register.py` returns a JSON `error` field and returns cleanly, while `model_register.rs` and `icarus.py` exit nonzero. On `finish`, `icarus.py` closes `vvp` stdin and checks for empty trailing stdout and exit status `0`.
+State ownership partitions cleanly by peer role:
 
-## Cross-checking independence and trust boundaries
+- In **`Swap` + `--reference-model`**, Syl owns `Swap.state` natively while the reference peer maintains its own independent 8-bit `q` register initialized to `"xxxxxxxx"`.
+- In **`MixedSwap` + `--extern-model` + `--reference-model`**, Syl evaluates *only* the combinational nibble permutation (`swapped`). The `extern` peer bound to `MixedSwap.ip` owns the hardware register state (inside `vvp`, `register.py`, or `model_register`), while the `reference` peer independently computes both the nibble permutation and sequential register state for the composite `MixedSwap` cell.
 
-Run the repository cross-check script to pair the Rust and Python peers in both directions.
+During `init`, `register.py` and `model_register.rs` inspect `role` and the leaf segment of `module` (where `[2] UInt<4>` flattens to width `8`): under `"reference"` they accept `Swap` or `MixedSwap` and enable nibble swapping (`d[4:8] + d[0:4]`); under `"extern"` they accept `VendorRegister` and disable swapping. Slicing the 8-character `01xz` string directly preserves `x` and `z` bits verbatim, matching `logic [7:0] q` in `vendor_register.sv`. `icarus.py` enforces `role == "extern"`, `module` leaf `"VendorRegister"`, and exact port widths `1, 1, 1, 8, 8` for `clk, rst, en, d, q`.
+
+On every rising `clk` edge (`"0"` -> `"1"`), the behavioral peers evaluate synchronous active-high reset with hardware priority: when `rst == "1"`, `q` clears to `"00000000"` even if `en` is unknown (`x`/`z`); when `rst == "0"`, `en` must be `"0"` or `"1"`. An unknown `rst` or an unknown `en` outside reset triggers the explicit protocol error `"drive known controls at the rising edge"` (`model_register.rs` also verifies `d` is an 8-byte ASCII string before loading). Peers can reject invalid inputs either by returning `{"version": 1, "seq": ..., "error": "..."}` (as `register.py` does) or by writing to stderr and exiting nonzero (as `model_register.rs` and `icarus.py` do); `sylc sim` surfaces both cleanly as `E_SIM` diagnostics.
+
+## Multi-language cross-checking and verification boundaries
+
+Run the repository cross-check harness to pit the Python and Rust peers against each other in both role directions:
 
 ```bash
 python3 scripts/model_examples_test.py
 ```
 
-The script invokes `cargo build` with `--message-format=json-render-diagnostics` to locate `sylc` and `model_register` under any target or profile override. It runs `MixedSwap` with Python as `--extern-model` and Rust as `--reference-model`, then reverses the two roles, verifying `reference samples=19`, `MixedSwap cycles=6`, and `q=10100101` on both runs before printing `PASS Rust and Python register models`.
+`scripts/model_examples_test.py` invokes `cargo build --message-format=json-render-diagnostics` so it locates `sylc` and `model_register` reliably even under custom `CARGO_TARGET_DIR` or profile overrides. It runs `MixedSwap` twice—first with Python as `--extern-model` and Rust as `--reference-model`, then with Rust as `--extern-model` and Python as `--reference-model`—verifying `reference samples=19`, `MixedSwap cycles=6`, and `q=10100101` in both directions before printing `PASS Rust and Python register models`.
 
-Independence grows across these configurations. Running `register.py` as both `extern` and `reference` checks wiring and protocol messages using one Python codebase. Running `scripts/model_examples_test.py` separates the host languages across Rust and Python while keeping both peers behavioral. Running `icarus.py` against `model_register` separates native Syl combinational evaluation, SystemVerilog RTL execution in Icarus Verilog, and a compiled Rust reference.
+Each pairing level increases architectural independence:
 
-Every pairing carries explicit trust boundaries. Agreement confirms behavior only on the driven vectors in `examples/models/stimulus.json`. Both `extern` and `reference` models run outside Syl's static checks, so a shared specification error passes undetected. In `examples/models/register_bridge.sv`, the `#1` delay settles single-clock nonblocking updates for functional checking, leaving gate-level timing and multi-clock race hazards unverified. Only start executables you trust. The compiler launches them with the permissions of the invoking user.
+- **Single-codebase loopback (`register.py` as both `extern` and `reference`)**: Smoke-tests port widths, nibble wiring in `MixedSwap`, and NDJSON sequencing with zero external compiler dependencies.
+- **Cross-language behavioral check (`scripts/model_examples_test.py`)**: Separates host language runtimes across Rust and Python so implementation bugs in string slicing or state tracking cannot cancel out.
+- **Three-way RTL sign-off (`icarus.py` + Syl + `model_register`)**: Independently cross-checks native Syl combinational evaluation, SystemVerilog RTL execution inside Icarus Verilog, and a compiled Rust specification across every sub-step sample.
 
-## Fault-injection exercise and debugging strategy
+Keep three operational scopes in mind when designing co-simulation suites:
 
-Verify fault detection without modifying tracked files by running the integration test in `crates/sylc/tests/model_examples_test.rs`.
+- **Vector and specification scope**: Model agreement validates behavior across the driven stimulus samples in `examples/models/stimulus.json`, and external executables run outside Syl's static type and clock-domain analyzer; pair reference models with [Declarative Test Plans and Replay Reduction](/docs/how-to/test-plans) to scale coverage across randomized handshakes.
+- **Functional RTL bridge timing**: The `#1` step inside `examples/models/register_bridge.sv` settles single-clock RTL nonblocking assignments (`<=`) for cycle- and phase-accurate functional co-simulation; gate-level SDF timing and multi-clock asynchronous metastability belong to dedicated STA and CDC sign-off flows.
+- **Process execution model**: `sylc sim` spawns `--reference-model` and `--extern-model` paths directly as OS child processes under your user account, so invoke only trusted executables from your repository or verified toolchain.
+
+## Fault injection and phase-level mismatch debugging
+
+Run the compiler integration test suite in `crates/sylc/tests/model_examples_test.rs` to exercise automated RTL fault injection in an isolated temporary workspace without touching tracked repository files:
 
 ```bash
 cargo test --locked -p sylc --test model_examples_test
 ```
 
-The test copies the six files from `examples/models/` into a temporary directory, confirms passing runs for `Swap`, Python-backed `MixedSwap`, and Icarus-backed `MixedSwap`, and mutates only the temporary `vendor_register.sv` by changing `q <= d;` to `q <= ~d;`. That mutated run exits with status `1` and emits JSON diagnostic code `E_SIM` at `register.syl` with the exact message `step 1, rising (cycle 2, sample 4): reference mismatch at MixedSwap.q: expected 00100001, observed 11011110`.
+Inside `icarus_register_agrees_with_reference_until_an_rtl_bug_is_introduced`, the test copies the six files from `examples/models/` into a scratch directory, verifies passing `19`-sample runs across `Swap`, Python-backed `MixedSwap`, and Icarus-backed `MixedSwap`, and then mutates the scratch `vendor_register.sv` from `q <= d;` to bitwise-inverted `q <= ~d;`. Re-running `MixedSwap` fails immediately with exit status `1` and emits `E_SIM` on `register.syl`:
 
-Step 0 occupies samples 0, 1, and 2 (`drive`, `rising`, `falling`), step 1 `drive` is sample 3, and step 1 `rising` is cycle 2 and sample 4. There, `MixedSwap` drives `00100001` into `VendorRegister` while the mutated assignment latches `11011110`, proving that phase-level checking catches the fault immediately at the rising edge.
+`step 1, rising (cycle 2, sample 4): reference mismatch at MixedSwap.q: expected 00100001, observed 11011110`
 
-Read the step, phase, cycle, and sample from `E_SIM` before opening the waveform. Add `--diagnostics-format json` and `--vcd` to check the final recorded timestamp. The failing recording ends at the mismatching sample. Look for `#18` and the later unknown-bit test only in the complete passing run. To isolate a disagreement, compare `Swap` with `register.py`, then introduce `MixedSwap` with the two behavioral peers, then replace one peer with `icarus.py`. Keep the stimulus identical across runs.
+Map the diagnostic tuple directly back to the phase schedule:
+
+- `step 0` consumed samples `0` (`drive`), `1` (`rising`, cycle `1`), and `2` (`falling`).
+- `step 1` `drive` consumed sample `3` (driving `d=18`, swapped to `00100001` at `MixedSwap.ip.d`).
+- `step 1, rising` is **`cycle 2, sample 4`**: `VendorRegister` latched inverted `11011110` instead of `00100001`, and `sylc sim` halted on that exact rising phase rather than waiting for an end-of-test summary.
+
+Because `sylc sim` flushes and closes `--vcd` immediately on mismatch, `target/mixed.vcd` on that failing run ends at timestamp `#4` (`end: "4"` in `sylc trace --json`), recording the exact transition `0` (`xxxxxxxx`) -> `1` (`00000000`) -> `4` (`11011110`) where `MixedSwap.ip.q` diverged from the reference. When triaging a mismatch in your own designs, read `(step, phase, cycle, sample)` from `E_SIM` first, jump straight to `#<sample>` in the VCD waveform, and isolate disagreements incrementally—verifying pure Syl against a behavioral reference first, pairing two behavioral models across the `extern cell` boundary second, and swapping in the SystemVerilog RTL bridge third under the exact same stimulus file.

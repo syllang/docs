@@ -1,17 +1,19 @@
 ---
 title: Checked Finite State Machines
-description: Build, statically verify, and simulate a one-hot job controller with @fsm(phase) in Syl.
+description: Design, statically verify, and simulate a fault-recovering one-hot job controller using @layout(onehot) and @fsm(phase) in Syl.
 ---
 
 # Checked Finite State Machines
 
-Control bugs in hardware finite state machines often pass ordinary type checking. A refactor can redirect a branch and remove every transition path into a declared state, leaving unreachable logic inside a cell. One-hot state encodings introduce a second structural risk. A three-state one-hot enum occupies three flip-flops, leaving five unused bit patterns alongside the three legal values. If an upset places the state register into an unused encoding and the recovery branch holds the current register value, the controller stays in that invalid state until reset.
+Control finite state machines (FSMs) frequently harbor structural bugs that slip straight past conventional RTL type checkers. During a control-path refactor, redirecting one transition guard can sever the last incoming edge into a declared state, stranding dead hardware inside your module. Choosing a one-hot state encoding (`@layout(onehot)`) for low-decode-latency FPGA or ASIC control paths introduces a second physical hazard: an `N`-state one-hot register allocates `N` flip-flops (`2^N` physical bit patterns), leaving `2^N - N` unused encodings. If a single-event upset (SEU) or clock-glitch metastability flips the register into one of those unused patterns—and the fallback branch simply holds the current register value—the controller wedges permanently until a full system reset.
 
-Syl verifies these structural invariants through the opt-in `@fsm(phase)` attribute at `syllang/syl` revision `58b6424`. Attached to a cell, `@fsm(phase)` directs `sylc` to inspect the named state register at compile time for a named enum reset value, explicit match arms for every declared state, and structural reachability from reset. This guide runs from a checkout of that repository with `sylc` on `PATH`, using tracked files and a new local file `controller.json` so the checkout stays unchanged.
+At `syllang/syl` revision `58b6424`, the opt-in `@fsm(phase)` cell attribute turns state-machine integrity into a zero-overhead compile-time check. When attached to a cell, `@fsm(phase)` directs `sylc` to analyze the named state register statically: verifying that it resets to a concrete enum variant, covers every declared state with an explicit `match` arm, maintains full structural reachability from the reset state, and recovers deterministically from illegal bit patterns into a named variant.
 
-## One-hot job controller design
+In this guide, you will inspect a one-hot single-issue job controller in a clean checkout of the Syl repository (with `sylc` on your `PATH`), verify its transition graph with `sylc check`, simulate normal job execution and preemption priority against a local `controller.json` fixture without modifying tracked files, examine two-tier illegal-state recovery verification, and trigger all four compile-time `@fsm` diagnostics on a scratch copy.
 
-The example `examples/mvp/job_controller.syl` defines a single-issue job controller whose `status` port outputs the `phase` register. Cancellation overrides start and completion requests, and every unused one-hot bit pattern returns to `Phase.Idle` on the next clock edge.
+## Designing a Preemptible One-Hot Job Controller
+
+Open `examples/mvp/job_controller.syl` in your repository checkout. `JobController` manages a single in-flight hardware job across three lifecycle phases (`Idle`, `Busy`, and `Done`), giving `cancel` unconditional priority over `start` and `finish` while recovering any unused 3-bit pattern back to `Phase.Idle` on the very next clock edge.
 
 ```syl
 // One job at a time. Cancellation wins over start and completion.
@@ -47,27 +49,27 @@ cell JobController<D: Domain>(
 }
 ```
 
-The `@layout(onehot)` attribute on `enum Phase` gives each variant a distinct 3-bit one-hot encoding. `Phase.Idle` is `001`, `Phase.Busy` is `010`, and `Phase.Done` is `100`. On `cell JobController<D: Domain>`, `@fsm(phase)` enables static finite-state-machine checks for the `phase` register. This check runs strictly at compile time. The repository test suite compiles `examples/mvp/job_controller.syl` both with and without `@fsm(phase)` and confirms that both emit identical SystemVerilog.
+`@fsm(phase)` is purely a compile-time structural analyzer: the compiler's integration suite emits `examples/mvp/job_controller.syl` both with and without `@fsm(phase)` and verifies byte-identical SystemVerilog output. Look at how the declaration and four structural elements of `JobController` work together to satisfy hardware timing, preemption rules, and static `@fsm(phase)` invariants:
 
-Four structural elements in `JobController` define the protocol and satisfy `@fsm(phase)`. First, `reg phase: Phase reset(rst, Phase.Idle)` binds the domain reset input `rst` to the named enum constant `Phase.Idle`. Asserting `rst` always initializes `phase` and `status` to `001`, establishing a known starting state for both hardware reset and reachability analysis.
+1. **Explicit one-hot representation (`@layout(onehot)`):** Annotating `enum Phase` assigns each variant a dedicated flip-flop bit: `Phase.Idle` encodes as `001`, `Phase.Busy` as `010`, and `Phase.Done` as `100`. Exposing `status := phase` streams that 3-bit vector directly to downstream logic without binary decoders.
+2. **Concrete enum reset anchor (`E_MIDDLE_INVALID_FSM`):** `reg phase: Phase reset(rst, Phase.Idle)` binds synchronous domain reset `rst` (`in Reset<D>`) to the named variant `Phase.Idle` (`001`). Omitting the `reset(...)` clause leaves the FSM without a deterministic root node and immediately fails `sylc check` with `E_MIDDLE_INVALID_FSM`.
+3. **Exhaustive named state arms and preemption ordering (`E_MIDDLE_FSM_MISSING_TRANSITION`):** `next phase := match phase` enumerates `.Idle`, `.Busy`, and `.Done` explicitly rather than lumping active states into a wildcard. Within each state, `select priority` encodes exact arbitration order from top to bottom:
+   - In `.Idle`, `start and not cancel => Phase.Busy` ensures a simultaneous `start = 1, cancel = 1` pulse aborts cleanly and remains in `Phase.Idle` (`001`).
+   - In `.Busy`, placing `cancel => Phase.Idle` *above* `finish => Phase.Done` guarantees that if a worker raises `finish` on the exact cycle a host raises `cancel`, cancellation wins and returns `phase` to `Phase.Idle` (`001`) instead of latching a stale completion in `Phase.Done` (`100`).
+   - In `.Done`, the controller holds `100` across arbitrary backpressure cycles until downstream acknowledges the result (`accept = 1`) or aborts it (`cancel = 1`).
+4. **Reachability and concrete wildcard recovery (`E_MIDDLE_FSM_UNREACHABLE_STATE`, `E_MIDDLE_FSM_ILLEGAL_STATE`):** Starting from `Phase.Idle`, `sylc` traverses the transition targets across explicit arms (`Phase.Idle -> Phase.Busy -> Phase.Done`) to prove no state is orphaned. Finally, the wildcard arm `_ => Phase.Idle` sweeps all five unused 3-bit patterns (`000`, `011`, `101`, `110`, `111`) back to `Phase.Idle` (`001`) in a single clock cycle.
 
-Second, `next phase := match phase` provides an explicit named arm for each declared variant, namely `.Idle`, `.Busy`, and `.Done`. Inside `.Idle`, `select priority` evaluates `start and not cancel` to enter `Phase.Busy` (`010`), while `default` holds `phase`. When `start` and `cancel` are asserted together in `.Idle`, the controller stays in `Phase.Idle`.
+## Running Static Verification and Cycle-Accurate Simulation
 
-Third, the `.Busy` arm enforces cancellation priority through the top-to-bottom order of `select priority`. The `cancel` branch appears first and transitions to `Phase.Idle` (`001`). The `finish` branch appears second and transitions to `Phase.Done` (`100`). When both `finish` and `cancel` are true while `phase` is `Phase.Busy`, `cancel` takes priority and drives the next state to `Phase.Idle`. Inside `.Done`, `cancel or accept` returns to `Phase.Idle` (`001`), while `default` holds `Phase.Done` (`100`) until a downstream consumer asserts `accept` or `cancel`.
-
-Fourth, the recovery wildcard `_ => Phase.Idle` handles all 3-bit values outside the three named variants, returning any unused encoding to `001` on the next clock edge. During compilation, `@fsm(phase)` traces structural reachability across the explicit arms starting from `Phase.Idle`. Because `.Idle` transitions to `Phase.Busy` and `.Busy` transitions to `Phase.Done`, every variant in `Phase` is structurally reachable from the reset state.
-
-## Static checking and simulation
-
-Run the static checker from the repository root before simulating any stimulus.
+Validate the state machine's compile-time invariants from the repository root before writing any test vectors:
 
 ```bash
 sylc check examples/mvp/job_controller.syl
 ```
 
-Verify success by confirming that `sylc check` exits with status `0` and reports no errors. A zero exit confirms type checking across `Clock<D>`, `Reset<D>`, `Bit`, and `Phase`, single-domain clock consistency, explicit arm coverage for `Phase`, a named enum reset value, and structural reachability from `Phase.Idle` to `Phase.Busy` and `Phase.Done`.
+`sylc check` exits with status `0` and zero diagnostics, proving single-domain clock/reset consistency (`Clock<D>`, `Reset<D>`), explicit arm coverage across `Phase`, valid reset anchoring at `Phase.Idle`, structural reachability to `Phase.Busy` and `Phase.Done`, and legal wildcard recovery.
 
-Create a new local file `controller.json` in the repository root with this exact seven-step stimulus array.
+Next, verify dynamic state transitions—including multi-cycle `.Done` holding and simultaneous `finish` + `cancel` preemption—by creating a local file named `controller.json` in the repository root:
 
 ```json
 [
@@ -81,40 +83,46 @@ Create a new local file `controller.json` in the repository root with this exact
 ]
 ```
 
-Each entry in `controller.json` represents one clock edge, starting at index `0` for the first clock edge and ending at index `6` for the seventh edge. The `drive` object updates input pins before the edge, and pins omitted from later `drive` objects hold their previous values. The `clocks` array clocks `clk` once, and `expect` checks the 3-bit binary value of `status` after the edge. In this fixture, only the final edge at index `6` drives `finish` and `cancel` high together while `JobController` is in `Phase.Busy`, testing cancellation priority directly.
-
-Use `--fail-on-x` to check the sampled top-level output for `X` or `Z`. In designs with assertions it also checks the condition and reset at the assertion sampling point.
+Each JSON object drives one rising `clk` edge (indexed `0` through `6`). Any input omitted from a later `drive` dictionary retains its value from the preceding step, and `expect` compares the settled post-edge 3-bit `status` bus against its one-hot bitstring. Pass `--fail-on-x` to `sylc sim` so any `X` or `Z` on sampled top-level outputs (as well as assertion conditions and resets in designs carrying assertions) triggers an immediate failure:
 
 ```bash
 sylc sim examples/mvp/job_controller.syl --top JobController --stimulus controller.json --fail-on-x
 ```
 
-A successful run exits with status `0`. The sampled `status` output matched every `expect` value. Follow the changes to each input in the table to reconstruct the transition at every rising edge.
+Simulation succeeds with exit code `0` (`JobController cycles=7`). Trace how each edge exercises a distinct branch of `match phase`:
 
 | Edge | Driven changes | Expected `status` | State transition |
 | --- | --- | --- | --- |
-| `0` | `rst=1`, `start=0`, `finish=0`, `accept=0`, `cancel=0` | `001` | Reset initializes `Phase.Idle` |
-| `1` | `rst=0`, `start=1` | `010` | `Phase.Idle` to `Phase.Busy` |
-| `2` | `start=0`, `finish=1` | `100` | `Phase.Busy` to `Phase.Done` |
-| `3` | `finish=0` | `100` | Hold `Phase.Done` |
-| `4` | `accept=1` | `001` | `Phase.Done` to `Phase.Idle` |
-| `5` | `accept=0`, `start=1` | `010` | `Phase.Idle` to `Phase.Busy` |
-| `6` | `start=0`, `finish=1`, `cancel=1` | `001` | `Phase.Busy` to `Phase.Idle` via `cancel` |
+| `0` | `rst=1`, `start=0`, `finish=0`, `accept=0`, `cancel=0` | `001` | Synchronous reset anchors `Phase.Idle` |
+| `1` | `rst=0`, `start=1` | `010` | Launch job: `Phase.Idle` to `Phase.Busy` |
+| `2` | `start=0`, `finish=1` | `100` | Worker completes: `Phase.Busy` to `Phase.Done` |
+| `3` | `finish=0` | `100` | Downstream not ready (`accept` low): hold `Phase.Done` |
+| `4` | `accept=1` | `001` | Result consumed: `Phase.Done` to `Phase.Idle` |
+| `5` | `accept=0`, `start=1` | `010` | Launch second job: `Phase.Idle` to `Phase.Busy` |
+| `6` | `start=0`, `finish=1`, `cancel=1` | `001` | Preemption test: `cancel` overrides `finish`, returning `Phase.Busy` to `Phase.Idle` |
 
-## Reasoning about illegal state recovery
+## Verifying Illegal One-Hot State Recovery
 
-A 3-bit one-hot register has `8` possible bit patterns, while `Phase` defines `3` legal encodings (`001`, `010`, and `100`). The other `5` bit patterns are `000`, `011`, `101`, `110`, and `111` (decimal `0`, `3`, `5`, `6`, and `7`). Native cell inputs alone cannot directly force the private `phase` register into any unused encoding. After `rst` sets `phase` to `Phase.Idle`, every legal branch transitions to `Phase.Idle`, `Phase.Busy`, `Phase.Done`, or holds `phase`. External port stimulus therefore keeps `phase` inside the legal set on every cycle.
+A 3-bit flip-flop vector spans `8` binary states, `3` of which represent legal `Phase` variants (`001`, `010`, `100`) and `5` of which represent illegal zero-hot or multi-hot states: `000`, `011`, `101`, `110`, and `111` (decimal `0`, `3`, `5`, `6`, and `7`). Notice a crucial verification property: **port-level black-box stimulus alone can never reach those five unused encodings.** Once Edge `0` resets `phase` to `Phase.Idle`, every transition arm assigns a legal `Phase` constant or holds `phase`, keeping `phase` strictly inside `{001, 010, 100}` for all external input sequences.
 
-Try changing the recovery arm to `_ => Phase.Done` in a scratch copy. It names a legal variant, so both static checking and the seven-edge test still pass. An illegal encoding would now send the controller to `Phase.Done`, where a client could interpret the result as a completed job. The direct injection test below detects that difference. In contrast, `_ => phase` triggers `E_MIDDLE_FSM_ILLEGAL_STATE` before simulation because the recovery arm must name a specific variant.
+Understanding that boundary clarifies what static `@fsm(phase)` checks versus what fault-injection simulation checks:
 
-The repository test in `crates/syl_sim/tests/checked_fsm_test.rs` verifies legal transitions and illegal recovery in two stages. First, it drives all `32` combinations of `start`, `finish`, `accept`, `cancel`, and `rst` from each legal state (`Phase.Idle`, `Phase.Busy`, and `Phase.Done`) and checks that the Syl simulator and emitted SystemVerilog match. Second, the SystemVerilog testbench drives `rst` and `cancel` to `0` with `accept`, `finish`, and `start` at `1`, forces `dut.phase` directly to all five unused encodings (`000`, `011`, `101`, `110`, and `111`), confirms `status` reflects the injected encoding, clocks `clk`, and asserts that `status` returns to `001` (`Phase.Idle`).
+- **Static deadlock rejection (`E_MIDDLE_FSM_ILLEGAL_STATE`):** If you write `_ => phase` as the wildcard arm, an upset into `110` would latch `110` forever. `@fsm(phase)` requires the recovery wildcard to target a specific named enum variant and rejects `_ => phase` at compile time with `E_MIDDLE_FSM_ILLEGAL_STATE`.
+- **Semantic recovery choice (`_ => Phase.Idle` vs. `_ => Phase.Done`):** Suppose you edited a scratch copy to recover via `_ => Phase.Done`. Because `Phase.Done` is a concrete named variant, `sylc check` passes—and because `controller.json` never enters an unused encoding, all 7 normal cycles pass too! In real hardware, however, recovering a corrupted state register into `Phase.Done` would fabricate a false job-completion handshake downstream.
+- **White-box register fault injection:** To verify both transition equivalence and safe recovery target selection, the compiler test suite (`crates/syl_sim/tests/checked_fsm_test.rs`) pairs exhaustive legal-state sweeps with direct SystemVerilog register forcing. First, from each of `Phase.Idle`, `Phase.Busy`, and `Phase.Done`, it sweeps all `32` combinations of `(start, finish, accept, cancel, rst)` to prove `sylc sim` matches emitted SystemVerilog bit-for-bit. Second, an Icarus Verilog testbench drives `rst = 0` and `cancel = 0` while asserting `start = 1, finish = 1, accept = 1`, forces `dut.phase` directly to each of `000`, `011`, `101`, `110`, and `111`, observes `status` mirror the injected code, pulses one rising `clk` edge, and verifies that all five corrupt states return deterministically to `001` (`Phase.Idle`) rather than `100` (`Phase.Done`).
 
-## Practical exercises and debugging recipe
+## Hands-On Diagnostic Exercises and Debugging Workflow
 
-Perform structural experiments on a local scratch copy of `examples/mvp/job_controller.syl` so tracked files remain untouched. First, test reachability checking by changing `=> Phase.Busy` in the `.Idle` arm to `=> Phase.Idle` in the scratch copy and running the static check against that copy. Because `.Busy` now has no incoming transition from `Phase.Idle`, checking fails with `E_MIDDLE_FSM_UNREACHABLE_STATE`. The diagnostic reports two spans in the defining file, with the primary location on `.Busy` and the related location on `Phase.Idle`. Even when another module instantiates `JobController`, validation runs on the defining file and reports both spans.
+Copy `examples/mvp/job_controller.syl` to a temporary file `scratch.syl` so your git working tree remains untouched, and trigger `@fsm(phase)`'s structural diagnostics directly:
 
-Next, restore `=> Phase.Busy` in the scratch copy and remove the entire `.Done` arm from `match phase` while keeping `_ => Phase.Idle`. Run the static check against the scratch copy again. Although the wildcard arm handles unmatched encodings at runtime, `@fsm(phase)` requires explicit named arms for every declared `Phase` variant and rejects the edited cell at compile time. Delete the scratch copy afterward to keep the workspace clean. Look for `E_MIDDLE_FSM_MISSING_TRANSITION` in the output.
+1. **Detecting an orphaned state (`E_MIDDLE_FSM_UNREACHABLE_STATE`):** In `scratch.syl`, edit the `.Idle` arm so `start and not cancel => Phase.Busy` becomes `start and not cancel => Phase.Idle`, then run `sylc check scratch.syl`. With the sole entry path into `Phase.Busy` severed, `sylc` reports `E_MIDDLE_FSM_UNREACHABLE_STATE` with dual source spans: the primary span highlights the unreachable `.Busy` arm, while the related span points back to the reset state `Phase.Idle` in `reset(rst, Phase.Idle)`. Even when `JobController` is instantiated deep inside a larger hierarchy, `sylc` anchors both diagnostic spans directly on the defining cell.
+2. **Catching an omitted variant arm (`E_MIDDLE_FSM_MISSING_TRANSITION`):** Restore `=> Phase.Busy` in `scratch.syl`, delete the entire `.Done => select priority { ... },` arm while keeping `_ => Phase.Idle`, and rerun `sylc check scratch.syl`. In ordinary expressions, a `_` wildcard satisfies exhaustiveness; inside an `@fsm(phase)` transition `match`, `sylc` insists on an explicit named arm for every declared `Phase` variant so a newly added enum state never silently falls into the hardware fault-recovery path, reporting `E_MIDDLE_FSM_MISSING_TRANSITION`. Delete `scratch.syl` when finished.
 
-When debugging a checked state machine, move from static structure to cycle behavior in order. Run `sylc check` before editing stimulus. When `E_MIDDLE_FSM_UNREACHABLE_STATE` appears, read both the primary span and the related span to find which transition from the reset state is missing. When `sylc sim` exits nonzero, match the failing step index against `controller.json` with index `0` as the first clock edge, and check whether an earlier `drive` value stayed `1` because a later entry omitted it. When simultaneous inputs enter the wrong state, review the top-to-bottom branch order in `select priority`, where earlier conditions take priority over later ones. When `--fail-on-x` fails at edge `0`, verify that step `0` asserts `rst` and initializes every input pin before clocking `clk`.
+When troubleshooting any `@fsm` controller in your own projects, follow this four-step sequence:
 
-For broader stimulus design and verification checklists, read [Test Plans](/docs/how-to/test-plans).
+1. **Clear static `@fsm` diagnostics first.** Run `sylc check` before running simulation so missing resets (`E_MIDDLE_INVALID_FSM`), forgotten enum arms (`E_MIDDLE_FSM_MISSING_TRANSITION`), severed reachability (`E_MIDDLE_FSM_UNREACHABLE_STATE`), and self-looping recovery wildcards (`E_MIDDLE_FSM_ILLEGAL_STATE`) surface immediately with exact byte spans.
+2. **Track sticky `drive` pins across JSON steps.** Remember that `sylc sim` stimulus steps are delta updates from index `0` upward: if step `2` drives `"finish": 1` and step `3` omits `"finish"`, `finish` remains `1` on Edge `3`.
+3. **Audit `select priority` branch order for concurrent inputs.** Whenever simultaneous control pulses enter the wrong next state (such as `finish` beating `cancel`), inspect the top-to-bottom guard order inside that state's `select priority` block.
+4. **Assert `rst` and drive all inputs on Edge `0` with `--fail-on-x`.** Explicit initialization on the first stimulus vector ensures clean reset entry into your anchor variant with zero `X` leakage.
+
+To combine state-machine fixtures, protocol assertions, and multi-corner regression runs into a structured verification flow, continue to [Test Plans](/docs/how-to/test-plans).

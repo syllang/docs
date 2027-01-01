@@ -1,36 +1,42 @@
 ---
 title: Rust Embedding
-description: Run an in-memory hardware inspection session with syl_session in Rust using AnalysisHost, AnalysisSnapshot, CancellationToken, and HardwareIndex.
+description: Embed the syl_session analysis engine in Rust to inspect elaborated hardware hierarchies across immutable document snapshots with cooperative cancellation.
 ---
 
 # Rust Embedding
 
-Build tools, design rule checkers, and editor services often inspect elaborated Syl designs directly from in-memory source text as edits arrive. Launching a CLI binary on temporary files for every change adds process startup cost and complicates keeping query results aligned with specific document revisions. The `syl_session` crate provides an in-memory analysis session with separate types for host state, revisioned buffers, immutable snapshots, cancellation, and structural hardware inspection.
+Language servers, custom design-rule checkers (DRCs), schematic viewers, and interactive synthesis explorers need to inspect elaborated Syl hardware structures directly from live in-memory buffers as engineers type. Spawning an external `sylc` subprocess against temporary files on every keystroke introduces process-startup latency, disk synchronization races, and version skew between editor overlays and structural query results.
 
-This guide targets `syllang/syl` at public source revision `58b6424` and walks through a complete Rust program that opens an in-memory Syl `cell`, checks a signal width and driver, edits the width, and compares snapshots before and after the edit. Run every command from the Syl repository root in a Linux or macOS shell with Rust 1.88 or newer installed via `rustup`. Keep the default host target directory and omit any custom target triple.
+To support low-latency host tools without duplicating frontend semantics, the `syl_session` crate exposes the compiler's incremental analysis database directly as a Rust library. Instead of coupling mutable document buffers to active queries, `syl_session` separates mutable host state (`AnalysisHost`), versioned in-memory overlays (`DocumentUri` and `DocumentVersion`), immutable point-in-time read views (`AnalysisSnapshot`), cooperative thread cancellation (`CancellationToken`), and protocol-neutral structural elaboration (`HardwareIndex`).
 
-## Session Architecture
+This guide targets `syllang/syl` at public source revision `58b6424`. You will compile `syl_session`, build a standalone Rust driver at `target/embedding_test.rs` that opens an in-memory `Link` cell, captures an immutable snapshot at width `8`, mutates the buffer in place to width `16`, and proves snapshot isolation by querying signal widths and direct combinational drivers across both revisions simultaneously. Run all commands from the Syl repository root on Linux or macOS using Rust 1.88 or newer installed via `rustup`, keeping Cargo's default host `target` directory.
 
-Embedding `syl_session` starts with keeping six responsibilities separate.
+## Architectural Layers of `syl_session`
 
-- `AnalysisHost` acts as the mutable entry point over `AnalysisDatabase`. It manages workspace settings through `ProjectConfig` or `ProjectManifest`, tracks disk roots and opaque summaries, and stores open overlays.
-- Revisioned documents pair a `DocumentUri` with a `DocumentVersion`. Methods including `open_document`, `update_document`, `update_document_at_version`, `apply_document_changes_at_version`, and `close_document` mutate overlays inside the host.
-- `AnalysisSnapshot` provides an immutable read view returned by `snapshot` or `snapshot_with_token`. Once created, a snapshot preserves its captured document state after later host edits.
-- `CancellationToken` carries cooperative cancellation state across stages. Cloning a token shares one `Arc<AtomicBool>`, so calling `cancel()` sets the flag read by `is_cancelled()` on every clone.
-- `HardwareIndex` builds a reusable, protocol-neutral hardware graph specializing one top module over a single `AnalysisSnapshot`. Building the index skips RTL emission and design execution.
-- `Inspection` is the deterministic, source-linked report returned by `HardwareIndex::inspect`. It records `schema_version`, `top`, `selected`, `hierarchy`, `signals`, `cdc_edges`, `paths`, and `truncated`, using zero-based half-open source ranges with UTF-16 positions and byte offsets.
+Embedding `syl_session` cleanly in a multi-threaded tool relies on understanding how six core types divide mutability, concurrency, and hardware specialization:
 
-## Build the Session Library
+| Type | Mutability & Threading Role | Core Engineering Responsibility |
+| --- | --- | --- |
+| `AnalysisHost` | Mutable owner on the coordinator thread | Owns `AnalysisDatabase`, configures workspace roots via `ProjectConfig` or `ProjectManifest`, and manages open in-memory document overlays. |
+| `DocumentUri` + `DocumentVersion` | Revision identity tags | Pair a canonical URI (file-backed or virtual, such as `untitled:syl/link`) with a monotonically increasing version counter during overlay mutations. |
+| `AnalysisSnapshot` | Immutable read view for worker threads | Captures a frozen semantic view via `snapshot` or `snapshot_with_token`; remains unaffected by subsequent `AnalysisHost` mutations. |
+| `CancellationToken` | Lock-free shared `Arc<AtomicBool>` | Propagates cooperative cancellation across threads so superseded elaboration or graph-traversal jobs exit cleanly at compiler stage boundaries. |
+| `HardwareIndex` | Specialized structural graph | Elaborates a single concrete top module (with default or explicit `Bindings`) over one `AnalysisSnapshot` without incurring RTL emission or simulation cost. |
+| `Inspection` | Deterministic, serializable report | Returned by `HardwareIndex::inspect`; exposes `schema_version`, `top`, `selected`, `hierarchy`, `signals`, `cdc_edges`, `paths`, and `truncated` with dual UTF-16 and UTF-8 source spans. |
 
-Compile `syl_session` first from the Syl repository root using the locked workspace dependency graph. Building the crate first populates `target/debug/libsyl_session.rlib` and its transitive crate artifacts under `target/debug/deps`.
+Separating `HardwareIndex` construction from `HardwareIndex::inspect` is intentional. A schematic explorer or LSP hover handler often runs dozens of focused neighborhood queries, cursor lookups (`signals_at`), or bounded combinational fan-in traces against one elaborated module revision. Building `HardwareIndex` once per snapshot and top-module specialization amortizes elaboration across all subsequent structural queries on that revision.
+
+## Build the Session Crate Artifact
+
+Start by compiling `syl_session` from the Syl repository root against the locked workspace dependency graph. Building this package populates `target/debug/libsyl_session.rlib` alongside all transitive dependency artifacts in `target/debug/deps`, allowing standalone `rustc` harnesses or external workspace binaries to link directly against the session engine.
 
 ```bash
 cargo build --locked -p syl_session
 ```
 
-After `cargo build --locked -p syl_session` succeeds, save the Rust source listing below at `target/embedding_test.rs`. The program opens an untitled in-memory document containing `cell Link(x: in UInt<8>) -> y: UInt<8> { y := x }`, takes a snapshot at version `1`, edits the port widths to `UInt<16>` at version `2`, takes a second snapshot, and queries both snapshots through `HardwareIndex`.
+Once `cargo build --locked -p syl_session` completes, save the Rust program below to `target/embedding_test.rs`. The fixture exercises the full in-memory lifecycle without writing a single `.syl` file to disk: it registers a virtual URI `untitled:syl/link` containing `cell Link(x: in UInt<8>) -> y: UInt<8> { y := x }`, snapshots revision `1`, upgrades both port types to `UInt<16>` at revision `2`, snapshots the updated host, and runs `HardwareIndex::inspect` against both snapshots side by side.
 
-## Write the In-Memory Inspection Fixture
+## Implement the Snapshot-Isolated Inspection Harness
 
 ```rust
 use std::error::Error;
@@ -69,55 +75,70 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-Each function in `target/embedding_test.rs` keeps a narrow role. Inside `main`, `AnalysisHost::new()` creates a host with default `ProjectConfig`. Calling `host.open_document` registers `DocumentUri::new("untitled:syl/link")` at `DocumentVersion::new(1)` with the `UInt<8>` definition of `Link`, and `host.snapshot()?` captures `saved`. Calling `output_width(&saved)?` confirms that the initial snapshot reports width `8`.
+Walk through how the two functions in `target/embedding_test.rs` partition state management and structural inspection:
 
-Inside `output_width`, `HardwareIndex::build(snapshot, Some("Link"), &token)?` specializes `Link` using declared parameter defaults. Setting `InspectOptions.signal` to `Some("Link.y".into())` and keeping the default `max_depth` of `32` and `max_paths` of `64` focuses `index.inspect(&options, &token)?` on `Link.y`, its direct neighbors, and bounded combinational paths. The assertions verify one returned signal entry, `output.id` equal to `"Link.y"`, and `output.drivers[0].signal.as_deref()` equal to `Some("Link.x")`.
+1. **Host initialization and virtual overlay registration:** Inside `main`, `AnalysisHost::new()` initializes an empty database with default `ProjectConfig` settings. Calling `host.open_document` registers an in-memory overlay at `DocumentUri::new("untitled:syl/link")` tagged with `DocumentVersion::new(1)`. Because the URI uses an `untitled:` scheme, the session never touches the filesystem; `host.snapshot()?` immediately materializes an immutable `AnalysisSnapshot` named `saved`.
+2. **Targeted module specialization and signal neighborhood query:** Inside `output_width`, `HardwareIndex::build(snapshot, Some("Link"), &token)?` locates `Link` in the snapshot, applies its declared parameter defaults, and constructs the specialized hardware graph. Passing `signal: Some("Link.y".into())` inside `InspectOptions` (while retaining the default traversal bounds `max_depth = 32` and `max_paths = 64`) narrows `index.inspect(&options, &token)?` to `Link.y`, its immediate structural drivers and loads, and bounded combinational paths terminating or originating at that port. The assertions confirm that exactly one signal descriptor is returned, its canonical hierarchical path is `"Link.y"`, and its primary driver resolves to `Some("Link.x")`.
+3. **In-place revision upgrade and concurrent snapshot verification:** Back in `main`, `host.update_document_at_version` replaces `<8>` with `<16>` under `DocumentVersion::new(2)`, and `host.snapshot()?` captures a second view named `edited`. Querying `output_width(&saved)?` and `output_width(&edited)?` in the same tuple demonstrates true snapshot isolation: `saved` continues to elaborate `Link.y` as an 8-bit port driven by `Link.x`, while `edited` elaborates `Link.y` as a 16-bit port driven by `Link.x`.
 
-After `host.update_document_at_version` writes the `UInt<16>` text at `DocumentVersion::new(2)` and `host.snapshot()?` creates `edited`, the program queries both `saved` and `edited`. The snapshot taken before the edit still sees width `8`. The newer snapshot sees width `16`. Both snapshots report `Link.x` as the direct driver of `Link.y`. Next, compile `target/embedding_test.rs` against the built library and run the executable.
+## Compile and Execute the Harness
 
-## Compile and Run the Fixture
+Link `target/embedding_test.rs` directly against `libsyl_session.rlib` and its Cargo dependency directory using `rustc`, then execute the resulting binary:
 
 ```bash
 rustc --edition=2024 -Dwarnings target/embedding_test.rs --extern syl_session=target/debug/libsyl_session.rlib -L dependency=target/debug/deps -o target/embedding_test
 target/embedding_test
 ```
 
-The `rustc` invocation compiles `target/embedding_test.rs` under Rust edition 2024 with `-Dwarnings`, links `syl_session` from `target/debug/libsyl_session.rlib`, and passes `-L dependency=target/debug/deps` so transitive Cargo artifacts resolve cleanly. On success, standard output is `Link.y before=8 after=16` followed by a newline, and the process exits with status `0`. Both width checks and the `Link.x` direct driver assertion pass before that line prints.
+Compiling with `--edition=2024 -Dwarnings` enforces clean diagnostics against the workspace's Rust edition, `--extern syl_session=target/debug/libsyl_session.rlib` binds the crate name `syl_session` explicitly, and `-L dependency=target/debug/deps` lets `rustc` locate every transitive `.rlib` and proc-macro artifact compiled earlier by Cargo. Running `target/embedding_test` prints `Link.y before=8 after=16` on standard output and exits with code `0`, confirming that every width and driver assertion succeeded across both document revisions.
 
-## Edit Lifecycle, Snapshot Isolation, and Cache Keys
+## Overlay Mutations, Snapshot Isolation, and Cache Key Design
 
-Host mutations follow an explicit overlay lifecycle. Calling `open_document` registers an in-memory buffer under a `DocumentUri` and `DocumentVersion`. Subsequent edits call `update_document`, `update_document_at_version`, or `apply_document_changes_at_version`, which applies an ordered slice of `TextDocumentEdit` entries and commits only when the entire batch is valid. Calling `close_document` removes the overlay and returns the previous `SourceDocument` when present. Calling `snapshot` or `snapshot_with_token` produces an immutable `AnalysisSnapshot`, so subsequent edits on `AnalysisHost` leave earlier snapshots unchanged.
+In a long-running editor server or incremental DRC daemon, document buffers evolve continuously through four overlay operations on `AnalysisHost`:
 
-Mixing snapshots or cache keys discards that isolation. `HardwareIndex` specializes one concrete top module over a single `AnalysisSnapshot` and omits snapshot-local allocation IDs from its public `Inspection` results. Caching a `HardwareIndex` under a key that omits the originating snapshot identity, the optional `uri` scope passed to `for_uri`, or explicit parameter `Bindings` passed to `with_parameters` causes later queries to serve stale widths, obsolete drivers, or outdated hierarchy entries. Caching an `Inspection` under a key that omits `InspectOptions` (`signal`, `max_depth`, and `max_paths`) conflates full-hierarchy and single-signal reports. Combining results from two snapshots in one UI or checker pass can pair UTF-16 cursor results from `HardwareIndex::signals_at` on version `2` with widths or source ranges computed on version `1`.
+- `open_document(uri, text, version)` introduces a live buffer override that shadows any disk file at the same URI.
+- `update_document` and `update_document_at_version` replace the full buffer contents while advancing the recorded `DocumentVersion`.
+- `apply_document_changes_at_version` applies an ordered slice of incremental `TextDocumentEdit` ranges atomically, committing the new revision only if every UTF-16 range and version transition in the batch validates cleanly.
+- `close_document` removes the in-memory overlay, returning the displaced `SourceDocument` (if present) and allowing subsequent snapshots to fall back to the underlying disk workspace when applicable.
 
-## Cooperative Cancellation Lifecycle
+Because `Inspection` payloads deliberately omit internal database allocation IDs so they can be serialized directly across JSON-RPC or IPC boundaries, host applications that cache `HardwareIndex` or `Inspection` values must construct complete cache keys:
 
-Interactive tools often receive a newer edit during an active snapshot or inspection request. `CancellationToken` coordinates stopping superseded work cleanly. The token wraps a shared `Arc<AtomicBool>`. Calling `cancel()` on any clone sets the flag with release ordering, and `is_cancelled()` reads it with acquire ordering.
+- **Caching `HardwareIndex`:** Key every cached index by the originating snapshot revision identity (or per-URI version vector), the optional `DocumentUri` scope supplied to `HardwareIndex::for_uri`, the resolved top module name, and any explicit parameter `Bindings` supplied to `HardwareIndex::with_parameters`. Omitting snapshot identity or parameter bindings causes subsequent queries to serve stale port widths or outdated submodule hierarchies after an edit.
+- **Caching `Inspection` reports:** Include the full `InspectOptions` tuple (`signal`, `max_depth`, and `max_paths`) alongside the `HardwareIndex` key. Otherwise, a single-signal query for `"Link.y"` and an unfiltered full-module query (`signal: None`) collide in the cache.
+- **Aligning cursor queries with UI renders:** `Inspection` records zero-based, half-open source ranges carrying both UTF-16 line/column coordinates (for LSP clients) and UTF-8 byte offsets (for raw buffer slicing). Always pair cursor lookups from `HardwareIndex::signals_at` with signal metadata drawn from the exact same `AnalysisSnapshot` so byte offsets and UTF-16 columns never straddle two different buffer revisions.
 
-Cancellation operates cooperatively at stage boundaries. Calling `cancel()` leaves OS threads and open handles intact and allows `AnalysisHost::load_with_token`, `AnalysisHost::snapshot_with_token`, `HardwareIndex::build`, `HardwareIndex::for_uri`, `HardwareIndex::with_parameters`, and `HardwareIndex::inspect` to exit early between stages. When a snapshot or index operation observes cancellation, `ProjectError::Cancelled` converts into `HardwareError::Cancelled`. Callers can match `HardwareError::Cancelled` to suppress stale work and allocate a fresh `CancellationToken` for the latest document revision.
+## Cooperative Cancellation Across Analysis Stages
 
-## Analysis Failures and Assertion Failures
+When an engineer types rapidly in an IDE, elaborating a large parameterized hierarchy on revision `14` becomes obsolete the instant revision `15` arrives. Force-terminating worker threads would leak file descriptors or corrupt shared caches; instead, `syl_session` uses cooperative cancellation via `CancellationToken`.
 
-The fixture distinguishes two runtime failure modes with different causes.
+Internally, `CancellationToken::new()` allocates a shared `Arc<AtomicBool>`. Cloning the token is an inexpensive atomic reference-count increment: the coordinator thread keeps one clone tied to the in-flight request while passing another clone into the background worker executing `AnalysisHost::load_with_token`, `AnalysisHost::snapshot_with_token`, `HardwareIndex::build`, `HardwareIndex::for_uri`, `HardwareIndex::with_parameters`, or `HardwareIndex::inspect`.
 
-- Analysis failures return `Err` and propagate through `?` out of `output_width` and `main`. They originate from `ProjectError` during overlay updates or snapshot creation, or from `HardwareError` during `HardwareIndex::build` and `index.inspect`. `HardwareError` separates `Cancelled`, `Unavailable`, `UnknownTop`, `AmbiguousTop`, `UnknownSignal`, `InvalidLimit`, `InvalidDesign`, and `LimitExceeded` so callers can handle missing modules, ambiguous roots, invalid limits, or cancelled requests explicitly.
-- Assertion failures panic inside `assert_eq!` only after `snapshot`, `HardwareIndex::build`, and `index.inspect` returned `Ok`. A panic means the compiler elaborated the design and produced a valid `Inspection` report whose observed signal count, signal ID, direct driver, or width disagreed with the caller's check.
+When a newer edit supersedes the active request, calling `token.cancel()` stores `true` with `Ordering::Release`, and stage-boundary checks inside the compiler read `token.is_cancelled()` with `Ordering::Acquire`. As soon as the running pass reaches the next boundary, it unwinds cleanly without panicking, translating `ProjectError::Cancelled` into `HardwareError::Cancelled`. Your dispatcher simply matches `Err(HardwareError::Cancelled)` to discard the superseded job and spawns a fresh `CancellationToken` for the newest snapshot.
 
-## Practical Exercises
+## Distinguishing Semantic Errors from Structural Invariant Panics
 
-Keep a clean copy of `target/embedding_test.rs`. Restore it before each experiment and rerun the third block. For the two expected failures, check the executable’s exit status and standard error.
+Production tools embedding `syl_session` handle two distinct categories of failures demonstrated in `target/embedding_test.rs`:
 
-1. Change `Some("Link.y".into())` to `Some("y".into())`. The relative lookup still prints `Link.y before=8 after=16`. To inspect the whole design, set `signal` to `None`, change the expected signal count to `2` and replace `&report.signals[0]` with `report.signals.iter().find(|s| s.id == "Link.y").unwrap()`. The unfiltered signals are `Link.x` then `Link.y`. Check for zero paths and `truncated == false`. Leaving either old assertion or index in place will fail the exercise.
-2. Replace `"Link.y"` in `InspectOptions` with `"Link.missing"`. The `?` operator propagates the lookup error. This `main` returns a `Result`, so Rust prints the debug representation `Error: UnknownSignal { name: "Link.missing" }` on stderr and exits with status `1`.
-3. Insert `token.cancel()` immediately after the token is created in `output_width`. Building the index returns `HardwareError::Cancelled`. Expect `Error: Cancelled` on stderr and exit status `1`.
+- **Recoverable session and elaboration errors (`Result::Err`):** Overlay validation errors surface as `ProjectError`, while graph construction and query errors surface as `HardwareError` and propagate upward via `?`. Matching explicit `HardwareError` variants gives host tools fine-grained recovery paths:
+  - `Cancelled`: cooperative cancellation requested by the caller.
+  - `Unavailable` and `InvalidDesign`: syntax or semantic diagnostics prevented the snapshot from elaborating a valid hardware graph.
+  - `UnknownTop` and `AmbiguousTop`: the requested top module does not exist, or `top: None` encountered multiple candidate root cells/modules in scope.
+  - `UnknownSignal`: the target path in `InspectOptions.signal` does not exist in the specialized hierarchy.
+  - `InvalidLimit` and `LimitExceeded`: `max_depth` (`1..=256`) or `max_paths` (`1..=1024`) fell outside legal bounds or exceeded structural traversal caps.
+- **Caller assertion panics (`assert_eq!`):** Panics occur only after `snapshot()`, `HardwareIndex::build()`, and `index.inspect()` all succeed and return `Ok`. In a custom DRC or unit-test harness, a failed assertion indicates that the design elaborated cleanly into a valid `Inspection` report, but the circuit's actual width, driver connectivity, or signal count violated a domain-specific rule.
 
-## Debugging Strategy
+## Hands-On Verification Exercises
 
-When an embedded session fails or returns unexpected values, check each boundary in order.
+Keep a backup of the original `target/embedding_test.rs` so you can restore a clean baseline before running each experiment below and recompiling with the third fenced command block:
 
-- Verify Rust 1.88 or newer via `rustup` and rerun `cargo build --locked -p syl_session` from the repository root after workspace changes so `target/debug/libsyl_session.rlib` and `target/debug/deps` stay synchronized.
-- Separate `ProjectError`, `HardwareError`, and `assert_eq!` panics before changing query code. Match `HardwareError` variants directly when diagnosing `Unavailable`, `UnknownTop`, `AmbiguousTop`, `UnknownSignal`, or `InvalidLimit`, confirming that `max_depth` stays in `1..=256` and `max_paths` stays in `1..=1024`.
-- In multi-package workspaces, call `HardwareIndex::for_uri` to restrict elaboration to the import closure of one `DocumentUri` and select a unique root declared in that document when `top` is `None`.
-- When cached outputs appear stale, print widths or driver IDs from both the pre-edit and post-edit `AnalysisSnapshot` values to confirm that cache keys include the snapshot and specialization inputs.
+1. **Relative signal lookup vs. full-module inspection:** Replace `Some("Link.y".into())` with the top-relative shorthand `Some("y".into())`; recompile and verify that `HardwareIndex` resolves the unique relative port and still prints `Link.y before=8 after=16`. Next, set `signal: None` to inspect the entire `Link` cell: update `assert_eq!(report.signals.len(), 1)` to `2`, locate the output entry via `report.signals.iter().find(|s| s.id == "Link.y").unwrap()`, and verify that the unfiltered `report.signals` list orders `Link.x` followed by `Link.y` with `report.paths.is_empty()` and `!report.truncated`.
+2. **Structured `UnknownSignal` error propagation:** Change `"Link.y"` in `InspectOptions` to `"Link.missing"`. Because `main` returns `Result<(), Box<dyn Error>>`, `?` unwinds cleanly without panicking, prints `Error: UnknownSignal { name: "Link.missing" }` to `stderr`, and exits with status `1`.
+3. **Immediate cooperative cancellation:** Insert `token.cancel();` right after `let token = CancellationToken::new();` inside `output_width`. Recompiling and running the binary causes `HardwareIndex::build` to abort at its entry check, printing `Error: Cancelled` on `stderr` and exiting with status `1`.
 
-For related CLI inspection workflows and editor server integration, see [Hardware Debugging](/docs/how-to/hardware-debugging) and [LSP and Editors](/docs/how-to/lsp-and-editors).
+## Troubleshooting Embedded Integrations
+
+- **Synchronize `.rlib` artifacts after workspace edits:** Confirm `rustc --version` is 1.88 or newer via `rustup`, and re-run `cargo build --locked -p syl_session` from the repository root whenever any workspace crate changes so `target/debug/libsyl_session.rlib` and `target/debug/deps` never drift out of sync.
+- **Scope multi-file workspaces with `HardwareIndex::for_uri`:** When a workspace contains multiple packages or top-level testbenches, calling `HardwareIndex::build(snapshot, None, &token)` returns `HardwareError::AmbiguousTop`. Use `HardwareIndex::for_uri(snapshot, &uri, None, &token)` to scope root discovery to the import closure of the active editor tab and automatically select the unique root declared in that document.
+- **Validate traversal bounds up front:** Ensure user-configurable sliders or RPC parameters clamp `InspectOptions.max_depth` to `1..=256` and `InspectOptions.max_paths` to `1..=1024` before invoking `index.inspect`, avoiding preventable `HardwareError::InvalidLimit` responses.
+
+To see how `sylc inspect` and `syl_lsp` expose these same `HardwareIndex` capabilities over the CLI and Language Server Protocol, continue to [Hardware Debugging](/docs/how-to/hardware-debugging) and [LSP and Editors](/docs/how-to/lsp-and-editors).

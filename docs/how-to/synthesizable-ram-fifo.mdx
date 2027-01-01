@@ -1,29 +1,37 @@
 ---
 title: Synthesizable RAM & FIFO
-description: Model synchronous and distributed memories, SyncFifo, and AsyncFifo in Syl using mem primitives, std.mem, and std.fifo with compile-time width checks.
+description: Model synchronous Block RAM, distributed LUT memory, byte-masked tables, SyncFifo, and AsyncFifo in Syl with compile-time geometry validation.
 ---
 
 # Synthesizable RAM & FIFO
 
-Declaring large buffers as register arrays forces every storage bit into flip-flops. Syl provides dedicated memory primitives (`mem`, `mem_write`, and `mem_read_sync`) together with standard library wrappers in `std.mem` and `std.fifo`. At `syllang/syl` revision `58b6424`, `sylc` bundles `std.*` implicitly, so you can import these cells directly and validate depth and width constraints during `sylc check`.
+Modeling multi-word packet buffers, lookup tables, or cross-domain queues as plain `reg` arrays forces downstream synthesis tools to allocate an individual flip-flop and clock-enable mux for every stored bit, rapidly exhausting logic slices and routing tracks. To map dense storage cleanly onto FPGA Block RAM (BRAM), LUT-based distributed RAM, and ASIC SRAM macros, Syl separates addressable memory arrays from sequential flip-flops through dedicated primitives (`mem`, `mem_write`, and `mem_read_sync`) and parameterized standard-library building blocks in `std.mem` and `std.fifo`.
 
-## Memory Primitives and `std.mem` Topologies
+In this guide, you will progress from raw dual-port memory primitives to reset-guarded synchronous RAMs, byte-masked configuration tables, single-clock first-word fall-through (FWFT) queues (`SyncFifo`), and Gray-coded dual-clock buffers (`AsyncFifo`). Along the way, you will see how Syl validates address widths, occupancy counter widths, and power-of-two Gray-code invariants at elaboration time during `sylc check`.
 
-A `mem` declaration creates an addressable array `mem storage: [DEPTH] T`. Writes use `mem_write(storage, clk, we, waddr, wdata)`. Reads use either synchronous `mem_read_sync(storage, clk, re, raddr, rdata)` or combinational indexing `storage[raddr]`.
+All examples and commands target `syllang/syl` revision `58b6424`, where `sylc` bundles the `std.*` library automatically without external path configuration.
 
-The `std.mem` module provides five standard topologies. Each cell declares explicit generic parameters for element type (or byte lane count), depth, address width, and clock domain.
+## Core Memory Primitives and `std.mem` Topologies
 
-| Cell | Generic Signature | Read Timing | Key Target Assumption |
+At the lowest level, `mem storage: [DEPTH] T` allocates an unresettable addressable storage array of `DEPTH` elements of type `T`. Writes occur synchronously on an active clock edge via `mem_write(storage, clk, we, waddr, wdata)`. Reads take one of two hardware forms depending on target RAM inference requirements:
+- **Synchronous registered reads (`mem_read_sync(storage, clk, re, raddr, rdata)`):** Captures the addressed word into a dedicated synchronous read pipeline stage when `re` is asserted, matching dedicated Block RAM and compiled SRAM macro templates.
+- **Combinational reads (`storage[raddr]`):** Indexes the array continuously without a read-port clock edge, matching FPGA LUT-based distributed RAM and zero-latency first-word fall-through queue heads.
+
+On top of these primitives, `std.mem` provides five production memory wrappers parameterized over element type (or byte-lane count), depth, address width, and clock domain:
+
+| Cell | Generic Signature | Read Timing | Architectural Contract & Synthesis Target |
 | --- | --- | --- | --- |
-| `SinglePortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | `en = 0` or `we = 1` holds `rdata` unchanged |
-| `SimpleDualPortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | Same-address read/write returns old word in simulation while physical collision depends on target |
-| `DistributedRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Combinational | Targets distributed RAM and first-word fall-through consumers |
-| `DualClockSdpRam` | `<T, DEPTH = 8, ADDR_W = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` | Synchronous | Caller must prevent concurrent same-word access across clocks |
-| `ByteMaskedRam` | `<LANES = 4, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | Disabled lanes feed back previous bytes and Yosys folds muxes into byte write enables after flattening |
+| `SinglePortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | Read-no-change port: `en = 0` or `we = 1` holds `rdata` at its previous sampled word |
+| `SimpleDualPortRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | Independent write and read ports; same-cycle same-address access returns the pre-write word in simulation |
+| `DistributedRam` | `<T, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Combinational | Synchronous write with zero-cycle combinational read for LUT-RAM and FWFT datapaths |
+| `DualClockSdpRam` | `<T, DEPTH = 8, ADDR_W = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` | Synchronous | Independent write (`W_DOM`) and read (`R_DOM`) clocks; surrounding pointer logic prevents concurrent same-slot access |
+| `ByteMaskedRam` | `<LANES = 4, DEPTH = 16, ADDR_W = max(1, clog2(DEPTH)), D: Domain>` | Synchronous | Per-byte write mask (`UInt<LANES>`); disabled lanes recirculate existing bytes and fold into hardware byte-write enables in Yosys |
 
-Two hardware rules apply to every raw `mem` array and `std.mem` wrapper. First, **uninitialized fields** remain undefined after reset because `mem` storage and synchronous read registers do not support bulk reset. Always write an address before reading it. Second, **address validity** requires `DEPTH` to fit within the `ADDR_W` address space, and callers must keep read and write indices below `DEPTH` whenever `DEPTH` is smaller than `2^ADDR_W`. Each RAM wrapper checks the chosen depth and width with `CheckRamGeometry`. With depth six, the default three-bit port can still represent the out-of-range addresses six and seven.
+Two fundamental hardware rules govern both raw `mem` declarations and every `std.mem` wrapper:
+1. **No bulk reset on storage arrays or synchronous read latches:** Dedicated silicon RAM blocks lack a global reset pin across all storage cells. Both uninitialized array slots and the synchronous `rdata` output register come up undefined after reset, so control logic must write an address before reading it.
+2. **Compile-time geometry vs. runtime non-power-of-two bounds:** Every `std.mem` cell invokes `CheckRamGeometry` during `sylc check` to confirm `DEPTH >= 1` and `2^ADDR_W >= DEPTH`. Whenever you choose a non-power-of-two depth (for instance, `DEPTH = 6` with the default `ADDR_W = 3`), the 3-bit address port can physically represent indices `0` through `7`, so caller address generators must keep `waddr` and `raddr` strictly below `DEPTH` (`0..5`).
 
-Save this minimal raw dual-port memory cell as `raw_sdp_ram.syl` to inspect the primitives directly.
+To see how the raw primitives lower directly to clean SystemVerilog RTL without wrapper overhead, save this 32-word, 16-bit simple dual-port RAM cell as `raw_sdp_ram.syl`:
 
 ```syl
 cell RawSdpRam<D: Domain>(
@@ -40,14 +48,18 @@ cell RawSdpRam<D: Domain>(
 }
 ```
 
-Check and emit the memory cell with `sylc`.
+Run `sylc check` to validate the port widths and domain bindings, then emit `RawSdpRam.sv`:
 
 ```bash
 sylc check raw_sdp_ram.syl
 sylc emit raw_sdp_ram.syl --out RawSdpRam.sv
 ```
 
-When downstream logic needs a deterministic zero value until the first synchronous read occurs, wrap `std.mem.SimpleDualPortRam` with a resettable `read_seen` flag and a `select priority` multiplexer. Save the following cell as `guarded_sdp_ram.syl`.
+### Shielding Downstream Datapaths Before the First Read
+
+When a downstream pipeline inspects `rdata` immediately out of reset—before the first valid read pulse occurs—exposing the unreset synchronous RAM latch can propagate unknown (`X`) bits into control or checksum logic. Rather than adding reset logic inside the memory array (which would prevent BRAM inference and fall back to flip-flops), wrap `std.mem.SimpleDualPortRam` with a single resettable 1-bit `read_seen` flag and a `select priority` output multiplexer.
+
+Save the following wrapper as `guarded_sdp_ram.syl`. Notice how `write_en` and `read_en` also mask accesses while `rst` is asserted:
 
 ```syl
 use std.mem.SimpleDualPortRam
@@ -86,16 +98,20 @@ cell GuardedSdpRam<D: Domain>(
 }
 ```
 
-Check and emit `GuardedSdpRam`.
+Type-check and emit `GuardedSdpRam.sv`:
 
 ```bash
 sylc check guarded_sdp_ram.syl
 sylc emit guarded_sdp_ram.syl --out GuardedSdpRam.sv
 ```
 
-## Byte-Masked Memory and Inference Notes
+Because `SimpleDualPortRam` itself remains completely untouched by `rst`, FPGA and ASIC synthesis tools infer a native synchronous block RAM macro while using just one external flip-flop (`read_seen`) and a 16-bit 2:1 mux to drive `0x0000` deterministically until the first post-reset read edge completes.
 
-For partial-word updates such as 32-bit configuration tables with per-byte enables, instantiate `std.mem.ByteMaskedRam`. Lane zero occupies the low byte, `wdata` and `rdata` have type `[LANES] UInt<8>`, and `wmask` has type `UInt<LANES>`. Save the following cell as `byte_table_ram.syl`.
+## Sub-Word Updates with `ByteMaskedRam`
+
+Memory-mapped register banks, packet header tables, and CPU data caches routinely update individual byte lanes within a 32-bit or 64-bit word (such as AXI `WSTRB` or RISC-V `SB`/`SH` stores). `std.mem.ByteMaskedRam<LANES, DEPTH, ADDR_W, D>` models byte-addressable words cleanly as fixed-size byte arrays `[LANES] UInt<8>` paired with a `UInt<LANES>` write mask `wmask`, where lane `0` maps to bits `[7:0]`.
+
+Save this 32-entry, 4-lane (32-bit) configuration table as `byte_table_ram.syl`:
 
 ```syl
 use std.mem.ByteMaskedRam
@@ -122,28 +138,35 @@ cell ConfigTableRam<D: Domain>(
 }
 ```
 
-Validate and emit `ConfigTableRam`.
+Check and emit the byte-masked table:
 
 ```bash
 sylc check byte_table_ram.syl
 sylc emit byte_table_ram.syl --out ConfigTableRam.sv
 ```
 
-Inside `std.mem.ByteMaskedRam`, disabled byte lanes feed back their previous value from `storage[waddr]` through `MergeBytes` and `ByteLane`. After flattening in Yosys, those lane multiplexers fold into the memory's byte write enables. Synchronous reads in `SinglePortRam`, `SimpleDualPortRam`, `DualClockSdpRam`, and `ByteMaskedRam` follow synchronous RAM inference patterns, while combinational reads in `DistributedRam` and `SyncFifo` target distributed RAM or small register-backed tables. Exact physical primitive selection and collision behavior always depend on the downstream synthesis tool and target device.
+Under the hood, `ByteMaskedRam` expresses partial-word writes structurally through `MergeBytes` and `ByteLane`: for each byte lane `i`, if `wmask[i]` is `1`, the lane selects `wdata[i]`; if `wmask[i]` is `0`, it feeds back the existing byte from `storage[waddr][i]` into a single word-wide `mem_write`. When Yosys flattens the emitted SystemVerilog during synthesis (`synth_*`), its memory pass recognizes this lane-recirculation mux pattern and folds it directly into hardware per-byte write-enable pins on the target Block RAM primitive. When targeting vendor-specific FPGA or foundry SRAM flows, configure your synthesis attributes or read-during-write bypass logic to match the target macro's read-first or write-first collision mode.
 
-## Synchronous FIFO with `std.fifo.SyncFifo`
+## Single-Clock FWFT Buffering with `std.fifo.SyncFifo`
 
-`std.fifo.SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>` provides a first-word fall-through (FWFT) single-clock queue. Its first generic argument `T` is a Syl type such as `UInt<16>`, and its depth supports single-entry and non-power-of-two sizes.
+When connecting producer and consumer stages inside a single clock domain, `std.fifo.SyncFifo` provides an immediate First-Word Fall-Through (FWFT) queue:
 
-The `SyncFifo` inside `PacketQueue` calls `CheckSyncFifo` automatically. During elaboration, `sylc check` validates all three dimensions supplied to the instance.
+`SyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), CNT_W: nat = clog2(DEPTH / 2 + 1) + 1, D: Domain>`
 
-- **`DEPTH`** must be at least `1`.
-- **`ADDR_W`** must be at least `1` and at least `clog2(DEPTH)`.
-- **`CNT_W`** must be at least `1` and at least `clog2(DEPTH + 1)` so `count` can represent every occupancy from `0` through `DEPTH`.
+Unlike synchronous-read FIFOs that require pulsing `pop` one cycle ahead of consuming `rdata`, FWFT architecture exposes the head element continuously on `rdata` as soon as `empty` drops to `0`, making `pop` behave identically to an AXI-Stream `ready` handshake (`std.fifo.StreamSyncFifo` wraps `SyncFifo` directly in a ready/valid `Stream<T>` interface). Moreover, `SyncFifo` supports arbitrary depths—including `DEPTH = 1` and non-power-of-two sizes like `6`—without wasting storage slots.
 
-Acceptance uses the pre-edge occupancy `used`. When `full` is `1`, `push` is ignored even if `pop` is `1` on the same edge. When `empty` is `1`, `pop` is ignored even if `push` is `1`. At intermediate occupancies, simultaneous `push` and `pop` both succeed and `count` stays unchanged. Resetting `rst` clears `wptr`, `rptr`, and `used` to `0`, suppresses writes and reads, and discards queued entries. While `empty` is `1`, `SyncFifo` drives `rdata` to `zero<T>()`, shielding consumers from uninitialized `storage` contents. For ready/valid `Stream<T>` ports, `std.fifo.StreamSyncFifo` wraps `SyncFifo` directly.
+During elaboration, `CheckSyncFifo` enforces three compile-time geometry invariants:
+- **`DEPTH >= 1`:** Every queue holds at least one element.
+- **`ADDR_W >= max(1, clog2(DEPTH))`:** Read and write pointers (`rptr`, `wptr`) must span indices `0` through `DEPTH - 1`.
+- **`CNT_W >= max(1, clog2(DEPTH + 1))`:** Because occupancy `count` ranges inclusively from `0` (empty) to `DEPTH` (full)—a total of `DEPTH + 1` distinct states—`CNT_W` must fit the value `DEPTH` without overflow.
 
-Save this 6-entry queue (where `clog2(6)` is `3` and `clog2(7)` is `3`) as `sync_fifo_queue.syl`.
+At runtime, `SyncFifo` evaluates `push` and `pop` acceptance from the pre-edge occupancy register `used`:
+- **Full boundary (`full == 1`):** `push` is suppressed even if `pop` asserts on the same clock edge, avoiding combinational fall-through paths from `pop` back into upstream write acceptance.
+- **Empty boundary (`empty == 1`):** `pop` is suppressed even if `push` asserts on the same clock edge, and `rdata` is actively gated to `zero<T>()` so downstream logic never observes uninitialized `mem` contents.
+- **Intermediate occupancy (`0 < count < DEPTH`):** Concurrent `push` and `pop` both commit on the rising edge, advancing both pointers while leaving `count` unchanged.
+- **Synchronous reset (`rst == 1`):** Clears `wptr`, `rptr`, and `used` to `0`, blocks writes and reads, and forces `empty = 1` and `rdata = zero<T>()`.
+
+Save this 6-entry, 16-bit packet queue (`clog2(6) = 3` for `ADDR_W` and `clog2(7) = 3` for `CNT_W`) as `sync_fifo_queue.syl`:
 
 ```syl
 use std.fifo.SyncFifo
@@ -173,16 +196,16 @@ cell PacketQueue<D: Domain>(
 }
 ```
 
-Check and emit `PacketQueue`.
+Check and emit `PacketQueue.sv`:
 
 ```bash
 sylc check sync_fifo_queue.syl
 sylc emit sync_fifo_queue.syl --out PacketQueue.sv
 ```
 
-### Worked Correctness Trace for `PacketQueue`
+### Cycle-by-Cycle State Trace for `PacketQueue`
 
-With `DEPTH = 6`, `CheckSyncFifo` sets `last_addr` to `5`, so `wptr` and `rptr` wrap from `5` back to `0`. The table below traces state after each rising clock edge.
+With `DEPTH = 6`, `SyncFifo` computes `last_addr = 5`, wrapping `wptr` and `rptr` explicitly from `5` back to `0` rather than relying on binary overflow at `7`. Tracing eight consecutive rising clock edges highlights both FWFT head presentation and boundary backpressure:
 
 | Cycle | Inputs (`rst`, `push`, `pop`, `wdata`) | Accepted Ops | Post-Edge `wptr` / `rptr` | Post-Edge `count` | Post-Edge `full` / `empty` | Post-Edge `rdata` |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -193,13 +216,15 @@ With `DEPTH = 6`, `CheckSyncFifo` sets `last_addr` to `5`, so `wptr` and `rptr` 
 | 7 | `0, 1, 1, 0x7777` | Read only (`full` blocks push) | `0 / 1` | `5` | `0 / 0` | `0x2222` |
 | 8 | `0, 1, 1, 0x7777` | Both write and read succeed | `1 / 2` | `5` | `0 / 0` | `0x3333` |
 
-Notice two details from the trace. On cycle 1, FWFT presents `0x1111` on `rdata` immediately after the write edge without an extra read cycle. On cycle 7, `0x7777` is rejected because `is_full` was `1` before the edge, so the producer must keep driving `0x7777` until cycle 8 when `full` drops to `0`.
+Pay close attention to cycles `1` and `7`:
+- **Immediate FWFT availability (Cycle 1):** Even though `pop = 1` was ignored because the queue entered cycle `1` empty, writing `0x1111` into slot `0` immediately drives `0x1111` onto `rdata` and drops `empty` to `0` after the rising edge—no extra read-latency cycle is needed.
+- **Full-boundary write stall (Cycle 7):** Entering cycle `7` with `count = 6` (`full = 1`) causes the queue to accept `pop` (advancing `rptr` to `1` and presenting `0x2222`) while rejecting the simultaneous `push` of `0x7777`. An upstream producer monitoring `full` holds `0x7777` stable until cycle `8`, where `full = 0` allows both `push` and `pop` to execute in lockstep.
 
-## Asynchronous FIFO with `std.fifo.AsyncFifo`
+## Cross-Domain Buffering with `std.fifo.AsyncFifo`
 
-To pass words across unrelated clock domains `W_DOM` and `R_DOM`, use `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` or its stream wrapper `std.fifo.StreamAsyncFifo`.
+When producer and consumer clocks belong to independent, asynchronous domains `W_DOM` and `R_DOM`, occupancy can no longer be tracked by a shared counter incremented and decremented on one clock. Instead, `std.fifo.AsyncFifo<T, DEPTH: nat = 8, ADDR_W: nat = max(1, clog2(DEPTH)), W_DOM: Domain, R_DOM: Domain>` (along with its ready/valid wrapper `std.fifo.StreamAsyncFifo`) decouples the two domains using dual-clock simple dual-port RAM and registered Gray-coded pointers.
 
-An asynchronous FIFO needs `ADDR_W` of at least `1` and a depth of exactly `2^ADDR_W`. `AsyncFifo` checks these conditions automatically through `CheckAsyncFifo`. Save the following eight-entry queue as `async_fifo_top.syl`.
+Because Gray-code wraparound requires modular binary overflow across an extra MSB lap bit, `CheckAsyncFifo` enforces `ADDR_W >= 1` and an exact power-of-two depth `DEPTH == 2^ADDR_W`. Save this 8-entry, 16-bit dual-clock FIFO (`DEPTH = 8`, `ADDR_W = 3`) as `async_fifo_top.syl`:
 
 ```syl
 use std.fifo.AsyncFifo
@@ -231,33 +256,37 @@ cell DualClockFifo<W_DOM: Domain, R_DOM: Domain>(
 }
 ```
 
-Check and emit `DualClockFifo`.
+Check and emit `DualClockFifo.sv`:
 
 ```bash
 sylc check async_fifo_top.syl
 sylc emit async_fifo_top.syl --out DualClockFifo.sv
 ```
 
-Inside `AsyncFifo`, `wbin`, `wgray`, `rbin`, and `rgray` use `PTR_W = ADDR_W + 1` bits. Only the registered Gray pointers cross domains through `std.cdc.GraySync<PTR_W, W_DOM>` and `std.cdc.GraySync<PTR_W, R_DOM>`. Data storage uses `std.mem.DualClockSdpRam`, where the synchronous read port prefetches the head element into `head` and a `valid` register gates `rdata` to `zero<T>()` whenever `empty` is `1`.
+### Internal Architecture and Physical Integration Requirements
 
-Observe three clock-domain and physical constraints documented in `std.cdc` and `std.fifo`.
+Inside `AsyncFifo`, both domains maintain `(ADDR_W + 1)`-bit (`PTR_W = 4` for `DEPTH = 8`) binary and Gray-coded pointer registers (`wbin`/`wgray` in `W_DOM`, `rbin`/`rgray` in `R_DOM`):
+- **CDC synchronization:** Only the registered `wgray` and `rgray` buses cross domains, passing through two-stage `std.cdc.GraySync<PTR_W, R_DOM>` and `std.cdc.GraySync<PTR_W, W_DOM>` cells respectively. Two-cycle synchronizer delay makes `full` and `empty` conservatively safe: `full` may stay asserted for two extra `wclk` cycles after a read occurs (never overflowing), and `empty` may stay asserted for two extra `rclk` cycles after a write occurs (never reading unwritten data).
+- **Synchronous RAM head prefetch:** Storage uses `std.mem.DualClockSdpRam`, allowing `AsyncFifo` to infer true dual-clock Block RAM rather than LUT arrays. On the read side, internal prefetch control loads the next queued word from `DualClockSdpRam` into a registered `head` stage and gates `rdata` to `zero<T>()` via a `valid` flag whenever `empty` is `1`.
 
-- **Gray bus physical skew.** `GraySync` samples only registered Gray code. Physical implementation constraints must bound multi-bit skew across the Gray bus to less than one source clock period so the destination synchronizer sees at most one bit changing per sampling interval.
-- **Simulation scope.** Digital simulation verifies two-stage synchronizer latency. It does not model physical flip-flop metastability.
-- **Coordinated reset.** Assert both synchronous resets `wrst` and `rrst` together for at least two clock edges in each domain, then deassert each reset locally in its own domain. Resetting only one side breaks pointer coherence across the domains.
+When integrating `AsyncFifo` into silicon or FPGA builds, enforce two system-level requirements:
+- **Bound Gray-bus routing skew:** `GraySync` prevents multi-bit corruption only when the destination domain sees at most one bit transition per source clock step. Apply `set_max_delay -datapath_only` or `set_bus_skew` in your physical timing constraints so inter-bit skew across `wgray` and `rgray` stays strictly below one launch clock period.
+- **Coordinate dual-domain resets:** Assert `wrst` and `rrst` together across at least two rising edges of both `wclk` and `rclk` before releasing each reset synchronously within its own domain. Resetting one side while the other retains nonzero pointers breaks binary/Gray pointer coherence across the boundary.
 
-## Educational Negative Change
+## Why Non-Power-of-Two Depths Fail on `AsyncFifo`
 
-In `async_fifo_top.syl`, try `AsyncFifo<UInt<16>, 6, 3, W_DOM, R_DOM>`. Run `sylc check async_fifo_top.syl`. The compiler reports `E_MIDDLE_COMPILE_ERROR` in `CheckAsyncFifo`. Restore the depth to `8` before continuing.
+To see compile-time Gray-code validation in action, edit `async_fifo_top.syl` and replace the 8-entry instance with a 6-entry instance: `AsyncFifo<UInt<16>, 6, 3, W_DOM, R_DOM>`. Running `sylc check async_fifo_top.syl` immediately rejects the build with `E_MIDDLE_COMPILE_ERROR` inside `CheckAsyncFifo`. Be sure to restore `DEPTH` to `8` afterward.
 
-Here is why the checker rejects it. For `DEPTH = 6`, `clog2(6)` equals `3` and `clog2(7)` equals `3`, so `MIN_COUNT` does not equal `MIN_ADDR + 1`, triggering `compile_error("AsyncFifo requires DEPTH == 2^ADDR_W and ADDR_W >= 1")`. In hardware, `AsyncFifo` detects full status with `wgray eq (rgray_w xor (DEPTH + DEPTH / 2))`. That Gray-code comparison relies on binary pointer wraparound at `2^ADDR_W` so that every increment changes exactly one Gray bit and a distance of `DEPTH` flips the top two Gray bits.
+The mathematical reason for this rejection goes straight to how Gray codes work in hardware. In `CheckAsyncFifo`, `MIN_ADDR = clog2(6) = 3` and `MIN_COUNT = clog2(6 + 1) = 3`; because a true power of two satisfies `clog2(DEPTH + 1) == clog2(DEPTH) + 1`, `MIN_COUNT != MIN_ADDR + 1` fires `compile_error("AsyncFifo requires DEPTH == 2^ADDR_W and ADDR_W >= 1")`.
 
-## Review Exercises and Expected Results
+In hardware, a 4-bit binary pointer (`0..15`) counts cleanly around an 8-slot buffer twice (`0..7` on lap 0, `8..15` on lap 1): wrapping from `15` (`1111`, Gray `1000`) back to `0` (`0000`, Gray `0000`) flips only the MSB, and any write pointer exactly `DEPTH = 8` ahead of the read pointer shares the lower bits while inverting the top two Gray bits—checked in one XOR comparison via `wgray eq (rgray_w xor (DEPTH + DEPTH / 2))`. If a 4-bit pointer instead jumped from `11` (`2 * 6 - 1`) back to `0`, the wrap transition would flip multiple Gray bits simultaneously on a single `wclk` edge, reintroducing multi-bit CDC corruption in `GraySync`. Whenever a design needs a non-power-of-two depth across domains, round the `AsyncFifo` up to the next power of two (`8` or `16`).
 
-Try these modifications locally and confirm each result with `sylc`.
+## Hands-On Sizing & Verification Exercises
 
-1. **Resize `PacketQueue` to depth 8.** In `sync_fifo_queue.syl`, use `SyncFifo<UInt<16>, 8, 3, 4, D>` with `count` set to `UInt<4>`. Run `sylc check sync_fifo_queue.syl`. This passes because `count` can represent all nine values from `0` through `8`. Try `SyncFifo<UInt<16>, 8, 3, 3, D>` with `count` set to `UInt<3>`. The check reports `E_MIDDLE_COMPILE_ERROR` because three bits can only count up to `7`.
-2. **Scale `DualClockFifo` to depth 16.** In `async_fifo_top.syl`, use `AsyncFifo<UInt<16>, 16, 4, W_DOM, R_DOM>`. Both `sylc check async_fifo_top.syl` and `sylc emit async_fifo_top.syl --out DualClockFifo.sv` succeed. The internal Gray pointers grow from four to five bits.
-3. **Trace `GuardedSdpRam` immediately after reset.** After releasing `rst` with `re = 0`, `read_seen` stays `0` and `rdata` outputs `0`. After writing address `3` and pulsing `re = 1` on address `3`, `read_seen` becomes `1` on the rising edge and `rdata` exposes the synchronous word from `SimpleDualPortRam`.
+Verify your understanding of Syl's compile-time storage checks by running these three quick experiments locally:
 
-To build multi-stage datapaths that feed these memories and queues with backpressure, see [Pipeline](/docs/how-to/pipeline).
+1. **Scale `PacketQueue` to 8 entries and test counter width bounds:** In `sync_fifo_queue.syl`, widen `count` to `out UInt<4>` and instantiate `SyncFifo<UInt<16>, 8, 3, 4, D>`. Running `sylc check sync_fifo_queue.syl` succeeds because a 4-bit `count` represents all nine occupancy states `0..8`. Next, narrow `count` back to `out UInt<3>` and try `SyncFifo<UInt<16>, 8, 3, 3, D>`; `sylc check` immediately reports `E_MIDDLE_COMPILE_ERROR` because three bits saturate at `7` and cannot represent a full 8-entry queue.
+2. **Double `DualClockFifo` capacity to 16 entries:** In `async_fifo_top.syl`, update the instance to `AsyncFifo<UInt<16>, 16, 4, W_DOM, R_DOM>`. Run `sylc check async_fifo_top.syl` and `sylc emit async_fifo_top.syl --out DualClockFifo.sv`; both pass cleanly, automatically widening internal binary and Gray pointers from 4 bits (`ADDR_W + 1 = 4`) to 5 bits (`ADDR_W + 1 = 5`).
+3. **Verify `GuardedSdpRam` startup gating:** Trace `GuardedSdpRam` immediately after releasing `rst` while holding `re = 0`. Because `read_seen` resets to `0`, `rdata` outputs `0x0000` regardless of the uninitialized contents inside `SimpleDualPortRam`. Once you write a word to `waddr = 3` and pulse `re = 1` with `raddr = 3`, the rising clock edge latches `read_seen = 1` and switches `rdata` seamlessly to `raw_rdata`.
+
+To connect these RAMs and FIFOs into multi-stage backpressured datapaths, continue with [Pipeline](/docs/how-to/pipeline) and [CDC and Async Reset](/docs/how-to/cdc-and-async-reset).

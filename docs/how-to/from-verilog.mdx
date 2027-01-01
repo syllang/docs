@@ -5,15 +5,37 @@ description: Port a clocked counter, preserve carry bits, check state transition
 
 # From Verilog / SystemVerilog
 
-What should a counter do if `clear` and `en` are both high at the rising edge? Which bit holds the carry when you add two eight-bit values? Answering those questions in the original RTL gives you concrete tests for the Syl version. Start with the counter, then use the same approach for an adder, a controller and a bank of gates.
+Experienced Verilog and SystemVerilog engineers carry an implicit checklist in their heads whenever they write RTL: did every branch of `always_comb` assign every target to avoid an inferred latch? Did a context-dependent arithmetic expression silently truncate a carry bit? Does a `case` statement cover every state code without relying on synthesis pragmas? Did an asynchronous or active-low reset sneak onto a synchronous active-high flip-flop?
 
-The examples use preview revision `58b6424`. Save each of the five blocks as `example.syl` in its own empty directory and run `sylc check example.syl` there. No manifest or library imports are needed. The two `AddCarry` cells are alternative versions with the same name. Blocks 1, 3, 4 and 5 exit silently with status `0`. Block 2 deliberately exits with status `1`.
+Syl takes those hard-won RTL review rules and promotes them into static language invariants enforced directly by `sylc check`. Instead of simulating procedural blocks that mutate `reg` or `logic` variables in sequential order, Syl separates state storage (`reg` driven by a single complete `next` expression), combinational nets (`signal` and port assignments driven once), and elaboration-time generation (`const`, `for`, `if`, and `place`).
 
-## Preserve the clock and reset behavior
+In this guide, you will migrate four foundational RTL building blocks from Verilog/SystemVerilog into Syl: a synchronous priority counter, a carry-preserving unsigned adder, an enumerated transmit state machine, and a parameterized `generate` lane bank. Every example targets public preview revision `58b6424` of `syllang/syl`. To follow along, place each of the five fenced code blocks into its own empty directory as `example.syl` and run `sylc check example.syl`—no `syl.toml` manifest or external imports are required. Note that blocks 2 and 3 intentionally share the cell name `AddCarry` to contrast a rejected port with its repaired version: blocks 1, 3, 4, and 5 pass silently with exit status `0`, while block 2 intentionally fails type checking with exit status `1`.
 
-The original Verilog module `LegacyCounter` has `parameter W=3`, inputs `clk`, `rst`, `clear` and `en`, and `output reg [W-1:0] count`. Its `always @(posedge clk)` block executes `if (rst) count <= 0; else if (clear) count <= 0; else if (en) count <= count + 1'b1;`. If all three controls are low, the register holds its value. In SystemVerilog, `always_ff` can express this clocked behavior.
+## Mental-Model Map: Verilog / SystemVerilog to Syl
 
-A Verilog `reg` may also be the target of a combinational procedure. Examine where each value is written and whether it must survive a clock edge. Here the stored value goes into a Syl `reg` named `q`. The logic that computes its next value goes into `signal d`, much like a temporary driven in `always_comb`.
+Before diving into code, anchor the core vocabulary shift from IEEE 1364/1800 to Syl:
+
+| Verilog / SystemVerilog Idiom | Syl Equivalent | Key Architectural Difference |
+| :--- | :--- | :--- |
+| `module M #(parameter int W = 3) (...)` | `cell M<W: nat = 3, D: Domain>(...)` | Widths use elaboration type `nat`; clock and reset ports carry explicit domain parameters `D: Domain` |
+| `input logic clk, rst` | `clk: in Clock<D>, rst: in Reset<D, Sync, ActiveHigh>` | Clock domain, reset synchronicity, and reset polarity are encoded in the port types rather than hidden inside `always_ff` sensitivity lists |
+| `reg` / `logic` inside `always_ff @(posedge clk)` | `reg q: UInt<W> reset(rst, 0)` + `next q := ...` | Storage elements are declared explicitly with their reset binding, and each `reg` accepts exactly one complete `next` driver |
+| `wire` / `logic` in `assign` or `always_comb` | `signal d: UInt<W> := ...` | Single-assignment combinational net; multi-branch priority logic uses `select priority { ... default => ... }` so latches cannot be inferred |
+| Context-sized `assign sum = a + b` | `zext<9>(a) + zext<9>(b)` | Arithmetic width is strictly operand-determined (`UInt<W> + UInt<W> -> UInt<W>`), never silently widened or truncated by the left-hand target |
+| `typedef enum` + `unique case (state)` | `enum Tx { ... }` + `match state { ... }` | Exhaustive pattern matching enforced statically without X-optimism hazards |
+| `genvar i; generate for (...)` | `for i in 0..N { place ... }` | Unified compile-time `for` and `if` blocks over `nat` and `bool` parameters |
+
+## Translating Clocked `always_ff` Blocks and Control Priority
+
+Consider a classic Verilog counter module `LegacyCounter` parameterized by `parameter W = 3`, exposing inputs `clk`, `rst`, `clear`, and `en`, alongside `output reg [W-1:0] count`. Its sequential procedure runs on `always @(posedge clk)` (or `always_ff @(posedge clk)` in SystemVerilog):
+
+- `if (rst) count <= 0;`
+- `else if (clear) count <= 0;`
+- `else if (en) count <= count + 1'b1;`
+
+When `rst`, `clear`, and `en` are all deasserted, `count` implicitly holds its prior value because no nonblocking assignment executes on that clock edge. Conversely, if `clear` and `en` are asserted simultaneously on a non-reset rising edge, the `else if` chain guarantees that `clear` dominates `en` and drives zero.
+
+In traditional Verilog, the keyword `reg` merely indicates a procedural assignment target—whether that target synthesizes to an edge-triggered flip-flop, a level-sensitive latch, or purely combinational logic depends entirely on the surrounding `always` sensitivity list and control-flow paths. When porting to Syl, ask one structural question for every variable: *must this value persist across a clock boundary?* Values that survive across edges become `reg` declarations; combinational next-state logic becomes a `signal` expression (analogous to a wire computed in `always_comb`) feeding `next`:
 
 ```syl
 cell Counter<W: nat = 3, D: Domain>(
@@ -31,27 +53,38 @@ cell Counter<W: nat = 3, D: Domain>(
 }
 ```
 
-The `cell` signature puts the direction after each port name. The width parameter is `W: nat = 3`. The shared `D: Domain` associates `clk` and `rst` with the same clock domain. With `Reset<D, Sync, ActiveHigh>` the register samples reset on the rising edge. A high reset forces `q` to zero regardless of `d`.
+Walk through how each clause in `Counter` locks down the exact hardware semantics of `LegacyCounter`:
 
-Outside reset, `next q := d` captures the value computed from the inputs and the old `q`. The first true guard in `select priority` wins. When `clear` and `en` are both high, `q` becomes zero and the increment is skipped. The `default => q` arm feeds the old value back for a hold. The output connection `count := q` acts like a continuous `assign`.
+- **Typed clock and reset domains**: Port directions follow port names (`clear: in Bit`, `count: out UInt<W>`). The parameter `D: Domain` binds `clk: in Clock<D>` and `rst: in Reset<D, Sync, ActiveHigh>` to the same clock domain. Declaring `Sync` and `ActiveHigh` in the reset type tells every bound register (`reset(rst, 0)`) to sample `rst` synchronously on the rising edge of `clk` and clear `q` to `0` whenever `rst` is high—preceding any data expression on `next q`.
+- **Explicit priority and explicit hold**: Outside reset, `next q := d` captures the combinational wire `d`. Inside `select priority`, guards evaluate top-to-bottom and the first true condition wins. Asserting both `clear` and `en` selects `clear => 0` and bypasses `q + 1`. Instead of relying on omitted procedural branches to imply register hold, `default => q` makes the feedback recirculation explicit in the netlist.
+- **Continuous output wiring**: Unlike Verilog `output reg count`, Syl output ports are pure wires driven continuously via `count := q`, cleanly separating internal storage `q` from the module boundary.
 
-Try two edits separately, restoring the original after each check. Remove the default arm and `sylc check example.syl` reports `E_MIDDLE_SELECT_REQUIRES_DEFAULT` at `6:26`. Repeat `next q := d` directly below itself and the second driver triggers `E_MIDDLE_DUPLICATE_NEXT_DRIVER` at `12:5`. Express competing updates in the selection so their priority is visible in one place.
+You can observe how `sylc` prevents common procedural bugs with two quick experiments (restoring `example.syl` afterward). First, delete the `default => q,` arm: `sylc check example.syl` immediately fails with `E_MIDDLE_SELECT_REQUIRES_DEFAULT` at `6:26`, eliminating accidental latch inference or partial next-state expressions. Second, duplicate `next q := d` on the line right below itself: `sylc check example.syl` rejects the second assignment with `E_MIDDLE_DUPLICATE_NEXT_DRIVER` at `12:5`. Whereas Verilog `always` blocks allow scattered last-write-wins overrides across hundreds of lines, Syl requires all competing transitions for a register to converge in one visible `select priority` or `match` tree.
 
-### Compare values after each edge
+### Cycle-by-Cycle Verification Against Existing Verilog RTL
 
-Create `trace.json` alongside the original counter. Use a JSON array with one object per clock edge. The first object is `{"drive":{"rst":1,"clear":0,"en":1},"clocks":["clk"],"expect":{"count":0}}`. Put the inputs in `drive`, pulse the clock through `clocks`, and check the settled output in `expect`.
+Whenever you port sequential RTL, test every control priority and rollover boundary cycle by cycle rather than inspecting only the final state. In the `Counter` directory, create a JSON stimulus file named `trace.json` containing an array of twelve clock-cycle objects. Each object follows the schema `{"drive":{"rst":1,"clear":0,"en":1},"clocks":["clk"],"expect":{"count":0}}`—setting input pins under `drive`, pulsing the rising edge of `clk` via `clocks`, and asserting the settled post-edge output in `expect`.
 
-For the first four objects, use `(rst, clear, en)` values `(1, 0, 1)`, `(0, 0, 1)`, `(0, 0, 0)` and `(0, 1, 1)`. The expected counts are `0, 1, 1, 0`. These steps exercise reset with enable high, increment, hold and clear with enable high. Append eight objects with `(0, 0, 1)` and expected counts `1, 2, 3, 4, 5, 6, 7, 0`. The last step catches an incorrect counter width.
+Construct the twelve cycles to exercise every branch of the priority tree plus width rollover:
 
-Run `sylc sim example.syl --top Counter --stimulus trace.json --fail-on-x`. The final lines are `Counter cycles=12` and `count=000`. Checking every intermediate value matters here. A counter stuck at zero would also finish at zero.
+1. **Cycles 1–4 (control priority matrix)**: Drive `(rst, clear, en)` through `(1, 0, 1)`, `(0, 0, 1)`, `(0, 0, 0)`, and `(0, 1, 1)`, expecting `count` sequence `0, 1, 1, 0`. Cycle 1 proves synchronous reset overrides `en`; Cycle 2 proves normal increment; Cycle 3 proves register hold when all controls are low; Cycle 4 proves `clear` overrides `en`.
+2. **Cycles 5–12 (3-bit rollover)**: Append eight cycles with `(rst, clear, en)` fixed at `(0, 0, 1)` and expected `count` sequence `1, 2, 3, 4, 5, 6, 7, 0`. That twelfth cycle verifies 3-bit modular wraparound (`7 + 1 -> 0`)—asserting every intermediate step ensures a dead counter stuck at `0` cannot masquerade as a counter that wrapped around to `0`.
 
-For a separate initialization test, put `[{"drive":{"rst":0,"clear":0,"en":1}}]` in `before.json`. Run `sylc sim example.syl --top Counter --stimulus before.json`. Without a clock pulse the register still holds an unknown value and the simulator prints `count=xxx`. Adding `--fail-on-x` reports `E_SIM`.
+Run Syl's built-in cycle simulator with 4-state unknown checking enabled:
 
-Generate the RTL with `sylc emit --top Counter --out dut.sv example.syl`. To compare implementations, drive `LegacyCounter` and the generated `Counter` from the same testbench. Set the inputs before each rising edge and sample both outputs after the nonblocking assignments have settled. The two counters agreed on all twelve samples in Icarus Verilog `13.0`.
+`sylc sim example.syl --top Counter --stimulus trace.json --fail-on-x`
 
-## Preserve the carry before adding
+The simulator verifies all twelve post-edge expectations and prints `Counter cycles=12` followed by final state `count=000`.
 
-In the Verilog expression `assign sum = a + b`, the width of the destination can affect the width of the addition. With two eight-bit unsigned inputs and a nine-bit destination, Icarus retained the carry. In this Syl example the two `UInt<8>` operands produce a `UInt<8>` sum.
+To see how Syl models uninitialized power-on register state before reset, save `[{"drive":{"rst":0,"clear":0,"en":1}}]` into `before.json` (omitting `"clocks"`) and run `sylc sim example.syl --top Counter --stimulus before.json`. Because no active clock edge has sampled `rst`, `q` retains its uninitialized unknown bits and prints `count=xxx`; appending `--fail-on-x` exits with `E_SIM`, catching missing reset sequences early.
+
+Finally, emit synthesizable SystemVerilog with `sylc emit --top Counter --out dut.sv example.syl` and co-simulate `dut.sv` side-by-side against `LegacyCounter` in your existing Verilog testbench. Drive identical inputs prior to each `posedge clk` and sample outputs after NBA (`<=`) updates settle: in Icarus Verilog `13.0`, `LegacyCounter` and Syl's emitted `Counter` match identically across all twelve edges.
+
+## Eliminating Context-Dependent Width Surprises in Arithmetic
+
+One of Verilog's subtlest pitfalls is context-determined expression sizing. In `wire [7:0] a, b; wire [8:0] sum; assign sum = a + b;`, IEEE 1364 looks across the assignment operator, sees a 9-bit left-hand target `sum`, silently widens `a` and `b` to 9 bits before adding, and preserves the carry-out in `sum[8]`. Move that exact same `a + b` subexpression inside a ternary condition, concatenation `{1'b0, a + b}`, or function argument, however, and `a + b` suddenly becomes self-determined at 8 bits—silently discarding the carry bit!
+
+Syl eliminates context-dependent sizing completely: every operator determines its result type strictly from its own operands. Adding two `UInt<8>` operands (`a + b`) always produces an 8-bit `UInt<8>` modular sum—which was exactly why `q + 1` wrapped cleanly at `W` bits in `Counter`. If you attempt to wire an 8-bit sum directly into a 9-bit output port, `sylc` stops you immediately:
 
 ```syl
 cell AddCarry(a: in UInt<8>, b: in UInt<8>, sum: out UInt<9>) {
@@ -59,7 +92,9 @@ cell AddCarry(a: in UInt<8>, b: in UInt<8>, sum: out UInt<9>) {
 }
 ```
 
-The check reports `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:12`. The highlighted expression `a + b` has type `UInt<8>` where the output requires `UInt<9>`. Once an eight-bit addition wraps, extending its result cannot recover the carry. Widen both operands first.
+Running `sylc check example.syl` exits with status `1` and reports `E_MIDDLE_TYPE_MISMATCH` at `example.syl:2:12`, highlighting `a + b` (`UInt<8>`) against destination `sum` (`UInt<9>`). Notice why zero-extending *after* the addition (`zext<9>(a + b)`) would be a bug: once an 8-bit adder wraps `255 + 1` to `0`, zero-extending that `0` to 9 bits cannot recover the lost carry!
+
+To synthesize a true 9-bit carry-preserving adder, zero-extend both operands to `UInt<9>` *before* adding:
 
 ```syl
 cell AddCarry(a: in UInt<8>, b: in UInt<8>, sum: out UInt<9>) {
@@ -67,11 +102,13 @@ cell AddCarry(a: in UInt<8>, b: in UInt<8>, sum: out UInt<9>) {
 }
 ```
 
-In the repaired cell, `255 + 1` gives `256` and `255 + 255` gives `510`. These test vectors distinguish the nine-bit adder from the counter, where wraparound was intentional. See [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches) for other conversion choices.
+Now both operands enter a 9-bit adder: boundary vectors `255 + 1` and `255 + 255` evaluate to `256` and `510` rather than wrapping to `0` and `254`. Making width extensions explicit in the expression tree guarantees that moving `zext<9>(a) + zext<9>(b)` into a `signal`, multiplexer arm, or subcell port never alters its bit-level arithmetic. For signed extension (`sext`), truncation, and bit-casting rules, see [Width and Type Mismatches](/docs/explanation/width-and-type-mismatches).
 
-## Translate state labels and transitions
+## Porting FSM `localparam` / `case` Blocks to Algebraic `enum` and `match`
 
-A Verilog controller often uses `localparam` constants for state codes and a `case` statement to select transitions. In `TxControl` the `Tx` enum names four phases. This example models the control signals only. A transmitter would also need data shifting and bit timing.
+In Verilog-2001, finite state machines typically encode state labels as `localparam [1:0] IDLE = 2'd0, ...` constants switched inside `case (state)` with a defensive `default:` branch. Even in SystemVerilog `typedef enum logic [1:0]` designs, forgetting a state inside a non-`unique` `case` statement can infer unwanted latches or silently fall into `default:`.
+
+Syl models FSM states with algebraic `enum` types paired with exhaustive `match` expressions. Let's port the control FSM of a serial transmitter (`TxControl`) spanning four protocol phases (`Idle`, `Start`, `Data`, and `Stop`)—focusing purely on handshake sequencing (`start`, `done`, `busy`), separate from baud-rate timers and shift registers:
 
 ```syl
 enum Tx { Idle, Start, Data, Stop }
@@ -91,13 +128,18 @@ cell TxControl<D: Domain>(
 }
 ```
 
-After reset, pulse `start` for one edge to enter `Start`. The next edge enters `Data`. Hold `done` low for one edge, then high for one edge to enter `Stop`. One more edge returns to `Idle`. The six `busy` samples including reset are `0, 1, 1, 1, 1, 0`. A useful check is that `busy` stays high through `Stop`.
+Notice how cleanly `match` composes with `select priority`:
 
-Remove the `.Stop` arm from the transition match to see `E_MIDDLE_INVALID_MATCH` at `8:25`. The output match deliberately groups every state except `.Idle` under `_`. If you add a phase, review that grouping even when the output match still passes. See [State Machines](/docs/how-to/state-machines).
+- The outer `match state` partitions the transition table by current state, while inner `select priority` expressions handle conditional branches within `.Idle` and `.Data` (holding `default => state` until `start` or `done` asserts). Unconditional single-cycle phases like `.Start => Tx.Data` and `.Stop => Tx.Idle` require no wrapper at all.
+- Output decoding (`busy := match state { .Idle => 0, _ => 1, }`) is driven combinationally from `state` (a Moore output), keeping `busy` glitch-free and registered-state-aligned.
 
-## Translate generate loops and parameters
+Walk a six-edge stimulus across `TxControl`: assert synchronous reset on edge 1 (`state = Idle`, `busy = 0`), pulse `start = 1` on edge 2 (`Start`, `busy = 1`), step unconditionally into `Data` on edge 3 (`busy = 1`), hold `done = 0` on edge 4 (`Data`, `busy = 1`), assert `done = 1` on edge 5 (`Stop`, `busy = 1`), and return to `Idle` on edge 6 (`busy = 0`). Checking all six `busy` samples (`0, 1, 1, 1, 1, 0`) verifies that `busy` remains asserted throughout the `Stop` bit phase so upstream logic cannot launch a new frame prematurely.
 
-A `genvar` loop maps to a structural `for`. The half-open range `0..N` creates one `Gate` for each index from zero through `N - 1`. Each `place` connects the named ports of that instance to the corresponding array elements.
+If you delete the `.Stop => Tx.Idle,` arm from `next state`, `sylc check example.syl` immediately rejects the incomplete table with `E_MIDDLE_INVALID_MATCH` at `8:25`. Notice the trade-off between explicit variants and wildcard `_`: keeping explicit arms on `next state` forces a compiler error whenever you add a new state (such as `Parity`) to `enum Tx`, whereas using `_ => 1` in `busy` intentionally groups all non-`Idle` states together—always audit wildcard `_` output decoders when extending an enum. For multi-output Mealy/Moore patterns, see [State Machines](/docs/how-to/state-machines).
+
+## Translating `generate` Loops, `parameter` Overrides, and Packed Aggregates
+
+In Verilog and SystemVerilog, structural replication uses `genvar` loops and `generate if` blocks alongside `parameter` and `localparam` constants. In Syl, compile-time elaboration uses ordinary lowercase types (`nat` for non-negative integers, `bool` for compile-time Booleans) evaluated during elaboration, cleanly distinguished from runtime hardware types (`UInt<W>`, `SInt<W>`, `Bit`):
 
 ```syl
 cell Gate<Masked: bool>(x: in Bit, mask: in Bit, y: out Bit) {
@@ -117,14 +159,24 @@ cell MaskBank<N: nat = 4, Masked: bool = true>(
 }
 ```
 
-The parameter `Masked: bool` selects the structure during elaboration. Each `mask[i]` is a hardware `Bit` that can vary while the circuit runs. For a fixed local count, the counterpart of a `localparam` declaration is a constant such as `const LANES: nat = 4`.
+Compare what happens at elaboration time versus hardware runtime in `MaskBank`:
 
-Save `[{"drive":{"x":10,"mask":12},"expect":{"y":8}}]` in `trace.json` in this example's directory. Run `sylc sim example.syl --top MaskBank --stimulus trace.json --fail-on-x`. The default configuration computes `1010` AND `1100`, giving `y=1000`. Change the expected value to `10` and append `--param Masked=false` to the command. Each lane now passes its input through, giving `y=1010`.
+- **Compile-time topology selection (`if Masked`)**: Because `Masked: bool` is an elaboration parameter, `if Masked` does *not* synthesize a runtime 2:1 multiplexer. When `Masked` is `true`, `Gate` elaborates an AND gate (`y := x and mask`); when `Masked` is `false`, `Gate` elaborates a direct feedthrough wire (`y := x`) and optimizes `mask` out of the datapath.
+- **Structural array replication (`for i in 0..N`)**: The half-open range `0..N` iterates `i` from `0` through `N - 1`, placing `N` parallel `Gate<Masked>` instances and wiring each instance's named ports (`x`, `mask`, `y`) to slice `i` of `[N] Bit`. Whenever you need an internal fixed constant analogous to Verilog `localparam`, declare `const LANES: nat = 4`.
 
-For a SystemVerilog `struct packed`, compare field order and bit positions with the external bus before choosing `@layout(packed)` on a bundle. For an interface `modport`, check each producer and consumer direction when defining a Syl `view`. See [Bool vs Bit](/docs/how-to/bool-vs-bit) and [Interfaces](/docs/how-to/interfaces).
+Test both elaborations from the command line without editing `example.syl`. Save `[{"drive":{"x":10,"mask":12},"expect":{"y":8}}]` into `trace.json` and run:
 
-## Keep existing RTL during migration
+`sylc sim example.syl --top MaskBank --stimulus trace.json --fail-on-x`
 
-If a module already meets its contract, [Extern Cells and IP Integration](/docs/how-to/extern-and-ip) shows how `sylc import-sv` creates a Syl declaration, an adapter and a binding manifest. Keep the original RTL in the build to supply the implementation.
+With default `Masked=true`, the four lanes compute bitwise `1010` (`10`) AND `1100` (`12`), producing `1000` (`8`, printed as `y=1000`). Now update `"expect":{"y":10}` in `trace.json` and pass `--param Masked=false` to `sylc sim`: every lane elaborates as a wire pass-through and outputs `y=1010` (`10`).
 
-The repository contains a larger counter in `examples/mvp/counter.syl`, a controller in `examples/mvp/job_controller.syl`, and examples of packed bundles and interface views in `examples/minimal_features.syl`. Use [Native Simulation](/docs/how-to/native-simulation) to replay test vectors and [SystemVerilog Emission](/docs/how-to/systemverilog-emission) to generate RTL for an existing testbench.
+When migrating larger SystemVerilog interfaces, keep two aggregate translation rules in mind:
+
+- **`struct packed` -> `@layout(packed) bundle`**: Verify field declaration order (MSB-first down to LSB) against external bus bit offsets before attaching `@layout(packed)`.
+- **`interface` + `modport` -> `interface` + `view`**: Audit every producer (`out`) and consumer (`in`) signal direction when translating SystemVerilog `modport` definitions into Syl `view` roles. See [Bool vs Bit](/docs/how-to/bool-vs-bit) for compile-time `bool` vs. single-wire `Bit`, and [Interfaces](/docs/how-to/interfaces) for directional views.
+
+## Incremental Migration Alongside Existing Verilog IP
+
+Production ASIC and FPGA codebases rarely port all at once. Whenever an existing `.v` or `.sv` module—such as a vendor SRAM wrapper, clock-gating cell, or verified PHY—already satisfies its hardware contract, keep the proven RTL intact and wrap it into Syl using `sylc import-sv`. As detailed in [Extern Cells and IP Integration](/docs/how-to/extern-and-ip), `sylc import-sv` parses the Verilog module boundary and emits a typed `extern cell` declaration, a SystemVerilog adapter wrapper, and a cryptographic SHA-256 binding manifest so newly written Syl cells and legacy Verilog modules build and synthesize together seamlessly.
+
+To explore larger end-to-end designs inside the `syllang/syl` repository, inspect `examples/mvp/counter.syl`, `examples/mvp/job_controller.syl`, and the packed bundle and interface view patterns in `examples/minimal_features.syl`. Pair [Native Simulation](/docs/how-to/native-simulation) for rapid JSON stimulus replay with [SystemVerilog Emission](/docs/how-to/systemverilog-emission) whenever plugging migrated modules back into your SystemVerilog verification testbench.

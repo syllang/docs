@@ -1,17 +1,17 @@
 ---
 title: Pipeline
-description: Build and verify aligned multi-stage pipelines in Syl using @pipeline checks, advancing-edge simulation fixtures, and standard fixed or elastic delay cells.
+description: Build and verify lockstep multi-stage pipelines in Syl with @pipeline static checks, advancing-edge simulation fixtures, and standard fixed or elastic delay cells.
 ---
 
 # Pipeline
 
-Multi-stage pipelines often carry a data bus alongside sideband metadata such as transaction tags. When those signals use separate register chains, a missing stage or mismatched control branch pairs a data word with the wrong tag. At `syllang/syl` revision `58b6424`, `sylc` checks direct fixed-depth paths statically with `@pipeline` annotations and verifies cycle-accurate behavior against JSON fixtures with `sylc sim`.
+High-throughput datapaths routinely route primary operands alongside sideband metadata—transaction IDs, destination lane tags, or byte masks—that skip arithmetic logic and travel down parallel shift registers. During RTL maintenance, adding a pipeline register to ease datapath timing or altering a `stall`/`flush` priority branch on one register chain silently shifts the data bus out of phase with its tag, pairing valid results with the wrong transaction context.
 
-This guide runs from the matching public Syl repository checkout with `sylc` on `PATH`, without modifying tracked files. You inspect a two-stage aligned pipeline, run `sylc check`, replay a seven-edge reset, stall, and flush fixture in a local `pipe.json` file, and review how standard fixed and elastic delay cells scale the same concepts.
+At `syllang/syl` commit `58b6424`, `sylc` eliminates silent stage skew through compile-time `@pipeline` alignment checks paired with deterministic advancing-edge simulation in `sylc sim`. In this guide, you will inspect a two-stage aligned datapath and sideband pipeline from a clean checkout of the public Syl repository (with `sylc` on your `PATH`), verify its stage depth and control precedence statically with `sylc check`, trace a seven-edge reset, stall, and flush scenario using a local `pipe.json` stimulus file without modifying tracked sources, and compare fixed lockstep delays against backpressured elastic stages in `std.pipeline`.
 
-## Aligned Sideband Pipeline and Static Checks
+## Lockstep Sideband Alignment and `@pipeline` Static Checks
 
-The file `examples/mvp/aligned_pipeline.syl` routes a 16-bit payload (`data: in UInt<16>`) and a 4-bit tag (`tag: in UInt<4>`) through two register stages under shared valid, stall, and flush control.
+Open `examples/mvp/aligned_pipeline.syl` in the repository checkout. `AlignedPipeline` advances a 16-bit data bus (`data: in UInt<16>`) and a 4-bit transaction tag (`tag: in UInt<4>`) across two register stages governed by a single shared validity chain (`v0 -> v1`) and unified `stall` and `flush` controls.
 
 ```syl
 // Keep a data bus and a tag on separate register paths sharing one valid
@@ -44,23 +44,30 @@ cell AlignedPipeline<D: Domain>(
 }
 ```
 
-Two `@pipeline` annotations sit above `cell AlignedPipeline<D: Domain>`. The first binds `data`, `present`, `out_data`, and `valid` at literal depth `2` with `stall` and `flush`. The second binds `tag`, `present`, `out_tag`, and `valid` at literal depth `2` with the same `stall` and `flush` ports. Sharing `present` and `valid` lets the compiler verify that both paths follow one valid chain (`v0` to `v1` to `valid`) across equal stage counts.
+Each `@pipeline(in_data, in_valid, out_data, out_valid, DEPTH, stall, flush)` attribute establishes a formal structural contract over the cell's register graph:
 
-All six registers bind to domain `D` through `clk: in Clock<D>` and reset synchronously to `0` through `rst: in Reset<D>` and `reset(rst, 0)`. Grouped control updates every stage consistently. On `data0`, `data1`, `tag0`, and `tag1`, `select priority` holds each register when `stall` is `1` and shifts forward otherwise. On `v0` and `v1`, `select priority` checks `flush` before `stall`, clearing both valid bits to `0` even when `stall` is `1`.
+1. **Equalized advancing depth (`E_MIDDLE_PIPELINE_LATENCY_MISMATCH`).** The first annotation requires `data -> data0 -> data1 -> out_data` and `present -> v0 -> v1 -> valid` to traverse exactly `2` register hops. The second annotation imposes the identical depth `2` contract on `tag -> tag0 -> tag1 -> out_tag` against the same `present` and `valid` ports. Because both annotations share `present` and `valid`, the compiler proves that `out_data`, `out_tag`, and `valid` emerge on the exact same advancing edge. If a refactor accidentally wired `out_tag := tag0` or `valid := v0`, `sylc check` would immediately reject the cell with `E_MIDDLE_PIPELINE_LATENCY_MISMATCH`.
+2. **Consistent stall and flush precedence (`E_MIDDLE_PIPELINE_FLOW_MISMATCH`).** All six registers bind to clock domain `D` (`clk: in Clock<D>`) and reset synchronously to `0` via `reset(rst, 0)`. During normal operation, asserting `stall` freezes `data0`, `data1`, `tag0`, `tag1`, `v0`, and `v1` in lockstep. Notice the asymmetric `flush` logic: `v0` and `v1` evaluate `flush => 0` *before* `stall => v0` / `stall => v1` inside `select priority`, whereas the payload registers (`data0..1`, `tag0..1`) gate solely on `stall`. Clearing only the valid bits on a flush avoids routing high-fanout flush multiplexers across wide datapath registers while still discarding in-flight work—even when the pipeline is simultaneously stalled. Reversing the branches on `v1` to `stall => v1, flush => 0` breaks this contract and triggers `E_MIDDLE_PIPELINE_FLOW_MISMATCH`.
 
-Direct `@pipeline` checks require a literal integer depth and explicit register chains inside the annotated cell. Several hardware patterns sit outside that direct check. Parametric depths such as `LATENCY: nat` split across child instances, so the standard library puts `@pipeline` with literal depth `1` on a single-stage leaf cell. Elastic stages with per-stage valid bits and backpressure-dependent departure times sit outside fixed-depth checking because tokens can wait in internal slots across varying cycle counts. Combinational bypasses, mismatched stage counts, or split reset and control signals also fail direct lockstep checking.
+### Architectural Scope of Direct `@pipeline` Annotations
 
-Run `sylc check` from the repository root to validate types, clock and reset bindings, and both `@pipeline` annotations.
+Direct `@pipeline` checking analyzes explicit register chains with a literal integer depth inside a single cell. Understanding how different pipeline topologies relate to this static model helps you structure larger modules cleanly:
+
+- **Fixed lockstep cells** with literal stage counts (like `AlignedPipeline`) check directly at the top of the cell.
+- **Parameterized fixed-depth delays** (`LATENCY: nat`) instantiate recursive sub-cells rather than a single flat register chain. In `std.pipeline`, the leaf cell `DelayStage<T, D>` carries `@pipeline(payload, present, delayed, valid, 1, stall, flush)` at literal depth `1`, and higher latencies compose verified depth-`1` leaves recursively.
+- **Elastic backpressured pipelines** give each stage an independent occupancy flag so upstream bubbles collapse when downstream stalls. Because an accepted beat's residence time varies dynamically with downstream `ready`, elastic stages verify through handshake contracts (`Stage<T>` / `Stream<T>`) and cycle simulation rather than a constant lockstep `@pipeline` depth.
+
+Run `sylc check` from the repository root to verify types, domain bindings, and both `@pipeline` contracts on `AlignedPipeline`:
 
 ```bash
 sylc check examples/mvp/aligned_pipeline.syl
 ```
 
-Exit status `0` with no diagnostic output confirms that both register paths satisfy the depth-`2` annotations under the shared `valid`, `stall`, and `flush` controls.
+`sylc check` exits with status `0` and zero diagnostics, confirming that both `data` and `tag` traverse two lockstep stages governed by compatible `stall` and `flush` priority logic.
 
-## Verifying Advancing Edges, Stall, and Flush
+## Simulating Advancing Edges, Stall Freeze, and Flush Override
 
-Static checking proves structural depth, while simulation verifies register state across reset, stall, and flush edges. Create a new local file named `pipe.json` in the checkout directory with this exact seven-step fixture.
+Static analysis proves structural alignment; cycle-accurate simulation confirms the exact dynamic interplay when `stall` and `flush` collide on live tokens. Create a local stimulus file named `pipe.json` in the repository root with the following seven-edge test vector:
 
 ```json
 [
@@ -74,21 +81,22 @@ Static checking proves structural depth, while simulation verifies register stat
 ]
 ```
 
-Run `sylc sim` on `AlignedPipeline` with `pipe.json` and `--fail-on-x`.
+Execute `sylc sim` against `AlignedPipeline` with `--fail-on-x` enabled so any uninitialized (`X`) or high-impedance (`Z`) bit on sampled outputs—or on assertion and reset sampling points—fails immediately:
 
 ```bash
 sylc sim examples/mvp/aligned_pipeline.syl --top AlignedPipeline --stimulus pipe.json --fail-on-x
 ```
 
-Exit status `0` verifies that every `expect` entry matched the outputs after its clock edge and `--fail-on-x` found no unknown values.
+The simulator prints the 7-cycle summary and exits with status `0`. When reading a fixed-pipeline trace, always distinguish **clock edges** from **advancing edges**: each JSON element pulses one rising `clk` edge (indexed `0` through `6`, holding any omitted `drive` pins at their previous values), whereas an *advancing edge* occurs strictly when `rst = 0`, `stall = 0`, and `flush = 0`. A depth-`2` pipeline delivers a token on the second advancing edge after admission, regardless of how many stalled clock edges intervene.
 
-Each array entry drives one rising `clk` edge, with index `0` as the first edge. Omitted inputs in a step's `drive` map retain their previous values. Count advancing edges by counting only edges where `rst`, `stall`, and `flush` are `0`. A stalled edge freezes every register without advancing the count.
+Walk through the seven edges in `pipe.json`:
 
-At index `0`, `rst` is `1` and all other inputs are `0`, clearing all six registers so `valid` is `0`. At index `1`, `rst` drops to `0` while `data` is `42`, `tag` is `3`, and `present` is `1`. This first advancing edge loads `42`, `3`, and `1` into `data0`, `tag0`, and `v0`, while `v1` stays `0`. At index `2`, `data` becomes `99` and `tag` becomes `7` while `stall` rises to `1`. Because `stall` holds all registers, `42` and `3` stay in `data0` and `tag0`, `99` and `7` wait at the inputs, and `valid` stays `0`.
-
-At index `3`, `stall` returns to `0` while `data`, `tag`, and `present` remain `99`, `7`, and `1`. This second advancing edge moves `42` and `3` into `data1` and `tag1` with `v1` at `1`, outputting `valid` at `1`, `out_data` at `42`, and `out_tag` at `3`. On the same edge, `99` and `7` enter `data0` and `tag0` with `v0` at `1`. At index `4`, `stall` and `flush` both rise to `1`. `flush` overrides `stall` on `v0` and `v1`, clearing both valid registers to `0` so `valid` drops to `0` and discards the queued `99` and `7` entry. The four payload registers gate only on `stall`, so their bits stay unchanged and `out_data` and `out_tag` may remain stale while `valid` is `0`.
-
-At index `5`, `present`, `stall`, and `flush` return to `0`, and no token emerges because index `4` already cleared `v0` and `v1`. At index `6`, inputs stay unchanged for one more advancing edge, confirming that `valid` stays `0` on the drained pipeline.
+- **Edge `0` (Synchronous reset):** Driving `rst = 1` initializes all six registers (`data0`, `data1`, `tag0`, `tag1`, `v0`, `v1`) to `0`, settling `valid` to `0`.
+- **Edge `1` (First advancing edge for `(42, 3)`):** Releasing `rst = 0` while driving `data = 42`, `tag = 3`, and `present = 1` latches `(42, 3)` into Stage 0 (`data0 = 42`, `tag0 = 3`, `v0 = 1`). Stage 1 remains empty (`v1 = 0`), so `valid` stays `0`.
+- **Edge `2` (Stall freeze):** Upstream presents a new beat (`data = 99`, `tag = 7`, with `present` still held at `1`), while `stall` rises to `1`. Because `stall` freezes every stage register, `(42, 3)` remains parked in Stage 0, `(99, 7)` waits at the input pins without overwriting Stage 0, and `valid` remains `0`. No advancing edge occurs.
+- **Edge `3` (Second advancing edge for `(42, 3)`, first for `(99, 7)`):** Dropping `stall = 0` allows the pipeline to shift. `(42, 3)` advances into Stage 1 (`v1 = 1`), driving `valid = 1`, `out_data = 42`, and `out_tag = 3` in exact alignment. Simultaneously, the waiting `(99, 7)` beat enters Stage 0 (`v0 = 1`).
+- **Edge `4` (Simultaneous stall and flush):** Both `stall` and `flush` assert to `1`. Because `flush => 0` precedes `stall` on `v0` and `v1`, both valid registers clear immediately to `0`, dropping `valid` to `0` and canceling the queued `(99, 7)` beat in Stage 0. Meanwhile, the payload registers follow `stall` and retain their bit patterns (`99`/`7` in Stage 0 and `42`/`3` in Stage 1), demonstrating why downstream consumers qualify `out_data` and `out_tag` strictly with `valid == 1`.
+- **Edges `5` and `6` (Drained confirmation):** Returning `present`, `stall`, and `flush` to `0` across two consecutive advancing edges confirms that the invalidated `(99, 7)` bits sitting in the datapath registers never resurrect as a phantom output beat (`valid` stays `0`).
 
 | Index | Driven inputs | Stage state | Expected output |
 | --- | --- | --- | --- |
@@ -96,28 +104,40 @@ At index `5`, `present`, `stall`, and `flush` return to `0`, and no token emerge
 | `1` | `rst=0`, `data=42`, `tag=3`, `present=1` | `v0=1` (`42`, `3`), `v1=0` | `valid=0` |
 | `2` | `data=99`, `tag=7`, `stall=1` | `v0=1` (`42`, `3`), `v1=0` | `valid=0` |
 | `3` | `stall=0` | `v0=1` (`99`, `7`), `v1=1` (`42`, `3`) | `valid=1`, `out_data=42`, `out_tag=3` |
-| `4` | `stall=1`, `flush=1` | `v0=0`, `v1=0` (stale payload) | `valid=0` |
+| `4` | `stall=1`, `flush=1` | `v0=0`, `v1=0` (unqualified payload bits retained) | `valid=0` |
 | `5` | `present=0`, `stall=0`, `flush=0` | `v0=0`, `v1=0` (drained) | `valid=0` |
 | `6` | Unchanged | `v0=0`, `v1=0` (drained) | `valid=0` |
 
-## Packed Fixed Delays and Elastic Stages
+## Scaling Up: Packed `Delay` vs. Backpressured `ElasticDelay`
 
-Larger designs can adopt standard delay cells in `examples/std/pipeline.syl` alongside the two wrappers in `examples/std_user/`.
+When you need deeper delay lines or per-stage backpressure without hand-writing `reg` chains for every stage, `examples/std/pipeline.syl` and `examples/std_user/` provide two complementary standard library building blocks:
 
-`FixedDelay` in `examples/std_user/fixed_pipeline.syl` packs `tag: UInt<4>` and `data: UInt<16>` into one `@layout(packed)` bundle named `Word` and places `std.pipeline.Delay<Word, LATENCY, D>`. Packing both fields into one bundle guarantees they share identical advancing edges. `Delay` takes `LATENCY: nat` (default `1`, overridden to `3` by default in `FixedDelay`), rejects `LATENCY` below `1` via `compile_error`, and splits `LATENCY` above `1` recursively into `LEFT` and `RIGHT` halves down to `DelayStage<T, D>`, which carries `@pipeline(payload, present, delayed, valid, 1, stall, flush)`. Its behavior generalizes `AlignedPipeline` to `LATENCY` advancing edges, with `flush` overriding `stall` and payload meaningful only when `valid` is `1`.
+### Lockstep Bundle Pipelines with `std.pipeline.Delay`
 
-`ElasticDelay` in `examples/std/pipeline.syl`, wrapped by `TaggedDelay` in `examples/std_user/elastic_pipeline.syl` with `bundle TaggedWord`, connects `up: in Stage<T>.sink` to `down: Stage<T>.source`. It requires `LATENCY` of at least `1`, splits recursively into logarithmic halves, and separates admission from latency. Each leaf stage holds its own `full` bit and `data` register, so downstream backpressure lets earlier empty slots fill. An accepted word can depart after `LATENCY` advancing edges or later depending on downstream `ready`. Admission on `up.ready` requires `rst`, `flush`, and `stall` low, plus an empty slot or a departing output (`down.ready` or `down.cancel`). `stall` halts admission and internal motion while any pending `down.valid` output stays high until accepted or cancelled. `down.cancel` retires a pending output even when `down.ready` is `0` or during a stall, while its successor needs an advancing edge to enter the vacated slot. Inside `ElasticDelay`, `up.cancel` stays `0`, and synchronous `rst` or `flush` masks both `up.ready` and `down.valid` while clearing every slot. The default depth is `1` in `ElasticDelay` and `3` in `TaggedDelay`.
+Instead of routing `data` and `tag` down separate register chains, `FixedDelay` in `examples/std_user/fixed_pipeline.syl` groups `tag: UInt<4>` and `data: UInt<16>` into a single `@layout(packed)` bundle named `Word` and instantiates `std.pipeline.Delay<Word, LATENCY, D>` (defaulting `LATENCY` to `3`, overriding `Delay`'s base default of `1`).
 
-## Exercise and Debugging Strategy
+Packing coupled fields into a single bundle makes stage skew structurally impossible—there is only one payload bus and one validity chain. Internally, `Delay` rejects `LATENCY < 1` at compile time via `compile_error` and recursively bisects `LATENCY > 1` into `LEFT` and `RIGHT` sub-trees terminating at `DelayStage<T, D>`. Because every `DelayStage` leaf carries `@pipeline(payload, present, delayed, valid, 1, stall, flush)`, the composite delay line preserves the exact advancing-edge semantics of `AlignedPipeline` across arbitrary `LATENCY` depths: global `stall` freezes all stages together, `flush` overrides `stall` on every valid bit, and `delayed` carries valid data strictly when `valid = 1`.
 
-Confirm that `pipe.json` catches tag misalignment with a text-only edit. Change `"out_tag":3` to `"out_tag":7` on step index `3` of your local `pipe.json` and rerun the `sylc sim` command from above. The simulator exits with a non-zero status and reports an `out_tag` mismatch at index `3` because the simulated tag is `3` while the fixture expects `7`. That error verifies that the stalled tag `7` from index `2` stayed behind tag `3` until the next advancing edge. Restore `"out_tag":3` and rerun `sylc sim` to confirm a passing status `0` exit.
+### Bubble-Compressing Pipelines with `std.pipeline.ElasticDelay`
 
-When a pipeline simulation fails, follow five debugging steps in order.
+Global lockstep stall works well for tightly coupled arithmetic blocks (such as matching a sideband tag to a fixed-latency multiplier), but across wider subsystems a single global `stall` wire creates a high-fanout timing bottleneck. `std.pipeline.ElasticDelay`—demonstrated by `TaggedDelay` with `bundle TaggedWord` in `examples/std_user/elastic_pipeline.syl`—replaces global lockstep shifting with per-stage `Stage<T>.sink` / `Stage<T>.source` handshakes (`LATENCY >= 1`, defaulting to `1` in `ElasticDelay` and `3` in `TaggedDelay`).
 
-1. Run `sylc check` first so missing registers, domain mismatches, and broken `@pipeline` annotations fail early.
-2. Count advancing edges separately from clock edges by excluding cycles where `rst`, `stall`, or `flush` is `1`.
-3. Check `out_data` and `out_tag` only when `valid` is `1`, since `flush` clears valid bits while payload registers keep stale values.
-4. Verify `select priority` order when `flush` and `stall` coincide so `flush => 0` precedes the `stall` branch on valid registers.
-5. Drive every input at reset and use `--fail-on-x` to catch `X` or `Z` in the sampled outputs. The option also checks assertion conditions and resets at their sampling points.
+Like `Delay`, `ElasticDelay` bisects `LATENCY` recursively into logarithmic halves, but each leaf stage owns an independent `full` bit and `data` register, decoupling upstream admission from downstream stalls:
 
-For broader stimulus design and assertion patterns, read [Test Plans](/docs/how-to/test-plans). To buffer bursts between pipelines or cross clock domains, continue to [Synthesizable RAM & FIFO](/docs/how-to/synthesizable-ram-fifo).
+- **Elastic bubble compression:** When downstream deasserts `down.ready`, occupied tail stages hold while earlier empty stages continue accepting upstream beats until full. An accepted beat departs after at least `LATENCY` advancing edges, extending cleanly whenever downstream backpressure persists.
+- **Admission and control interactions:** `up.ready` asserts only when `rst`, `flush`, and `stall` are all `0` and the stage is either empty or simultaneously retiring its current beat (`down.ready` or `down.cancel`). Asserting `stall` halts new admissions and internal stage-to-stage movement while keeping any pending `down.valid` beat visible at the output until accepted or canceled.
+- **Targeted `down.cancel` vs. global `flush`:** Asserting `down.cancel` retires *only* the head beat currently presented on `down`—even while `down.ready = 0` or `stall = 1`—and any trailing beat waits for the next advancing edge to step into the vacated slot (`up.cancel` remains `0` upstream). By contrast, synchronous `rst` or `flush` immediately masks both `up.ready` and `down.valid` and clears every internal slot across the entire chain.
+
+## Fault-Injection Exercise and Debugging Checklist
+
+Verify that your `pipe.json` fixture actively catches sideband skew by editing index `3` in `pipe.json`: change `"out_tag":3` to `"out_tag":7` and rerun the `sylc sim` command. Simulation exits with non-zero status (`E_SIM`) and reports `step 3, AlignedPipeline.out_tag: expected 0111, observed 0011`. That mismatch proves that the stalled input `tag = 7` presented during Edge `2` did not leak past `tag = 3` while `data0` was frozen; both `42` and `3` emerged together on Edge `3`. Restore `"out_tag":3` in `pipe.json` and rerun `sylc sim` to confirm a clean exit `0`.
+
+When diagnosing a pipeline alignment or timing mismatch in your own cells, work through these five checks in order:
+
+1. **Run `sylc check` before touching stimulus.** Catch `E_MIDDLE_PIPELINE_LATENCY_MISMATCH` (off-by-one register taps), `E_MIDDLE_PIPELINE_FLOW_MISMATCH` (inverted `flush`/`stall` priority), and domain mismatches statically in milliseconds.
+2. **Count advancing edges, not raw clock pulses.** Subtract every cycle where `rst = 1`, `stall = 1`, or `flush = 1` when predicting which cycle a beat reaches `out_data`.
+3. **Qualify payload checks with `valid == 1`.** Because datapath flops hold their previous bit patterns across `flush` cycles to save multiplexer area and power, omit `out_data` and `out_tag` from `expect` maps whenever `valid` is `0`.
+4. **Audit `select priority` ordering on valid registers.** Ensure `flush => 0` always appears above `stall => v_n` so flushed transactions never get trapped behind an active stall.
+5. **Initialize all inputs at Edge `0` and pass `--fail-on-x`.** Driving every pin explicitly during reset prevents `X` propagation from masking missing reset clauses or uninitialized control branches.
+
+To organize comprehensive multi-scenario verification suites and protocol assertions, continue to [Test Plans](/docs/how-to/test-plans). For burst-absorbing SRAM queues and dual-clock FIFO bridges between pipeline domains, see [Synthesizable RAM & FIFO](/docs/how-to/synthesizable-ram-fifo).

@@ -1,17 +1,17 @@
 ---
 title: SystemVerilog Emission
-description: Check Syl sources, emit single-file and multi-file SystemVerilog with filelists and validated source maps, and lint emitted RTL with Verilator.
+description: Check parameterized Syl hardware designs, emit single-file and split SystemVerilog netlists with dependency-ordered filelists and validated source maps, and verify emitted RTL with Verilator.
 ---
 
 # SystemVerilog Emission
 
-Hardware projects checked in Syl still enter downstream SystemVerilog linters, simulators, and synthesizers. Those tools expect dependency-ordered module inputs and stable global module names. Optional source maps also let you trace generated RTL back to the originating Syl file.
+Even when your entire RTL architecture is authored and verified in Syl, downstream ASIC and FPGA flows—including Verilator lint gates, commercial SystemVerilog simulators, formal equivalence checkers, and synthesis engines—consume generated SystemVerilog as their primary handoff artifact. Those tools expect topologically ordered module compilation lists, deterministic collision-free global module identifiers, preserved width parameterization, and clean traceability back to your originating `.syl` lines whenever a timing report or synthesis warning points at an internal net.
 
-This guide walks through `sylc check` and `sylc emit` against public source revision `58b6424` of `syllang/syl`. Every step runs from an empty working directory. For packaged RTL bundles, Yosys synthesis, and resource comparison, continue to [Verilator and Yosys](/docs/how-to/verilator-and-yosys). For external Verilog modules declared with `extern cell`, see [Extern Cells and IP](/docs/how-to/extern-and-ip).
+In this guide—verified against `syllang/syl` public source revision `58b6424`—you will author a parameterized dual-counter design in an empty working directory, run `sylc check`, compare combined single-file emission against split directory emission with `filelist.f`, inspect how `place`, `inplace`, `nat` widths, and `Domain` parameters lower into SystemVerilog, validate `syl.sourceMap` JSON provenance, and lint the emitted RTL bundle independently with Verilator. For packaged build reports and Yosys synthesis comparisons, continue afterward to [Verilator and Yosys](/docs/how-to/verilator-and-yosys); for integrating external Verilog modules via `extern cell`, see [Extern Cells and IP](/docs/how-to/extern-and-ip).
 
-## Create the Example Design
+## Author a Parameterized Dual-Counter Design
 
-Start in an empty directory and save the following two cells into a file named `counter.syl`.
+Start in a clean empty directory and save the following two cells into `counter.syl`:
 
 ```syl
 cell Counter<W: nat, D: Domain>(
@@ -60,111 +60,125 @@ cell CounterPair<W: nat = 16, D: Domain>(
 }
 ```
 
-`Counter` takes a natural width parameter `W` with no default value in Syl and a clock domain parameter `D` of kind `Domain`. It allocates one register `count` of type `UInt<W>` bound to `rst` with reset value `0`, selects the next value through `select priority`, and drives `value`. `CounterPair` sets default width `W` to `16`, passes its own `W` to two instances of `Counter<W, D>` bound to `left` and `right`, and outputs their `W`-bit sum on `sum`, which wraps on overflow.
+Both cells illustrate hardware constructs whose structure survives lowering into SystemVerilog:
 
-## Check and Emit a Single SystemVerilog File
+- **`Counter<W: nat, D: Domain>`**: Declares a required natural bit-width parameter `W: nat` (with no Syl default) alongside a clock-domain parameter `D: Domain` that binds `clk: in Clock<D>` and `rst: in Reset<D>` to the same synchronous domain at compile time. Internally, `reg count: UInt<W> reset(rst, 0)` allocates a `W`-bit synchronous register reset to `0`, `select priority` computes `count_next` (`clear` overrides `enable`, while `default` holds the current `count`), and `next count := count_next` updates the flip-flops on active clock edges.
+- **`CounterPair<W: nat = 16, D: Domain>`**: Supplies a default bit width `W: nat = 16`, instantiates two independent physical `Counter<W, D>` children via `place` (`left` and `right`) sharing `clk`, `rst`, and `clear` with independent `enable_left` and `enable_right` controls, and drives their modular `W`-bit wrap-around sum onto `sum`.
 
-Run `sylc check` first to execute type checking, clock and reset domain verification, and elaboration design rule checks without writing any RTL files.
+## Run Static Checks and Emit Combined SystemVerilog
+
+Before emitting any RTL, run `sylc check` to execute parsing, width and domain checking, parametric elaboration, and hardware design rule checks without touching output paths:
 
 ```bash
 sylc check counter.syl
 ```
 
-A clean check exits with status `0` and produces no output. Next, emit `CounterPair` and its reachable dependency `Counter` into one SystemVerilog file using `--out`.
+A clean check exits with status `0` and zero output. Next, emit the hierarchy rooted at `CounterPair` into a single combined SystemVerilog file using `--out`:
 
 ```bash
 sylc emit counter.syl --top CounterPair --out counter_pair.sv
 ```
 
-`sylc emit` reads the checked hardware graph for this explicit `--top` and writes `Counter` followed by `CounterPair` into `counter_pair.sv`. For an acyclic design with an explicit `--top`, dependencies appear before the modules that instantiate them, though omitting `--top` or using guarded recursion can produce a different order. Omitting both `--out` and `--out-dir` writes the same combined SystemVerilog stream directly to standard output.
+When given an explicit `--top` on an acyclic design, `sylc emit` prunes the validated hardware graph to modules reachable from `CounterPair` and emits callees before callers—writing `module Counter` first and `module CounterPair` second inside `counter_pair.sv` (omitting `--top` or using guarded structural recursion can produce a different declaration order). If you omit both `--out` and `--out-dir` (`sylc emit counter.syl --top CounterPair`), `sylc` writes that exact same combined SystemVerilog stream directly to standard output for piping into scripts or inspection tools.
 
-## Multi-File Emission, Filelists, and Leaf Tops
+## Emit Split Module Directories, Filelists, and Leaf Subtrees
 
-Most verification and synthesis flows consume one SystemVerilog file per module plus a dependency-ordered command file. Use `--out-dir` to emit split files alongside `filelist.f`, and enable `--source-map` and `--source-comments` for traceability.
+Production verification and synthesis pipelines almost always prefer one `.sv` file per module paired with a dependency-ordered `-f` command file so incremental compilation and module-level lint overrides stay clean. Switch from `--out` to `--out-dir`, and add `--source-map` plus `--source-comments` to generate full provenance metadata alongside the split RTL:
 
 ```bash
 sylc emit counter.syl --top CounterPair --out-dir rtl --source-map rtl/map.json --source-comments
 ```
 
-Inspect `rtl/filelist.f`. It lists the emitted files in exact compilation order.
+Open `rtl/filelist.f` to verify that `sylc` wrote the module filenames in exact bottom-up compilation order:
 
 ```text
 Counter.sv
 CounterPair.sv
 ```
 
-Now emit only the leaf cell `Counter` into a separate directory so its bundle stays isolated from `rtl`.
+Because `--top` controls reachability pruning, you can also emit any internal submodule as an isolated standalone IP block. Emit the leaf cell `Counter` into its own `leaf_rtl` directory:
 
 ```bash
 sylc emit counter.syl --top Counter --out-dir leaf_rtl --source-map leaf_rtl/map.json --source-comments
 ```
 
-Because `Counter` instantiates zero child cells, `leaf_rtl/filelist.f` contains only `Counter.sv`. With the same explicit `--top`, combined emission (`--out`) and split emission (`--out-dir`) follow the same module order as `filelist.f`. Without an explicit `--top`, combined output and split files can order modules differently.
+Because `Counter` instantiates zero child cells, `leaf_rtl` receives only `Counter.sv`, and `leaf_rtl/filelist.f` lists solely `Counter.sv`. Under an explicit `--top`, combined emission (`--out`) and split emission (`--out-dir`) always follow the identical topological module sequence recorded in `filelist.f`.
 
-By default, `sylc emit` writes the filelist to `filelist.f` inside `--out-dir` using relative filenames such as `Counter.sv`. `--filelist` requires `--out-dir` and conflicts with `--out`. When `--filelist` points to a different directory, `sylc` writes absolute paths for the emitted module files and rejects any emitted module path containing double quotes (`"`), CR or LF line breaks, or `$` followed by an ASCII alphanumeric character, `_`, `{`, or `(`. Apostrophes (`'`) are accepted.
+Keep three operational rules in mind when managing `--out-dir` and `--filelist` in build scripts:
 
-Keep stale outputs in mind when reusing an existing `--out-dir`. Re-emitting a narrower top into a populated directory overwrites matching module files and updates `filelist.f`, while older `.sv` files from earlier tops remain in the directory. Always feed `filelist.f` to downstream tools or emit each top into a dedicated directory such as `leaf_rtl`. `sylc` also checks input files before writing and refuses to overwrite any input path or hard-link alias. If writing a later artifact such as a source map or filelist fails with `E_IO`, earlier RTL writes are kept and no rollback occurs.
+1. **Relative vs. external `--filelist` paths**: By default, `sylc emit --out-dir <dir>` writes `<dir>/filelist.f` using bare relative filenames (`Counter.sv`). You can customize the filelist location with `--filelist <path>` (which requires `--out-dir` and conflicts with `--out`). Whenever `--filelist` targets a directory outside `--out-dir`, `sylc` automatically switches `filelist.f` entries to absolute module paths—and rejects output paths containing double quotes (`"`), CR/LF line breaks, or `$` followed by an ASCII alphanumeric character, `_`, `{`, or `(` so EDA `-f` parsers never misinterpret filenames as environment-variable expansions (apostrophes `'` are permitted).
+2. **Directory reuse and stale `.sv` files**: Emitting a narrower `--top` (like `Counter`) into a directory previously populated by a wider `--top` (like `CounterPair`) overwrites `Counter.sv` and updates `filelist.f` to list only `Counter.sv`, while leaving the older `CounterPair.sv` file on disk. Always pass `-f filelist.f` (never wildcard `*.sv` globs) to downstream EDA tools, or emit distinct tops into separate directories (`rtl` vs. `leaf_rtl`).
+3. **Input overwrite protection**: Before writing, `sylc` checks all targets against loaded `.syl` inputs and refuses to overwrite any source file or hard-link alias. Note that file emission is sequential rather than transactional: if writing a trailing metadata artifact such as `--source-map` or `--filelist` encounters an `E_IO` error (for example, an unwritable subdirectory), previously written `.sv` files remain on disk.
 
-## Elaboration, Hierarchy, Parameters, and Reset
+## How Hierarchy, Parameters, Domains, and Resets Lower to RTL
 
-During elaboration, `sylc` checks every `cell`, resolves domain bindings, and builds the hardware intermediate graph used by emission. Hierarchy in emitted SystemVerilog depends directly on whether a cell is instantiated with `place` or expanded with `inplace`.
+Inspecting `rtl/Counter.sv` and `rtl/CounterPair.sv` shows how Syl's intermediate hardware representation (`ParametricHwDesign`, detailed in [HWIR and SV IR](/docs/explanation/hw-and-sv-ir)) maps cleanly onto synthesizable SystemVerilog constructs:
 
-A `place` expression creates a physical child module boundary in SystemVerilog. In `rtl/CounterPair.sv`, the two `place Counter<W, D>` expressions assigned to `signal left` and `signal right` emit as two physical instances of `Counter` named `left_inst` and `right_inst`. By contrast, an `inplace` expression expands the callee logic directly into the enclosing module body, recording the call chain in `--source-comments` and the source map while preserving any physical `place` instances nested inside that callee.
+- **Physical `place` vs. inlined `inplace` hierarchy**: Every `place` expression creates a physical SystemVerilog module instantiation boundary. In `rtl/CounterPair.sv`, the two `place Counter<W, D>` bindings on `signal left` and `signal right` lower to two distinct `Counter` instances named `left_inst` and `right_inst`. By contrast, instantiating a helper cell with `inplace` flattens its combinational and sequential logic directly into the enclosing module body while preserving any physical `place` instances nested inside that callee—and records the full inline call chain inside `--source-comments` and `map.json`'s `expansion_stack`.
+- **Preserved `nat` parameters**: Natural width parameters remain parameterized in emitted module headers rather than being forcefully monomorphized during `sylc emit`. `CounterPair.sv` emits `parameter W = 16` and passes `.W(W)` down to `left_inst` and `right_inst`. Even though `Counter` declared `W: nat` with no Syl default (meaning Syl requires an explicit width such as `--param W=8` when synthesizing `Counter` standalone via `sylc synth`), `Counter.sv` emits `parameter W = 1` in its SystemVerilog header so standalone SV parsers always see a legal default parameter expression.
+- **Zero-cost compile-time `Domain` erasure**: Clock-domain parameters like `D: Domain` exist purely to enforce static clock and reset domain safety during Syl type checking. They erase completely during lowering and add zero synthetic ports or parameters to the emitted SystemVerilog modules.
+- **Synchronous registers and priority multiplexers**: Inside `Counter.sv`, `reg count: UInt<W> reset(rst, 0)` paired with `next count := count_next` lowers to a clean synchronous `always_ff` flip-flop block clocked on `clk` and synchronously reset by `rst` to zero, driven by priority selection logic evaluating `clear` ahead of `enable` and holding `count` on `default`.
 
-Width parameters such as `W` on `UInt<W>` remain parameterized in the emitted SystemVerilog module headers. `CounterPair.sv` carries the default width `W=16` and passes its own `W` to each `Counter` instance. Raw `Counter.sv` explicitly emits `parameter W = 1` as a SystemVerilog fallback, while Syl requires an explicit `W` parameter when synthesizing `Counter` standalone. `Domain` parameters such as `D` exist for compile-time checking of `Clock<D>` and `Reset<D>` compatibility and do not emit runtime hardware ports.
+## Global Namespace Disambiguation and Dotted `--top` Paths
 
-Inside `Counter.sv`, `reg count: UInt<W> reset(rst, 0)` lowers to synchronous flip-flop logic clocked by `clk` and reset by `rst` to `0`. The `select priority` expression checks `clear` before `enable`, holding `count` under `default`, and `next count := count_next` registers that next-state value on active clock edges.
+SystemVerilog places every `module` declaration into a single flat global namespace, whereas a multi-file Syl workspace can legally define identically named helper cells in separate modules or cells whose names collide with SystemVerilog reserved keywords. `sylc emit` resolves flat-namespace collisions deterministically:
 
-## Mapping Naming and Unambiguous Top Selection
+- Unique, non-keyword cell names such as `Counter` and `CounterPair` emit verbatim as `Counter` and `CounterPair`.
+- When two Syl modules in the same compilation define cells sharing a short name (such as `a.Fifo` and `b.Fifo`), `sylc` disambiguates their emitted SystemVerilog module names with qualified prefixes such as `a__Fifo` and `b__Fifo`.
+- When a Syl `cell` name matches a SystemVerilog reserved keyword such as `module`, `sylc` prepends `syl_` (emitting `syl_module` when collision-free, or appending a deterministic hash suffix such as `syl_module__h68e820cc` if a user-defined `syl_module` also exists), while keeping original port and parameter names in compiler metadata and escaping identifiers where SystemVerilog syntax demands it. Always treat `filelist.f` and `map.json` as the authoritative index of emitted module and file names.
 
-Simple cell names such as `Counter` and `CounterPair` emit directly as `Counter` and `CounterPair`. When two source files define cells with the same short name, `sylc` deterministically disambiguates the flat SystemVerilog module namespace and may emit qualified names such as `a__Fifo` and `b__Fifo`. If a Syl `cell` name matches a SystemVerilog reserved keyword such as `module`, `sylc` prefixes it with `syl_` (for example `syl_module` when collision-free, or a hash-suffixed name such as `syl_module__h68e820cc` if a user-defined `syl_module` already exists), while preserving raw port and parameter names in compiler metadata and escaping keywords where SystemVerilog syntax requires it. Read actual emitted module names and filenames from `filelist.f` or `map.json`.
-
-You can pass either an emitted module name (`CounterPair`) or a dotted Syl source path (`counter.CounterPair`) to `--top`. Using the dotted Syl source name resolves the target unambiguously even when another file in the same invocation defines a cell with the same short name.
+To select a top cell unambiguously across multi-file designs, `--top` accepts either the emitted module name (`CounterPair`) or the fully qualified dotted Syl source path (`counter.CounterPair`):
 
 ```bash
 sylc emit counter.syl --top counter.CounterPair --out-dir rtl_qualified --source-map rtl_qualified/map.json --source-comments
 ```
 
-This command writes the same `Counter.sv`, `CounterPair.sv`, and `filelist.f` inside `rtl_qualified`, and records `"CounterPair"` as the emitted top module name in `rtl_qualified/map.json`. An `extern cell` has no emitted SystemVerilog body and is rejected if passed to `--top`. Link external modules as described in [Extern Cells and IP](/docs/how-to/extern-and-ip).
+Passing `--top counter.CounterPair` emits `Counter.sv`, `CounterPair.sv`, and `filelist.f` inside `rtl_qualified`—producing `.sv` files byte-for-byte identical to `rtl/`—and records `"top": "CounterPair"` (the resolved SystemVerilog module identifier) in `rtl_qualified/map.json`. Note that `extern cell` declarations represent external black-box Verilog modules with no Syl-emitted body: `sylc emit` emits their instantiations inside calling modules while rejecting an `extern cell` passed directly to `--top`.
 
-## Validated Source Maps and Verilator Lint
+## Source Map Architecture and Independent Verilator Lint
 
-`rtl/map.json` uses schema version `1` and records `top`, the `source_comments` flag, `layout` (`split` for `--out-dir`, or `combined` for `--out` and standard output), `output`, `sources`, and `modules`. When invoked with `--top counter.CounterPair`, `top` stores the actual emitted module name `CounterPair`, and `top` is `null` when no top is selected. The `output` field holds an absolute path for `--out` or `--out-dir` and is `null` when writing to standard output.
+Opening `rtl/map.json` reveals a `syl.sourceMap` schema version `1` document engineered for IDE navigation, formal counterexample back-annotation, and automated lint correlation:
 
-Each record in `sources` stores the source file `uri` and its `sha256` digest. Bundled standard library modules may include `embedded_text`, while user source files omit source text. Each record in `modules` stores the emitted module `name`, `canonical_path`, `file`, `uri`, the generated `.sv` `sha256` digest, and the `symbols` list, with `file` and `uri` set to `null` for standard output. Every symbol records `kind`, `name`, `scope`, `source_name`, `source` and `generated` locations, `expansion_stack`, width and depth strings, direction, target information, and `external`, where `source`, `source_name`, width, depth, direction, and target can be `null`.
+- **Top-level envelope**: Records `kind` (`"syl.sourceMap"`), `schema_version` (`1`), `top` (`"CounterPair"`, or `null` when `--top` is omitted), `source_comments` (`true`), `layout` (`"split"` for `--out-dir`, `"combined"` for `--out` or `stdout`), and `output` (absolute path on disk, or `null` when streaming to `stdout`).
+- **`sources` inventory**: Lists every participating `.syl` source file's `uri` and 64-character `sha256` digest (bundled standard library modules may additionally carry `embedded_text`, whereas user workspace files omit raw source text).
+- **`modules` and `symbols` mapping**: Each module entry records its emitted SystemVerilog `name`, Syl `canonical_path`, output `file` and `uri` (`null` on `stdout`), generated `.sv` `sha256` digest, and `symbols` array. Every symbol entry (covering ports, signals, registers, parameters, and child instances such as `left_inst` and `right_inst` targeting `Counter`) records `kind`, `name`, `scope`, `source_name`, `source` and `generated` spans, `expansion_stack`, width/depth metadata, port direction, instance target, and `external` status (nullable fields use `null` cleanly).
+- **Dual UTF-8 and UTF-16 span coordinates**: Every non-null `source` and `generated` span includes both half-open UTF-8 byte offsets (`start_byte`, `end_byte`) for fast CLI slicing and zero-based half-open UTF-16 coordinates (`range.start` and `range.end` with `line` and `character`) matching the Language Server Protocol specification. Tooling checks the recorded `sha256` digests against `counter.syl` and the `.sv` files on disk before projecting spans so stale maps are detected immediately.
 
-Each present `source` and `generated` location carries half-open UTF-8 byte offsets (`start_byte` and `end_byte`) alongside zero-based half-open UTF-16 `range` coordinates (`line` and `character`), with the `generated` `uri` set to `null` for standard output. Comparing the `sha256` digests verifies only that the contents of `counter.syl` and the `.sv` files on disk match the digests recorded in `rtl/map.json`.
-
-With `rtl/filelist.f` written, validate the emitted SystemVerilog independently using Verilator.
+With `rtl/filelist.f` in place, run Verilator directly inside `rtl` to confirm that an independent SystemVerilog parser elaborates the emitted hierarchy cleanly:
 
 ```bash
 (cd rtl && verilator --lint-only --sv --top-module CounterPair -f filelist.f)
 ```
 
-Verilator reads `Counter.sv` before `CounterPair.sv`, elaborates `CounterPair` with its default `W=16` parameter, and exits with status `0` and zero warnings.
+Verilator compiles `Counter.sv` ahead of `CounterPair.sv` via `-f filelist.f`, elaborates `CounterPair` at its default `W = 16` width, and exits with status `0` and zero lint warnings.
 
-## Exercise with an Unknown Top
+## Hands-On Exercise: Output Directory Hygiene on Invalid `--top`
 
-Test how `sylc emit` protects output directories when `--top` names a cell that does not exist. Run the following command from the same directory containing `counter.syl`.
+Verify that `sylc emit` validates `--top` selection before creating output directories or writing partial `.sv` artifacts. From the directory holding `counter.syl`, pass a nonexistent top module name:
 
 ```bash
 sylc emit counter.syl --top MissingTop --out-dir bad_out
 ```
 
-Expected behavior is a non-zero exit status and a diagnostic on standard error stating that `MissingTop` is an unknown top module. Confirm that `bad_out` was left uncreated and zero `.sv` files were written.
+`sylc` rejects the invocation with a non-zero exit code and diagnostic `E_EMIT_TOP` on `stderr`, reporting `unknown top module 'MissingTop'` (add `--diagnostics-format json` whenever an automated harness needs machine-parsed error objects). Confirm that `sylc` never created `bad_out` on disk:
 
 ```bash
 ls -d bad_out
 ```
 
-`ls` reports that `bad_out` does not exist. For automated scripts, append `--diagnostics-format json` to receive the same diagnostic payload in structured JSON format. Recover by re-running with `--top counter.CounterPair` or `--top CounterPair`.
+`ls` exits with an error confirming that `bad_out` does not exist. Re-run with `--top counter.CounterPair` or `--top CounterPair` to emit valid RTL cleanly.
 
-## Debugging Strategy
+## Troubleshooting Emission and Downstream Lint
 
-Follow this sequence whenever emission or downstream linting fails.
+When an emission step or downstream SystemVerilog tool reports an issue, step through these checks in order:
 
-1. Run `sylc check counter.syl` first to separate type, width, and clock-domain errors from `--top` selection or output-path errors.
-2. Specify a dotted Syl source path such as `--top counter.CounterPair` when multiple files define cells sharing a short name, and confirm the target is a Syl-defined `cell`.
-3. Inspect `rtl/filelist.f` directly and run `(cd rtl && verilator --lint-only --sv --top-module CounterPair -f filelist.f)` so stale `.sv` files left in the directory stay out of compilation.
-4. Search `rtl/CounterPair.sv` for `--source-comments` annotations and match instance names such as `left_inst` or `right_inst` in `rtl/map.json` after confirming the `sha256` digests match the files on disk.
-5. Check `expansion_stack` entries in `rtl/map.json` whenever a generated signal comes from an `inplace` callee, then continue to [Verilator and Yosys](/docs/how-to/verilator-and-yosys) for bundle builds and Yosys synthesis.
+1. **Separate Syl semantic errors from emission flags**: Run `sylc check counter.syl` standalone first so width mismatches or clock-domain violations are resolved before debugging `--top` or `--out-dir` arguments.
+2. **Disambiguate `--top` with dotted Syl paths**: Pass `--top <module>.<Cell>` (such as `--top counter.CounterPair`) whenever multiple files define cells with identical short names, and verify that the target is a Syl `cell` rather than an `extern cell`.
+3. **Feed `-f filelist.f` exclusively to EDA tools**: Run `(cd rtl && verilator --lint-only --sv --top-module CounterPair -f filelist.f)` rather than globbing `rtl/*.sv` so leftover modules from earlier runs never pollute compilation.
+4. **Trace nets back to `.syl` lines via `map.json` and `--source-comments`**: Search `rtl/CounterPair.sv` for inline `// source: counter.syl:<line>` comments, verify file freshness via `sha256` in `rtl/map.json`, and inspect `symbols` (including `left_inst`, `right_inst`, and `expansion_stack` for `inplace` logic) to jump straight to the originating Syl expression.
+
+| Diagnostic Code | Root Cause | Resolution |
+| --- | --- | --- |
+| `E_EMIT_TOP` | `--top` names an unknown cell, an ambiguous short cell name across files, or an `extern cell`. | Pass an exact dotted Syl path (e.g., `--top counter.CounterPair`) naming a Syl-defined `cell`. |
+| `E_CLI` | Mutually exclusive flags combined (e.g., `--out` with `--out-dir` or `--filelist`), or `--out` collides with a loaded input file. | Pair `--filelist` strictly with `--out-dir`, and write outputs to dedicated directories outside source roots. |
+| `E_IO` | Unwritable destination path, or unsafe shell-expansion characters in module paths required by an external `--filelist`. | Write to a clean ASCII directory path with write permissions. |

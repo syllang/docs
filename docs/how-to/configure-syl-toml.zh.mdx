@@ -1,17 +1,19 @@
 ---
 title: 配置 syl.toml
-description: 使用 syl.toml 搭建可复现的 Syl 工程，运行检查、导出与仿真，并掌握清单发现、命令行覆盖与模式规则。
+description: 使用 syl.toml 搭建可复现的多文件 Syl 硬件工作区，验证组合逻辑展开与仿真，并掌握清单向上发现与搜索路径优先级规则。
 ---
 
 # 配置 syl.toml
 
-当 Syl 硬件设计扩展到多个文件后，每次调用命令行都手动传入所有源码路径与库目录很容易出错。`sylc` 与 `syl_lsp` 都需要统一的项目根目录，才能在终端检查与编辑器会话中保持一致的模块导入解析。在项目根目录放置 `syl.toml` 清单文件即可将搜索路径集中在单一受检配置中。本指南对应 Syl 公开源码修订版 `58b6424`（`syllang/syl`）。
+当硬件设计从单文件扩展为多模块工程后，靠命令行手工拼接源码列表与库搜索目录极易失配。终端构建、CI 脚本与编辑器语言服务器 `syl_lsp` 必须共享同一套模块根目录视图；只要工具间解析相对路径的基准不一致，终端能编译通过的 `use` 导入就可能在编辑器中报错或误读旧文件。
 
-## 创建可复现工程
+在工程根目录放置 `syl.toml` 清单，可为 `sylc` 与 `syl_lsp` 建立统一且受严格模式校验的工作区契约。本指南基于 `syllang/syl` 公开源码修订版 `58b6424`，从空白目录搭建双模块组合逻辑工作区，完成静态检查、SystemVerilog 导出与四值激励仿真，并解析清单向上发现、模式版本门控与搜索路径优先级规则。
 
-新建一个空的项目目录（例如 `link`），并在其中创建一个空的 `rtl` 子目录。确保目录内没有无关源码文件，使工作区扫描只读取以下四个文件。
+## 搭建自包含的多文件工作区
 
-在项目根目录创建 `syl.toml`。
+新建空白目录 `link` 并在其中创建空子目录 `rtl`。保持目录内无其他无关 `.syl` 文件，使工作区扫描仅读取下方定义的四个文件。
+
+首先在 `link` 根目录创建 `syl.toml`：
 
 ```toml
 schema_version = 1
@@ -24,7 +26,9 @@ version = "0.1.0"
 workspace_roots = ["rtl"]
 ```
 
-创建 `rtl/gates.syl`，定义一个带 `nat` 宽度参数 `W` 的组合逻辑单元 `Gate`，输入 `word` 类型为 `UInt<W>`、`en` 类型为 `Bit`，输出 `y` 类型为 `UInt<W>`。当 `en` 为 `1` 时，`y` 接收 `word`。其他情况下 `y` 输出 `0`。
+`schema_version = 1` 启用版本化清单模式，`[project]` 记录包名称与版本，`workspace_roots = ["rtl"]` 将相对于 `syl.toml` 所在目录的 `rtl` 注册为本地源码扫描与模块命名的基准目录。因未声明 `[dependencies]` 与 `[ip]`，工程以非托管离线模式运行，无需 `syl.lock`。
+
+接着创建 `rtl/gates.syl`，定义按自然数位宽参数化的组合门控单元：
 
 ```syl
 cell Gate<W: nat>(word: in UInt<W>, en: in Bit) -> y: UInt<W> {
@@ -35,7 +39,9 @@ cell Gate<W: nat>(word: in UInt<W>, en: in Bit) -> y: UInt<W> {
 }
 ```
 
-创建 `rtl/top.syl`，导入 `gates.Gate` 并在 `Top` 中实例化 `Gate<8>`，其中 `x` 与 `y` 类型为 `UInt<8>`，`en` 类型为 `Bit`。在 `workspace_roots = ["rtl"]` 配置下，`rtl/gates.syl` 对应模块 `gates`。
+`Gate` 携带位宽参数 `W: nat`，接收 `UInt<W>` 数据输入 `word` 与单比特使能 `en: in Bit`，组合驱动输出 `y: UInt<W>`。`select priority` 自上而下按优先级求值：`en` 为 `1` 时直通 `word`，否则由必选分支 `default` 输出 `W` 位零值。
+
+随后创建 `rtl/top.syl`，导入 `gates.Gate` 并在 `Top` 中例化 8 位宽的 `Gate<8>`：
 
 ```syl
 use gates.Gate
@@ -46,7 +52,9 @@ cell Top(x: in UInt<8>, en: in Bit) -> y: UInt<8> {
 }
 ```
 
-在项目根目录创建 `inputs.json`，写入两组组合测试向量。第一组将 `x` 驱动为 `37`、`en` 驱动为 `1`，并预期 `y` 等于 `37`。第二组将 `en` 驱动为 `0`，并预期 `y` 等于 `0`。
+在 `workspace_roots = ["rtl"]` 下，`rtl` 内的 `.syl` 文件按相对路径映射模块名，故 `rtl/gates.syl` 直接对应模块 `gates`，导入路径无需写成 `rtl.gates`。`place Gate<8>(word: x, en: en)` 会在生成的 SystemVerilog 中保留独立的物理子模块实例边界。
+
+最后在工程根目录创建 `inputs.json`，定义两步组合测试向量：
 
 ```json
 [
@@ -55,11 +63,11 @@ cell Top(x: in UInt<8>, en: in Bit) -> y: UInt<8> {
 ]
 ```
 
-该工程中 `[dependencies]` 与 `[ip]` 均为空，没有托管依赖或第三方 IP，因此不需要 `syl.lock` 锁文件。
+每步先驱动顶层输入端口，待组合网表稳定后核对输出期望 `expect`：第 0 步驱动 `x=37`、`en=1` 并检验 `y=37`；第 1 步保持 `x` 不变、将 `en` 拉低为 `0`，检验 `Gate<8>` 将输出 `y` 屏蔽为 `0`。
 
-## 检查、导出与仿真
+## 执行检查、RTL 导出与四值仿真
 
-在项目根目录依次运行以下五条命令。
+在 `link` 根目录依次执行以下五条命令：
 
 ```bash
 sylc check
@@ -69,67 +77,70 @@ sylc emit --top Top --out top.sv
 sylc sim rtl/top.syl --top Top --stimulus inputs.json --fail-on-x
 ```
 
-1. `sylc check` 从当前工作目录向上发现 `syl.toml`，检查 `rtl` 下所有 `.syl` 源码，并在无诊断时安静退出。
-2. `sylc check rtl/top.syl` 从 `rtl/top.syl` 向上发现父目录中的 `syl.toml`，通过 `workspace_roots` 解析 `use gates.Gate`，并正常退出。
-3. `sylc check --manifest syl.toml` 直接加载指定清单文件，跳过自动发现，并检查清单配置的全部工作区根目录。
-4. `sylc emit --top Top --out top.sv` 将检查通过的设计导出为 SystemVerilog，生成的 `top.sv` 包含 `Gate` 与 `Top` 两个模块。
-5. `sylc sim rtl/top.syl --top Top --stimulus inputs.json --fail-on-x` 验证 `inputs.json` 中的两组组合预期，在出现未知状态 `X` 时报错，最终标准输出包含 `Top cycles=0` 与 `y=00000000`。
+五条命令分别验证前端的五类核心行为：
 
-仿真输出 `Top cycles=0` 是因为 `Top` 与 `Gate` 均未声明时钟端口或时序寄存器状态，且 `inputs.json` 只包含组合逻辑的 `drive` 与 `expect` 步骤，没有任何时钟推进。第二步将 `en` 设为 `0` 后，8 位 `UInt<8>` 输出 `y` 为 `00000000`。若某条 `expect` 与 `Top` 的仿真输出不一致，`sylc sim` 会报告预期不匹配并以非零状态码退出。
+1. **工作区自动发现（`sylc check`）**：无位置参数且无 `--manifest` 时，`sylc` 从当前目录向上定位 `syl.toml`，扫描 `workspace_roots`（`rtl`）下的全部源码完成类型与展开检查，以退出码 `0` 静默返回。
+2. **入口文件向上发现（`sylc check rtl/top.syl`）**：传入具体源文件时，`sylc` 从 `rtl/top.syl` 向上查找父目录的 `syl.toml`，加载 `workspace_roots = ["rtl"]` 解析 `use gates.Gate`。
+3. **显式锁定清单（`sylc check --manifest syl.toml`）**：直接加载指定清单并跳过向上搜索，检查清单配置的全部 `workspace_roots`。
+4. **拓扑顺序导出 RTL（`sylc emit --top Top --out top.sv`）**：裁剪出 `Top` 的可达子图，向 `top.sv` 依次写出 `module Gate` 与 `module Top`（内部例化 `Gate #(.W(8))`）。
+5. **四值组合仿真（`sylc sim rtl/top.syl --top Top --stimulus inputs.json --fail-on-x`）**：执行两步激励，`--fail-on-x` 在每步稳定后拦截顶层输出上的未知态 `X` 或高阻态 `Z`，最终打印 `Top cycles=0` 与 `y=00000000`。
 
-## 旧版与版本化清单语义
+由于 `Gate` 与 `Top` 均无 `Clock` 端口与 `reg` 寄存器，`inputs.json` 也仅含组合 `drive`/`expect` 步骤而无时钟边沿，仿真周期数报告为 `Top cycles=0`；第 1 步将 `en` 置零后，8 位输出 `y` 稳定为 `00000000`。若任一步输出与 `expect` 不符，`sylc sim` 立即报 `E_SIM`，指明 `rtl/top.syl` 处的步骤号与二进制位串差异并以非零码退出。
 
-`syl.toml` 采用严格 TOML 解码（`deny_unknown_fields`）。任何未识别的节或键都会在解析阶段立即失败。空白的 `project.name` 与 `[paths]` 中的空白路径字符串也会触发校验失败。
+## 严格模式校验与相对路径归一化
 
-`[paths]` 中的所有相对路径都相对于 `syl.toml` 所在目录解析。已存在的路径会进行规范化，尚未存在的路径会进行词法归一化，并按声明顺序去除重复项。省略 `paths.workspace_roots` 时默认值为 `["."]`，即指向清单所在目录。显式设置 `workspace_roots = []` 时，默认输入列表为空。
+`syl.toml` 启用严格字段解码（`deny_unknown_fields`）：任何未知节或拼写错误的键都会在解析期直接触发 `E_MANIFEST_PARSE`。随后的语义校验还会拦截空白 `project.name` 与 `[paths]` 中的空白路径，报出 `E_MANIFEST_INVALID`。
 
-清单能力由 `schema_version` 决定。
+`[paths]` 中的所有相对路径（`workspace_roots`、`package_roots`、`std_roots`、`opaque_summaries`）一律相对于 `syl.toml` 所在目录解析，与终端当前工作目录无关。磁盘上已存在的路径会被规范化（canonicalize），尚未创建的路径做词法归一化，并按声明顺序去重。省略 `workspace_roots` 时默认为 `["."]`（扫描清单所在目录）；显式设为 `workspace_roots = []` 时默认输入为空，命令行必须显式传入源文件。
 
-- 旧式工程可以省略 `schema_version`，直接使用 `[project]` 元数据与 `[paths]` 搜索根目录。依赖表和 IP 表可以为空。若依赖或 IP 文件列表非空，或显式声明了 `project.exports`，则必须启用版本 1。
-- 版本化清单设置 `schema_version = 1`。填写任何其他整数都会校验失败。设置 `schema_version = 1` 后即可启用 `[dependencies]`、`[ip]` 与 `project.exports`。
+清单特性由 `schema_version` 门控：
 
-常规清单加载全程离线运行，从不写入 `syl.lock`。只有在 `[dependencies]` 非空、`[ip].files` 非空，或设置 `schema_version = 1` 且同目录已存在 `syl.lock` 时，加载流程才会进入托管锁文件校验。`link` 工程既没有声明依赖或 IP，也不存在 `syl.lock`，因此保持非托管状态且无需锁文件。
+- **旧版清单（省略 `schema_version`）**：支持 `[project]` 元数据与 `[paths]` 搜索根；允许空的依赖表或 IP 表，但只要声明非空依赖、非空 IP 列表或 `project.exports` 即触发 `E_MANIFEST_INVALID`。
+- **版本化清单（`schema_version = 1`）**：启用 `[dependencies]`、`[ip]` 与 `project.exports`；填写 `1` 以外的整数（如 `2`）均报 `E_MANIFEST_INVALID`。
 
-## 就近发现、命令行覆盖与 `std` 回退
+常规编译从不暗中写入 `syl.lock`。仅当 `[dependencies]` 非空、`[ip].files` 非空，或设置 `schema_version = 1` 且同目录已存在 `syl.lock` 时，加载器才进入离线锁校验。
 
-未传入 `--manifest` 且未指定位置输入路径时，`sylc` 会从当前工作目录逐级向上检查每个父目录，寻找最近的 `syl.toml`。传入位置输入路径且未指定 `--manifest` 时，`sylc` 会针对每个输入分别向上发现。当所有输入指向同一份清单，或部分输入无清单而其余输入共享同一份清单时，该清单会被加载。若输入跨越两份及以上不同的 `syl.toml`，`sylc` 会报 `E_CLI` 错误并要求显式传入 `--manifest`。
+## 就近发现、搜索优先级与 `syl_lsp` 协同
 
-传入 `--manifest` 会直接加载目标文件，绕过输入路径的自动向上发现，若目标文件缺失则立即报错。未提供位置输入时，`sylc` 会使用已加载清单中的 `workspace_roots`。当既没有位置输入也没有非空 `workspace_roots` 时，`sylc` 会报 `E_CLI`。
+`sylc` 按以下规则合并清单发现与命令行参数：
 
-命令行搜索参数优先级高于清单中的搜索根目录。通过 `--std-root` 与 `--package-root` 传入的路径相对于当前工作目录解析，并排在 `syl.toml` 中 `[paths].std_roots` 与 `[paths].package_roots` 之前。规范化后的重复路径会按从左到右的顺序去重，子命令前后传入的参数都会保留该顺序。这两个参数在没有 `syl.toml` 时同样生效。
+- **无位置输入且无 `--manifest`**：从当前工作目录逐级向父目录搜索最近的 `syl.toml`。在 `link/rtl` 内运行 `sylc check` 会向上命中 `link/syl.toml`；若内层目录意外存在另一份 `syl.toml`，则优先命中内层文件。
+- **有位置输入且无 `--manifest`**：对每个输入路径分别向上搜索。所有输入归属同一份 `syl.toml`（含部分辅助文件无归属清单）时正常加载；若跨两份不同的 `syl.toml`，则报 `E_CLI` 并要求显式传入 `--manifest`。
+- **显式 `--manifest`**：直接加载目标文件并跳过自动发现；当既无位置输入又无非空 `workspace_roots` 时报 `E_CLI`。
 
-显式的 `--std-root` 优先于清单中的 `std_roots`。两者都为空时，Syl 可以选择已安装的标准库或编译器内嵌的副本。使用 `--no-std` 可以关闭这一自动查找机制，显式指定的标准库目录仍然有效。
+命令行搜索路径始终优先于清单：`--std-root` 与 `--package-root` 相对于当前工作目录解析，排在 `[paths].std_roots` 与 `[paths].package_roots` 之前，并在子命令前后按从左到右顺序去重。标准库解析依次查找 `--std-root`、清单 `std_roots`，两者皆空时才回退到已安装或编译器内嵌标准库；传入 `--no-std` 可禁用隐式回退，同时保留显式 `--std-root`。
 
-语言服务器可执行文件 `syl_lsp` 复用同一套清单发现与离线加载层，并向文件监听上报已解析的包目录与声明的 IP 文件。编辑器集成步骤请参阅[LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。
+`syl_lsp` 复用同一套发现与离线加载层，打开 `rtl/top.syl` 时自动挂载 `workspace_roots`，并将包目录与 `[ip].files` 注册到文件监听器。配置步骤见 [LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。
 
-## 项目元数据、别名、导出、`[ip]` 与不透明摘要
+## 元数据、导出边界、`[ip]` 与不透明摘要
 
-在根项目清单中，`project.name`、`project.version` 与 `project.edition` 均为可选字符串，但禁止填写空白的 `project.name`。在托管依赖图中，每个依赖包都带有写入 `syl.lock` 的明确 `name` 与 `version`，且至少包含一个 `.syl` 源码文件或声明的 IP 文件。
+多模块工程演进为可复用包时，`syl.toml` 将以下四类职责清晰分离：
 
-依赖别名与模块路径承担各自职责。`[dependencies]` 下的键是消费方清单选定的本地导入别名。在工作区或包根目录内部，模块路径对应 `.syl` 文件相对根目录的路径，因此 `rtl/gates.syl` 对应模块 `gates`。
+- **`[project]` 元数据**：根工程中 `name`、`version`、`edition` 均为可选（禁止空白 `name`）；而在托管依赖图中，每个依赖包都必须具备写入 `syl.lock` 的明确 `name` 与 `version`，且至少含一个 `.syl` 文件或已声明 IP 文件。
+- **本地别名与模块路径**：`[dependencies]` 的键名是消费方自选的本地导入前缀，包内模块路径则由 `.syl` 文件相对根目录的位置决定（见[包与导入](/zh/docs/reference/packages-and-imports)）。
+- **模块导出（`project.exports`）**：在 `schema_version = 1` 下以点分路径列出公开模块，拒绝未知或重复模块；依赖包省略该字段时默认导出包内全部模块。
+- **`[ip].files` 与 `[paths].opaque_summaries` 分工**：`[ip].files`（需 `schema_version = 1`）登记被动第三方 RTL 资产，在 `syl.lock` 中锁定 SHA-256 摘要并启用防覆盖保护；`[paths].opaque_summaries`（新旧清单均支持）则解析为静态语义摘要表，供 `extern` 黑盒单元执行域与组合路径检查。详见[锁定依赖包与被动 IP](/zh/docs/how-to/packages-and-ip) 与[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)。
 
-`project.exports` 与 `[ip]` 都需要 `schema_version = 1`。`project.exports` 列出包对外暴露的点分源码模块路径，遇到未知或重复模块名会报错。依赖包省略 `project.exports` 时，默认导出该包中发现的全部源码模块。`[ip]` 节提供 `files` 数组，用于列出第三方被动 IP 文件，这些文件会在 `syl.lock` 中通过 SHA-256 校验和固定并受到写入保护。
+## 动手验证练习
 
-`[paths].opaque_summaries` 与 `[ip].files` 相互独立。不透明摘要文件会被解析为语义摘要表，为 `extern` 单元与设计规则检查提供静态信息，在旧版清单与版本化清单中均可使用。`[ip].files` 声明受版本化锁文件校验管理的被动第三方 IP 资产。相关工作流与完整字段定义请参阅[包管理与 IP](/zh/docs/how-to/packages-and-ip)与[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)。
+在 `link` 目录中依次完成四项验证实验：
 
-## 实践练习
+1. **触发逐比特仿真失配**：将 `inputs.json` 第一步 `expect.y` 从 `37` 改为 `38` 后重跑 `sylc sim` 命令，观察 `E_SIM` 报告 `step 0, Top.y: expected 00100110, observed 00100101`；改回 `37` 后确认恢复 `Top cycles=0` 与 `y=00000000`。
+2. **触发模式与未知键错误**：将 `schema_version` 改为 `2` 运行 `sylc check` 观察 `E_MANIFEST_INVALID`；恢复为 `1` 后追加 `invalid_key = true` 再跑 `sylc check` 观察 `E_MANIFEST_PARSE`；删去未知键后确认通过。
+3. **验证空 `workspace_roots`**：改为 `workspace_roots = []`，无参运行 `sylc check` 观察 `E_CLI`，再运行 `sylc check rtl/top.syl` 观察 `gates.Gate` 触发 `E_IMPORT_RESOLVE`；恢复 `["rtl"]` 后确认两条命令通过。
+4. **覆盖子目录嵌套清单**：进入 `rtl` 目录写入含 `schema_version = 2` 的临时 `rtl/syl.toml`，运行 `sylc check` 观察内层清单报错，再用 `sylc check --manifest ../syl.toml` 绕过自动发现通过检查，最后删除 `rtl/syl.toml`。
 
-利用 `link` 工程验证清单校验、工作区根目录与仿真检查的行为。
+## 清单诊断排错速查
 
-1. 触发仿真预期失败。将 `inputs.json` 中第一条预期里的 `y` 从 `37` 改为 `38`，重新运行上文的 `sylc sim` 命令。预期结果为报告不匹配并以非零状态码退出。改回 `37` 后再次运行，确认恢复输出 `Top cycles=0` 与 `y=00000000`。
-2. 触发严格模式报错。将 `syl.toml` 中的 `schema_version = 1` 改为 `schema_version = 2` 并运行 `sylc check`，观察 `E_MANIFEST_INVALID` 诊断。恢复 `schema_version = 1`，在 `[paths]` 下添加一个未知键后运行 `sylc check`，观察 `E_MANIFEST_PARSE`。删除该未知键后确认 `sylc check` 正常退出。
-3. 验证空 `workspace_roots`。将 `workspace_roots = ["rtl"]` 改为 `workspace_roots = []` 并运行 `sylc check`，观察 `E_CLI` 报错。接着运行 `sylc check rtl/top.syl`，确认 `use gates.Gate` 无法解析。恢复 `workspace_roots = ["rtl"]` 并确认两条命令重新通过。
+排查故障时先运行 `sylc check --manifest syl.toml` 隔离清单语法问题，再用 `sylc check rtl/top.syl` 验证导入解析，最后执行导出与仿真。
 
-## 清单配置排错
-
-按阶段拆分排查清单问题。先在项目根目录运行 `sylc check --manifest syl.toml`，在不经过自动发现的情况下确认清单语法与模式有效。接着运行 `sylc check rtl/top.syl`，确认工作区模块路径能够解析。待 `sylc check` 无诊断通过后再执行 `sylc emit` 与 `sylc sim`。
-
-| 诊断代码 | 已验证触发条件 | 处理方式 |
+| 诊断代码 | 根本原因 | 修复方法 |
 | --- | --- | --- |
-| `E_MANIFEST_PARSE` | TOML 语法错误，或存在被 `deny_unknown_fields` 拒绝的未知节或字段。 | 修正 `syl.toml` 中的 TOML 语法与字段拼写。 |
-| `E_MANIFEST_INVALID` | 不支持的 `schema_version`、空白 `project.name` 或 `[paths]` 项，或未设置 `schema_version = 1` 却使用了版本化节。 | 使用版本化特性时设置 `schema_version = 1`，并移除空白字符串。 |
-| `E_CLI` | 未传入输入且 `workspace_roots` 为空或缺失，或输入跨越多个 `syl.toml` 文件。 | 传入输入文件、配置非空 `workspace_roots`，或显式传入 `--manifest`。 |
-| `E_OPAQUE_SUMMARY_PARSE` | `[paths].opaque_summaries` 指定的文件存在语法错误。 | 修正摘要文件语法。 |
-| `E_OPAQUE_SUMMARY_INVALID` | 摘要文件包含不支持的模式版本或非法字段。 | 对照[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)修正字段。 |
-| `E_PROJECT` | 引用的不透明摘要文件缺失，或项目读取遇到 I/O 错误。 | 按 `syl.toml` 所在目录的相对路径填写 `[paths]` 条目。 |
-| `E_IO` | `--out` 指向不可写路径（例如目录路径）。 | 为 `--out` 指定可写文件路径。 |
+| `E_MANIFEST_PARSE` | TOML 语法错误，或含被 `deny_unknown_fields` 拒绝的未知节与键。 | 修正 `syl.toml` 语法并核对表名与键名拼写。 |
+| `E_MANIFEST_INVALID` | 不支持的 `schema_version`、空白 `project.name` 或 `[paths]` 项，或未设 `schema_version = 1` 却启用版本化字段。 | 使用版本化特性时声明 `schema_version = 1`，并清除空字符串。 |
+| `E_CLI` | 无位置输入且 `workspace_roots` 为空，或输入文件横跨多份 `syl.toml`。 | 配置 `workspace_roots`、显式传入源文件，或传入 `--manifest`。 |
+| `E_IMPORT_RESOLVE` | 已配置的 `workspace_roots` 与 `package_roots` 下找不到导入模块。 | 确保 `workspace_roots` 指向对应 `use` 模块前缀的根目录。 |
+| `E_OPAQUE_SUMMARY_PARSE` | `[paths].opaque_summaries` 文件存在语法错误。 | 修复不透明摘要文件语法。 |
+| `E_OPAQUE_SUMMARY_INVALID` | 摘要文件模式版本不受支持或语义属性非法。 | 对照[清单与不透明摘要模式](/zh/docs/reference/manifest-and-opaque-schema)修正字段。 |
+| `E_PROJECT` | 引用的不透明摘要文件缺失或工程读取发生 I/O 错误。 | 按相对于 `syl.toml` 所在目录的路径填写 `[paths]`。 |
+| `E_IO` | `--out` 指向目录等不可写目标路径。 | 为 `--out` 指定受保护输入之外的可写文件路径。 |

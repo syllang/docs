@@ -1,17 +1,17 @@
 ---
 title: 如何选择 bool 与 Bit
-description: 在 Syl 中区分编译期 bool 展开分支与硬件 Bit 多路选择器的实用指南。
+description: 在 Syl 中厘清编译期 bool 静态展开分支与运行期 Bit 组合多路选择器的边界，并通过原生仿真与 SystemVerilog 输出加以验证。
 ---
 
 # 如何选择 `bool` 与 `Bit`
 
-一个选择应该在什么时候生效？下例中，一项配置决定单元是否将输出取反，另一个输入则在电路运行时从两个四位字中选出一个。改变前者需要调整单元配置，改变后者只需给输入施加新的信号值。
+硬件描述中的条件判断严格发生在两个阶段之一：要么在**编译展开期**，由编译器决定为当前实例生成哪套固定电路结构；要么在**硬件运行期**，由物理连线上的电平驱动多路选择器实时切换数据。Syl 在类型层将两者彻底解耦：静态结构开关使用小写 `bool` 参数配合 `if` / `else`；运行期信号选通使用大写 `Bit` 端口或信号配合 `select priority`。
 
-配置选择使用 `bool` 参数和 `if`。信号选择使用 `Bit` 端口和 `select priority`。本指南使用提交 `58b6424` 对应的 `sylc`，通过仿真结果、生成的 SystemVerilog 和编译器诊断说明两种选择的区别。
+本指南基于提交 `58b6424` 对应的 `sylc`，在同一设计中并列演示两种机制，对比它们在仿真输出、SystemVerilog 网表（`generate` 块对比三目运算符）与 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` 诊断中的表现，并核查四态仿真（`0`、`1`、`x`、`z`）下的高阻态传播差异。
 
-## 在同一设计中复现两种机制
+## 在同一设计中并列验证静态配置与动态选择
 
-将 `sylc` 加入 `PATH`，在空目录下把以下两个单元保存为 `choice.syl`。先读 `Pick`，再看 `Demo` 如何连接它的两个实例。
+确认 `sylc` 已在 `PATH` 中，在空目录下将以下两个单元保存为 `choice.syl`。子单元 `Pick` 用端口 `sel: in Bit` 在运行期从 `9` 和 `2` 两个 4 位常量间二选一，再用泛型参数 `FLIP: bool = false` 在展开期决定输出 `y` 是否经过按位取反（`not data`）。顶层 `Demo` 例化两个 `Pick<FLIP>`，分别将 `sel` 固定接 `0` 和 `1`，并透传顶层参数 `FLIP`：
 
 ```syl
 cell Pick<FLIP: bool = false>(sel: in Bit) -> y: UInt<4> {
@@ -27,7 +27,7 @@ cell Demo<FLIP: bool = false>(low: out UInt<4>, high: out UInt<4>) {
 }
 ```
 
-使用下面三条命令检查源码并仿真两种参数配置。第一次仿真使用默认参数，第二次覆盖 `FLIP`。
+依次执行静态检查与两组参数配置的仿真：
 
 ```bash
 sylc check choice.syl
@@ -35,40 +35,42 @@ sylc sim choice.syl --top Demo
 sylc sim choice.syl --top Demo --param FLIP=true
 ```
 
-三条命令都以状态码 `0` 退出。检查命令无输出。每次仿真先打印 `Demo cycles=0`，然后打印两行输出。电路没有寄存器或时钟，无需时钟脉冲即可求得稳定的输出。
+三条命令均以状态码 `0` 退出。检查命令无诊断输出；两次仿真均先打印 `Demo cycles=0`，再输出 `low` 与 `high`。由于电路不含时钟与寄存器，仿真器在零时钟周期内即可求得组合稳态：
 
-| 配置 | 实例 `a` 的输出 | 实例 `b` 的输出 |
+| 展开配置 | 实例 `a` 的输出（`sel: 0`） | 实例 `b` 的输出（`sel: 1`） |
 | --- | --- | --- |
-| 默认值 | `low=0010` | `high=1001` |
-| `--param FLIP=true` | `low=1101` | `high=0110` |
+| 默认配置（`FLIP=false`） | `low=0010` | `high=1001` |
+| 参数覆盖（`--param FLIP=true`） | `low=1101` | `high=0110` |
 
-每个 `place` 创建一个 `Pick<FLIP>` 实例。第一个实例连接 `sel: 0`，驱动 `low`。第二个实例连接 `sel: 1`，驱动 `high`。两个实例收到相同的参数。横向比较两列可以看出输入的作用，纵向比较两行可以看出参数的作用。
+横向比较同一行的两列，参数相同，差异完全来自 `Bit` 端口 `sel` 选出 `2`（`0010`）或 `9`（`1001`）；纵向比较同一列的两行，`sel` 连接不变，差异完全来自展开期 `FLIP=true` 切入的按位取反逻辑。
 
-## 使用 `bool` 控制静态展开
+## 使用 `bool` 在展开期裁剪电路拓扑
 
-两个单元都声明了 `FLIP: bool = false`。展开具体实例时会确定这个参数的值。在 `Pick` 中，语句 `if FLIP { y := not data } else { y := data }` 决定用哪条赋值驱动输出。默认值 `false` 选择 `y := data`，因此表中第一行原样输出选中的字。
+`Pick` 与 `Demo` 均声明了泛型参数 `FLIP: bool = false`，其取值在具体实例展开时即完全固定。`Pick` 中的 `if FLIP { y := not data } else { y := data }` 决定**该实例内部生成哪一条驱动方程**：
+- 默认 `false` 只展开 `y := data`，输出路径上不生成反相器，原样输出 `0010`（`2`）与 `1001`（`9`）。
+- 传入 `--param FLIP=true` 后，展开器裁掉 `else` 分支并接入 `y := not data`，对 `UInt<4>` 逐位求反：`0010` 变为 `1101`（无符号 `13`），`1001` 变为 `0110`（无符号 `6`）。取反前后每组数值之和恰好为 4 位最大值 `15`（`2 + 13 = 15`，`9 + 6 = 15`）。
 
-给 `sylc sim` 传入 `--param FLIP=true`，会在仿真开始前选择 `y := not data`。这里 `not` 对四位数据逐位取反。`0010` 变成 `1101`（无符号数 13），`1001` 变成 `0110`（无符号数 6）。结果的类型仍为 `UInt<4>`。可以把每个结果与原值相加来核对。两组的和都是 15，即四位无符号数的最大值。
+`bool` 是独立的编译期布尔类型，命令行传参必须精确拼写为 `true` 或 `false`。若运行 `sylc sim choice.syl --top Demo --param FLIP=1`，整型字面量与 `Demo.FLIP` 类型不匹配，命令会以状态码 `1` 退出并报告 `E_SIM`。
 
-请使用布尔值的准确拼写 `true` 和 `false`。例如，运行 `sylc sim choice.syl --top Demo --param FLIP=1` 时，数字参数与 `Demo.FLIP` 所需的类型不符，命令会以状态码 `1` 退出并报告 `E_SIM`。
+## 使用 `Bit` 构建运行期组合多路选择器
 
-## 使用 `Bit` 构建组合硬件
+端口 `sel: in Bit` 对应一根单比特物理信号线。表达式 `select priority { sel => 9, default => 2, }` 生成硬件多路选择器：`sel` 为高电平 `1` 时输出 `9`（`1001`），为低电平 `0` 时走默认分支输出 `2`（`0010`）。目标信号 `data: UInt<4>` 为两个无后缀字面量提供了 4 位无符号宽度上下文。
 
-在 `Pick` 中，端口 `sel: in Bit` 承载一位信号。表达式 `select priority { sel => 9, default => 2, }` 描述组合逻辑。输入为确定的高电平时，第一个分支选择 9（`1001`）。输入为确定的低电平时，默认分支选择 2（`0010`）。两个数字字面量都从 `data` 的声明获得四位宽的上下文。
+同一个 `Pick` 实例可在运行期随时响应 `sel` 翻转。`Demo` 中两个实例的 `sel` 接到常量，综合器可据此化简逻辑；若直接以 `--top Pick` 作为仿真顶层，即可在同一实例上动态翻转 `sel`。
 
-同一个 `Pick` 实例可以响应输入变化。在 `Demo` 中，每个实例的选择输入都接到常量，综合工具可以化简相应的逻辑。要观察单个实例如何响应输入变化，请选择 `Pick` 作为仿真顶层。
-
-| 维度 | `bool` | `Bit` |
+| 对比维度 | 编译期 `bool` | 硬件信号 `Bit` |
 | --- | --- | --- |
-| 精确拼写 | 小写 `bool` | 区分大小写 `Bit` |
-| 本例中的已知值 | `false`、`true` | `0`、`1` |
-| 分支语句 | 静态 `if` 与 `else` | `select priority` |
-| 在 `choice.syl` 中的作用 | 泛型参数 `FLIP` | 输入端口 `sel` |
-| 仿真控制方式 | `--param FLIP=true` | 驱动 `Pick` 上的 `sel` |
+| 精确拼写 | 小写 `bool` | 首字母大写 `Bit` |
+| 确定二值取值 | `false`、`true` | `0`、`1` |
+| 四态仿真取值 | 不适用（仿真前已静态消解） | 支持 `0`、`1`、未知态 `x` 与高阻态 `z` |
+| 条件分支语法 | 结构化 `if` 与 `else` | 组合选择 `select priority` |
+| 生成的 SystemVerilog | `parameter` + `generate if (FLIP)` | 模块端口 + 三目表达式 `sel ? 9 : 2` |
+| 在 `choice.syl` 中的角色 | 泛型参数 `FLIP` | 输入端口 `sel` |
+| `sylc sim` 控制方式 | `--param FLIP=true` | 以 `--top Pick` 驱动输入 `sel` |
 
-## 复现并修复展开类型错误
+## 复现与修复 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`
 
-如果把端口直接放到静态条件中会怎样？将下面的示例单独保存为 `wrong.syl`，保留可以正常运行的 `choice.syl` 作对照。
+保留 `choice.syl`，新建 `wrong.syl` 测试将 `Bit` 端口误放入单元体 `if` 条件的情形：
 
 ```syl
 cell Wrong(sel: in Bit) -> y: Bit {
@@ -76,32 +78,33 @@ cell Wrong(sel: in Bit) -> y: Bit {
 }
 ```
 
-单独运行下面的检查，预期结果是失败。
+运行静态检查（预期报错失败）：
 
 ```bash
 sylc check wrong.syl
 ```
 
-命令以状态码 `1` 退出，报告 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`，消息为 `elaboration if requires bool condition`。编译器在 `wrong.syl:2:8` 标出了 `sel`。即使所有实例都将这个端口接到常量，端口声明仍然赋予它硬件类型 `Bit`。这里的 `if` 条件必须具有 `bool` 类型。
+命令以状态码 `1` 退出，报告 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL`（`elaboration if requires bool condition`），并在 `wrong.syl:2:8` 标出 `sel`。直接写在 `cell` 主体内的 `if` 是结构展开分支，即便上层所有实例碰巧给端口接了常量，`sel` 的声明类型依然是运行期 `Bit`，无法充当要求 `bool` 的展开条件。
 
-若要在电路运行时选择输出，将第 2 行替换为 `y := select priority { sel => 1, default => 0, }`。对于两个已知的选择值，输出都等于输入。若设计意图是直连，可以写成 `y := sel`。在四态仿真中，两种写法对高阻态输入的响应有所不同，下面的练习会展示这一点。
+修复方法取决于电路意图：一是改用组合选择 `y := select priority { sel => 1, default => 0, }`；二是直接导线转发 `y := sel`。两者在输入为 `0` 或 `1` 时真值表一致，但在四态仿真遇到高阻态 `z` 时表现不同。
 
-## 实践练习
+## 进阶实操与生成 RTL 审阅
 
-**检查默认值，再改变输入。** 运行 `sylc sim choice.syl --top Demo --param FLIP=false`，结果与表中默认配置一致。要切换一个实例的选择输入，请将 `[{"drive":{"sel":0},"expect":{"y":2}},{"drive":{"sel":1},"expect":{"y":9}}]` 保存为 `pick.json`，运行 `sylc sim choice.syl --top Pick --stimulus pick.json`。命令检查两个值，打印最终的 `y=1001`。若加上 `--param FLIP=true`，请按顺序把两个预期值改为 13 和 6。最终值变成 `y=0110`。针对 `sel` 的激励应当施加到 `Pick`，因为 `Demo` 只对外提供输出端口。
+**固定参数下动态驱动 `sel`。** 运行 `sylc sim choice.syl --top Demo --param FLIP=false`，输出与默认行一致。由于 `Demo` 只暴露输出端口，要驱动 `sel` 需改用 `--top Pick`：将 `[{"drive":{"sel":0},"expect":{"y":2}},{"drive":{"sel":1},"expect":{"y":9}}]` 保存为 `pick.json`，运行 `sylc sim choice.syl --top Pick --stimulus pick.json`，两步均通过并打印 `y=1001`。若追加 `--param FLIP=true`，将预期值依次改为 `13` 和 `6`，最终输出变为 `y=0110`。
 
-**比较两种修复方法。** 在 `wrong.syl` 中依次尝试选择表达式和直连。每次都运行 `sylc check wrong.syl` 和 `sylc sim wrong.syl --top Wrong`。两条命令都能成功。检查命令无输出，仿真器依次打印 `Wrong cycles=0` 和 `y=0`。自动仿真将这个输入置为低电平。要检查两个已知值，将 `[{"drive":{"sel":0},"expect":{"y":0}},{"drive":{"sel":1},"expect":{"y":1}}]` 保存为 `select.json`，运行 `sylc sim wrong.syl --top Wrong --stimulus select.json`。两种修复都能通过，最终输出均为 `y=1`。
+**对比两种修复对高阻态 `z` 的响应。** 在 `wrong.syl` 中依次填入多路选择与导线直连，分别运行 `sylc check wrong.syl` 和 `sylc sim wrong.syl --top Wrong`（自动仿真将悬空输入置 `0`，均输出 `Wrong cycles=0` 与 `y=0`）。保存 `[{"drive":{"sel":0},"expect":{"y":0}},{"drive":{"sel":1},"expect":{"y":1}}]` 为 `select.json` 并运行 `sylc sim wrong.syl --top Wrong --stimulus select.json`，两种写法均通过并停在 `y=1`。接着将 `[{"drive":{"sel":"z"}}]` 存入 `probe.json` 运行 `sylc sim wrong.syl --top Wrong --stimulus probe.json`：
+- **导线直连（`y := sel`）**：直接透传高阻态，打印 `y=z`。
+- **多路选择（`select priority`）**：控制端 `z` 不确定且两分支结果（`1` 与 `0`）不同，保守合并为未知态 `y=x`。追加 `--fail-on-x` 后两种非二值输出均会报错拦截，可按接口三态规范择一使用。
 
-接着将 `[{"drive":{"sel":"z"}}]` 写入 `probe.json`，分别对两种修复运行 `sylc sim wrong.syl --top Wrong --stimulus probe.json`。直连保留高阻态，打印 `y=z`。选择表达式的条件不确定，两个分支结果不同，因此打印 `y=x`。加上 `--fail-on-x` 后，两种输出都会使仿真失败。请根据接口需要选择合适的行为。
+**审阅生成的 SystemVerilog。** 执行 `sylc emit choice.syl --top Demo`：在 `Pick` 模块中可见参数 `FLIP`、包裹 `if (FLIP)` 的 `generate` 块以及连续赋值中的 `sel ? 9 : 2`；在 `Demo` 中两个实例通过 `.FLIP(FLIP)` 符号化透传参数，保留了下游二次展开的灵活性，而每次 `sylc sim` 则针对单一固定参数集仿真。
 
-**阅读生成的 RTL。** 运行 `sylc emit choice.syl --top Demo`。在输出的 `Pick` 模块中查找参数 `FLIP`、包含 `if (FLIP)` 的 `generate` 块，以及信号表达式 `sel ? 9 : 2`。在 `Demo` 中，两个实例都通过 `.FLIP(FLIP)` 转发同一个参数，各自的选择输入连接则不同。因此生成的 RTL 可以把是否取反的选择留给下游展开，而每次仿真都使用一组固定配置。
+## 诊断排查策略
 
-## 调试策略
+遇到 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` 时，顺着标出的条件回溯声明：若每个硬件实例终身固定一种结构，改用 `bool` 参数或 `const` 常量；若运行期需随信号切换，则保留 `Bit` 端口并改写为单条 `select priority` 驱动，同时确认目标信号（如 `data: UInt<4>`）提供了正确的位宽类型。
 
-遇到 `E_MIDDLE_ELAB_IF_REQUIRES_BOOL` 时，从标出的条件追溯到声明处。选择对每个实例都固定吗，还是可以由信号改变？固定选择可以来自 `bool` 参数或常量，动态控制则适合用 `Bit` 端口或信号。还要检查接收方的类型。这里 `sel` 决定选哪个值，`data` 决定该值的位宽。
-
-使用最初会失败的单元时，`sylc check wrong.syl --diagnostics-format json` 会把 JSON 报告写到标准错误流。`diagnostics` 第一项的 `location` 在第 2 行，从第 8 列开始，到第 11 列之前结束。运行 `sylc explain E_MIDDLE_ELAB_IF_REQUIRES_BOOL` 可查看另一个带独立数据输入的示例。其他可解释的诊断码可用 `sylc capabilities --json` 查询。
+运行 `sylc check wrong.syl --diagnostics-format json` 可在标准错误流获取结构化报告（首条诊断 `location` 位于第 2 行第 8 列至第 11 列前）；运行 `sylc explain E_MIDDLE_ELAB_IF_REQUIRES_BOOL` 可查阅内置独立示例，其他支持解释的诊断码可通过 `sylc capabilities --json` 查询。
 
 ## 相关指南
 
-阅读[数值字类型](/zh/docs/reference/numeric-word-types)了解 `UInt<4>` 等定宽数值字在重解释、扩展与截断下的行为，并阅读[原生仿真](/zh/docs/how-to/native-simulation)了解激励文件、波形输出与更多 `sylc sim` 选项。
+- 阅读[数值字类型](/zh/docs/reference/numeric-word-types)，了解 `UInt<4>` 等定宽数值字在重解释、扩展与截断下的行为。
+- 阅读[原生仿真](/zh/docs/how-to/native-simulation)，掌握激励文件、波形采集与更多 `sylc sim` 选项。

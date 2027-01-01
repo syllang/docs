@@ -1,15 +1,17 @@
 ---
 title: 使用 Python、Rust 与 Scala 验证设计
-description: 使用 Python、Rust 与 Scala 3 的 syltest SDK 控制实时四态 Syl 仿真、检查子模块寄存器与存储器、录制可移植 JSON Lines 会话并执行求解器形式化验证。
+description: 使用 Python、Rust 与 Scala 3 的 syltest SDK 驱动实时四态 Syl 仿真、白盒检查子模块寄存器与存储器、交换可移植 JSON Lines 会话录制并执行求解器形式化证明。
 ---
 
 # 使用 Python、Rust 与 Scala 验证设计
 
-硬件测试平台常需要自适应激励、软件参考队列、直接观测子模块内部寄存器，并在完全相同的设计选型上运行求解器形式化证明。在 `syllang/syl` 修订 `58b6424`（`58b6424427bea00e438ca958ffbf2d086656d3f4`）中，位于 `bindings/python`、`bindings/rust` 与 `bindings/scala` 的 `syltest` SDK 通过同一套版本化 JSON Lines 协议驱动 `sylc`，无需在宿主语言中重复实现展开、四态调度或 SMT 编码语义。
+现代硬件验证需要同时兼顾自适应激励、软件参考模型、子模块内部寄存器的白盒观测，以及基于 SMT 求解器的协议形式化证明。如果 Python、Rust 与 JVM 团队各自维护独立的 RTL 封装或四态调度器，仿真与形式化环境之间极易产生语义漂移。
 
-## 共享 JSON Lines 验证架构
+在 `syllang/syl` 修订 `58b6424`（`58b6424427bea00e438ca958ffbf2d086656d3f4`）中，`bindings/python`、`bindings/rust` 与 `bindings/scala` 下的官方 `syltest` SDK 将多语言验证统一到单个编译器执行内核之上：通过版本化 JSON Lines 协议驱动 `sylc` 实时四态仿真，并将归纳证明、有界模型检查（BMC）、覆盖搜索与反例回放委托给 `sylc prove`、`sylc cover` 与 `sylc replay`。
 
-三种语言的 `syltest` 客户端均以独立标准输入、输出与错误管道启动本地 `sylc` 子进程。交互式仿真运行 `sylc sim <source> --top <Top> --interactive`，而形式化证明、有界模型检查、覆盖搜索与原生反例回放则委托给 `sylc prove`、`sylc cover` 与 `sylc replay`。
+## 统一 JSON Lines 验证架构
+
+每套 `syltest` 客户端均以独立 `stdin`、`stdout` 与 `stderr` 管道拉起本地 `sylc` 子进程。交互式仿真运行 `sylc sim <source> --top <Top> --interactive`，形式化验证则在宿主语言中构造带类型的符号端口表达式并复用同一 `Design` 选型与参数特化。
 
 ```mermaid
 flowchart TB
@@ -21,22 +23,22 @@ flowchart TB
   Formal -->|"Structured JSON verdict + witness"| SDK
 ```
 
-启动后，`sylc sim --interactive` 会在首行输出握手消息，包含 `"schema_version": 1`、`"event": "ready"`、解析后的顶层根路径 `top`、物理端口列表 `ports`（含 `name`、`width`、`direction`、`clock` 与 `reset` 极性）、`source_sha256`、`memory_sha256`、`strict_unique` 与 `fail_on_x`。客户端随后每次写入一行以 LF 结尾的 UTF-8 JSON 请求、刷新缓冲，并读完一行完整应答后再发送下一条请求：
+启动后，`sylc sim --interactive` 首行输出握手消息，携带 `"schema_version": 1`、`"event": "ready"`、顶层根 `top`、物理端口表 `ports`（含 `name`、`width`、`direction`、`clock` 与 `reset` 极性）、`source_sha256`、`memory_sha256`、`strict_unique` 与 `fail_on_x`。客户端随后按严格的请求—应答锁步交互，每次发送一行以 LF 结尾的 UTF-8 JSON 并读取一行完整应答：
 
-| 操作 | 用途 | 关键边界与约束 |
+| 协议操作 | 用途 | 关键边界与语义 |
 | --- | --- | --- |
-| `signals` | 按 `prefix`、`offset` 与 `limit` 枚举内部信号路径 | 默认返回 `128` 项，单次上限 `1..=256`，首步之前即可调用 |
-| `describe` | 解析精确 `paths` 的 `width`、`kind` 与源码位置 | 接受完整路径、唯一相对顶层路径或物理端口名 |
-| `step` | 施加 `drive`、求稳、产生 `clocks` 脉冲、`repeat`、`read` 与 `expect` | `repeat` 范围 `1..=100,000`；省略 `clocks` 仅执行无时钟求稳 |
-| `peek` | 读取已求稳信号，不推进 `step` 或 `cycle` | 仅返回 `values`，不携带新的日志或警告 |
-| `memory` | 按 32 位地址读取 `1..=256` 个连续四态存储字 | 收到 `ready` 后立即可用；绝不求稳或推进时钟 |
-| `close` | 干净关闭会话并核验进程退出 | 期望返回 `{"ok": true}` 且退出码为 `0`（终止性失败为 `1`） |
+| `signals` | 按 `prefix`、`offset`、`limit` 分页发现内部路径 | 默认 `128` 项，上限 `1..=256`，首个时钟沿前即可调用 |
+| `describe` | 查询 `paths` 的精确 `width`、`kind` 与源码区间 | 支持完整路径、唯一顶层相对路径或顶层物理端口 |
+| `step` | 施加 `drive`、求稳、触发 `clocks`、`repeat`、`read`、`expect` | `repeat` 范围 `1..=100,000`；省略 `clocks` 仅执行组合求稳 |
+| `peek` | 读取已求稳信号值，不推进 `step` 或 `cycle` | 仅返回 `values`，不重复携带日志或警告 |
+| `memory` | 按 32 位地址读取 `1..=256` 个连续四态存储字 | `ready` 后立即可用；不触发求稳或时钟脉冲 |
+| `close` | 有序关闭会话并核验子进程退出码 | 返回 `{"ok": true}` 且退出码为 `0`（终止性失败为 `1`） |
 
-单条请求行在 LF 前不超过 `1 MiB`，每个名称列表或键值映射最多 `4,096` 项，`drive`、`read` 与 `expect` 绑定总位宽不超过 `8,388,608` 位。完整协议契约见 `syllang/syl` 中的 `docs/verification-protocol.md`、`api/sim-interactive-request-v1.schema.json` 与 `api/sim-interactive-response-v1.schema.json`。
+单行请求在 LF 前上限为 `1 MiB`，单个列表或映射最多 `4,096` 项，单次 `drive`、`read` 与 `expect` 绑定总位宽上限为 `8,388,608` 位。完整线级契约见仓库内 `docs/verification-protocol.md`、`api/sim-interactive-request-v1.schema.json` 与 `api/sim-interactive-response-v1.schema.json`。
 
-## 交互式四态仿真演练
+## Python 交互式四态仿真演练
 
-示例设计 `examples/formal/checked_skid.syl`（`CheckedSkid`）在子实例 `buffered` 中例化了一个 8 位 `std.skid.SkidBuffer`，没有添加任何额外调试端口。在仓库根目录构建一次 `sylc` 后，即可直接指向 `bindings/python/src` 运行下面的 Python 演练（无需安装第三方 Python 包）：
+示例 `examples/formal/checked_skid.syl`（顶层 `CheckedSkid`）在子实例 `buffered` 中封装了一个 8 位 `std.skid.SkidBuffer`，未暴露任何额外调试端口。在仓库根目录构建一次 `sylc` 后，可直接指向 `bindings/python/src` 运行 Python 验证脚本（零第三方依赖）：
 
 ```bash
 cargo build --locked -p sylc
@@ -59,13 +61,13 @@ with design.sim() as dut:
 PY
 ```
 
-新会话启动时，未初始化存储处于未知态（`x`），不会自动执行隐式复位。调用 `dut.reset()` 会按声明极性拉高或拉低 `rst`、施加一次 `clk` 脉冲并在不追加脉冲的前提下释放复位。下游 `down_ready` 拉低期间连续写入 `17` 与 `34`，两个内部缓冲槽全部占满；`dut.buffered.head.expect(17)` 与 `dut.buffered.full.expect(1)` 直接沿层次路径核对子实例内部寄存器。随后将 `down_ready` 置 `1`，弹出 `17` 并使 `down_payload` 前进到 `34`。
+会话初始状态下未复位寄存器均为四态未知值（`x`）。`dut.reset()` 自动按握手端口表声明的有效极性拉动 `rst`、施加一个 `clk` 脉冲并干净释放复位。保持 `down_ready=0` 期间连续推入 `17` 与 `34` 会填满双槽弹性缓冲；`dut.buffered.head.expect(17)` 与 `dut.buffered.full.expect(1)` 直接穿透层次核对子实例寄存器。随后置 `down_ready=1` 排出 `17`，将 `34` 推进至 `down_payload`。
 
-### Python、Rust 与 Scala 语法对照
+## Python、Rust 与 Scala 3 惯用 API 对照
 
-三套 SDK 共享同一底层仿真模型，仅在语言风格上保持各自习惯：
+三套 SDK 共享同一仿真模型，并贴合各语言习惯提供原生语法：
 
-| 操作 | Python (`syltest`) | Rust (`syltest`) | Scala 3 (`syltest`) |
+| 验证操作 | Python (`syltest`) | Rust (`syltest`) | Scala 3 (`syltest`) |
 | --- | --- | --- | --- |
 | 选择设计 | `Design("examples/formal/checked_skid.syl", "CheckedSkid")` | `Design::new("examples/formal/checked_skid.syl", "CheckedSkid")` | `Design("examples/formal/checked_skid.syl", "CheckedSkid", cwd = repo)` |
 | 打开会话 | `with design.sim() as dut:` | `let mut dut = design.sim()?;` | `design.sim() { dut => ... }` |
@@ -74,20 +76,20 @@ PY
 | 同步 / 异步复位 | `dut.reset()` / `dut.reset(cycles=0)` | `dut.reset()?` / `dut.reset_cycles(0)?` | `dut.reset()` / `dut.reset(cycles = 0)` |
 | 读取内部信号 | `dut.buffered.head.peek()` | `dut.peek("buffered.head")?` | `(dut / "buffered" / "head").peek()` |
 | 断言内部信号 | `dut.buffered.head.expect(17)` | `dut.expect("buffered.head", 17)?` | `(dut / "buffered" / "head").expect(17)` |
-| 读取存储器字 | `dut.read_memory("storage", 0, 4)` | `dut.read_memory("storage", 0, 4)?` | `dut.readMemory("storage", 0, 4)` |
+| 读取存储阵列 | `dut.read_memory("storage", 0, 4)` | `dut.read_memory("storage", 0, 4)?` | `dut.readMemory("storage", 0, 4)` |
 | 带超时等待 | `dut.wait_until("down_payload", 34, timeout=8)` | `dut.wait_until(8, \|d\| d.peek("up_ready")?.as_bool())?` | `dut.waitUntil(8)(_.peek("up_ready").toBoolean)` |
 | 四态 `x` / `z` | `val.bits`、`val.is_known`、`dut.expect("q", "0x1z")` | `val.bits()`、`val.as_u64()?`、`dut.expect("q", "0x1z")?` | `val.bits`、`val.toBigIntOption`、`dut.expect("q", "0x1z")` |
 
-使用三套 SDK 时需遵循四条一致规则：
+跨语言调用遵循四条硬件语义准则：
 
-- **内部路径严格只读。** 仅允许驱动顶层物理输入与双向端口（或其精确点分源码别名如 `up.payload`，首次使用时会经由 `describe` 解析并禁止在同一次事务中重复驱动）。时钟只能通过 `clocks` 或 `step` 驱动。
-- **四态值保留精确位宽。** 已知整数与布尔输入会自动高位补零；包含 `x` 或 `z` 的字符串（输入不区分大小写，输出 `.bits` 统一为高位在前的全小写字符串）必须写全端口位宽。将含未知态的采样值转为整数时，Python 会抛出 `UnknownValue`，Rust 的 `as_u64()` / `as_bool()` 返回 `Err`，Scala 的 `toBigIntOption` 返回 `None`。
-- **异步复位使用 `cycles=0`。** 以空时钟列表调用 `reset(cycles=0)` 会连续执行两次无时钟求稳（按声明极性拉高/拉低复位，再释放），即使在多时钟设计上也无需指定时钟。同步复位需要 `cycles >= 1`。
-- **存储器读取不推进仿真时间。** `memory` 与 `read_memory` 在收到 `ready` 后即可读取最多 `256` 个连续四态字，复位前或开启 `fail_on_x=True` 时同样可用，且不会触发组合求稳或改变 `steps` 与 `cycle`。
+- **内部路径只读：** 仅允许驱动顶层物理输入与双向端口（点分别名如 `up.payload` 首次经 `describe` 解析，且同一步内禁止重复驱动同一端口）；时钟仅通过 `clocks` / `step` 推进。
+- **精确位宽四态编码：** 已知整数与布尔值自动高位补零；含 `x` 或 `z` 的字符串长度须等于信号完整位宽，输出 `.bits` 规范化为高位在前的全小写字符串。将未知态转为整数时，Python 抛出 `UnknownValue`，Rust 返回 `Err`，Scala 3 返回 `None`。
+- **无时钟异步复位（`cycles=0`）：** 以空时钟列表调用 `reset(cycles=0)`（Rust 为 `reset_cycles(0)?`）执行“置位求稳 + 释放求稳”两次纯组合结算，无需触发时钟脉冲；同步复位要求 `cycles >= 1`。
+- **存储器无副作用读取：** `read_memory` / `readMemory` 在 `ready` 后随时可读取最多 `256` 个连续四态字，不触发组合求稳，也不推进 `steps` 与 `cycle`。
 
-### Rust、Scala 集成示例与可移植会话录制
+### Rust 与 Scala 3 批处理事务与跨语言录制
 
-在 Rust 集成测试（`bindings/rust`）中，可通过单个 `Step` 合并驱动、时钟脉冲、读取与断言：
+在 Rust（`bindings/rust`）中，使用 `Step::new()` 将输入驱动、时钟边沿、子模块寄存器读取与断言合并为单次管道往返事务：
 
 ```rust
 use syltest::{Design, Result, Step};
@@ -122,7 +124,7 @@ fn second_write_keeps_the_head() -> Result<()> {
 }
 ```
 
-在 Scala 3（`bindings/scala`，锁定 Scala 3.3.4 与 sbt 2.0.8）中，使用 `/` 组合层次路径；当测试工程与硬件仓库分离时传入 `cwd`：
+在 Scala 3（`bindings/scala`，适配 Scala 3.3.4 与 sbt 2.0.8）中，使用 `/` 组合层次信号句柄，并在测试工程独立于硬件仓库时通过 `cwd` 指定基准目录：
 
 ```scala
 import java.nio.file.Path
@@ -153,11 +155,11 @@ object BufferTest:
     }
 ```
 
-任一 SDK 都可以将实时会话录制到新建 JSON Lines 文件（Python 使用 `design.sim(record="buffer.jsonl")`，Rust 使用 `design.simulator().record("skid.jsonl").open()?`，Scala 使用 `design.sim(record = Some(path))`）。另外两套 SDK 可直接调用 `replay_session` / `Simulator::replay` / `replaySession` 复核同一份录制文件：校验器会核对完整握手信息（`source_sha256`、`memory_sha256`、参数与严格模式标志）、每条应答、终止性失败记录、标准输出正常 EOF 以及进程退出码（正常关闭为 `0`，终止性失败为 `1`）。
+任一 SDK 均可将会话录制为 `syltest.session` v1 文件（Python `design.sim(record="buffer.jsonl")`、Rust `design.simulator().record("skid.jsonl").open()?`、Scala 3 `design.sim(record = Some(path))`）。其他语言可直接调用 `replay_session` / `Simulator::replay` / `replaySession` 重放同一文件，严格校验握手摘要（`source_sha256`、`memory_sha256`）、参数、每拍应答、终止失败诊断与退出码（`0` 或 `1`）。
 
 ## 求解器形式化属性与原生反例回放
 
-当 `PATH` 上安装了 SymbiYosys（`sby`）、Yosys（`yosys` 与 `yosys-smtbmc`）以及求解器（`z3` 或 `yices-smt2`）时，同一 `Design` 对象可直接构造边沿采样属性并提交给 `sylc prove` 或 `sylc cover`。沿用上文的 `SYLC` 与 `PYTHONPATH`，即可证明 `CheckedSkid` 在上游 Stream 契约约束下，只要下游发生停顿就会保持 `down_payload` 不变：
+当 `PATH` 中具备 SymbiYosys（`sby`）、Yosys（`yosys`、`yosys-smtbmc`）及求解器（`z3` 或 `yices-smt2`）时，同一 `Design` 实例可构建边沿采样属性并调用 `sylc prove` 或 `sylc cover`。沿用前文环境变量，用 k-归纳法证明 `CheckedSkid` 在上游满足 `Stream` 契约且下游反压停顿时保持 `down_payload` 恒定：
 
 ```bash
 python3 -B - <<'PY'
@@ -171,7 +173,7 @@ design.prove(keep, depth=8, assume_stream="up", solver="z3").expect("proved")
 PY
 ```
 
-若需要显式定宽整数比较、有界模型检查、覆盖目标搜索与原生反例回放，可组合使用 `bits(value, width=...)`、`assume`、`cover`、`bmc` 与 `failed.replay()`（以下以 `std.pipeline.DelayStage` 为例）：
+结合参数特化、定宽位向量 `bits(17, width=8)`、`assume`、`bmc`、`cover` 与失败反例原生四态回放（`failed.replay()`），可在 `std.pipeline.DelayStage` 上串联完整形式化闭环：
 
 ```python
 from syltest import Design, assume, bits, check, cover, port
@@ -195,15 +197,15 @@ failed = stage.bmc(check("wrong", delayed == payload), **options).expect("failed
 failed.replay().expect("reproduced")
 ```
 
-编写形式化属性与判读结果时需注意三条规则：
+编写宿主形式化用例时需把握三条边界：
 
-- **使用物理端口名与显式位宽。** 形式化表达式必须使用顶层物理端口名（`port("down_payload")`，不支持点分别名）和显式位向量字面量（Python 用 `bits(17, width=8)`，Rust 用 `uint(17, 8)?` 或 `bits("00010001")`）。运算符支持 `==`、`!=`、`&`、`|`、`~` 与 `.implies(...)`，比较表达式需要加括号；宿主布尔运算符（如 `and`、`or`、`not`）无法构造符号项。`past()` 支持回看一个有效上升沿，含 `past()` 的属性从复位后的第二个有效上升沿开始检查。假设及其使能条件只能约束顶层输入，时钟、复位与内部层次信号不得写入宿主表达式。
-- **始终精确检查判定状态。** 每次调用后都应核对 `.status` 或调用 `.expect(...)` / `.require(...)`。形式化任务完整保留九种状态：`proved`（在给定假设下完成 k-归纳证明）、`bounded`（在包含复位沿在内的 `depth` 步内未违例）、`covered`（找到到达目标的见证）、`failed`（断言失败）、`unreached`、`unknown`、`timeout`、`missing_tool` 与 `error`。SDK 会将返回报告中的设计、属性、假设、求解器配置与深度与请求逐项核对，即使工具输出了 `proved`，只要存在偏差仍会抛出协议错误。
-- **回放反例前先核查 `native_replay`。** SMT 求解器可以为四态仿真中初始为 `x` 的未初始化存储挑选具体值。务必检查 `native_replay.status`（或调用 `failed.replay()` / `report.counterexample()?`）：只有 `reproduced` 状态才提供可回放的 `counterexample.json`。若状态为 `unavailable`，请直接检查 `report.out_dir` 中的 `design.sv`、`harness.sv`、`formal.sby`、`result.json` 与求解器日志。
+- **物理端口与符号运算符：** 使用顶层物理端口名（`port("down_payload")`）与显式定宽常量（Python `bits(17, width=8)`，Rust `uint(17, 8)?`），通过 `==`、`!=`、`&`、`|`、`~` 与 `.implies(...)` 组合符号项并括起比较式（宿主 `and`/`or`/`not` 无法生成符号节点）。`past()` 支持回看一拍，自复位后第二个有效上升沿起生效；`assume` 仅可约束顶层输入。
+- **九态精确判定：** 务必通过 `.expect(...)` / `.require(...)` 校验结果。报告区分 `proved`、`bounded`、`covered`、`failed`、`unreached`、`unknown`、`timeout`、`missing_tool` 与 `error` 九种状态，并交叉核对回显的设计摘要、属性、求解器与深度。
+- **二态反例的四态回放核验：** SMT 求解器可为四态初值为 `x` 的未复位存储指派具体 `0`/`1`。调用 `failed.replay()`（或检查 `native_replay.status`）确认状态为 `reproduced` 时即可获取可回放的 `counterexample.json`；若为 `unavailable`，请直接检查 `report.out_dir` 下的 `design.sv`、`harness.sv`、`formal.sby` 与 `result.json`。
 
-## 运行多语言测试套件与跨 SDK 互操作回放
+## 运行多语言测试矩阵与互操作验证
 
-统一运行脚本 `scripts/test_bindings.py` 会构建一次当前仓库的 `sylc`（或复用 `--sylc` / `SYLC`），并按参数执行选定的语言套件。附加 `--formal` 或设置 `SYL_REQUIRE_FORMAL=1` 会启用真实求解器测试，工具缺失、测试跳过或空套件均会导致检查失败：
+统一调度器 `scripts/test_bindings.py` 构建一次 `sylc`（或复用 `--sylc` / `SYLC`）并运行各语言测试套件；传入 `--formal` 或 `SYL_REQUIRE_FORMAL=1` 会强制开启真实求解器测试：
 
 ```bash
 python3 -B scripts/test_bindings.py --python
@@ -213,25 +215,20 @@ python3 -B scripts/test_bindings.py --formal
 python3 -IB tests/bindings/interop_test.py --sylc "$PWD/target/debug/sylc"
 ```
 
-`tests/bindings/interop_test.py` 会在三套 SDK 中分别录制通过与故意失败的会话，并交由另外两门语言逐一重放，验证端到端协议互操作性。
+`tests/bindings/interop_test.py` 在三门语言中分别录制通过与预期失败会话，并交由其余两套 SDK 交叉重放，验证端到端协议互操作。
 
-### 工具前置要求
+### 工具链前置要求与排查要点
 
-| 测试范围 | 所需工具 | 说明 |
+| 验证范围 | 必需工具链 | 集成说明 |
 | --- | --- | --- |
-| Python 仿真 | Python `3.10+` 与匹配版本的 `sylc` | 使用预编译 `SYLC` 时仅依赖 Python 标准库 |
-| Rust 仿真 | Rust `1.88+`、Cargo 与匹配版本的 `sylc` | 在外部工程的 `[dev-dependencies]` 中添加 `syltest = { path = "/path/to/syl/bindings/rust" }` |
-| Scala 3 仿真 | JDK `17`、sbt `2.x`（`2.0.8`）、Scala `3.3.4`、POSIX shell | 运行器调用 `sbt -batch testFull`，确保仅修改 `sylc` 时不会误用 sbt 2 缓存 |
-| 形式化检查（`--formal`） | `sby`（SymbiYosys）、`yosys`、`yosys-smtbmc`、`z3` 或 `yices-smt2` | 默认求解器为 `yices`；仅安装 Z3 时需显式指定 `solver="z3"` |
+| Python 仿真 | Python `3.10+`、匹配版 `sylc` | 指向预编译 `SYLC` 时仅依赖 Python 标准库 |
+| Rust 仿真 | Rust `1.88+`、Cargo、匹配版 `sylc` | 在 `[dev-dependencies]` 中配置 `syltest = { path = "/path/to/syl/bindings/rust" }` |
+| Scala 3 仿真 | JDK `17`、sbt `2.x`（`2.0.8`）、Scala `3.3.4`、POSIX shell | 调度脚本调用 `sbt -batch testFull`，避免仅更新 `sylc` 时误用 sbt 2 缓存 |
+| 形式化验证（`--formal`） | `sby`、`yosys`、`yosys-smtbmc`、`z3` 或 `yices-smt2` | 默认求解器为 `yices`；仅安装 Z3 时需显式指定 `solver="z3"` |
 
-### 调试与失败边界
-
-- **前置校验错误与终止性失败。** 未知信号路径、重复驱动或位宽非法等前置校验会在改变状态前被拒绝（`terminal=False`），纠正请求后可继续使用当前会话。`Mismatch` 与硬件 `AssertionFailed` 属于终止性失败：录制文件以退出码 `1` 结束，后续运行必须打开新会话。
-- **DUT 日志与 `select unique` 警告。** 每次 `step` 后可读取 `dut.logs` / `dut.logs_truncated`（单次请求上限 `128` 条与 `64 KiB`）以及 `dut.warnings` / `dut.warnings_truncated`（`W_SIM_UNIQUE`，上限 `64` 条与 `64 KiB`）；随后的 `peek` 不会携带日志或警告。设置 `strict_unique=True` 可在首个重叠分支处中止，设置 `fail_on_x=True` 可拒绝未知顶层输出与不确定断言条件。
-- **工作目录解析规则。** `Design::cwd` 决定 `sylc` 解析源码、清单、实例文件、存储器镜像、形式化 `out_dir`、反例见证与 VCD 相对路径的基准目录。在 Rust 与 Scala 中，会话录制（`record`）与回放（`replay`）路径相对测试进程工作目录解析；当测试工程位于硬件仓库之外时，应传入绝对路径，录制前先创建父目录并始终使用新文件名。
-- **单次请求超时限制。** 每次交互共用一个墙钟超时上限（默认 `30` 秒，可通过 `sim(timeout=...)` / `timeout(duration)` / `timeoutMs` 调整）。超时会终止子进程而绝不重试任何时钟脉冲，并使当前录制处于未完成状态。
+日常排查时注意区分两类错误：未知路径、重复驱动或位宽不匹配属于非终止性前置拦截（`terminal=False`），不改变仿真状态；`Mismatch` 与硬件 `AssertionFailed` 则为终止性失败，以退出码 `1` 结束会话。每次 `step` 后及时读取 `dut.logs`（上限 `128` 条 / `64 KiB`）与 `dut.warnings`（`W_SIM_UNIQUE`，上限 `64` 条 / `64 KiB`），按需开启 `strict_unique=True` 或 `fail_on_x=True`。`Design::cwd` 控制 `sylc` 解析设计资源的基准目录，而 Rust 与 Scala 3 的 `record`/`replay` 路径相对宿主测试进程解析（跨仓库时建议传入绝对路径）。单次请求默认共享 `30` 秒墙钟超时，超时会直接终止子进程而不重发时钟脉冲。
 
 ## 相关指南
 
-- 了解 CLI 驱动的四态轨迹与批量加速后端请参阅[运行原生仿真](/zh/docs/how-to/native-simulation)与[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)。
-- 若需直接嵌入 Rust 编译器前端（`AnalysisHost` 与 `AnalysisSnapshot`）请参阅[Rust 嵌入](/zh/docs/how-to/rust-embedding)，独立形式化命令详情见[形式化验证](/zh/docs/how-to/formal-verification)。
+- 对比命令行四态波形仿真与批量编译加速，请参阅[运行原生仿真](/zh/docs/how-to/native-simulation)与[AOT 融合系统级仿真](/zh/docs/how-to/aot-fused-simulation)。
+- 在 Rust 中直接嵌入编译器内存态快照请参阅[Rust 嵌入](/zh/docs/how-to/rust-embedding)，独立命令行形式化验证详见[形式化验证](/zh/docs/how-to/formal-verification)。

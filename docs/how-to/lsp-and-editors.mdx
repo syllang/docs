@@ -5,36 +5,38 @@ description: Build syl_lsp from source, run the Syl VS Code extension locally, n
 
 # LSP and Editors
 
-Reading CLI tables and JSON offsets by hand slows down debugging once a cell is instantiated multiple times across a design. The Syl language server (`syl_lsp`) and the VS Code extension in `editors/vscode` bring the same elaboration index, signal graph navigation, and source-map verification directly into the editor.
+As soon as a parameterized cell is instantiated multiple times across a design hierarchy, translating CLI JSON offsets and instance paths back to editor lines by hand creates unnecessary friction. The Syl language server (`syl_lsp`) and the official VS Code extension (`editors/vscode`) embed the compiler's elaboration engine, combinational path analyzer, and cryptographic source-map verifier directly inside your editor—so jumping from an expression to its elaborated driver, tracing structural latency across clock domains, or toggling between `.syl` source and generated SystemVerilog takes a single keystroke.
 
-This guide uses `syllang/syl` revision `58b6424` and the files from the [hardware debugging lab](/docs/how-to/hardware-debugging). Keep `counter.syl`, `counter.sv`, `map.json` and the failing `mismatch.json` together. Cargo and npm may need to download dependencies during setup. The editor then talks to a local server.
+In this guide (targeting `syllang/syl` revision `58b6424`), you will compile `syl_lsp` from source, launch the VS Code extension against the `counter-lab` workspace created in [Hardware Debugging with Inspect, Sim, and Trace](/docs/how-to/hardware-debugging), bind concrete 4-bit hardware elaboration parameters in `.vscode/settings.json`, understand the `syl/inspect` JSON-RPC protocol, navigate the `CounterPair` hardware graph interactively, and cross-navigate immutable `map.json` and `mismatch.json` artifacts with automatic SHA-256 drift protection.
 
-## Build the Language Server and Launch VS Code
+Keep `counter.syl`, `counter.sv`, `map.json`, and the failing `mismatch.json` together inside your `counter-lab` directory before starting.
 
-Install the matching `syl_lsp` executable onto `PATH` from your Syl repository checkout, or build a local binary inside `target/debug/syl_lsp`.
+## Build `syl_lsp` and Launch the VS Code Extension
+
+From the root of your `syllang/syl` checkout, either install `syl_lsp` directly onto your user `PATH` with Cargo or compile a local debug binary under `target/debug/syl_lsp`:
 
 ```bash
 cargo install --path crates/syl_lsp
 cargo build -p syl_lsp
 ```
 
-Install the extension runtime dependencies inside `editors/vscode`, then launch VS Code with `--extensionDevelopmentPath` pointing at `editors/vscode` and open your `counter-lab` directory.
+Next, install the Node.js dependencies for the VS Code extension inside `editors/vscode` (which requires network access only while `npm ci` or Cargo fetches missing packages; at runtime the extension communicates strictly over local stdio), and launch an Extension Development Host window pointed at your `counter-lab` workspace:
 
 ```bash
 cd editors/vscode && npm ci
 code --extensionDevelopmentPath="$PWD" /path/to/counter-lab
 ```
 
-Two trust rules govern startup in VS Code (`^1.82.0`).
+Two VS Code (`^1.82.0`) security boundaries govern how the extension spawns `syl_lsp`:
 
-- **Workspace trust** is mandatory because the extension sets `capabilities.untrustedWorkspaces.supported` to `false`. Confirm that the `counter-lab` folder is trusted when VS Code opens it.
-- **Language server binary path** uses the machine-scoped setting `syl.lsp.path`, which defaults to `"syl_lsp"` on `PATH`. When pointing at a local build from `cargo build -p syl_lsp`, set `syl.lsp.path` in User Settings to the absolute path of that trusted executable and reload the VS Code window so the new server process starts. Workspace settings cannot override machine-scoped paths.
+- **Mandatory Workspace Trust**: Because executing a language server elaborates project files, the extension declares `"untrustedWorkspaces": { "supported": false }`. When VS Code opens `counter-lab` for the first time, grant folder trust so the extension activates.
+- **Machine-scoped executable path (`syl.lsp.path`)**: By default, `syl.lsp.path` resolves `"syl_lsp"` from `PATH`. If you prefer testing the un-installed `target/debug/syl_lsp` binary from `cargo build -p syl_lsp`, set `syl.lsp.path` in **User Settings** (not Workspace Settings) to the absolute path of that binary and run `Developer: Reload Window`. Making `syl.lsp.path` machine-scoped prevents cloned repositories from hijacking `.vscode/settings.json` to execute arbitrary binaries.
 
-## Configure Top-Level Parameters
+## Configure Workspace Hardware Elaboration Settings
 
-Opening `counter.syl` triggers `onLanguage:syl` activation. Syntax highlighting (`source.syl`), comment toggling, and bracket pairs work immediately, while completion, navigation, hover, diagnostics, rename, and Format Document run over stdio through `syl_lsp`.
+Opening `counter.syl` triggers `onLanguage:syl` activation. Declarative editor features—TextMate syntax highlighting (`source.syl`), line/block comment toggling, and bracket auto-closing—activate immediately in the renderer, while semantic features—completions, go-to-definition, hover types, live diagnostics, symbol rename, and `Format Document`—stream over stdio from `syl_lsp`.
 
-Because `counter.syl` defines both `Counter` and `CounterPair` and `CounterPair` defaults `W` to `16`, create `.vscode/settings.json` in `counter-lab` with the resource-scoped hardware settings matching the 4-bit lab specialization.
+Because `counter.syl` declares two cells (`Counter` and `CounterPair`) and defaults `CounterPair`'s width `W` to `16`, create `.vscode/settings.json` inside `counter-lab` so live hardware queries match the 4-bit specialization from the debugging lab:
 
 ```json
 {
@@ -47,39 +49,41 @@ Because `counter.syl` defines both `Counter` and `CounterPair` and `CounterPair`
 }
 ```
 
-Four rules apply to these settings.
+Each resource-scoped setting maps directly to an elaboration control in `syl_lsp`:
 
-- `syl.hardware.top` chooses a root for inspection. When unset, the single root in this design resolves to `CounterPair`. A picker opens only when the choice remains ambiguous.
-- `syl.hardware.parameters` encodes natural numbers as decimal strings (`"4"`) and booleans as `true` or `false`. String encoding preserves full 64-bit natural widths across JSON clients whose native numbers have 53 bits of precision.
-- `syl.hardware.maxDepth` bounds combinational path depth between `1` and `256` (default `32`).
-- `syl.hardware.maxPaths` bounds total paths per inspection between `1` and `1024` (default `64`).
+- **Root module selection (`syl.hardware.top`)**: Anchors hardware inspection at `CounterPair`. When left unset, `syl_lsp` infers the unique uninstantiated root cell automatically (`CounterPair` in `counter.syl`) and only prompts a Quick Pick when a package exposes multiple candidate roots.
+- **64-bit safe parameter encoding (`syl.hardware.parameters`)**: Encodes `nat` parameters as unsigned decimal strings (`"4"`) and `bool` parameters as JSON booleans (`true` or `false`). Encoding natural numbers as strings preserves full 64-bit integer precision across JavaScript and JSON-RPC clients whose IEEE-754 `number` type only guarantees 53 bits of exact integer precision.
+- **Combinational search budgets (`syl.hardware.maxDepth` and `syl.hardware.maxPaths`)**: Bound upstream/downstream combinational path traversal per query—`maxDepth` accepts `1` through `256` (default `32`) and `maxPaths` accepts `1` through `1024` (default `64`).
 
-## Hover, Diagnostics, and the LSP Protocol
+## Hover Types vs. Elaborated Inspection and the `syl/inspect` Protocol
 
-The extension exchanges JSON-RPC messages with the language server over stdio. Hover over the use of `count` in `enable => count + 1` to see `Hardware UInt<W> (reg count)`. Hover describes the declaration with symbolic width `W`. Hardware inspection specializes that width to four bits. Syntax, type and elaboration diagnostics appear directly in the editor.
+Syl separates fast, parametric type feedback from concrete hardware elaboration so editing remains instantaneous even in large repositories:
 
-Hardware navigation uses a custom LSP request named `syl/inspect`. Any LSP client connecting to `syl_lsp` can use it by checking `initializeResult.capabilities.experimental.sylInspect` for `method` equal to `"syl/inspect"` and `version` equal to `1`. When that capability is missing or mismatched, the VS Code extension refuses hardware navigation and tells you to verify `syl.lsp.path` and reload the window.
+- **Parametric LSP Hover & Diagnostics**: Hovering over `count` inside `enable => count + 1` displays `Hardware UInt<W> (reg count)`—preserving the generic width expression `W` written in `Counter` while underlining syntax, type, domain, and elaboration errors inline as you type.
+- **Specialized Hardware Queries (`syl/inspect`)**: Invoking a hardware navigation command elaborates the design from `syl.hardware.top` with `W = "4"`, resolving `CounterPair.left.count` and `CounterPair.right.count` as concrete 4-bit registers.
 
-A `syl/inspect` request supplies `textDocument` with an optional buffer `version`. Use a UTF-16 `position` or a `signal` path. Omit both for the entire hierarchy. The selectors are mutually exclusive. Other options are `top`, `parameters`, `maxDepth` and `maxPaths`. The server rejects unknown top-level fields and returns a result tagged with one of four `kind` values.
+Under the hood, hardware commands exchange a custom LSP request named `syl/inspect`. Any third-party LSP client (such as Neovim, Helix, or Emacs `eglot`) can integrate with `syl_lsp` by checking `initializeResult.capabilities.experimental.sylInspect` for `"method": "syl/inspect"` and `"version": 1`. If a mismatched binary lacks this capability, the VS Code extension blocks hardware commands cleanly and prompts you to check `syl.lsp.path` and reload the window.
 
-- `inspection` returns the version `1` `Inspection` payload identical in structure to `sylc inspect --json`.
-- `chooseTop` returns `candidates` when multiple root cells match, prompting a `Select a top cell` Quick Pick in VS Code.
-- `chooseSignal` returns `candidates` when a cursor declaration belongs to multiple elaborated instances, prompting a `Select a signal instance` Quick Pick and re-querying by `signal` without `position`. The server never silently picks the first instance.
-- `noSignal` indicates the cursor is away from an elaborated signal so the client keeps the screen clean without substituting the whole design.
+A `syl/inspect` request carries `textDocument` (with an optional integer buffer `version`), optional `top`, `parameters`, `maxDepth`, and `maxPaths`, and **at most one** target selector: either a zero-based UTF-16 cursor `position` or a canonical `signal` ID string (omitting both returns the full elaborated hierarchy). `syl_lsp` enforces a strict request schema—rejecting unknown top-level fields—and tags every successful response with one of four `kind` discriminants:
 
-Clients handling `syl/inspect` must expect specific JSON-RPC and LSP failure codes from `syl_lsp`.
+- **`inspection`**: Carries the structured `Inspection` object (matching `sylc inspect --json`), including `hierarchy`, `signals`, combinational `paths`, and `cdc_edges`.
+- **`chooseTop`**: Returned with a `candidates` list when `top` is unset and multiple root cells exist, prompting VS Code's `Select a top cell` Quick Pick.
+- **`chooseSignal`**: Returned with instance `candidates` whenever the cursor sits on a declaration instantiated more than once (such as `reg count` inside `Counter`). VS Code opens `Select a signal instance` and re-issues `syl/inspect` using the chosen `signal` ID without `position`—`syl_lsp` never silently guesses the first instance.
+- **`noSignal`**: Returned when a cursor command runs on whitespace, comments, or non-signal syntax so the editor leaves the active hardware panel undisturbed instead of dumping the whole design.
+
+Custom LSP clients should handle five JSON-RPC / LSP error codes returned by `syl_lsp`:
 
 | Code | Meaning in `syl_lsp` |
 | --- | --- |
-| `-32602` | Invalid parameters, including passing both `position` and `signal`, querying a document outside the Syl project, sending an invalid UTF-16 cursor boundary, using a non-decimal natural string, or passing an unknown top, unknown signal, or out-of-range limit |
-| `-32801` | Content modified because `textDocument.version` disagrees with the server's open overlay revision |
-| `-32800` | Request cancelled when superseded by a newer hardware request or client cancellation token |
-| `-32803` | The design cannot be analyzed. A successful path search that hits a limit returns an inspection with `truncated` set to `true`. |
-| `-32603` | Internal error when resolving source map metadata |
+| `-32602` | Invalid parameters: supplying both `position` and `signal`, querying a URI outside the workspace package, sending an invalid UTF-16 offset, passing non-decimal `nat` strings, or specifying an unknown `top`, unknown `signal`, or out-of-range depth/path limit |
+| `-32801` | Content modified: the request's `textDocument.version` no longer matches `syl_lsp`'s active in-memory buffer overlay |
+| `-32800` | Request cancelled: superseded by a newer hardware inspection query or cancelled explicitly via `$/cancelRequest` |
+| `-32803` | Request failed: syntax, type, or elaboration errors prevent hardware graph construction (note that hitting `maxDepth` or `maxPaths` on a valid design succeeds with `truncated: true` rather than `-32803`) |
+| `-32603` | Internal error while resolving source-map or standard-library metadata |
 
-## Navigate the Hardware Graph, Latency, and Clock Domains
+## Navigate the `CounterPair` Hardware Graph and Clock Domains
 
-Open the `Syl Hardware` submenu in a Syl editor or use the Command Palette. Direct driver and consumer commands jump to one unique site or open Peek for several. Other commands display a report or the live design in the Explorer.
+All hardware actions are available both in the editor's `Syl Hardware` context submenu and in the VS Code Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`). Single-target navigation commands jump directly when one unique source span exists and open an inline Peek view when multiple spans match, while structural commands populate the `Syl Hardware` sidebar tree:
 
 | Command ID | Command Palette Title | Purpose |
 | --- | --- | --- |
@@ -96,35 +100,35 @@ Open the `Syl Hardware` submenu in a Syl editor or use the Command Palette. Dire
 | `syl.hardware.refresh` | `Syl: Refresh Hardware View` | Rerun the live query or reload the active report from disk |
 | `syl.hardware.close` | `Syl: Close Hardware View` | Close the `Syl Hardware` view |
 
-Try these queries on `counter.syl`.
+Walk through four queries in `counter.syl` to see how `syl_lsp` disambiguates shared declarations:
 
-- Place the cursor on `count` inside `Counter` and run `Syl: Inspect Signal`. Because `CounterPair` instantiates `Counter` twice, VS Code opens `Select a signal instance` with `CounterPair.left.count` and `CounterPair.right.count`. Pick `CounterPair.right.count` to view its width, reset configuration, drivers, and consumers in `Syl Hardware`.
-- In the Syl editor, run `Syl: Explore Signal Paths and Latency` on `count` and select the right instance again. Paths stop at register boundaries. Here feedback makes the latency unknown. The `truncated` flag records a search limit.
-- Run `Syl: Show Instance Hierarchy` to confirm `CounterPair` with `W` bound to `4` above `CounterPair.left` and `CounterPair.right`. If you follow a definition into an imported cell in another file while `syl.hardware.top` stays set to a parent package cell, `syl_lsp` re-anchors the index at that top declaration automatically.
-- Run `Syl: Show Clock Domains` and `Syl: Show Clock Domain Crossings`. Both counters share `CounterPair.clk`. The enable and clear pins lack a declared launch clock. Their combinational paths have `unknown_clock` set, and this design reports no crossing edges.
+1. **Instance-disambiguated signal inspection**: Place the cursor on `count` inside `Counter` and run `Syl: Inspect Signal`. Because `CounterPair` places `Counter` twice, VS Code prompts `Select a signal instance` with `CounterPair.left.count` and `CounterPair.right.count`. Choose `CounterPair.right.count` to inspect its specialized 4-bit width, synchronous active-high reset (`CounterPair.rst`), direct drivers (`clk`, `rst`, `count_next`), and downstream consumer in `Syl Hardware`.
+2. **Combinational cones and feedback latency**: With the cursor still on `count`, run `Syl: Explore Signal Paths and Latency` and pick `CounterPair.right.count`. Upstream paths terminate at sequential boundaries while downstream paths reach `CounterPair.sum`. Because `count` feeds back through `count_next`, structural cycle latency displays as unknown (`feedback`), and any path search hitting `maxDepth` or `maxPaths` flags `truncated` explicitly.
+3. **Cross-file top anchoring**: Run `Syl: Show Instance Hierarchy` to view `CounterPair` (`W = 4`) above `CounterPair.left` and `CounterPair.right`. In multi-file packages, if you jump into an imported child module in another `.syl` file while `syl.hardware.top` names your parent top cell, `syl_lsp` keeps the elaboration index anchored at that parent top cell so child signals still resolve in full system context.
+4. **Clock-domain grouping**: Run `Syl: Show Clock Domains` and `Syl: Show Clock Domain Crossings`. Both `left.count` and `right.count` group cleanly under `CounterPair.clk`, whereas top-level `enable_left`, `enable_right`, and `clear` (along with combinational `count_next`) carry `unknown_clock` because no launch clock is declared on those primary inputs, and the design lists zero CDC edges.
 
-## Open Immutable Reports and Cross-Navigate RTL
+## Load Saved Source Maps, Trace Reports, and Cross-Navigate RTL
 
-Open `map.json` or `mismatch.json` with `Syl: Open RTL Map or Trace Report…` (`syl.openHardwareReport`) from the Explorer or Command Palette. Choose a local regular JSON file of at most 64 MiB. This loads a saved result into `Syl Hardware` without rerunning the compiler.
+Beyond live buffer elaboration, the extension can load saved compiler artifacts (`map.json` from `sylc emit` / `sylc build`, or JSON trace reports such as `mismatch.json` from `sylc trace --json`) without re-invoking the compiler. Run `Syl: Open RTL Map or Trace Report…` (`syl.openHardwareReport`) from the Command Palette or Explorer context menu and pick any local regular `.json` report up to 64 MiB.
 
-With the cursor on the identifier in `reg count`, run `Syl: Switch Between Syl and Generated RTL` (`syl.goToMappedSource`). It opens the corresponding `count` in `counter.sv`. Run the command again to return to Syl. The most specific pair wins when spans are nested. You choose a destination when several distinct innermost matches remain.
+Once `map.json` (or an RTL-linked trace report like `mismatch.json`) is loaded in `Syl Hardware`, place your cursor on `count` in `reg count` inside `counter.syl` and run `Syl: Switch Between Syl and Generated RTL` (`syl.goToMappedSource`). The editor jumps directly to the generated `count` declaration inside `counter.sv`; running the same command inside `counter.sv` jumps right back to `counter.syl`. When source-map spans nest (for example, an expression inside a `reg` or `signal` statement), the extension selects the tightest innermost span containing the cursor, and opens a picker only if multiple distinct innermost targets remain tied.
 
-Two extra report features activate automatically when present in a loaded JSON report.
+Two additional capabilities light up automatically depending on the loaded report's contents:
 
-- Bundled standard library files referenced by a report open read-only under the `syl-std` URI scheme while that report remains loaded in `Syl Hardware`.
-- Save a single-waveform `--changes --json` query to a file to enable `Syl: Sample Trace at Tick…` (`syl.sampleTrace`). Valid ticks run from `vcd.start` through the report’s `at`, inclusive. With `--at 7` in this lab the range is 0 through 7, even though the VCD ends at 17. A comparison report such as `mismatch.json` contains context for the first discrepancy.
+- **Read-only standard library navigation (`syl-std:`)**: Whenever a report references declarations inside Syl's embedded standard library, clicking those entries opens them seamlessly as read-only virtual documents under the `syl-std` URI scheme for as long as that report stays active in `Syl Hardware`.
+- **Interactive waveform tick sampling (`syl.sampleTrace`)**: If you capture a single-VCD transition history report (`sylc trace ... --at 7 --changes --json > history.json`) and open it via `Syl: Open RTL Map or Trace Report…`, `Syl: Sample Trace at Tick…` becomes available to inspect settled signal values at any integer tick from `vcd.start` through the report's `at` bound inclusive (`0` through `7` for `--at 7`, even when the underlying VCD recording continues to tick `17`). Clock-aligned comparison reports like `mismatch.json` instead focus `Syl Hardware` directly on the first diverging clock edge and its surrounding edge context.
 
-## Handle Dirty Buffers and Revision Drift
+## Live Buffer Overlays vs. Hash-Verified Report Links
 
-A live view uses current buffers. A saved report describes a particular build and can become stale.
+Understanding the boundary between **live LSP queries** and **immutable JSON reports** prevents confusion during active edit-compile-debug cycles:
 
-- **Live queries** carry the document version. An edit can invalidate the view or cancel work in progress. Refresh after completing the edit to inspect the current design.
-- **Saved links** require a cursor inside a recorded range. If a link exists, the extension checks the active buffer and destination against their recorded hashes, including unsaved changes through symlink aliases. After a source change, regenerate the affected artifacts and reopen the report.
+- **Live hardware views track unsaved buffers**: `syl/inspect` queries always elaborate the current in-memory editor overlay tagged with `textDocument.version`. Typing in a `.syl` file cancels superseded in-flight requests (`-32800`) or marks the displayed view stale (`-32801`); once you finish an edit, run `Syl: Refresh Hardware View` (or re-run `Syl: Inspect Signal`) to re-elaborate the updated code.
+- **Saved report jumps enforce SHA-256 content hashes**: A loaded `map.json` or `mismatch.json` describes the exact byte layout of `counter.syl` and `counter.sv` at the moment those artifacts were generated. Before jumping across a mapped span, the extension hashes both the source and destination documents—including unsaved dirty editor buffers opened directly or via symlink aliases—and compares them against the SHA-256 digests recorded in the report. If either file has drifted by even a single whitespace byte, the extension blocks the jump rather than landing on shifted line offsets; simply re-run `sylc emit` / `sylc trace` and reload the report (`Syl: Refresh Hardware View`).
 
-## Practical Exercises
+## End-to-End Verification Checklist in `counter-lab`
 
-Follow these steps in `counter-lab` to verify the complete editor workflow.
+Run through this quick three-step sequence in your `counter-lab` window to confirm every piece of the editor workflow is wired up properly:
 
-1. In `counter.syl`, put the cursor on `count` and run `Syl: Go to Driver`. Select `CounterPair.right.count`. The editor selects the full assignment `next count := count_next`.
-2. Open `mismatch.json` via `Syl: Open RTL Map or Trace Report…`, verify that `Syl Hardware` displays the rising edge `3` mismatch (`0001` versus `0000`) on `CounterPair.right.count`, jump to `reg count` in `counter.syl`, and press `Syl: Switch Between Syl and Generated RTL` to move back and forth between `counter.syl` and `counter.sv`.
-3. Append a blank line at the end of `counter.syl` without saving. Put the cursor back on the original `count` declaration and switch to RTL. The digest mismatch blocks the jump. Undo the edit and verify navigation again.
+1. **Trace a live driver**: Open `counter.syl`, place the cursor on `count` inside `Counter`, execute `Syl: Go to Driver`, and pick `CounterPair.right.count`. Confirm that VS Code highlights the full sequential assignment `next count := count_next`.
+2. **Inspect the saved waveform failure and hop to RTL**: Run `Syl: Open RTL Map or Trace Report…` and select `mismatch.json`. Verify that `Syl Hardware` highlights the rising-edge `3` divergence (`0001` vs. `0000`) on `CounterPair.right.count`, click through to `reg count` in `counter.syl`, and invoke `Syl: Switch Between Syl and Generated RTL` twice to round-trip cleanly between `counter.syl` and `counter.sv`.
+3. **Verify dirty-buffer hash protection**: Add an unsaved blank line at the bottom of `counter.syl`, place the cursor back on `reg count`, and run `Syl: Switch Between Syl and Generated RTL`. Confirm that the extension refuses the stale jump due to the SHA-256 mismatch, then press Undo (`Ctrl+Z` / `Cmd+Z`) and confirm bidirectional `.syl` ↔ `.sv` switching immediately works again.

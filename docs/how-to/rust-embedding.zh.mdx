@@ -1,36 +1,42 @@
 ---
 title: Rust 嵌入
-description: 在 Rust 中使用 syl_session 运行内存态硬件检查会话，涵盖 AnalysisHost、AnalysisSnapshot、CancellationToken 与 HardwareIndex。
+description: 在 Rust 宿主工具中嵌入 syl_session 分析引擎，基于不可变文档快照与协作式取消机制执行内存态硬件结构检查。
 ---
 
 # Rust 嵌入
 
-构建工具、设计规则检查器和编辑器服务经常需要在源码持续编辑的过程中，直接对内存中的 Syl 文本执行细化后的硬件检查。如果每次修改都把临时文件写到磁盘并启动独立 CLI 进程，不仅会引入进程启动开销，还难以保证查询结果与特定文档版本保持一致。`syl_session` crate 提供了内存态分析会话，把可变宿主状态、带版本的文档缓冲、不可变快照、协作式取消以及结构化硬件检查拆分为独立类型。
+语言服务器（LSP）、设计规则检查器（DRC）与原理图查看器往往需要在源码持续编辑的过程中，直接针对内存中的最新 Syl 缓冲分析细化后的硬件层次与驱动关系。若每次按键都落盘临时文件并拉起外部 `sylc` 子进程，不仅会引入进程启动与磁盘同步开销，还会导致查询结果与编辑器文档版本号错位。
 
-本指南对应 `syllang/syl` 公开源码修订 `58b6424`，演示一个完整的 Rust 程序。该程序在内存中打开一个 Syl `cell`，查询信号位宽与直接驱动，修改位宽后对比编辑前后的两份快照。请在 Syl 仓库根目录下的 Linux 或 macOS shell 中运行所有命令，使用通过 `rustup` 安装的 Rust 1.88 或更高版本，保持默认宿主 target 目录并省略自定义 target triple。
+`syl_session` crate 将编译器的增量分析数据库直接导出为原生 Rust 库，在架构上解耦了可变宿主状态（`AnalysisHost`）、版本化内存覆盖层（`DocumentUri` 与 `DocumentVersion`）、不可变只读快照（`AnalysisSnapshot`）、跨线程协作式取消（`CancellationToken`）以及协议无关的硬件结构图（`HardwareIndex`）。
 
-## 会话架构
+本指南对应 `syllang/syl` 公开源码修订 `58b6424`。你将编译 `syl_session`，在 `target/embedding_test.rs` 中编写内存态驱动程序：打开虚拟 URI 下的 `Link` 单元，在 8 位版本捕获快照，原地升级为 16 位后捕获第二份快照，并同时查询两份快照的位宽与组合驱动以验证快照隔离。请在 Syl 仓库根目录下的 Linux 或 macOS 终端中执行所有命令，使用通过 `rustup` 安装的 Rust 1.88+，保持默认的 `target` 目录。
 
-清晰地嵌入 `syl_session`，需要把六个职责彼此分开。
+## `syl_session` 核心分层
 
-- `AnalysisHost` 作为 `AnalysisDatabase` 之上的可变入口。它通过 `ProjectConfig` 或 `ProjectManifest` 管理工作区配置，维护磁盘根路径和不透明摘要，并保存当前打开的文档覆盖层。
-- 带版本的文档将 `DocumentUri` 与 `DocumentVersion` 绑定。`open_document`、`update_document`、`update_document_at_version`、`apply_document_changes_at_version` 和 `close_document` 等方法用于变更宿主内的内存覆盖层。
-- `AnalysisSnapshot` 是 `snapshot` 或 `snapshot_with_token` 返回的不可变只读视图。快照创建后，即使宿主继续接收后续编辑，该快照仍保留创建瞬间的文档状态。
-- `CancellationToken` 在各阶段之间传递协作式取消状态。克隆令牌会共享同一个底层 `Arc<AtomicBool>`，因此对任意副本调用 `cancel()` 后，所有副本上的 `is_cancelled()` 都会观察到取消标记。
-- `HardwareIndex` 针对单个 `AnalysisSnapshot` 中的一个顶层模块完成特化，生成可复用且协议无关的硬件图。构建索引时仅执行面向检查的结构细化，跳过 RTL 生成与仿真执行。
-- `Inspection` 是 `HardwareIndex::inspect` 返回的确定性且关联源码的检查报告。它包含 `schema_version`、`top`、`selected`、`hierarchy`、`signals`、`cdc_edges`、`paths` 和 `truncated` 字段，源码区间采用从零开始的左闭右开范围，同时携带 UTF-16 位置与字节偏移。
+多线程工具嵌入 `syl_session` 时，六个核心类型各司其职：
 
-## 构建会话库
+| 核心类型 | 可变性与并发角色 | 工程职责 |
+| --- | --- | --- |
+| `AnalysisHost` | 协调线程持有的可变入口 | 管理 `AnalysisDatabase`，通过 `ProjectConfig` 或 `ProjectManifest` 配置工作区，并维护内存文档覆盖层（overlay）。 |
+| `DocumentUri` + `DocumentVersion` | 文档修订标识 | 将规范化 URI（磁盘路径或 `untitled:syl/link` 等虚拟路径）与单调递增的版本号绑定。 |
+| `AnalysisSnapshot` | 工作线程共享的不可变视图 | 由 `snapshot` 或 `snapshot_with_token` 生成，冻结创建瞬间的语义状态，不受宿主后续编辑影响。 |
+| `CancellationToken` | 无锁共享 `Arc<AtomicBool>` | 跨线程传递取消信号，使过期细化或图遍历任务在编译阶段边界提前返回。 |
+| `HardwareIndex` | 特化后的硬件结构图 | 针对单个 `AnalysisSnapshot` 与指定顶层模块（含默认或显式 `Bindings`）完成结构细化，跳过 RTL 生成与仿真。 |
+| `Inspection` | 确定性结构化报告 | 由 `HardwareIndex::inspect` 返回，记录 `schema_version`、`top`、`selected`、`hierarchy`、`signals`、`cdc_edges`、`paths` 与 `truncated`，源码区间同时携带 UTF-16 行列号与 UTF-8 字节偏移。 |
 
-首先在 Syl 仓库根目录使用锁定依赖图编译 `syl_session`。先构建该库会在 `target/debug/libsyl_session.rlib` 生成库产物，并在 `target/debug/deps` 中准备好所有传递依赖 crate。
+将 `HardwareIndex` 构建与 `inspect` 查询拆开是为了分摊细化成本：针对同一“快照 + 顶层特化参数”构建一次索引后，悬停查询、光标定位（`signals_at`）或扇入追踪即可在内存中高频复用同一份结构图。
+
+## 编译会话库产物
+
+先在 Syl 仓库根目录按锁定依赖图编译 `syl_session`，在 `target/debug/libsyl_session.rlib` 及 `target/debug/deps` 中准备好主库与全部传递依赖：
 
 ```bash
 cargo build --locked -p syl_session
 ```
 
-在 `cargo build --locked -p syl_session` 成功完成后，将下方完整的 Rust 源码保存到 `target/embedding_test.rs`。该程序会打开一个包含 `cell Link(x: in UInt<8>) -> y: UInt<8> { y := x }` 的内存未命名文档，在版本 `1` 获取快照，在版本 `2` 将端口位宽修改为 `UInt<16>` 并获取第二份快照，然后通过 `HardwareIndex` 分别检查两份快照。
+构建完成后，将下方源码保存至 `target/embedding_test.rs`。程序全程不向磁盘写入 `.syl` 文件：它在虚拟路径 `untitled:syl/link` 下注册 `cell Link(x: in UInt<8>) -> y: UInt<8> { y := x }`，在版本 `1` 获取快照，在版本 `2` 将端口升级为 `UInt<16>` 并获取第二份快照，随后通过 `HardwareIndex` 并行核验两份快照。
 
-## 编写内存态检查示例
+## 编写快照隔离检查程序
 
 ```rust
 use std::error::Error;
@@ -69,55 +75,48 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`target/embedding_test.rs` 中的两个函数各自承担明确职责。在 `main` 中，`AnalysisHost::new()` 使用默认 `ProjectConfig` 初始化空宿主。调用 `host.open_document` 以 `DocumentVersion::new(1)` 注册 `DocumentUri::new("untitled:syl/link")` 对应的 `UInt<8>` 版本 `Link`，随后 `host.snapshot()?` 捕获 `saved`。调用 `output_width(&saved)?` 确认初始快照报告位宽 `8`。
+`target/embedding_test.rs` 按职责分为三个阶段：
 
-在 `output_width` 中，`HardwareIndex::build(snapshot, Some("Link"), &token)?` 使用声明的参数默认值特化顶层模块 `Link`。将 `InspectOptions.signal` 设为 `Some("Link.y".into())` 并保留默认 `max_depth`（`32`）与 `max_paths`（`64`）后，`index.inspect(&options, &token)?` 仅查询 `Link.y` 及其直接邻接和有界组合路径。断言逐一校验 `report.signals` 长度为 `1`、`output.id` 等于 `"Link.y"`，以及 `output.drivers[0].signal.as_deref()` 等于 `Some("Link.x")`。
+1. **虚拟覆盖层登记：** `main` 调用 `AnalysisHost::new()` 初始化默认宿主，通过 `host.open_document` 注册版本 `1` 的 `untitled:syl/link` 内存缓冲，无需访问文件系统即可由 `host.snapshot()?` 捕获初始快照 `saved`。
+2. **顶层特化与邻接查询：** `output_width` 调用 `HardwareIndex::build(snapshot, Some("Link"), &token)?` 按默认参数特化 `Link`。`InspectOptions` 将 `signal` 设为 `Some("Link.y".into())`（保留默认 `max_depth = 32` 与 `max_paths = 64`），使 `index.inspect` 仅聚焦 `Link.y` 及其直接邻接与有界组合路径，并断言唯一返回信号的标识为 `"Link.y"`、直接驱动为 `Some("Link.x")`。
+3. **双快照并发对账：** `host.update_document_at_version` 在版本 `2` 写入 `UInt<16>` 文本并生成新快照 `edited`。同处一行查询 `(output_width(&saved)?, output_width(&edited)?)` 时，旧快照 `saved` 仍稳定返回位宽 `8`，新快照 `edited` 返回 `16`，两者均准确报告 `Link.x` 驱动 `Link.y`。
 
-随后 `host.update_document_at_version` 在 `DocumentVersion::new(2)` 写入 `UInt<16>` 源码，`host.snapshot()?` 生成 `edited`，程序再次分别查询 `saved` 与 `edited`。编辑前获取的快照仍然看到位宽 `8`。更新后的快照看到位宽 `16`。两份快照都将 `Link.x` 报告为 `Link.y` 的直接驱动。接下来使用 `rustc` 链接刚构建的会话库并运行可执行文件。
+## 编译并运行检查程序
 
-## 编译并运行示例
+使用 `rustc` 直接链接 `libsyl_session.rlib` 与依赖目录并执行二进制文件：
 
 ```bash
 rustc --edition=2024 -Dwarnings target/embedding_test.rs --extern syl_session=target/debug/libsyl_session.rlib -L dependency=target/debug/deps -o target/embedding_test
 target/embedding_test
 ```
 
-上述 `rustc` 命令以 Rust 2024 edition 和 `-Dwarnings` 编译 `target/embedding_test.rs`，通过 `--extern syl_session=target/debug/libsyl_session.rlib` 直接链接会话库，并传入 `-L dependency=target/debug/deps` 解析传递依赖。运行成功时，标准输出为 `Link.y before=8 after=16` 并附带换行符，进程退出码为 `0`。在打印该行之前，两次位宽校验以及 `Link.x` 直接驱动断言均已通过。
+`--edition=2024 -Dwarnings` 启用 Rust 2024 版次并开启严格警告检查，`--extern` 绑定 `syl_session` 库，`-L dependency=target/debug/deps` 解析传递依赖。运行后终端打印 `Link.y before=8 after=16` 并以状态码 `0` 退出。
 
-## 编辑生命周期、快照隔离与缓存键
+## 覆盖层演进与缓存键设计
 
-宿主上的文档修改遵循明确的覆盖层生命周期。`open_document` 在指定 `DocumentUri` 与 `DocumentVersion` 下登记内存文本。后续编辑可调用 `update_document`、`update_document_at_version` 或 `apply_document_changes_at_version`，其中 `apply_document_changes_at_version` 按顺序应用 `TextDocumentEdit` 切片，仅在整批编辑均合法时提交。`close_document` 移除覆盖层，并在存在旧文档时返回被移除的 `SourceDocument`。调用 `snapshot` 或 `snapshot_with_token` 会产生不可变的 `AnalysisSnapshot`，因此宿主上的后续编辑不会改动先前获取的快照。
+常驻进程通过四类宿主方法维护文档覆盖层：`open_document` 注入遮蔽磁盘文件的内存文本；`update_document` 与 `update_document_at_version` 全量替换文本并推进版本；`apply_document_changes_at_version` 按序原子提交 `TextDocumentEdit` 增量切片（任一区间非法则整批拒绝）；`close_document` 移除覆盖层并返回旧 `SourceDocument`，使后续快照回退到底层工作区文件。
 
-混用快照或缓存键会破坏这种隔离。`HardwareIndex` 在单个 `AnalysisSnapshot` 上特化一个具体顶层模块，且其公开的 `Inspection` 结果不包含快照内部分配 ID。如果应用仅按顶层名称缓存 `HardwareIndex`，遗漏了来源快照标识、`for_uri` 传入的可选 `uri` 范围，或 `with_parameters` 传入的显式参数 `Bindings`，后续查询就会静默返回旧版本的位宽、过期的驱动列表或陈旧的层级信息。如果缓存 `Inspection` 时遗漏了 `InspectOptions`（`signal`、`max_depth` 与 `max_paths`），全层级报告与单信号报告也会互相串用。若在同一界面或检查流程中混用两份快照的结果，就可能把版本 `2` 上 `HardwareIndex::signals_at` 返回的 UTF-16 光标结果，与版本 `1` 计算出的位宽或源码区间错误配对。
+由于 `Inspection` 为支持跨进程序列化而剔除了快照内部数据库 ID，宿主缓存必须包含完整输入键：
 
-## 协作式取消生命周期
+- **`HardwareIndex` 缓存键：** 同时纳入来源快照版本标识、`HardwareIndex::for_uri` 的可选 `DocumentUri` 范围、顶层模块名，以及 `HardwareIndex::with_parameters` 的显式参数 `Bindings`，避免编辑后返回陈旧位宽或旧层级。
+- **`Inspection` 缓存键：** 在索引键基础上拼入完整的 `InspectOptions`（`signal`、`max_depth`、`max_paths`），防止单信号报告与全模块报告冲突。
+- **坐标版本对齐：** 悬停定位 `HardwareIndex::signals_at` 返回的 UTF-16 光标结果必须与同一份 `AnalysisSnapshot` 上的位宽与字节偏移配对使用，切勿跨快照拼接。
 
-交互式工具经常在快照构建或硬件检查尚未完成时收到新的文档编辑。`CancellationToken` 用于有序停止已被取代的后台工作。该令牌内部持有共享的 `Arc<AtomicBool>`。对任意副本调用 `cancel()` 会以 release 内存序写入标志，`is_cancelled()` 则以 acquire 内存序读取该标志。
+## 协作式取消与错误分类
 
-`syl_session` 中的取消机制在阶段边界协作生效。调用 `cancel()` 会保留操作系统线程与已打开资源，同时让 `AnalysisHost::load_with_token`、`AnalysisHost::snapshot_with_token`、`HardwareIndex::build`、`HardwareIndex::for_uri`、`HardwareIndex::with_parameters` 与 `HardwareIndex::inspect` 在阶段之间提前返回。当快照或索引构建检测到取消状态时，`ProjectError::Cancelled` 会转换为 `HardwareError::Cancelled`。调用方可以匹配 `HardwareError::Cancelled` 丢弃过期任务结果，并为最新文档版本分配新的 `CancellationToken`。
+高频编辑场景下，`CancellationToken` 通过共享 `Arc<AtomicBool>` 有序终止过期后台任务：对任意克隆副本调用 `cancel()` 以 `Release` 内存序置位，`is_cancelled()` 以 `Acquire` 内存序读取。`load_with_token`、`snapshot_with_token`、`HardwareIndex::build`、`for_uri`、`with_parameters` 及 `inspect` 会在编译阶段边界检测取消标志并安全回退，将 `ProjectError::Cancelled` 转为 `HardwareError::Cancelled`，不泄漏线程或文件句柄。
 
-## 分析失败与断言失败
+运行期失败分为两类边界：
 
-示例程序在运行时清晰区分了两类失败路径。
+- **可恢复分析错误（`Result::Err`）：** 覆盖层与快照阶段返回 `ProjectError`，硬件检查阶段返回 `HardwareError` 并经 `?` 传播。`HardwareError` 细分为 `Cancelled`、`Unavailable`、`InvalidDesign`、`UnknownTop`、`AmbiguousTop`、`UnknownSignal`、`InvalidLimit` 与 `LimitExceeded`，便于宿主按变体精准容错。
+- **结构不变量 Panic（`assert_eq!`）：** 仅在快照与 `inspect` 均返回 `Ok` 后触发，表明设计已合法细化，但实测位宽、信号数或驱动连接违反了调用方设定的规则。
 
-- 分析失败返回 `Err`，通过 `?` 从 `output_width` 和 `main` 向外传播。这类错误来自覆盖层更新或快照构建阶段的 `ProjectError`，或来自 `HardwareIndex::build` 与 `index.inspect` 的 `HardwareError`。`HardwareError` 将 `Cancelled`、`Unavailable`、`UnknownTop`、`AmbiguousTop`、`UnknownSignal`、`InvalidLimit`、`InvalidDesign` 与 `LimitExceeded` 分为独立变体，方便调用方针对缺失顶层、顶层歧义、越界限制或任务取消执行明确处理。
-- 断言失败仅在 `snapshot`、`HardwareIndex::build` 与 `index.inspect` 均返回 `Ok` 后，在 `assert_eq!` 处触发 Rust panic。触发 panic 说明编译器已经成功细化设计并生成有效 `Inspection` 报告，只是报告中的信号数量、信号 ID、直接驱动或位宽与调用方预期不一致。
+## 动手练习与排查要点
 
-## 实践练习
+备份原始 `target/embedding_test.rs`，每次实验前还原基线并重跑第三个代码块：
 
-保存一份未修改的 `target/embedding_test.rs`，每项练习都从原件开始，修改后重跑第三个代码块。后两项预期失败，请检查程序退出码和标准错误。
+1. **相对路径与全模块检索：** 将 `Some("Link.y".into())` 改为 `Some("y".into())`，输出仍为 `Link.y before=8 after=16`。再将 `signal` 设为 `None` 检查全模块：将预期信号数改为 `2`，用 `report.signals.iter().find(|s| s.id == "Link.y").unwrap()` 定位输出，确认信号顺序依次为 `Link.x`、`Link.y`，且路径数为零、`truncated == false`。
+2. **未知信号错误传播：** 将 `"Link.y"` 改为 `"Link.missing"`，程序通过 `?` 在标准错误输出 `Error: UnknownSignal { name: "Link.missing" }` 并以状态码 `1` 退出。
+3. **入口协作式取消：** 在 `output_width` 创建令牌后立即调用 `token.cancel()`，构建索引直接返回 `Error: Cancelled`，退出码为 `1`。
 
-1. 把 `Some("Link.y".into())` 换成 `Some("y".into())`，相对查找仍会输出 `Link.y before=8 after=16`。要检查完整设计，将 `signal` 设为 `None`，把预期信号数改为 `2`，并将 `&report.signals[0]` 换为 `report.signals.iter().find(|s| s.id == "Link.y").unwrap()`。完整信号列表依次是 `Link.x` 和 `Link.y`。检查路径数为零且 `truncated == false`。若保留原来的数量断言或索引，练习会失败。
-2. 将 `InspectOptions` 中的 `"Link.y"` 改为 `"Link.missing"`。`?` 运算符会传播查找错误。这里的 `main` 返回 `Result`，Rust 会在标准错误输出调试表示 `Error: UnknownSignal { name: "Link.missing" }`，并以状态码 `1` 退出。
-3. 在 `output_width` 创建令牌后立即调用 `token.cancel()`。构建索引会返回 `HardwareError::Cancelled`。标准错误应为 `Error: Cancelled`，退出码为 `1`。
-
-## 调试策略
-
-当嵌入会话报错或返回异常结果时，按层级依次排查。
-
-- 使用 `rustup` 确认 Rust 版本为 1.88 或更高，并在工作区源码变动后从仓库根目录重新运行 `cargo build --locked -p syl_session`，确保 `target/debug/libsyl_session.rlib` 与 `target/debug/deps` 保持同步。
-- 修改查询逻辑前先区分 `ProjectError`、`HardwareError` 与 `assert_eq!` panic。排查 `Unavailable`、`UnknownTop`、`AmbiguousTop`、`UnknownSignal` 或 `InvalidLimit` 时直接匹配 `HardwareError` 变体，并确认 `max_depth` 处于 `1..=256`、`max_paths` 处于 `1..=1024`。
-- 在多包工作区中，优先调用 `HardwareIndex::for_uri` 将细化范围限定为单个 `DocumentUri` 的导入闭包，在 `top` 为 `None` 时自动选择该文档内声明的唯一根模块。
-- 当缓存结果疑似陈旧时，同时打印编辑前与编辑后 `AnalysisSnapshot` 的位宽或驱动 ID，确认缓存键已包含快照与特化输入。
-
-如需了解更多 CLI 检查流程与编辑器服务集成方式，请参阅 [硬件调试](/zh/docs/how-to/hardware-debugging) 与 [LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。
+日常排查嵌入集成问题时，确认 `rustup` 工具链为 Rust 1.88+ 并在仓库源码变更后重跑 `cargo build --locked -p syl_session`；在多包工作区中调用 `HardwareIndex::for_uri` 将根模块解析收敛至单个 `DocumentUri` 导入闭包；调用 `inspect` 前确保 `max_depth` 处于 `1..=256`、`max_paths` 处于 `1..=1024`。更多命令行检查与编辑器集成细节见[硬件调试](/zh/docs/how-to/hardware-debugging)与[LSP 与编辑器](/zh/docs/how-to/lsp-and-editors)。
